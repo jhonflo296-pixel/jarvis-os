@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v2.5 (Advanced Autonomous Operator + Hermes Agent)
+# PROGRESS — JARVIS v2.6 (Ultra-Low-Latency Parallel Operator + Hermes Agent)
 
-## Registro de Fases Completadas (F0 → F14)
+## Registro de Fases Completadas (F0 → F15)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -39,6 +39,12 @@
   - **Motor Hermes (`src/jarvis/agents/hermes.py`, `src/jarvis/agents/supervisor.py`, `src/jarvis/security/policy.py`)**: Sistema de habilidades `SKILL.md` (`agentskills.io`) con **Progressive Disclosure** (`progressive_disclosure_index` + `skill_view` bajo demanda), creación/parchado/borrado automático con indexación RAG (`skill_manage`), cristalización cerrada post-misión (`review_and_crystallize_mission`), búsqueda unificada cross-session (`session_search`), perfil evolutivo estilo Honcho (`HermesUserProfile` / `user_profile_model` persistido en `data/user_profile.json` + SQLite), y delegación acotada (`delegate_subagent_task`) añadiendo especialistas `"trading"` y `"browser"`.
   - **Integración Completa (`app.py`, `orchestrator.py`, `planner.py`, `llm.py`, `voice/live_session.py`, `api/routes.py`, `ui/desktop.py`)**: Inyección del índice ligero de skills y resumen del perfil en voz Live y orquestador, 5 herramientas `NON_BLOCKING` en `LiveVoiceBridge`, rutas `/v1/hermes/skills`, `/v1/hermes/profile`, `/v1/hermes/sessions` y visualización en Tab `"Memoria, Aprendizaje y Skills"`.
   - **Verificación v2.5**: `ruff check` (`0` errores), `scripts/test.ps1` (**`55/55` pruebas aprobadas**) y `--doctor` (**`47` herramientas registradas**).
+- [x] **F15 — Motor de Ultra-Baja Latencia, Fast-Path Compuesto, DAG Paralelo y `execute_parallel_batch` (v2.6)**:
+  - **Percepción sub-ms y caché estática hardware (`tools/hardware.py`, `app.py`)**: `collect_fast_world_facts()` sin subprocesos para el ciclo de hechos, caché WMI/CIM única en proceso y lectura de CPU no bloqueante (`interval=None`), reduciendo la latencia mediana de misión hardware de `3472.13 ms` a **`38.06 ms` (`p50`)**.
+  - **Keep-Alive HTTP y Caché Corta de Mercado (`providers/llm.py`, `tools/trading.py`)**: Clientes `httpx.Client` persistentes en `GeminiProvider`, `OpenAICompatibleProvider`, `AnthropicProvider` y `_MARKET_HTTP` con caché `20 s` y `ThreadPoolExecutor(max_workers=8)` en escáner global.
+  - **Fast-Path Compuesto + Ejecución DAG en Oleadas Paralelas + Hooks en Segundo Plano (`providers/llm.py`, `core/planner.py`, `execution/batch.py`, `core/orchestrator.py`)**: Descomposición de órdenes compuestas (`y además`, `y también`, `luego`, `;`) en `<1 ms`, catálogo compacto al planificador LLM, ejecución concurrente de pasos independientes por oleadas topológicas, aprendizaje/cristalización post-misión asíncronos y nueva herramienta `execute_parallel_batch` (`R1`).
+  - **Voz Live Turbo (`voice/live_session.py`)**: VAD optimizado (`100 ms` / `260 ms`), capturas visuales escaladas `1280x720`, y ejecución simultánea con `asyncio.gather` + respuesta combinada para ráfagas multi-herramienta.
+  - **Verificación v2.6**: `ruff check` (`0` errores), `scripts/test.ps1` (**`58/58` pruebas aprobadas**), `--doctor` (**`48` herramientas registradas**) y `scripts/benchmark.py` (`p50 = 38.06 ms`).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

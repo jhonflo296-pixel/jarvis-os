@@ -4,6 +4,7 @@ from typing import Any
 
 from jarvis.core.contracts import DataSensitivity, Intent, Plan, PlanStep
 from jarvis.core.router import ModelRouter
+from jarvis.providers.llm import LocalHeuristicPlannerProvider
 from jarvis.tools.registry import InMemoryToolRegistry
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.
@@ -35,6 +36,7 @@ class CognitivePlanner:
     def __init__(self, router: ModelRouter, registry: InMemoryToolRegistry) -> None:
         self.router = router
         self.registry = registry
+        self._fast_heuristic = LocalHeuristicPlannerProvider()
 
     def classify_intent(self, text: str) -> Intent:
         low = text.lower()
@@ -64,13 +66,38 @@ class CognitivePlanner:
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)
 
+    def _steps_from_raw(self, raw_steps: list[dict[str, Any]]) -> list[PlanStep]:
+        steps: list[PlanStep] = []
+        for idx, rs in enumerate(raw_steps[:12], start=1):
+            tname = rs.get("tool_name")
+            if tname and self.registry.get_spec(str(tname)) is None:
+                continue
+            steps.append(
+                PlanStep(
+                    step_id=str(rs.get("step_id") or f"s{idx}"),
+                    title=str(rs.get("title") or f"Paso {idx}"),
+                    tool_name=str(tname) if tname else None,
+                    arguments=dict(rs.get("arguments") or {}),
+                    depends_on=[str(d) for d in (rs.get("depends_on") or [])],
+                    expected_outcome=str(rs.get("expected_outcome") or ""),
+                    idempotent=bool(rs.get("idempotent", True)),
+                    resource_key=str(rs.get("resource_key")) if rs.get("resource_key") else None,
+                )
+            )
+        return steps
+
     def build_plan(self, task_id: str, goal: str, context: dict[str, Any], *, sensitivity: DataSensitivity = DataSensitivity.WORKSPACE) -> Plan:
+        # Ultra-fast deterministic fast-path (<1 ms) for unambiguous or compound commands
+        fast_steps = self._fast_heuristic.try_fast_plan(goal, self.registry)
+        if fast_steps is not None:
+            return Plan(task_id=task_id, goal=goal, steps=self._steps_from_raw(fast_steps))
+
         catalog = [
             {
-                "name": s.name,
-                "description": s.description,
-                "risk": s.risk_level.value,
-                "params": s.parameters_schema,
+                "n": s.name,
+                "d": s.description[:95],
+                "r": s.risk_level.value,
+                "p": list(s.parameters_schema.keys()),
             }
             for s in self.registry.list_specs()
         ]
@@ -89,22 +116,4 @@ class CognitivePlanner:
         if res.get("ok") and isinstance(res.get("json"), dict):
             raw_steps = list(res["json"].get("steps") or [])
 
-        # Validate & drop unknown tools safely, falling back cleanly if needed
-        steps: list[PlanStep] = []
-        for idx, rs in enumerate(raw_steps[:12], start=1):
-            tname = rs.get("tool_name")
-            if tname and self.registry.get_spec(str(tname)) is None:
-                continue
-            steps.append(
-                PlanStep(
-                    step_id=str(rs.get("step_id") or f"s{idx}"),
-                    title=str(rs.get("title") or f"Paso {idx}"),
-                    tool_name=str(tname) if tname else None,
-                    arguments=dict(rs.get("arguments") or {}),
-                    depends_on=[str(d) for d in (rs.get("depends_on") or [])],
-                    expected_outcome=str(rs.get("expected_outcome") or ""),
-                    idempotent=bool(rs.get("idempotent", True)),
-                    resource_key=str(rs.get("resource_key")) if rs.get("resource_key") else None,
-                )
-            )
-        return Plan(task_id=task_id, goal=goal, steps=steps)
+        return Plan(task_id=task_id, goal=goal, steps=self._steps_from_raw(raw_steps))

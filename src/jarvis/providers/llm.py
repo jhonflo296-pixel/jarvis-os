@@ -52,17 +52,85 @@ class LocalHeuristicPlannerProvider:
     def is_available(self) -> bool:
         return True
 
-    def generate(
-        self,
-        prompt: str,
-        *,
-        system: str = "",
-        json_schema: dict[str, Any] | None = None,
-        timeout_s: float = 2.0,
-    ) -> dict[str, Any]:
-        t0 = time.perf_counter()
-        m_goal = re.search(r"^OBJETIVO DEL USUARIO:\s*(.+)$", prompt, flags=re.MULTILINE)
-        goal_text = m_goal.group(1).strip() if m_goal else prompt.strip()
+    _COMPOUND_CONNECTOR_RE = re.compile(
+        r"\s+(?:y\s+adem[aá]s|y\s+tambi[eé]n|al\s+mismo\s+tiempo|en\s+paralelo|y\s+luego|luego|y\s+despu[eé]s|despu[eé]s)\s+|\s*;\s*",
+        flags=re.IGNORECASE,
+    )
+    _SEQUENTIAL_RE = re.compile(r"^\s*(?:y\s+)?(?:luego|despu[eé]s)\s*$", flags=re.IGNORECASE)
+    _NON_SPLIT_PREFIXES = (
+        "aprende", "capta", "captura", "recuerda siempre", "guarda esta regla",
+        "ten en cuenta", "crea una skill", "crea skill", "mejora la skill", "parcha la skill",
+    )
+
+    def _split_compound_clauses(self, goal_text: str) -> list[tuple[str, bool]]:
+        """Splits multi-clause commands outside quotes into `(clause, depends_on_prev)` pairs."""
+        clean = (goal_text or "").strip()
+        low = clean.lower()
+        if any(low.startswith(p) for p in self._NON_SPLIT_PREFIXES):
+            return [(clean, False)] if clean else []
+
+        # Collect quoted spans so connectors inside literals are never split
+        quote_spans = [(m.start(), m.end()) for m in re.finditer(r"['\"][^'\"]*['\"]", clean)]
+
+        def _in_quotes(pos: int) -> bool:
+            return any(qs <= pos < qe for qs, qe in quote_spans)
+
+        parts: list[tuple[str, bool]] = []
+        last_idx = 0
+        next_is_seq = False
+        for m in self._COMPOUND_CONNECTOR_RE.finditer(clean):
+            if _in_quotes(m.start()):
+                continue
+            chunk = clean[last_idx : m.start()].strip(" ,;")
+            if chunk:
+                parts.append((chunk, next_is_seq))
+            conn = clean[m.start() : m.end()].strip()
+            next_is_seq = bool(self._SEQUENTIAL_RE.match(conn))
+            last_idx = m.end()
+        tail = clean[last_idx:].strip(" ,;")
+        if tail:
+            parts.append((tail, next_is_seq))
+        return parts[:6] if parts else ([(clean, False)] if clean else [])
+
+    def _plan_clauses(self, goal_text: str) -> tuple[list[dict[str, Any]], bool]:
+        clauses = self._split_compound_clauses(goal_text)
+        if len(clauses) <= 1:
+            return self._plan_single_clause(goal_text, step_prefix="s"), True
+
+        all_steps: list[dict[str, Any]] = []
+        last_step_ids: list[str] = []
+        complete = True
+        for idx, (clause, is_seq) in enumerate(clauses, start=1):
+            c_steps = self._plan_single_clause(clause, step_prefix="s")
+            if not c_steps:
+                complete = False
+                continue
+            remapped: list[dict[str, Any]] = []
+            for st in c_steps:
+                sc = dict(st)
+                orig_id = str(sc.get("step_id") or "s1")
+                sc["step_id"] = f"c{idx}_{orig_id}"
+                orig_deps = [f"c{idx}_{d}" for d in (sc.get("depends_on") or [])]
+                if is_seq and last_step_ids and not orig_deps:
+                    orig_deps = [last_step_ids[-1]]
+                sc["depends_on"] = orig_deps
+                remapped.append(sc)
+            all_steps.extend(remapped)
+            last_step_ids = [s["step_id"] for s in remapped]
+        return all_steps, complete and len(all_steps) > 0
+
+    def try_fast_plan(self, goal_text: str, registry: Any) -> list[dict[str, Any]] | None:
+        """Returns deterministic DAG steps in <1 ms when all clauses resolve cleanly against registered tools."""
+        steps, complete = self._plan_clauses(goal_text)
+        if not complete or not steps:
+            return None
+        for st in steps:
+            tname = st.get("tool_name")
+            if tname and registry.get_spec(str(tname)) is None:
+                return None
+        return steps
+
+    def _plan_single_clause(self, goal_text: str, *, step_prefix: str = "s") -> list[dict[str, Any]]:
         # Strip quoted paths/literals before keyword matching so path names (e.g. pytest temp dirs) never hijack intent
         unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", goal_text).lower()
         steps: list[dict[str, Any]] = []
@@ -70,7 +138,7 @@ class LocalHeuristicPlannerProvider:
         # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
         if any(k in unquoted_low for k in ("en qué pestaña", "en que pestana", "qué pestaña", "que pestana")):
             steps.append({
-                "step_id": "s1",
+                "step_id": f"{step_prefix}1",
                 "title": "Consultar al instante la pestaña o ventana activa",
                 "tool_name": "get_instant_active_tab",
                 "arguments": {},
@@ -452,7 +520,7 @@ class LocalHeuristicPlannerProvider:
             })
         elif any(k in unquoted_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe", "rag")):
             steps.append({
-                "step_id": "s1",
+                "step_id": f"{step_prefix}1",
                 "title": "Buscar evidencia en memoria y documentos indexados",
                 "tool_name": "search_rag_memory",
                 "arguments": {"query": goal_text},
@@ -460,6 +528,20 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": True,
             })
 
+        return steps
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 2.0,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        m_goal = re.search(r"^OBJETIVO DEL USUARIO:\s*(.+)$", prompt, flags=re.MULTILINE)
+        goal_text = m_goal.group(1).strip() if m_goal else prompt.strip()
+        steps, _complete = self._plan_clauses(goal_text)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if json_schema is not None:
             return {
@@ -504,6 +586,16 @@ class GeminiProvider:
         self.model = model
         self.api_base = api_base.rstrip("/")
         self._metrics = metrics
+        self._http = httpx.Client(
+            timeout=12.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def is_available(self) -> bool:
         return bool(self._secrets.get_secret("GEMINI_API_KEY"))
@@ -528,12 +620,12 @@ class GeminiProvider:
             "input": [{"type": "user_input", "content": [{"type": "text", "text": full_text}]}],
         }
         try:
-            with httpx.Client(timeout=timeout_s) as client:
-                resp = client.post(
-                    f"{self.api_base}/v1/interactions",
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                )
+            resp = self._http.post(
+                f"{self.api_base}/v1/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=timeout_s,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if self._metrics:
                 self._metrics.record_latency("llm.gemini", elapsed_ms)
@@ -586,6 +678,16 @@ class OpenAICompatibleProvider:
         self._secrets = secrets
         self.api_base = api_base.rstrip("/")
         self.model = model
+        self._http = httpx.Client(
+            timeout=12.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def is_available(self) -> bool:
         if "127.0.0.1" in self.api_base or "localhost" in self.api_base:
@@ -620,12 +722,12 @@ class OpenAICompatibleProvider:
         messages.append({"role": "user", "content": prompt})
 
         try:
-            with httpx.Client(timeout=timeout_s) as client:
-                r = client.post(
-                    f"{self.api_base}/chat/completions",
-                    headers=headers,
-                    json={"model": self.model, "messages": messages, "temperature": 0.2},
-                )
+            r = self._http.post(
+                f"{self.api_base}/chat/completions",
+                headers=headers,
+                json={"model": self.model, "messages": messages, "temperature": 0.2},
+                timeout=timeout_s,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if r.status_code != 200:
                 return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}
@@ -661,6 +763,16 @@ class AnthropicProvider:
     def __init__(self, *, secrets: SecretStore, model: str = "claude-haiku-4-5") -> None:
         self._secrets = secrets
         self.model = model
+        self._http = httpx.Client(
+            timeout=12.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def is_available(self) -> bool:
         return bool(self._secrets.get_secret("ANTHROPIC_API_KEY"))
@@ -678,21 +790,21 @@ class AnthropicProvider:
             return {"ok": False, "error": "ANTHROPIC_API_KEY no configurada"}
         t0 = time.perf_counter()
         try:
-            with httpx.Client(timeout=timeout_s) as client:
-                r = client.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers={
-                        "x-api-key": key,
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": self.model,
-                        "max_tokens": 1024,
-                        "system": system.strip() or "Eres JARVIS.",
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                )
+            r = self._http.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    "max_tokens": 1024,
+                    "system": system.strip() or "Eres JARVIS.",
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                timeout=timeout_s,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if r.status_code != 200:
                 return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}

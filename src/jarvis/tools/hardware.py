@@ -4,6 +4,7 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 import psutil
@@ -13,38 +14,74 @@ from jarvis.tools.registry import InMemoryToolRegistry
 
 CREATE_NO_WINDOW = 0x08000000
 
+_STATIC_HW_LOCK = threading.Lock()
+_STATIC_HW_CACHE: dict[str, Any] | None = None
+
+# Prime non-blocking CPU percent delta once at import so subsequent calls take <0.2 ms
+try:
+    psutil.cpu_percent(interval=None)
+except Exception:
+    pass
+
+
+def _get_static_hw_info() -> dict[str, Any]:
+    global _STATIC_HW_CACHE
+    with _STATIC_HW_LOCK:
+        if _STATIC_HW_CACHE is not None:
+            return _STATIC_HW_CACHE
+
+        cpu_name = platform.processor() or "Unknown CPU"
+        gpu_names: list[str] = []
+        if os.name == "nt":
+            try:
+                r = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-CimInstance Win32_Processor).Name; '---'; (Get-CimInstance Win32_VideoController).Name",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                parts = (r.stdout or "").split("---")
+                if parts[0].strip():
+                    cpu_name = parts[0].strip().splitlines()[0].strip()
+                if len(parts) > 1:
+                    gpu_names = [ln.strip() for ln in parts[1].splitlines() if ln.strip()]
+            except Exception:
+                pass
+
+        _STATIC_HW_CACHE = {
+            "os": f"{platform.system()} {platform.release()}",
+            "cpu_name": cpu_name,
+            "physical_cores": psutil.cpu_count(logical=False),
+            "logical_cores": psutil.cpu_count(logical=True),
+            "gpu_names": gpu_names,
+        }
+        return _STATIC_HW_CACHE
+
+
+def collect_fast_world_facts() -> dict[str, Any]:
+    """Sub-millisecond real RAM & disk snapshot without spawning WMI/CIM subprocesses."""
+    vm = psutil.virtual_memory()
+    disk = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+    return {
+        "ram_used_pct": vm.percent,
+        "disk_free_gb": round(disk.free / (1024**3), 2),
+    }
+
 
 def collect_real_hardware_telemetry() -> dict[str, Any]:
     """
-    Collects strictly real hardware telemetry via psutil, shutil, and Windows CIM/WMI.
+    Collects strictly real hardware telemetry via psutil, shutil, and cached Windows CIM/WMI.
     Marks sensors (like CPU temperature or GPU VRAM) as `available: false` when not exposed.
     """
+    static_hw = _get_static_hw_info()
     vm = psutil.virtual_memory()
     disk = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
-
-    cpu_name = platform.processor() or "Unknown CPU"
-    gpu_names: list[str] = []
-    if os.name == "nt":
-        try:
-            r = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_Processor).Name; '---'; (Get-CimInstance Win32_VideoController).Name",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            parts = (r.stdout or "").split("---")
-            if parts[0].strip():
-                cpu_name = parts[0].strip().splitlines()[0].strip()
-            if len(parts) > 1:
-                gpu_names = [ln.strip() for ln in parts[1].splitlines() if ln.strip()]
-        except Exception:
-            pass
 
     temps: dict[str, Any] = {"available": False, "readings": []}
     if hasattr(psutil, "sensors_temperatures"):
@@ -69,12 +106,12 @@ def collect_real_hardware_telemetry() -> dict[str, Any]:
 
     net = psutil.net_io_counters()
     return {
-        "os": f"{platform.system()} {platform.release()}",
+        "os": static_hw["os"],
         "cpu": {
-            "name": cpu_name,
-            "physical_cores": psutil.cpu_count(logical=False),
-            "logical_cores": psutil.cpu_count(logical=True),
-            "usage_percent": psutil.cpu_percent(interval=0.1),
+            "name": static_hw["cpu_name"],
+            "physical_cores": static_hw["physical_cores"],
+            "logical_cores": static_hw["logical_cores"],
+            "usage_percent": psutil.cpu_percent(interval=None),
         },
         "ram": {
             "total_gb": round(vm.total / (1024**3), 2),
@@ -87,7 +124,7 @@ def collect_real_hardware_telemetry() -> dict[str, Any]:
             "used_percent": round((disk.used / disk.total) * 100.0, 1) if disk.total else 0.0,
         },
         "gpu": {
-            "adapters": gpu_names,
+            "adapters": static_hw["gpu_names"],
             "cuda_vram_available": False,
         },
         "temperatures": temps,

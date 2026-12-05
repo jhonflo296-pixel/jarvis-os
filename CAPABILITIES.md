@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.5)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.6)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`47`)
+## 1. Catálogo Verificado de Herramientas Registradas (`48`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -17,6 +17,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `diagnose_system_errors` | `R0` | `windows_event_log` | Inspecciona errores críticos recientes (Nivel 2) en los registros `System` y `Application` de Windows y propone acciones. |
 | `evaluate_financial_scenario` | `R0` | `financial_npv_irr_decision` | Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y colchón de liquidez). |
 | `evaluate_investment_decision` | `R1` | `quantitative_investment_decision` | Emite veredicto cuantitativo multi-timeframe (`COMPRAR/MANTENER/VENDER`), puntuación `-100..100`, entrada, SL, TP1/TP2, Sharpe y ejecución opcional en Paper. |
+| `execute_parallel_batch` | `R1` | `parallel_batch_verified` | Ejecuta en paralelo de 1 a 8 acciones/consultas independientes en un único turno pasando por políticas R0–R3 y reportando aceleración (`speedup_factor`). |
 | `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
 | `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |

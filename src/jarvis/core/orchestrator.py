@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import subprocess
 import threading
@@ -107,6 +108,11 @@ def _format_mission_results(task: TaskState) -> str:
                 lines.append("Perfil evolutivo: " + (", ".join(out.get("summary") or []) or "sin rasgos aún"))
         elif "role" in out and "tool_name" in out:
             lines.append(f"Delegación [{out['role']} -> {out['tool_name']}]: ok={out.get('ok')}")
+        elif "speedup_factor" in out and "results" in out:
+            lines.append(
+                f"Lote paralelo: {out.get('succeeded')}/{out.get('total_steps')} pasos en {out.get('elapsed_ms')} ms "
+                f"(aceleración {out.get('speedup_factor')}x)"
+            )
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
@@ -145,6 +151,50 @@ class MissionOrchestrator:
         self.hermes = hermes
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
+        self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
+        self._bg_futures: list[concurrent.futures.Future[Any]] = []
+        self._bg_lock = threading.Lock()
+
+    def _schedule_post_mission(self, task: TaskState) -> None:
+        if self.learning is None and self.hermes is None:
+            return
+        snap = task.model_copy(deep=True)
+
+        def _worker() -> None:
+            if self.learning is not None:
+                try:
+                    self.learning.capture_mission_lesson(snap)
+                except Exception:
+                    pass
+            if snap.status == TaskStatus.SUCCEEDED and self.hermes is not None:
+                try:
+                    self.hermes.review_and_crystallize_mission(snap)
+                except Exception:
+                    pass
+
+        try:
+            fut = self._bg_pool.submit(_worker)
+        except RuntimeError:
+            return
+        with self._bg_lock:
+            self._bg_futures = [f for f in self._bg_futures if not f.done()]
+            self._bg_futures.append(fut)
+
+    def flush_background(self, timeout: float = 5.0) -> None:
+        with self._bg_lock:
+            pending = list(self._bg_futures)
+        for f in pending:
+            try:
+                f.result(timeout=timeout)
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        self.flush_background(timeout=5.0)
+        try:
+            self._bg_pool.shutdown(wait=True, cancel_futures=False)
+        except Exception:
+            pass
 
     def _persist(self, task: TaskState) -> None:
         task.updated_at = utc_now()
@@ -275,31 +325,12 @@ class MissionOrchestrator:
         task.status = TaskStatus.RUNNING
         self._persist(task)
 
-        # Execute DAG respecting dependencies
+        # Execute DAG in topological parallel waves respecting dependencies
         retries_used = 0
-        for step in task.plan.steps:
-            if step.step_id in task.completed_steps:
-                continue
-            if tok.is_cancelled():
-                task.status = TaskStatus.CANCELLED
-                task.cancelled = True
-                self._persist(task)
-                return task
+        retry_lock = threading.Lock()
+        all_steps = list(task.plan.steps)
 
-            # Wait/check dependencies satisfied
-            unmet = [d for d in step.depends_on if d not in task.completed_steps]
-            if unmet:
-                task.status = TaskStatus.FAILED
-                task.response_text = f"Dependencias no satisfechas para '{step.title}': {unmet}"
-                self._persist(task)
-                return task
-
-            if not step.tool_name:
-                step.status = TaskStatus.SUCCEEDED
-                task.completed_steps.append(step.step_id)
-                continue
-
-            step.status = TaskStatus.RUNNING
+        def _exec_step_with_retry(step: Any, cur_approval: str | None) -> tuple[Any, Any, Any]:
             res, pause_status, apr_req = self.executor.execute_step(
                 task_id=task.task_id,
                 step_id=step.step_id,
@@ -307,68 +338,109 @@ class MissionOrchestrator:
                 tool_name=step.tool_name,
                 arguments=step.arguments,
                 mode=req.mode,
-                approval_id=approval_id,
+                approval_id=cur_approval,
                 resource_key=step.resource_key,
                 idempotency_key=step.idempotency_key,
                 cancel_token=tok,
             )
-
-            task.step_results[step.step_id] = res.model_dump(mode="json")
-            task.evidence.append(summarize_step_evidence(step.step_id, res))
-
-            if pause_status == TaskStatus.AWAITING_APPROVAL:
-                task.status = TaskStatus.AWAITING_APPROVAL
-                task.pending_approval = apr_req
-                step.status = TaskStatus.AWAITING_APPROVAL
-                task.response_text = f"Se requiere autorización ({apr_req.risk_level.value}) para '{step.tool_name}': {apr_req.reason}"
-                self._persist(task)
-                return task
-
-            if pause_status == TaskStatus.CANCELLED or tok.is_cancelled():
-                task.status = TaskStatus.CANCELLED
-                task.cancelled = True
-                step.status = TaskStatus.CANCELLED
-                task.response_text = "Misión cancelada mediante STOP."
-                self._persist(task)
-                return task
-
-            if not res.ok:
-                if res.error and res.error.recoverable and retries_used < task.plan.max_retries:
-                    retries_used += 1
-                    time.sleep(0.05)
-                    res2, pause2, _ = self.executor.execute_step(
+            if (
+                not res.ok
+                and pause_status not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED)
+                and res.error
+                and res.error.recoverable
+            ):
+                do_retry = False
+                with retry_lock:
+                    nonlocal retries_used
+                    if retries_used < task.plan.max_retries:
+                        retries_used += 1
+                        do_retry = True
+                if do_retry:
+                    time.sleep(0.03)
+                    return self.executor.execute_step(
                         task_id=task.task_id,
                         step_id=step.step_id,
                         correlation_id=task.correlation_id,
                         tool_name=step.tool_name,
                         arguments=step.arguments,
                         mode=req.mode,
-                        approval_id=approval_id,
+                        approval_id=cur_approval,
                         resource_key=step.resource_key,
                         cancel_token=tok,
                     )
-                    if res2.ok:
-                        step.status = TaskStatus.SUCCEEDED
-                        task.completed_steps.append(step.step_id)
-                        task.step_results[step.step_id] = res2.model_dump(mode="json")
-                        task.evidence[-1] = summarize_step_evidence(step.step_id, res2)
-                        continue
+            return res, pause_status, apr_req
 
-                step.status = TaskStatus.FAILED
-                task.status = TaskStatus.FAILED
-                task.error = res.error
-                task.response_text = f"Falló el paso '{step.title}': {res.error.message if res.error else 'Error desconocido'}"
+        while len(task.completed_steps) < len(all_steps):
+            if tok.is_cancelled():
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
                 self._persist(task)
-                if self.learning is not None:
-                    try:
-                        self.learning.capture_mission_lesson(task)
-                    except Exception:
-                        pass
                 return task
 
-            step.status = TaskStatus.SUCCEEDED
-            task.completed_steps.append(step.step_id)
-            approval_id = None  # single-use approval consumed
+            completed_set = set(task.completed_steps)
+            ready = [
+                s
+                for s in all_steps
+                if s.step_id not in completed_set and all(d in completed_set for d in s.depends_on)
+            ]
+            if not ready:
+                pending_names = [s.title for s in all_steps if s.step_id not in completed_set]
+                task.status = TaskStatus.FAILED
+                task.response_text = f"Dependencias no satisfechas para pasos pendientes: {pending_names}"
+                self._persist(task)
+                return task
+
+            noop_steps = [s for s in ready if not s.tool_name]
+            for s in noop_steps:
+                s.status = TaskStatus.SUCCEEDED
+                task.completed_steps.append(s.step_id)
+            runnable = [s for s in ready if s.tool_name]
+            if not runnable:
+                continue
+
+            if len(runnable) == 1 or approval_id is not None:
+                wave = [runnable[0]]
+                wave[0].status = TaskStatus.RUNNING
+                outcomes = [_exec_step_with_retry(wave[0], approval_id)]
+                approval_id = None  # single-use approval consumed
+            else:
+                wave = runnable[:6]
+                for s in wave:
+                    s.status = TaskStatus.RUNNING
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(wave))) as pool:
+                    futs = [pool.submit(_exec_step_with_retry, s, None) for s in wave]
+                    outcomes = [f.result() for f in futs]
+
+            for s, (res, _ps, _apr) in zip(wave, outcomes):
+                task.step_results[s.step_id] = res.model_dump(mode="json")
+                task.evidence.append(summarize_step_evidence(s.step_id, res))
+                if res.ok:
+                    s.status = TaskStatus.SUCCEEDED
+                    task.completed_steps.append(s.step_id)
+
+            for s, (res, pause_status, apr_req) in zip(wave, outcomes):
+                if pause_status == TaskStatus.AWAITING_APPROVAL:
+                    task.status = TaskStatus.AWAITING_APPROVAL
+                    task.pending_approval = apr_req
+                    s.status = TaskStatus.AWAITING_APPROVAL
+                    task.response_text = f"Se requiere autorización ({apr_req.risk_level.value}) para '{s.tool_name}': {apr_req.reason}"
+                    self._persist(task)
+                    return task
+                if pause_status == TaskStatus.CANCELLED or tok.is_cancelled():
+                    task.status = TaskStatus.CANCELLED
+                    task.cancelled = True
+                    s.status = TaskStatus.CANCELLED
+                    task.response_text = "Misión cancelada mediante STOP."
+                    self._persist(task)
+                    return task
+                if not res.ok:
+                    s.status = TaskStatus.FAILED
+                    task.status = TaskStatus.FAILED
+                    task.error = res.error
+                    task.response_text = f"Falló el paso '{s.title}': {res.error.message if res.error else 'Error desconocido'}"
+                    self._persist(task)
+                    self._schedule_post_mission(task)
+                    return task
 
         task.status = TaskStatus.SUCCEEDED
         verified_count = sum(1 for e in task.evidence if e.get("verified"))
@@ -379,16 +451,7 @@ class MissionOrchestrator:
         summary = _format_mission_results(task)
         task.response_text = f"{base_msg}\n{summary}" if summary else base_msg
         self._persist(task)
-        if self.learning is not None:
-            try:
-                self.learning.capture_mission_lesson(task)
-            except Exception:
-                pass
-        if self.hermes is not None:
-            try:
-                self.hermes.review_and_crystallize_mission(task)
-            except Exception:
-                pass
+        self._schedule_post_mission(task)
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
         return task
 

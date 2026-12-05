@@ -14,6 +14,7 @@ from jarvis.core.orchestrator import MissionOrchestrator
 from jarvis.core.planner import CognitivePlanner
 from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager, SessionState
+from jarvis.execution.batch import register_batch_tools
 from jarvis.execution.executor import SafeToolExecutor
 from jarvis.integrations.hub import IntegrationHub
 from jarvis.memory.ingestion import RagIngestionPipeline
@@ -38,7 +39,11 @@ from jarvis.security.secrets import DPAPISecretStore
 from jarvis.tools.browser import register_browser_tools
 from jarvis.tools.coding import register_coding_tools
 from jarvis.tools.files import register_file_tools
-from jarvis.tools.hardware import collect_real_hardware_telemetry, register_hardware_tools
+from jarvis.tools.hardware import (
+    collect_fast_world_facts,
+    collect_real_hardware_telemetry,
+    register_hardware_tools,
+)
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
 from jarvis.tools.visual_agent import register_visual_agent_tools
@@ -184,12 +189,13 @@ class JarvisRuntime:
             profile_path=self.data_dir / "user_profile.json",
         )
         register_hermes_tools(self.registry, engine=self.hermes)
+        register_batch_tools(self.registry, executor=self.executor)
 
         def _facts() -> list[WorldFact]:
-            hw = collect_real_hardware_telemetry()
+            hw = collect_fast_world_facts()
             return [
-                WorldFact(key="ram_used_pct", value=hw["ram"]["used_percent"], source="psutil"),
-                WorldFact(key="disk_free_gb", value=hw["disk_c"]["free_gb"], source="shutil"),
+                WorldFact(key="ram_used_pct", value=hw["ram_used_pct"], source="psutil"),
+                WorldFact(key="disk_free_gb", value=hw["disk_free_gb"], source="shutil"),
                 WorldFact(key="offline_only", value=self.router.offline_only, source="config"),
             ]
 
@@ -271,10 +277,17 @@ class JarvisRuntime:
             except Exception:
                 pass
         self.orchestrator.stop_all("Apagado limpio del sistema")
+        self.orchestrator.shutdown()
         self.scheduler.stop()
         oc = self.router.providers.get("opencode")
         if isinstance(oc, OpenCodeProvider):
             oc.shutdown()
+        for prov in self.router.providers.values():
+            if hasattr(prov, "close"):
+                try:
+                    prov.close()
+                except Exception:
+                    pass
         self.store.close()
 
 

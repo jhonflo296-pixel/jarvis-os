@@ -107,7 +107,7 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.5, asistente personal autónomo e inmediato en Windows con arquitectura Hermes Agent.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.6, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
 - Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
@@ -139,6 +139,7 @@ ARQUITECTURA HERMES AGENT (SKILLS AUTO-MEJORABLES, CROSS-SESSION, PERFIL Y SUBAG
 - Cuando pregunten por cosas de días o sesiones anteriores ("¿qué hicimos antes?"), llama a `session_search(query=...)` para recordar sin amnesia cross-session.
 - Cuando descubras una preferencia estable, proyecto activo o estilo de trading del usuario, actualiza su perfil evolutivo con `user_profile_model(action="update", section=..., key=..., value=...)`.
 - Para tareas especializadas extensas (código, trading, navegador, memoria, visión), delega con `delegate_subagent_task(role=..., tool_name=..., arguments=...)`.
+- Para órdenes complejas con múltiples consultas o acciones en una misma frase, agrúpalas en una sola llamada a `execute_parallel_batch(steps=[...])` para ejecutarlas en paralelo en un único turno.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -458,6 +459,29 @@ VOICE_TOOLS = [
             "required": ["role", "tool_name"],
         },
     ),
+    types.FunctionDeclaration(
+        name="execute_parallel_batch",
+        description="Ejecuta en paralelo de 1 a 8 acciones/consultas independientes en un solo turno con alta velocidad.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "steps": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "tool_name": {"type": "STRING"},
+                            "arguments": {"type": "OBJECT"},
+                            "label": {"type": "STRING"},
+                        },
+                        "required": ["tool_name"],
+                    },
+                }
+            },
+            "required": ["steps"],
+        },
+    ),
 ]
 
 
@@ -685,8 +709,8 @@ class LiveVoiceBridge:
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
-                            prefix_padding_ms=140,
-                            silence_duration_ms=340,
+                            prefix_padding_ms=100,
+                            silence_duration_ms=260,
                         )
                     ),
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
@@ -831,7 +855,11 @@ class LiveVoiceBridge:
                     last_video_sent_ts = time.monotonic()
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
-        cap = self.runtime.capture.capture_screen()
+        cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
+        if callable(cap_fn):
+            cap = cap_fn(1280, 720, 68)
+        else:
+            cap = self.runtime.capture.capture_screen()
         if not cap.get("ok"):
             return {"ok": False, "error": cap.get("reason", "No se pudo capturar pantalla")}
         jpeg = cap.get("jpeg_bytes")
@@ -880,7 +908,7 @@ class LiveVoiceBridge:
                 info["vision_note"] = type(exc).__name__
         return info
 
-    async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
+    async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
         args = dict(call.args) if call.args else {}
         if call.name == "execute_jarvis_mission":
             instruction = str(args.get("instruction") or "")
@@ -1009,6 +1037,7 @@ class LiveVoiceBridge:
             "session_search",
             "user_profile_model",
             "delegate_subagent_task",
+            "execute_parallel_batch",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
@@ -1027,13 +1056,18 @@ class LiveVoiceBridge:
         else:
             res = {"error": f"Herramienta no reconocida: {call.name}"}
 
+        return types.FunctionResponse(id=call.id, name=call.name, response={"result": res})
+
+    async def _handle_tool_batch(self, session: Any, send_lock: asyncio.Lock, calls: list[Any]) -> None:
+        responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in calls))
         try:
             async with send_lock:
-                await session.send_tool_response(
-                    function_responses=[types.FunctionResponse(id=call.id, name=call.name, response={"result": res})]
-                )
+                await session.send_tool_response(function_responses=list(responses))
         except Exception:
             pass
+
+    async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
+        await self._handle_tool_batch(session, send_lock, [call])
 
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []
@@ -1088,8 +1122,9 @@ class LiveVoiceBridge:
                         out_buf.clear()
 
                 if msg.tool_call and msg.tool_call.function_calls:
-                    for fc in msg.tool_call.function_calls:
-                        asyncio.create_task(self._handle_tool_call(session, send_lock, fc))
+                    asyncio.create_task(
+                        self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
+                    )
 
             if not got_message:
                 break

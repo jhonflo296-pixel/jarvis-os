@@ -14,6 +14,20 @@ import numpy as np
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.tools.registry import InMemoryToolRegistry
 
+_MARKET_HTTP = httpx.Client(
+    timeout=6.5,
+    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    limits=httpx.Limits(max_keepalive_connections=16, max_connections=24),
+)
+_MARKET_CACHE_TTL_S = 20.0
+_MARKET_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_MARKET_CACHE_LOCK = threading.Lock()
+
+
+def clear_market_cache() -> None:
+    with _MARKET_CACHE_LOCK:
+        _MARKET_CACHE.clear()
+
 SYMBOL_ALIASES: dict[str, str] = {
     "btc": "BTC-USD",
     "bitcoin": "BTC-USD",
@@ -156,15 +170,18 @@ def compute_technical_indicators(
 
 
 def fetch_market_analysis(symbol: str, interval: str = "1d", range_period: str = "3mo") -> dict[str, Any]:
-    """Fetches real market OHLCV data via Yahoo Finance chart API and computes technical analysis."""
+    """Fetches real market OHLCV data via Yahoo Finance chart API (keep-alive + 20s cache) and computes technical analysis."""
     sym = normalize_ticker_symbol(symbol)
+    cache_key = (sym, interval, range_period)
+    now = time.monotonic()
+    with _MARKET_CACHE_LOCK:
+        cached = _MARKET_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _MARKET_CACHE_TTL_S:
+            return dict(cached[1])
+
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
     try:
-        with httpx.Client(
-            timeout=8.0,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        ) as client:
-            resp = client.get(url, params={"interval": interval, "range": range_period})
+        resp = _MARKET_HTTP.get(url, params={"interval": interval, "range": range_period})
         if resp.status_code != 200:
             return {"ok": False, "symbol": sym, "error": f"HTTP {resp.status_code} al consultar mercado"}
 
@@ -196,7 +213,7 @@ def fetch_market_analysis(symbol: str, interval: str = "1d", range_period: str =
                 vols.append(float(vv or 0.0))
 
         indicators = compute_technical_indicators(closes, highs, lows, vols)
-        return {
+        out = {
             "ok": True,
             "symbol": sym,
             "currency": meta.get("currency", "USD"),
@@ -208,6 +225,9 @@ def fetch_market_analysis(symbol: str, interval: str = "1d", range_period: str =
             "lows": lows,
             "indicators": indicators,
         }
+        with _MARKET_CACHE_LOCK:
+            _MARKET_CACHE[cache_key] = (time.monotonic(), dict(out))
+        return out
     except Exception as exc:
         return {"ok": False, "symbol": sym, "error": f"Error consultando mercado: {type(exc).__name__}"}
 
@@ -722,7 +742,7 @@ def scan_market_opportunities(
         )
 
     evaluated: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         for res in pool.map(_eval_one, universe):
             if res and res.get("ok"):
                 evaluated.append(res)

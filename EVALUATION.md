@@ -1,19 +1,20 @@
-# EVALUATION.md — Resultados, Verificación y Trazabilidad (JARVIS v2.5)
+# EVALUATION.md — Resultados, Verificación y Trazabilidad (JARVIS v2.6)
 
-## 1. Resumen Verificado de Evaluación v2.5
+## 1. Resumen Verificado de Evaluación v2.6
 - **Linter (`python -m ruff check src tests main.py scripts/benchmark.py`)**: **`0` errores** (`All checks passed!`).
-- **Suite completa (`scripts/test.ps1`)**: **`55 / 55` pruebas aprobadas (`100%`)** (`pytest --cov=src/jarvis --cov-report=term-missing -v`).
-- **Autodiagnóstico (`scripts/doctor.ps1`)**: **`47` herramientas registradas**, `sqlite_schema: 1`, proveedores activos `gemini` (`available: true`), `opencode` (`available: true`), `local_offline` (`available: true`); `voice.audio_hardware_available: true`, `stt_installed: true`, `tts_installed: true`.
+- **Suite completa (`scripts/test.ps1`)**: **`58 / 58` pruebas aprobadas (`100%`)** (`pytest --cov=src/jarvis --cov-report=term-missing -v`).
+- **Autodiagnóstico (`scripts/doctor.ps1`)**: **`48` herramientas registradas**, `sqlite_schema: 1`, proveedores activos `gemini` (`available: true`), `opencode` (`available: true`), `local_offline` (`available: true`); `voice.audio_hardware_available: true`, `stt_installed: true`, `tts_installed: true`.
 - **Hardware medido en `--doctor`**: `12th Gen Intel(R) Core(TM) i5-1235U` (`10` núcleos físicos / `12` hilos), `7.68 GB` RAM total (`86.2%` en uso, `1.06 GB` disponibles), disco `C:` `475.85 GB` (`66.74 GB` libres), GPU integrada `Intel(R) UHD Graphics` (`cuda_vram_available: false`), batería `100%` conectada.
 - **Fix de estabilidad en pruebas de código descubierto en v2.3**: En `src/jarvis/tools/coding.py`, se añadió `PYTHONDONTWRITEBYTECODE=1` en `run_code_checks` evitando reutilización de archivos `.pyc` obsoletos dentro del mismo segundo tras `patch_file_diff`.
 - **Integridad de escritura descubierta y corregida durante pruebas v2.1**: Se detectó fallo real de verificación `atomic_sha256_readback` en `write_text_file` al escribir texto multilínea en Windows por conversión automática de `\n` a `\r\n` en `Path.write_text()`; corregido con escritura atómica por bytes UTF-8 exactos (`write_bytes`) en `src/jarvis/tools/files.py`.
 
-## 2. Benchmark de Referencia Previo (Baseline v2.0, `2026-12-04T21:37:09`, `scripts/benchmark.py`)
-*(Medido sobre la misma máquina antes de añadir los conectores v2.1; no re-ejecutado en la sesión v2.1):*
-- **Arranque completo de `JarvisRuntime` offline**: `21.93 ms` | **RAM (`RSS`)**: `88.27 MB`.
-- **Misión vertical local end-to-end (`get_hardware_telemetry`, N=5)**: `p50` `3472.13 ms` | `p95` `3731.26 ms`.
-- **RAG Híbrido Local (`FTS5 + NumPy 384d`)**: `recall@3 = 1.0` (`5/5`), latencia `0.32–1.05 ms`.
-- **Sonda nube `GeminiProvider` (`gemini-3.1-flash-lite`)**: `ok: true` (`2543.95 ms`).
+## 2. Benchmark Real Antes vs Después (`scripts/benchmark.py`)
+- **Baseline previo (`v2.0`, `2026-12-04T21:37:09`)**: misión local `get_hardware_telemetry` (`N=5`) `p50` **`3472.13 ms`** | `p95` `3731.26 ms`; sonda `GeminiProvider` **`2543.95 ms`**; RAG `recall@3 = 1.0`.
+- **JARVIS v2.6 (`2026-12-05T17:51:27`, tras caché estática WMI, Fast-Path `<1 ms` y keep-alive HTTP)**:
+  - **Arranque completo de `JarvisRuntime` offline**: `662.73 ms` | **RAM (`RSS`)**: `96.84 MB`.
+  - **Misión vertical local end-to-end (`get_hardware_telemetry`, N=5)**: muestras `[1596.17, 37.09, 34.85, 38.06, 38.15] ms` -> **`p50 = 38.06 ms` (`91x` más rápido que `3472.13 ms`)** | `p95 = 1596.17 ms` (solo primer calentamiento CIM).
+  - **RAG Híbrido Local (`FTS5 + NumPy 384d`)**: `recall@3 = 1.0` (`5/5`), latencia `0.67–2.36 ms`.
+  - **Sonda nube `GeminiProvider` (`gemini-3.1-flash-lite`)**: `ok: true` (`1583.7 ms`).
 
 ## 3. Matriz de Verificación v2.1 (Criterios A–O, Escenarios S1–S12 y Nuevos Requisitos)
 
@@ -32,6 +33,7 @@
 | **11. Rastreo Instantáneo de Pestañas, Escritura Directa en Chats y Saludos Naturales** | `voice/live_session.py`, `tools/visual_agent.py`, `tools/windows_control.py`, `planner.py`, `llm.py`, `orchestrator.py` | `test_natural_time_of_day_greetings_vary_and_avoid_robotic_phrases`, `test_parse_active_window_tab_handles_browsers_and_suffixes`, pruebas de `get_instant_active_tab`, `type_instant_message` y misión offline | **Aprobado** | Saludos variados por hora local sin frases robóticas, parseo de pestañas Chrome/Edge/Brave, lectura Win32 local `get_instant_active_tab`, escritura UTF-16LE directa (`<15 ms`) o con foco keep-alive y síntesis en orquestador. |
 | **12. Aprendizaje Continuo y Captura de Conocimiento** | `memory/learning.py`, `core/orchestrator.py`, `voice/live_session.py`, `api/routes.py`, `ui/desktop.py` | `test_continuous_learning_capture_recall_contradictions_and_redaction`, `test_continuous_learning_auto_captures_mission_lessons`, `test_continuous_learning_runtime_api_ui_and_offline_missions` | **Aprobado** | Registro persistente con redacción de secretos en SQLite + cuadernos Markdown indexados en Hybrid RAG, historial de contradicciones, autocaptura tras misiones, `GET/POST /v1/learning`, UI rápida y herramientas de voz `learn_knowledge` / `recall_learned_knowledge`. |
 | **13. Núcleo Hermes Agent (Skills, Perfil Evolutivo, Cross-Session y Delegación)** | `agents/hermes.py`, `agents/supervisor.py`, `core/orchestrator.py`, `voice/live_session.py`, `api/routes.py`, `ui/desktop.py` | `test_hermes_skills_create_patch_progressive_disclosure_view_delete`, `test_hermes_user_profile_session_search_and_auto_crystallization`, `test_hermes_runtime_delegation_api_and_offline_missions` | **Aprobado** | Skills `SKILL.md` (`agentskills.io`) con Progressive Disclosure (`skill_view`), auto-parchado (`skill_manage`) y cristalización post-misión, perfil evolutivo Honcho (`user_profile_model`), recall `session_search`, delegación acotada (`trading`, `browser`, `memory`, `vision`, `coding`, `system`) y `/v1/hermes/*`. |
+| **14. Ultra-Baja Latencia, Fast-Path Compuesto, DAG Paralelo y `execute_parallel_batch`** | `tools/hardware.py`, `providers/llm.py`, `core/planner.py`, `execution/batch.py`, `core/orchestrator.py`, `tools/trading.py`, `voice/live_session.py` | `test_fast_world_facts_and_cached_hardware_telemetry_speed`, `test_wave_parallel_dag_executes_independent_steps_concurrently`, `test_compound_fast_path_and_execute_parallel_batch_tool` | **Aprobado** | Percepción sub-ms (`collect_fast_world_facts`), misión hardware `p50 = 38.06 ms`, oleadas DAG concurrentes (`3 * 0.18 s < 0.42 s`), órdenes compuestas sin viaje nube, keep-alive HTTP + caché mercado `20 s`, lote paralelo seguro y VAD/multi-tool paralelo en voz. |
 
 ## 4. Limitaciones Técnicas Honestamente Declaradas
 1. **Sesión Live Audio / WebSocket (`src/jarvis/voice/live_session.py`)**: El bucle de streaming en tiempo real contra `gemini-3.8-live` y hardware acústico físico opera en sesión de escritorio activa del usuario; el buffer circular (`4800` bytes), *barge-in*, saludos naturales por hora y eventos `agent.cursor`/`agent.thinking` quedan cubiertos en pruebas automatizadas sin simular el socket remoto.
