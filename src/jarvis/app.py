@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import secrets
+from pathlib import Path
+from typing import Any
+
+from jarvis.agents.supervisor import SupervisorAgent
+from jarvis.automation.scheduler import PersistentScheduler
+from jarvis.core.config import JarvisConfig, load_config
+from jarvis.core.contracts import WorldFact
+from jarvis.core.orchestrator import MissionOrchestrator
+from jarvis.core.planner import CognitivePlanner
+from jarvis.core.router import ModelRouter
+from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager, SessionState
+from jarvis.execution.executor import SafeToolExecutor
+from jarvis.memory.ingestion import RagIngestionPipeline
+from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
+from jarvis.memory.store import SQLiteMemoryStore
+from jarvis.observability.logging import configure_logging
+from jarvis.observability.metrics import MetricsRegistry
+from jarvis.providers.llm import (
+    AnthropicProvider,
+    GeminiProvider,
+    LocalHeuristicPlannerProvider,
+    OpenAICompatibleProvider,
+    OpenCodeProvider,
+)
+from jarvis.security.approvals import ApprovalManager
+from jarvis.security.audit import AuditLog
+from jarvis.security.policy import DeterministicPolicyEngine
+from jarvis.security.sandbox import PathSandbox
+from jarvis.security.secrets import DPAPISecretStore
+from jarvis.tools.browser import register_browser_tools
+from jarvis.tools.coding import register_coding_tools
+from jarvis.tools.files import register_file_tools
+from jarvis.tools.hardware import collect_real_hardware_telemetry, register_hardware_tools
+from jarvis.tools.registry import InMemoryToolRegistry
+from jarvis.tools.windows import register_windows_tools
+from jarvis.vision.analysis import register_vision_tools
+from jarvis.vision.capture import ScreenCaptureService
+from jarvis.voice.audio import VoiceSubsystem
+
+
+class JarvisRuntime:
+    """Complete assembled JARVIS v2.0 runtime container with clean startup and graceful shutdown."""
+
+    def __init__(self, config: JarvisConfig) -> None:
+        self.config = config
+        self.data_dir = config.repo_root / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.logger = configure_logging(config.repo_root / "logs" / "jarvis.jsonl")
+        self.metrics = MetricsRegistry()
+        self.event_bus = BoundedEventBus()
+        self.locks = ResourceLockManager()
+        self.cancel_token = CancellationToken()
+
+        self.secrets = DPAPISecretStore(self.data_dir / "secrets.dpapi")
+        self.api_token = self._ensure_api_token()
+
+        self.store = SQLiteMemoryStore(self.data_dir / "jarvis.db")
+        self.store.import_legacy_v1_memory(config.repo_root / "jarvis_memory.json")
+        self.audit = AuditLog(persist_fn=self.store.append_audit)
+
+        self.sandbox = PathSandbox(
+            allowed_roots=config.allowed_roots,
+            excluded_roots=config.excluded_roots,
+        )
+        self.approvals = ApprovalManager(ttl_seconds=config.approval_ttl_seconds)
+        self.policy = DeterministicPolicyEngine(
+            sandbox=self.sandbox,
+            approvals=self.approvals,
+            protected_processes=config.protected_processes,
+            risk_overrides=config.tool_risk_overrides,
+        )
+
+        self.registry = InMemoryToolRegistry()
+        self.rag_ingestion = RagIngestionPipeline(self.store, self.sandbox)
+        self.rag_retriever = HybridRagRetriever(self.store)
+        self.capture = ScreenCaptureService(
+            excluded_titles=config.excluded_window_titles,
+            screen_enabled=config.screen_capture_enabled,
+            camera_enabled=config.camera_enabled,
+        )
+        self.voice = VoiceSubsystem(language=config.language, save_raw_audio=config.save_raw_audio)
+
+        # Register all typed tools
+        register_file_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
+        register_hardware_tools(self.registry)
+        register_windows_tools(
+            self.registry,
+            allowed_applications=config.allowed_applications,
+            protected_processes=config.protected_processes,
+            cancel_token=self.cancel_token,
+        )
+        register_browser_tools(self.registry)
+        register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
+        register_vision_tools(self.registry, capture_service=self.capture)
+        register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
+
+        # Configure model providers & router
+        p_cfg = config.providers_raw.get("providers", {})
+        providers = {
+            "gemini": GeminiProvider(
+                secrets=self.secrets,
+                model=p_cfg.get("gemini", {}).get("fast_model", "gemini-3.1-flash-lite"),
+                metrics=self.metrics,
+            ),
+            "openai_compatible": OpenAICompatibleProvider(
+                secrets=self.secrets,
+                api_base=p_cfg.get("openai_compatible", {}).get("api_base", "http://127.0.0.1:11434/v1"),
+                model=p_cfg.get("openai_compatible", {}).get("fast_model", "local-default"),
+            ),
+            "anthropic": AnthropicProvider(
+                secrets=self.secrets,
+                model=p_cfg.get("anthropic", {}).get("fast_model", "claude-haiku-4-5"),
+            ),
+            "opencode": OpenCodeProvider(
+                workdir=config.repo_root,
+                model=p_cfg.get("opencode", {}).get("fast_model", "opencode/seaglass-alpha-free#low"),
+            ),
+            "local_offline": LocalHeuristicPlannerProvider(),
+        }
+        cb_cfg = config.providers_raw.get("circuit_breaker", {})
+        self.router = ModelRouter(
+            providers,
+            priority=list(config.providers_raw.get("default_priority", ["gemini", "openai_compatible", "opencode", "local_offline"])),
+            offline_only=config.offline_only,
+            allow_cloud_for_private=config.allow_cloud_for_private_data,
+            failure_threshold=int(cb_cfg.get("failure_threshold", 3)),
+            cooldown_seconds=float(cb_cfg.get("cooldown_seconds", 30.0)),
+        )
+
+        self.planner = CognitivePlanner(self.router, self.registry)
+        self.executor = SafeToolExecutor(
+            registry=self.registry,
+            policy=self.policy,
+            locks=self.locks,
+            audit=self.audit,
+            event_bus=self.event_bus,
+            metrics=self.metrics,
+        )
+        self.session = SessionState(mode=config.operating_mode)
+        self.supervisor = SupervisorAgent(executor=self.executor, locks=self.locks, event_bus=self.event_bus)
+
+        def _facts() -> list[WorldFact]:
+            hw = collect_real_hardware_telemetry()
+            return [
+                WorldFact(key="ram_used_pct", value=hw["ram"]["used_percent"], source="psutil"),
+                WorldFact(key="disk_free_gb", value=hw["disk_c"]["free_gb"], source="shutil"),
+                WorldFact(key="offline_only", value=self.router.offline_only, source="config"),
+            ]
+
+        self.orchestrator = MissionOrchestrator(
+            session=self.session,
+            router=self.router,
+            planner=self.planner,
+            executor=self.executor,
+            event_bus=self.event_bus,
+            fact_provider=_facts,
+            task_persister=self.store.save_task,
+        )
+        self.scheduler = PersistentScheduler(
+            store=self.store,
+            event_bus=self.event_bus,
+            quiet_hours=config.quiet_hours,
+            rule_evaluator=self._eval_health_rule,
+        )
+        self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
+
+    def _ensure_api_token(self) -> str:
+        tok = self.secrets.get_secret("JARVIS_LOCAL_API_TOKEN")
+        if not tok:
+            tok = secrets.token_urlsafe(32)
+            try:
+                self.secrets.set_secret("JARVIS_LOCAL_API_TOKEN", tok)
+            except Exception:
+                pass
+        return tok
+
+    def _eval_health_rule(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        hw = collect_real_hardware_telemetry()
+        min_free = float(payload.get("min_free_gb", 5.0))
+        if hw["disk_c"]["free_gb"] < min_free:
+            return {"severity": "warning", "disk_free_gb": hw["disk_c"]["free_gb"], "min_free_gb": min_free}
+        return None
+
+    def run_doctor(self) -> dict[str, Any]:
+        hw = collect_real_hardware_telemetry()
+        return {
+            "version": "2.0.0",
+            "mode": self.session.mode.value,
+            "offline_only": self.config.offline_only,
+            "sqlite_schema": self.store.schema_version,
+            "tools_registered": len(self.registry.list_specs()),
+            "providers": self.router.circuit_status(),
+            "voice": self.voice.status(),
+            "hardware": hw,
+            "reconciled_tasks": self.reconcile_report,
+        }
+
+    def shutdown(self) -> None:
+        self.orchestrator.stop_all("Apagado limpio del sistema")
+        self.scheduler.stop()
+        oc = self.router.providers.get("opencode")
+        if isinstance(oc, OpenCodeProvider):
+            oc.shutdown()
+        self.store.close()
+
+
+def build_runtime(repo_root: Path | None = None, *, offline: bool | None = None) -> JarvisRuntime:
+    cfg = load_config(repo_root, offline_override=offline)
+    return JarvisRuntime(cfg)

@@ -1,0 +1,58 @@
+{
+  "schema_version": "2.0",
+  "default_decision": "deny",
+  "approval_ttl_seconds": 180,
+  "excluded_roots": [
+    "C:\\Windows",
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
+    "~\\.ssh",
+    "~\\.gnupg",
+    "~\\.aws",
+    "~\\AppData\\Local\\Google\\Chrome\\User Data"
+  ],
+  "excluded_window_titles": [
+    "KeePass",
+    "1Password",
+    "Bitwarden",
+    "LastPass",
+    "Windows Security",
+    "Seguridad de Windows",
+    "CredentialUIBroker",
+    "password",
+    "contraseña",
+    "Control de cuentas de usuario",
+    "User Account Control"
+  ],
+  "protected_processes": [
+    "csrss.exe",
+    "lsass.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "smss.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "system"
+  ],
+  "allowed_applications": [
+    "notepad.exe",
+    "calc.exe",
+    "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "code",
+    "wt.exe",
+    "powershell.exe",
+    "mspaint.exe",
+    "comet.exe"
+  ],
+  "tool_risk_overrides": {
+    "delete_file": "R2",
+    "terminate_process": "R2",
+    "send_external_message": "R2",
+    "run_shell_approved": "R2",
+    "configure_autostart": "R2"
+  }
+}

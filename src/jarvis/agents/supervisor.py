@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from jarvis.core.contracts import OperatingMode, RiskLevel
+from jarvis.core.state import BoundedEventBus, ResourceLockManager
+from jarvis.execution.executor import SafeToolExecutor
+
+
+@dataclass(frozen=True)
+class SpecialistSpec:
+    role: str
+    description: str
+    allowed_tools: frozenset[str]
+    max_risk: RiskLevel = RiskLevel.R1
+    capabilities: list[str] = field(default_factory=list)
+
+
+DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
+    "coding": SpecialistSpec(
+        role="coding",
+        description="Inspección de código, diffs reversibles y ejecución aislada de pruebas.",
+        allowed_tools=frozenset({"list_directory", "read_text_file", "patch_file_diff", "write_text_file", "run_code_checks"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "system": SpecialistSpec(
+        role="system",
+        description="Gestión de aplicaciones, procesos y diagnóstico real de hardware Windows.",
+        allowed_tools=frozenset({"open_application", "list_processes", "get_hardware_telemetry", "terminate_process"}),
+        max_risk=RiskLevel.R2,
+    ),
+    "memory": SpecialistSpec(
+        role="memory",
+        description="Consulta RAG híbrida con citas y verificación de memoria.",
+        allowed_tools=frozenset({"search_rag_memory", "read_text_file", "list_directory"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "vision": SpecialistSpec(
+        role="vision",
+        description="Inspección segura de ventanas UIA y captura de pantalla con puertas de privacidad.",
+        allowed_tools=frozenset({"analyze_screen_and_uia", "inspect_window_uia", "get_active_window"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "security": SpecialistSpec(
+        role="security",
+        description="Revisión de riesgo (sin capacidad de aprobar R2/R3 ni ejecutar efectos).",
+        allowed_tools=frozenset({"list_directory", "read_text_file"}),
+        max_risk=RiskLevel.R0,
+    ),
+}
+
+
+class SupervisorAgent:
+    """
+    Coordinates bounded multi-agent delegation (`max_depth=2`), preventing privilege escalation:
+    - Specialists can NEVER call tools outside their `allowed_tools` set.
+    - All calls still pass through `SafeToolExecutor` -> `DeterministicPolicyEngine`.
+    """
+
+    def __init__(
+        self,
+        *,
+        executor: SafeToolExecutor,
+        locks: ResourceLockManager,
+        event_bus: BoundedEventBus,
+        specialists: dict[str, SpecialistSpec] | None = None,
+        max_depth: int = 2,
+    ) -> None:
+        self.executor = executor
+        self.locks = locks
+        self.event_bus = event_bus
+        self.specialists = specialists or dict(DEFAULT_SPECIALISTS)
+        self.max_depth = max_depth
+
+    def delegate_action(
+        self,
+        *,
+        role: str,
+        task_id: str,
+        step_id: str,
+        correlation_id: str,
+        tool_name: str,
+        arguments: dict,
+        mode: OperatingMode,
+        depth: int = 1,
+        approval_id: str | None = None,
+    ):
+        if depth > self.max_depth:
+            raise RecursionError(f"Profundidad máxima de delegación excedida ({depth} > {self.max_depth})")
+
+        spec = self.specialists.get(role)
+        if spec is None:
+            raise KeyError(f"Especialista no registrado: {role}")
+
+        if tool_name not in spec.allowed_tools:
+            raise PermissionError(
+                f"El especialista '{role}' no tiene autorizada la herramienta '{tool_name}'."
+            )
+
+        self.event_bus.publish(
+            "agent.delegated",
+            {"role": role, "task_id": task_id, "tool_name": tool_name, "depth": depth},
+        )
+        return self.executor.execute_step(
+            task_id=task_id,
+            step_id=step_id,
+            correlation_id=correlation_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            mode=mode,
+            approval_id=approval_id,
+        )

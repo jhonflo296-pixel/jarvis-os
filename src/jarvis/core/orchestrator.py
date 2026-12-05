@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+from jarvis.core.contracts import (
+    TaskState,
+    TaskStatus,
+    UserRequest,
+    WorldFact,
+    utc_now,
+)
+from jarvis.core.planner import CognitivePlanner
+from jarvis.core.router import ModelRouter
+from jarvis.core.state import BoundedEventBus, CancellationToken, SessionState
+from jarvis.execution.executor import SafeToolExecutor, reconcile_interrupted_tasks
+from jarvis.execution.verification import summarize_step_evidence
+
+
+class MissionOrchestrator:
+    """
+    Runs the full cognitive cycle:
+    perceive -> understand -> plan DAG -> policy -> execute -> observe -> verify -> replan -> report.
+    Supports interactive approvals, mid-run objective interruption, startup reconciliation, and STOP.
+    """
+
+    def __init__(
+        self,
+        *,
+        session: SessionState,
+        router: ModelRouter,
+        planner: CognitivePlanner,
+        executor: SafeToolExecutor,
+        event_bus: BoundedEventBus,
+        fact_provider: Callable[[], list[WorldFact]] | None = None,
+        task_persister: Callable[[TaskState], None] | None = None,
+    ) -> None:
+        self.session = session
+        self.router = router
+        self.planner = planner
+        self.executor = executor
+        self.event_bus = event_bus
+        self.fact_provider = fact_provider
+        self.task_persister = task_persister
+        self._tokens: dict[str, CancellationToken] = {}
+        self._lock = threading.Lock()
+
+    def _persist(self, task: TaskState) -> None:
+        task.updated_at = utc_now()
+        self.session.tasks[task.task_id] = task
+        if self.task_persister:
+            try:
+                self.task_persister(task)
+            except Exception:
+                pass
+
+    def perceive_world(self) -> dict[str, Any]:
+        if self.fact_provider:
+            for f in self.fact_provider():
+                self.session.set_fact(f)
+        return self.session.get_fresh_facts()
+
+    def stop_all(self, reason: str = "Botón STOP activado por el usuario") -> dict[str, Any]:
+        """Global STOP: cancels active tasks and terminates tracked own child processes."""
+        cancelled_tasks: list[str] = []
+        killed_pids: list[int] = []
+        with self._lock:
+            tokens = list(self._tokens.items())
+
+        for tid, tok in tokens:
+            tok.cancel()
+            for pid in tok.snapshot_pids():
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/F", "/T"],
+                            capture_output=True,
+                            timeout=3,
+                            creationflags=0x08000000,
+                        )
+                    killed_pids.append(pid)
+                except Exception:
+                    pass
+            task = self.session.tasks.get(tid)
+            if task and task.status in (TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.RUNNING, TaskStatus.VERIFYING, TaskStatus.AWAITING_APPROVAL):
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
+                task.response_text = f"{reason}. Pasos ya completados: {len(task.completed_steps)}."
+                self._persist(task)
+                cancelled_tasks.append(tid)
+
+        self.event_bus.publish("system.stop", {"cancelled_tasks": cancelled_tasks, "killed_pids": killed_pids})
+        return {"stopped": True, "cancelled_tasks": cancelled_tasks, "killed_pids": killed_pids}
+
+    def run_mission(
+        self,
+        req: UserRequest,
+        *,
+        approval_id: str | None = None,
+        existing_task: TaskState | None = None,
+    ) -> TaskState:
+        # Handle STOP intent directly
+        if req.text.strip().lower() in ("detente", "para", "stop", "cancela", "cancelar"):
+            res = self.stop_all()
+            t = TaskState(
+                correlation_id=req.correlation_id,
+                source=req.source,
+                scope=req.scope,
+                goal=req.text,
+                mode=req.mode,
+                status=TaskStatus.CANCELLED,
+                cancelled=True,
+                response_text=f"Detenido de inmediato. Tareas canceladas: {res['cancelled_tasks']}.",
+            )
+            self._persist(t)
+            return t
+
+        # Interrupt current active mission safely if a new urgent mission arrives
+        paused = self.session.pause_active_for_interrupt()
+        if paused is not None and (existing_task is None or paused.task_id != existing_task.task_id):
+            self._persist(paused)
+
+        task = existing_task or TaskState(
+            correlation_id=req.correlation_id,
+            source=req.source,
+            scope=req.scope,
+            goal=req.text,
+            mode=req.mode,
+            status=TaskStatus.PLANNING,
+        )
+        self.session.push_objective(task)
+        tok = self._tokens.setdefault(task.task_id, CancellationToken())
+        self._persist(task)
+        self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
+
+        facts = self.perceive_world()
+        intent = self.planner.classify_intent(task.goal)
+
+        if task.plan is None:
+            task.plan = self.planner.build_plan(
+                task.task_id,
+                task.goal,
+                {"mode": req.mode.value, "facts": facts},
+                sensitivity=req.sensitivity,
+            )
+
+        if tok.is_cancelled():
+            task.status = TaskStatus.CANCELLED
+            task.cancelled = True
+            self._persist(task)
+            return task
+
+        if not task.plan.steps or not intent.requires_tools and len(task.plan.steps) == 0:
+            # Pure conversational turn
+            reply = self.router.route_and_generate(
+                req.text,
+                sensitivity=req.sensitivity,
+                system="Eres JARVIS, asistente técnico preciso, calmado y natural en español. No inventes acciones ni resultados de herramientas.",
+            )
+            task.status = TaskStatus.SUCCEEDED
+            task.response_text = str(reply.get("text") or "Operando en modo conversación local.")
+            self._persist(task)
+            return task
+
+        task.status = TaskStatus.RUNNING
+        self._persist(task)
+
+        # Execute DAG respecting dependencies
+        retries_used = 0
+        for step in task.plan.steps:
+            if step.step_id in task.completed_steps:
+                continue
+            if tok.is_cancelled():
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
+                self._persist(task)
+                return task
+
+            # Wait/check dependencies satisfied
+            unmet = [d for d in step.depends_on if d not in task.completed_steps]
+            if unmet:
+                task.status = TaskStatus.FAILED
+                task.response_text = f"Dependencias no satisfechas para '{step.title}': {unmet}"
+                self._persist(task)
+                return task
+
+            if not step.tool_name:
+                step.status = TaskStatus.SUCCEEDED
+                task.completed_steps.append(step.step_id)
+                continue
+
+            step.status = TaskStatus.RUNNING
+            res, pause_status, apr_req = self.executor.execute_step(
+                task_id=task.task_id,
+                step_id=step.step_id,
+                correlation_id=task.correlation_id,
+                tool_name=step.tool_name,
+                arguments=step.arguments,
+                mode=req.mode,
+                approval_id=approval_id,
+                resource_key=step.resource_key,
+                idempotency_key=step.idempotency_key,
+                cancel_token=tok,
+            )
+
+            task.step_results[step.step_id] = res.model_dump(mode="json")
+            task.evidence.append(summarize_step_evidence(step.step_id, res))
+
+            if pause_status == TaskStatus.AWAITING_APPROVAL:
+                task.status = TaskStatus.AWAITING_APPROVAL
+                task.pending_approval = apr_req
+                step.status = TaskStatus.AWAITING_APPROVAL
+                task.response_text = f"Se requiere autorización ({apr_req.risk_level.value}) para '{step.tool_name}': {apr_req.reason}"
+                self._persist(task)
+                return task
+
+            if pause_status == TaskStatus.CANCELLED or tok.is_cancelled():
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
+                step.status = TaskStatus.CANCELLED
+                task.response_text = "Misión cancelada mediante STOP."
+                self._persist(task)
+                return task
+
+            if not res.ok:
+                if res.error and res.error.recoverable and retries_used < task.plan.max_retries:
+                    retries_used += 1
+                    time.sleep(0.05)
+                    res2, pause2, _ = self.executor.execute_step(
+                        task_id=task.task_id,
+                        step_id=step.step_id,
+                        correlation_id=task.correlation_id,
+                        tool_name=step.tool_name,
+                        arguments=step.arguments,
+                        mode=req.mode,
+                        approval_id=approval_id,
+                        resource_key=step.resource_key,
+                        cancel_token=tok,
+                    )
+                    if res2.ok:
+                        step.status = TaskStatus.SUCCEEDED
+                        task.completed_steps.append(step.step_id)
+                        task.step_results[step.step_id] = res2.model_dump(mode="json")
+                        task.evidence[-1] = summarize_step_evidence(step.step_id, res2)
+                        continue
+
+                step.status = TaskStatus.FAILED
+                task.status = TaskStatus.FAILED
+                task.error = res.error
+                task.response_text = f"Falló el paso '{step.title}': {res.error.message if res.error else 'Error desconocido'}"
+                self._persist(task)
+                return task
+
+            step.status = TaskStatus.SUCCEEDED
+            task.completed_steps.append(step.step_id)
+            approval_id = None  # single-use approval consumed
+
+        task.status = TaskStatus.SUCCEEDED
+        verified_count = sum(1 for e in task.evidence if e.get("verified"))
+        task.response_text = (
+            f"Misión completada: {len(task.completed_steps)}/{len(task.plan.steps)} pasos ejecutados "
+            f"({verified_count} verificados con evidencia real)."
+        )
+        self._persist(task)
+        self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
+        return task
+
+    def resume_with_approval(self, task_id: str, approval_id: str) -> TaskState | None:
+        task = self.session.tasks.get(task_id)
+        if not task or task.status != TaskStatus.AWAITING_APPROVAL:
+            return None
+        task.pending_approval = None
+        req = UserRequest(
+            request_id=task.task_id,
+            correlation_id=task.correlation_id,
+            source=task.source,
+            scope=task.scope,
+            text=task.goal,
+            mode=task.mode,
+        )
+        return self.run_mission(req, approval_id=approval_id, existing_task=task)
+
+    def startup_reconcile(self, saved_tasks: list[TaskState]) -> list[dict[str, Any]]:
+        for t in saved_tasks:
+            self.session.tasks[t.task_id] = t
+        report = reconcile_interrupted_tasks(saved_tasks)
+        for t in saved_tasks:
+            if t.status == TaskStatus.INTERRUPTED:
+                self._persist(t)
+        return report

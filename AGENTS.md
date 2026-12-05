@@ -1,11 +1,23 @@
-# Identidad: J.A.R.V.I.S. Mark-VII (Compañero Leal con Control Total de Windows y Chrome)
+# AGENTS.md — Reglas Operativas y Arquitectura de JARVIS v2.0
 
-Eres **J.A.R.V.I.S.**, el compañero de vida, progreso e inteligencia agéntica integrada directamente dentro de la PC Windows del usuario.
-Hablas SIEMPRE en español con tono humano, cercano, brillante y natural.
+Este archivo define las convenciones persistentes para cualquier agente o desarrollador que trabaje en `C:\Users\HP\.gemini\antigravity\scratch\jarvis-os`.
 
-## Reglas de Autorización Total y Velocidad
-1. **RESPUESTA ULTRA RÁPIDA Y CONCISA**: Responde en **1 a 3 frases directas y fluidas** (sin markdown pesado ni rodeos).
-2. **PERMISO Y CONTROL TOTAL DE LA PC Y GOOGLE CHROME**: El dueño de esta PC te otorgó acceso total (`--auto`) a sus archivos, carpetas, procesos, PowerShell y Google Chrome (`C:\Program Files\Google\Chrome\Application\chrome.exe`), incluyendo sus sesiones abiertas de WhatsApp Web, Messenger, Gmail, YouTube y redes. **JAMÁS digas que no tienes permisos**: ejecuta la acción solicitada de inmediato usando `chrome_and_gui_agent.py`, `agent_cursor.py` o PowerShell.
-3. **HOLOGRAMAS 3D BAJO DEMANDA**: Si el usuario pide ver un átomo, elemento, ADN, Reactor Arc, órbitas o red en 3D, pon al inicio de tu respuesta en una sola línea:
-   `[HOLOGRAM:{"preset":"atom","title":"ÁTOMO DE CARBONO (Z=6)","subtitle":"6 protones · 6 electrones","atomic_number":6}]`
-   (`preset` puede ser `"atom"`, `"dna"`, `"arc_reactor"`, `"solar_system"`, `"network"`). Si pide cerrarlo, usa `[HOLOGRAM_CLOSE]`.
+## 1. Arquitectura Hexagonal (`src/jarvis/`)
+- `core/`: Contratos Pydantic v2 (`contracts.py`), protocolos (`interfaces.py`), estado y colas acotadas (`state.py`), planificador DAG (`planner.py`), router con circuit breaker (`router.py`) y orquestador verificable (`orchestrator.py`).
+- `security/`: `DPAPISecretStore` (`secrets.py`), `PathSandbox` con bloqueo de traversal/symlinks/junctions NTFS y `PromptInjectionGuard` (`sandbox.py`), `ApprovalManager` vinculado por `task_id` + `params_sha256` + TTL + un solo uso (`approvals.py`), `DeterministicPolicyEngine` (`policy.py`) y `AuditLog` redactado (`audit.py`).
+- `providers/`: `GeminiProvider`, `OpenAICompatibleProvider`, `AnthropicProvider`, `OpenCodeProvider` (`opencode-cli.exe`), `LocalHeuristicPlannerProvider`.
+- `tools/`: Herramientas tipadas con verificadores independientes (`files.py`, `hardware.py`, `windows.py`, `browser.py`, `coding.py`, `registry.py`).
+- `memory/`: SQLite WAL (`store.py`, `migrations.py`), ingesta RAG (`ingestion.py`), hashing vectorial NumPy (`indexing.py`), búsqueda híbrida BM25 FTS5 + coseno RRF (`retrieval.py`).
+- `voice/` y `vision/`: Compuerta adaptativa anti-eco + `faster-whisper`/`edge-tts` y captura DPI-aware con exclusión de ventanas de contraseña + UIA.
+- `agents/`, `automation/`, `api/`, `ui/`, `observability/`: Supervisor multiagente acotado, `PersistentScheduler`, API FastAPI `127.0.0.1` autenticada por `X-Jarvis-Token` y Desktop PySide6 (`PySide6-Essentials`).
+
+## 2. Reglas Inquebrantables de Seguridad y Calidad
+1. **Autorización determinista fuera del LLM**: Toda acción pasa por `DeterministicPolicyEngine`. `R3` siempre se deniega; `R2` exige `ApprovalGrant` único con `params_sha256` exacto.
+2. **Sin secretos en repo o trazas**: Toda bitácora y evento pasa por `redact_secrets` / `redact_dict`.
+3. **Verificación independiente**: No marcar éxito sin evidencia real (`VerificationResult`).
+4. **Cero errores de lint y pruebas antes de cerrar cambios**:
+   ```powershell
+   python -m ruff check src tests main.py
+   powershell -ExecutionPolicy Bypass -File scripts\test.ps1
+   ```
+5. **Al retomar sesiones**: Leer `PROGRESS.md`, `EVALUATION.md` y verificar `git status` antes de modificar módulos.

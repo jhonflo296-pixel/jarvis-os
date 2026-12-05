@@ -1,0 +1,58 @@
+{
+  "schema_version": "2.0",
+  "offline_only": false,
+  "allow_cloud_for_private_data": false,
+  "default_priority": [
+    "gemini",
+    "openai_compatible",
+    "anthropic",
+    "opencode",
+    "local_offline"
+  ],
+  "providers": {
+    "gemini": {
+      "enabled": true,
+      "kind": "cloud",
+      "api_base": "https://generativelanguage.googleapis.com",
+      "fast_model": "gemini-3.1-flash-lite",
+      "live_model": "gemini-3.8-live",
+      "env_key": "GEMINI_API_KEY",
+      "timeout_s": 12.0,
+      "max_retries": 2
+    },
+    "openai_compatible": {
+      "enabled": true,
+      "kind": "hybrid",
+      "api_base": "http://127.0.0.1:11434/v1",
+      "fast_model": "local-default",
+      "env_key": "OPENAI_API_KEY",
+      "timeout_s": 10.0,
+      "max_retries": 1
+    },
+    "anthropic": {
+      "enabled": false,
+      "kind": "cloud",
+      "api_base": "https://api.anthropic.com",
+      "fast_model": "claude-haiku-4-5",
+      "env_key": "ANTHROPIC_API_KEY",
+      "timeout_s": 12.0,
+      "max_retries": 1
+    },
+    "opencode": {
+      "enabled": true,
+      "kind": "hybrid_cli",
+      "fast_model": "opencode/seaglass-alpha-free#low",
+      "timeout_s": 45.0
+    },
+    "local_offline": {
+      "enabled": true,
+      "kind": "local",
+      "fast_model": "deterministic-planner-v2",
+      "timeout_s": 2.0
+    }
+  },
+  "circuit_breaker": {
+    "failure_threshold": 3,
+    "cooldown_seconds": 30.0
+  }
+}

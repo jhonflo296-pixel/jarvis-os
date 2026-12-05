@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+# Ensure `src/` is on sys.path even without editable install
+REPO_ROOT = Path(__file__).resolve().parent
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from jarvis.app import build_runtime  # noqa: E402
+from jarvis.core.contracts import UserRequest  # noqa: E402
+
+STARTUP_LNK = (
+    Path(os.environ.get("APPDATA", ""))
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+    / "JARVIS_v2_AutoStart.lnk"
+)
+
+
+def handle_autostart(action: str) -> int:
+    if action == "status":
+        print(json.dumps({"autostart_enabled": STARTUP_LNK.exists(), "path": str(STARTUP_LNK)}))
+        return 0
+    if action == "disable":
+        if STARTUP_LNK.exists():
+            STARTUP_LNK.unlink()
+        print(json.dumps({"autostart_enabled": False}))
+        return 0
+    if action == "enable":
+        STARTUP_LNK.parent.mkdir(parents=True, exist_ok=True)
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pyw if pyw.exists() else sys.executable)
+        script = str(REPO_ROOT / "main.py")
+        ps = (
+            f"$w=New-Object -ComObject WScript.Shell; "
+            f"$s=$w.CreateShortcut('{str(STARTUP_LNK).replace(chr(39), chr(39)*2)}'); "
+            f"$s.TargetPath='{exe.replace(chr(39), chr(39)*2)}'; "
+            f"$s.Arguments='\"{script}\" --compact'; "
+            f"$s.WorkingDirectory='{str(REPO_ROOT)}'; "
+            f"$s.Save()"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, check=False)
+        print(json.dumps({"autostart_enabled": STARTUP_LNK.exists(), "path": str(STARTUP_LNK)}))
+        return 0
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="JARVIS v2.0 — Advanced Autonomous Operator")
+    parser.add_argument("--doctor", action="store_true", help="Ejecuta autodiagnóstico completo de hardware y servicios.")
+    parser.add_argument("--cli", action="store_true", help="Inicia sesión interactiva por línea de comandos.")
+    parser.add_argument("--prompt", type=str, default="", help="Ejecuta una misión única verificada por CLI y sale.")
+    parser.add_argument("--compact", action="store_true", help="Inicia GUI en modo Orbe 3D compacto con bandeja.")
+    parser.add_argument("--offline", action="store_true", help="Fuerza modo estrictamente local sin llamadas externas.")
+    parser.add_argument("--no-api", action="store_true", help="Omite el servidor FastAPI loopback en modo GUI.")
+    parser.add_argument("--autostart", choices=["enable", "disable", "status"], help="Gestiona inicio reversible en Windows.")
+    args = parser.parse_args(argv)
+
+    if args.autostart:
+        return handle_autostart(args.autostart)
+
+    runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
+    try:
+        if args.doctor:
+            print(json.dumps(runtime.run_doctor(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.prompt:
+            task = runtime.orchestrator.run_mission(
+                UserRequest(text=args.prompt, source="cli", mode=runtime.session.mode)
+            )
+            print(json.dumps({
+                "task_id": task.task_id,
+                "status": task.status.value,
+                "response": task.response_text,
+                "evidence": task.evidence,
+                "pending_approval": task.pending_approval.model_dump(mode="json") if task.pending_approval else None,
+            }, ensure_ascii=False, indent=2))
+            return 0 if task.status.value in ("succeeded", "awaiting_approval") else 1
+
+        if args.cli:
+            print("JARVIS v2.0 (Modo CLI). Escribe 'salir' para terminar o 'STOP' para detener misiones.")
+            while True:
+                try:
+                    line = input("Tú> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not line:
+                    continue
+                if line.lower() in ("salir", "exit", "quit"):
+                    break
+                task = runtime.orchestrator.run_mission(
+                    UserRequest(text=line, source="cli", mode=runtime.session.mode)
+                )
+                print(f"JARVIS [{task.status.value}]> {task.response_text}")
+                if task.pending_approval:
+                    ans = input(f"¿Aprobar '{task.pending_approval.tool_name}' ({task.pending_approval.risk_level.value})? [s/n]: ").strip().lower()
+                    if ans in ("s", "si", "sí", "y"):
+                        grant = runtime.approvals.decide(task.pending_approval.approval_id, approve=True)
+                        if grant:
+                            resumed = runtime.orchestrator.resume_with_approval(task.task_id, grant.approval_id)
+                            if resumed:
+                                print(f"JARVIS [{resumed.status.value}]> {resumed.response_text}")
+            return 0
+
+        # GUI Mode + Loopback API server
+        if not args.no_api:
+            import uvicorn
+
+            from jarvis.api.routes import create_api_app
+
+            api_app = create_api_app(runtime)
+            srv = uvicorn.Server(
+                uvicorn.Config(
+                    api_app,
+                    host=runtime.config.api_host,
+                    port=runtime.config.api_port,
+                    log_level="warning",
+                )
+            )
+            threading.Thread(target=srv.run, daemon=True).start()
+
+        runtime.scheduler.start()
+        from jarvis.ui.desktop import launch_desktop_ui
+
+        return launch_desktop_ui(runtime, compact=args.compact)
+    finally:
+        runtime.shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

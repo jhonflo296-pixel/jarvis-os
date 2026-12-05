@@ -1,0 +1,39 @@
+{
+  "schema_version": "2.0",
+  "assistant_name": "JARVIS",
+  "language": "es",
+  "operating_mode": "operator",
+  "hardware_profile": "auto",
+  "autostart_windows": false,
+  "voice": {
+    "enabled": false,
+    "push_to_talk": true,
+    "wakeword_enabled": false,
+    "save_raw_audio": false,
+    "tts_rate": 0,
+    "language": "es"
+  },
+  "vision": {
+    "screen_capture_enabled": true,
+    "camera_enabled": false,
+    "fps_limit": 1.0,
+    "retain_frames_in_memory": 1
+  },
+  "sandbox": {
+    "allowed_roots": [
+      ".",
+      "data/workspace"
+    ]
+  },
+  "budgets": {
+    "max_plan_steps": 12,
+    "max_replans": 2,
+    "default_timeout_s": 25.0,
+    "max_concurrent_tasks": 4
+  },
+  "quiet_hours": {
+    "enabled": false,
+    "start": "23:00",
+    "end": "07:00"
+  }
+}

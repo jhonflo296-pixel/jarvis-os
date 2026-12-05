@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from jarvis.core.contracts import (
+    AuditEvent,
+    JarvisError,
+    OperatingMode,
+    RiskLevel,
+    TaskState,
+    TaskStatus,
+    ToolRequest,
+    ToolResult,
+)
+from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager
+from jarvis.execution.verification import verify_tool_execution
+from jarvis.observability.metrics import MetricsRegistry
+from jarvis.security.audit import AuditLog
+from jarvis.security.policy import DeterministicPolicyEngine
+from jarvis.security.sandbox import PromptInjectionGuard
+from jarvis.tools.registry import InMemoryToolRegistry
+
+
+class SafeToolExecutor:
+    """
+    Executes registered typed tools through:
+    1) Cancellation check (STOP)
+    2) DeterministicPolicyEngine (R0-R3 + single-use ApprovalGrant)
+    3) ResourceLockManager (no write races)
+    4) Untrusted output sanitization & PromptInjection detection
+    5) Independent postcondition verification
+    """
+
+    def __init__(
+        self,
+        *,
+        registry: InMemoryToolRegistry,
+        policy: DeterministicPolicyEngine,
+        locks: ResourceLockManager,
+        audit: AuditLog,
+        event_bus: BoundedEventBus,
+        metrics: MetricsRegistry,
+    ) -> None:
+        self.registry = registry
+        self.policy = policy
+        self.locks = locks
+        self.audit = audit
+        self.event_bus = event_bus
+        self.metrics = metrics
+        self._idempotency_cache: dict[str, ToolResult] = {}
+        self._cache_lock = threading.Lock()
+
+    def execute_step(
+        self,
+        *,
+        task_id: str,
+        step_id: str,
+        correlation_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        mode: OperatingMode,
+        approval_id: str | None = None,
+        resource_key: str | None = None,
+        idempotency_key: str | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> tuple[ToolResult, TaskStatus | None, Any]:
+        req = ToolRequest(
+            task_id=task_id,
+            step_id=step_id,
+            correlation_id=correlation_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            mode=mode,
+            approval_id=approval_id,
+        )
+
+        if cancel_token and cancel_token.is_cancelled():
+            res = ToolResult(
+                request_id=req.request_id,
+                tool_name=tool_name,
+                ok=False,
+                error=JarvisError(code="CANCELLED", message="Ejecución cancelada por STOP.", recoverable=False),
+            )
+            return res, TaskStatus.CANCELLED, None
+
+        if idempotency_key:
+            with self._cache_lock:
+                cached = self._idempotency_cache.get(idempotency_key)
+                if cached is not None:
+                    return cached, None, None
+
+        reg = self.registry.get(tool_name)
+        if reg is None:
+            res = ToolResult(
+                request_id=req.request_id,
+                tool_name=tool_name,
+                ok=False,
+                error=JarvisError(code="TOOL_NOT_FOUND", message=f"Herramienta no registrada: {tool_name}", recoverable=True),
+            )
+            return res, TaskStatus.FAILED, None
+
+        decision = self.policy.evaluate(reg.spec, req)
+        self.audit.record(
+            AuditEvent(
+                correlation_id=correlation_id,
+                task_id=task_id,
+                category="policy",
+                action=f"evaluate:{tool_name}",
+                risk_level=decision.risk_level,
+                decision="allow" if decision.allowed else ("awaiting_approval" if decision.requires_approval else "deny"),
+                details={"reason": decision.reason, "arguments": arguments},
+            )
+        )
+
+        if not decision.allowed:
+            if decision.requires_approval and decision.approval_request is not None:
+                self.event_bus.publish(
+                    "approval.requested",
+                    {"task_id": task_id, "approval": decision.approval_request.model_dump(mode="json")},
+                )
+                res = ToolResult(
+                    request_id=req.request_id,
+                    tool_name=tool_name,
+                    ok=False,
+                    error=JarvisError(code="AWAITING_APPROVAL", message=decision.reason, recoverable=True),
+                )
+                return res, TaskStatus.AWAITING_APPROVAL, decision.approval_request
+
+            res = ToolResult(
+                request_id=req.request_id,
+                tool_name=tool_name,
+                ok=False,
+                error=JarvisError(
+                    code="PERMISSION_DENIED",
+                    message=decision.reason,
+                    recoverable=False,
+                    context={"risk_level": decision.risk_level.value},
+                ),
+            )
+            return res, TaskStatus.FAILED, None
+
+        # Consume single-use approval grant BEFORE running side effects
+        if approval_id and decision.risk_level in (RiskLevel.R1, RiskLevel.R2):
+            self.policy.approvals.consume_grant(approval_id)
+
+        lock_key = resource_key or str(arguments.get("path") or tool_name)
+        lk = self.locks.acquire_lock(lock_key)
+
+        t0 = time.perf_counter()
+        with lk:
+            if cancel_token and cancel_token.is_cancelled():
+                res = ToolResult(
+                    request_id=req.request_id,
+                    tool_name=tool_name,
+                    ok=False,
+                    error=JarvisError(code="CANCELLED", message="Cancelado antes de adquirir recurso.", recoverable=False),
+                )
+                return res, TaskStatus.CANCELLED, None
+            try:
+                raw_out = reg.handler(arguments)
+            except Exception as exc:
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                self.metrics.incr("tool.error")
+                res = ToolResult(
+                    request_id=req.request_id,
+                    tool_name=tool_name,
+                    ok=False,
+                    duration_ms=dur,
+                    error=JarvisError(
+                        code="TOOL_EXECUTION_ERROR",
+                        message=f"{type(exc).__name__}: {exc}",
+                        recoverable=True,
+                    ),
+                )
+                return res, TaskStatus.FAILED, None
+
+        dur = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.metrics.record_latency(f"tool.{tool_name}", dur)
+
+        # Prompt-injection guard on untrusted outputs
+        untrusted = reg.untrusted_output
+        if untrusted and isinstance(raw_out, dict):
+            txt_blob = str(raw_out.get("content") or raw_out.get("text") or "")
+            hits = PromptInjectionGuard.detect(txt_blob)
+            if hits:
+                self.audit.record(
+                    AuditEvent(
+                        correlation_id=correlation_id,
+                        task_id=task_id,
+                        category="security",
+                        action="prompt_injection_detected",
+                        risk_level=RiskLevel.R2,
+                        decision="isolated",
+                        details={"tool": tool_name, "patterns_matched": len(hits)},
+                    )
+                )
+                raw_out["injection_warning"] = True
+                raw_out["wrapped_content"] = PromptInjectionGuard.wrap_untrusted(tool_name, txt_blob)
+
+        verification = verify_tool_execution(reg, arguments, raw_out)
+        ok_flag = bool(verification.verified) if reg.verifier is not None else True
+
+        res = ToolResult(
+            request_id=req.request_id,
+            tool_name=tool_name,
+            ok=ok_flag,
+            output=raw_out,
+            untrusted=untrusted,
+            verified=verification.verified,
+            verification=verification,
+            duration_ms=dur,
+        )
+        if idempotency_key and ok_flag and not reg.spec.side_effects:
+            with self._cache_lock:
+                self._idempotency_cache[idempotency_key] = res
+
+        self.audit.record(
+            AuditEvent(
+                correlation_id=correlation_id,
+                task_id=task_id,
+                category="execution",
+                action=f"executed:{tool_name}",
+                risk_level=decision.risk_level,
+                decision="verified" if verification.verified else "unverified",
+                details={"duration_ms": dur},
+            )
+        )
+        return res, None, None
+
+
+def reconcile_interrupted_tasks(tasks: list[TaskState]) -> list[dict[str, Any]]:
+    """
+    On startup recovery:
+    - Marks running/verifying tasks interrupted by unexpected crash/reboot as INTERRUPTED.
+    - Separates steps safe to resume (idempotent) from external non-idempotent steps that require human review.
+    """
+    actions: list[dict[str, Any]] = []
+    for task in tasks:
+        if task.status in (TaskStatus.RUNNING, TaskStatus.VERIFYING, TaskStatus.PLANNING):
+            task.status = TaskStatus.INTERRUPTED
+            pending_non_idem = []
+            if task.plan:
+                for step in task.plan.steps:
+                    if step.step_id not in task.completed_steps and not step.idempotent:
+                        pending_non_idem.append(step.step_id)
+            actions.append({
+                "task_id": task.task_id,
+                "goal": task.goal,
+                "new_status": task.status.value,
+                "requires_confirmation_for_steps": pending_non_idem,
+                "safe_to_auto_resume": len(pending_non_idem) == 0,
+            })
+    return actions

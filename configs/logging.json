@@ -1,0 +1,8 @@
+{
+  "schema_version": "2.0",
+  "level": "INFO",
+  "log_file": "logs/jarvis.jsonl",
+  "max_bytes": 5242880,
+  "backup_count": 3,
+  "redact_secrets": true
+}

@@ -1,0 +1,483 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from jarvis.core.interfaces import SecretStore
+from jarvis.observability.metrics import MetricsRegistry
+
+CREATE_NO_WINDOW = 0x08000000
+
+OPENCODE_CLI_CANDIDATES = [
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe",
+    Path.home() / ".opencode" / "bin" / "opencode.exe",
+    Path.home() / ".local" / "bin" / "opencode.exe",
+]
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex((host, port)) == 0
+    except Exception:
+        return False
+
+
+class LocalHeuristicPlannerProvider:
+    """
+    100% offline deterministic local planner/responder.
+    Ensures core Windows, files, hardware diagnostics, memory & scheduling work with zero internet.
+    """
+
+    name = "local_offline"
+    kind = "local"
+
+    def is_available(self) -> bool:
+        return True
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 2.0,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        m_goal = re.search(r"^OBJETIVO DEL USUARIO:\s*(.+)$", prompt, flags=re.MULTILINE)
+        goal_text = m_goal.group(1).strip() if m_goal else prompt.strip()
+        # Strip quoted paths/literals before keyword matching so path names (e.g. pytest temp dirs) never hijack intent
+        unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", goal_text).lower()
+        steps: list[dict[str, Any]] = []
+
+        # Deterministic intent extraction for offline / fallback planning
+        if any(k in unquoted_low for k in ("elimina ", "borra ", "borrar ")):
+            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            target = m_path.group(1) if m_path else "data/workspace/test.txt"
+            steps.append({
+                "step_id": "s1",
+                "title": "Eliminar archivo autorizado (requiere aprobación R2)",
+                "tool_name": "delete_file",
+                "arguments": {"path": target},
+                "expected_outcome": "Archivo eliminado tras aprobación explícita",
+                "idempotent": False,
+                "resource_key": target,
+            })
+        elif any(k in unquoted_low for k in ("crea ", "crear ", "escribe ", "escribir ", "resumen", "archivo")):
+            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            target = m_path.group(1) if m_path else "data/workspace/nota_jarvis.txt"
+            steps.append({
+                "step_id": "s1",
+                "title": "Crear o actualizar archivo dentro del sandbox",
+                "tool_name": "write_text_file",
+                "arguments": {"path": target, "content": goal_text},
+                "expected_outcome": "Archivo guardado atómicamente con hash SHA-256 verificado",
+                "idempotent": True,
+                "resource_key": target,
+            })
+        elif any(k in unquoted_low for k in ("hardware", "cpu", "ram", "disco", "estado del sistema", "espacio")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Consultar telemetría real de hardware",
+                "tool_name": "get_hardware_telemetry",
+                "arguments": {},
+                "expected_outcome": "Lectura real de CPU, RAM, disco y sensores disponibles",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("proyecto", "compila", "pruebas", "pytest", "ruff")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Inspeccionar código y ejecutar diagnóstico del proyecto",
+                "tool_name": "run_code_checks",
+                "arguments": {"repo_path": "."},
+                "expected_outcome": "Estado de pruebas y compilación con salida real",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ")):
+            app_name = "notepad.exe"
+            for candidate in ("notepad", "bloc de notas", "calc", "calculadora", "chrome", "edge", "explorer", "explorador", "code", "comet"):
+                if candidate in unquoted_low:
+                    app_name = candidate
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Abrir aplicación permitida ({app_name})",
+                "tool_name": "open_application",
+                "arguments": {"app": app_name},
+                "expected_outcome": "Proceso iniciado y verificado por PID real",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe", "rag")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Buscar evidencia en memoria y documentos indexados",
+                "tool_name": "search_rag_memory",
+                "arguments": {"query": goal_text},
+                "expected_outcome": "Fragmentos recuperados con citas y puntajes reales",
+                "idempotent": True,
+            })
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if json_schema is not None:
+            return {
+                "ok": True,
+                "provider": self.name,
+                "model": "deterministic-planner-v2",
+                "latency_ms": round(elapsed_ms, 2),
+                "json": {"goal": goal_text, "steps": steps},
+                "text": json.dumps({"goal": goal_text, "steps": steps}, ensure_ascii=False),
+                "tokens": 0,
+            }
+
+        reply = (
+            "Modo local offline activo. Puedo diagnosticar tu hardware, operar archivos en el workspace, "
+            "buscar en tu memoria RAG, abrir aplicaciones autorizadas y gestionar recordatorios sin conexión externa."
+        )
+        return {
+            "ok": True,
+            "provider": self.name,
+            "model": "deterministic-planner-v2",
+            "latency_ms": round(elapsed_ms, 2),
+            "text": reply,
+            "tokens": 0,
+        }
+
+
+class GeminiProvider:
+    """Google Gemini API provider using the Interactions API (`v1/interactions`)."""
+
+    name = "gemini"
+    kind = "cloud"
+
+    def __init__(
+        self,
+        *,
+        secrets: SecretStore,
+        model: str,
+        api_base: str = "https://generativelanguage.googleapis.com",
+        metrics: MetricsRegistry | None = None,
+    ) -> None:
+        self._secrets = secrets
+        self.model = model
+        self.api_base = api_base.rstrip("/")
+        self._metrics = metrics
+
+    def is_available(self) -> bool:
+        return bool(self._secrets.get_secret("GEMINI_API_KEY"))
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 12.0,
+    ) -> dict[str, Any]:
+        api_key = self._secrets.get_secret("GEMINI_API_KEY")
+        if not api_key:
+            return {"ok": False, "error": "GEMINI_API_KEY no configurada"}
+
+        t0 = time.perf_counter()
+        full_text = f"{system.strip()}\n\n{prompt}" if system.strip() else prompt
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "store": False,
+            "input": [{"type": "user_input", "content": [{"type": "text", "text": full_text}]}],
+        }
+        try:
+            with httpx.Client(timeout=timeout_s) as client:
+                resp = client.post(
+                    f"{self.api_base}/v1/interactions",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if self._metrics:
+                self._metrics.record_latency("llm.gemini", elapsed_ms)
+            if resp.status_code != 200:
+                return {"ok": False, "status_code": resp.status_code, "error": f"HTTP {resp.status_code}"}
+
+            data = resp.json()
+            out_txt = ""
+            for step in data.get("steps") or []:
+                if step.get("type") == "model_output":
+                    for c in step.get("content") or []:
+                        if c.get("type") == "text":
+                            out_txt += c.get("text", "")
+
+            parsed_json = None
+            if json_schema is not None and out_txt:
+                m = re.search(r"\{.*\}", out_txt, flags=re.DOTALL)
+                if m:
+                    try:
+                        parsed_json = json.loads(m.group(0))
+                    except Exception:
+                        parsed_json = None
+
+            return {
+                "ok": bool(out_txt.strip()),
+                "provider": self.name,
+                "model": self.model,
+                "latency_ms": round(elapsed_ms, 2),
+                "text": out_txt.strip(),
+                "json": parsed_json,
+                "tokens": 0,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Error de conexión Gemini: {type(exc).__name__}"}
+
+
+class OpenAICompatibleProvider:
+    """Adapter for local OpenAI-compatible servers (Ollama/LM Studio/llama.cpp) or OpenAI API."""
+
+    name = "openai_compatible"
+    kind = "hybrid"
+
+    def __init__(
+        self,
+        *,
+        secrets: SecretStore,
+        api_base: str = "http://127.0.0.1:11434/v1",
+        model: str = "local-default",
+    ) -> None:
+        self._secrets = secrets
+        self.api_base = api_base.rstrip("/")
+        self.model = model
+
+    def is_available(self) -> bool:
+        if "127.0.0.1" in self.api_base or "localhost" in self.api_base:
+            try:
+                host_port = self.api_base.split("//", 1)[-1].split("/", 1)[0]
+                host, port_s = host_port.split(":")
+                return _is_port_open(host, int(port_s), timeout=0.2)
+            except Exception:
+                return False
+        return bool(self._secrets.get_secret("OPENAI_API_KEY"))
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        if not self.is_available():
+            return {"ok": False, "error": "Endpoint OpenAI-compatible no disponible"}
+
+        t0 = time.perf_counter()
+        headers = {"Content-Type": "application/json"}
+        key = self._secrets.get_secret("OPENAI_API_KEY")
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+        messages = []
+        if system.strip():
+            messages.append({"role": "system", "content": system.strip()})
+        messages.append({"role": "user", "content": prompt})
+
+        try:
+            with httpx.Client(timeout=timeout_s) as client:
+                r = client.post(
+                    f"{self.api_base}/chat/completions",
+                    headers=headers,
+                    json={"model": self.model, "messages": messages, "temperature": 0.2},
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if r.status_code != 200:
+                return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}
+            data = r.json()
+            text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            parsed = None
+            if json_schema is not None:
+                m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+                if m:
+                    try:
+                        parsed = json.loads(m.group(0))
+                    except Exception:
+                        parsed = None
+            return {
+                "ok": bool(text),
+                "provider": self.name,
+                "model": self.model,
+                "latency_ms": round(elapsed_ms, 2),
+                "text": text,
+                "json": parsed,
+                "tokens": int((data.get("usage") or {}).get("total_tokens") or 0),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Error OpenAI-compatible: {type(exc).__name__}"}
+
+
+class AnthropicProvider:
+    """Configurable Anthropic Messages API adapter (explicit degradation if key missing)."""
+
+    name = "anthropic"
+    kind = "cloud"
+
+    def __init__(self, *, secrets: SecretStore, model: str = "claude-haiku-4-5") -> None:
+        self._secrets = secrets
+        self.model = model
+
+    def is_available(self) -> bool:
+        return bool(self._secrets.get_secret("ANTHROPIC_API_KEY"))
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 12.0,
+    ) -> dict[str, Any]:
+        key = self._secrets.get_secret("ANTHROPIC_API_KEY")
+        if not key:
+            return {"ok": False, "error": "ANTHROPIC_API_KEY no configurada"}
+        t0 = time.perf_counter()
+        try:
+            with httpx.Client(timeout=timeout_s) as client:
+                r = client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "max_tokens": 1024,
+                        "system": system.strip() or "Eres JARVIS.",
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if r.status_code != 200:
+                return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}
+            blocks = r.json().get("content") or []
+            text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            return {"ok": bool(text), "provider": self.name, "model": self.model, "latency_ms": round(elapsed_ms, 2), "text": text}
+        except Exception as exc:
+            return {"ok": False, "error": f"Error Anthropic: {type(exc).__name__}"}
+
+
+class OpenCodeProvider:
+    """Adapter for installed official OpenCode CLI (`opencode/seaglass-alpha-free#low`) via ephemeral local server."""
+
+    name = "opencode"
+    kind = "hybrid_cli"
+
+    def __init__(self, workdir: Path, model: str = "opencode/seaglass-alpha-free#low") -> None:
+        self.workdir = workdir
+        self.model = model
+        self.bin = next((str(c) for c in OPENCODE_CLI_CANDIDATES if c.exists()), None)
+        self._password = secrets.token_urlsafe(24)
+        self._port: int | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    def is_available(self) -> bool:
+        return bool(self.bin)
+
+    def _ensure_server(self) -> int | None:
+        if not self.bin:
+            return None
+        if self._proc and self._proc.poll() is None and self._port and _is_port_open("127.0.0.1", self._port):
+            return self._port
+        port = _pick_free_port()
+        env = dict(os.environ)
+        env["OPENCODE_SERVER_PASSWORD"] = self._password
+        env["OPENCODE_PASSWORD"] = self._password
+        try:
+            self._proc = subprocess.Popen(
+                [self.bin, "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                cwd=str(self.workdir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if _is_port_open("127.0.0.1", port):
+                    self._port = port
+                    return port
+                time.sleep(0.2)
+        except Exception:
+            pass
+        return None
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        json_schema: dict[str, Any] | None = None,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        if not self.bin:
+            return {"ok": False, "error": "opencode-cli.exe no encontrado"}
+        port = self._ensure_server()
+        env = dict(os.environ)
+        env["OPENCODE_SERVER_PASSWORD"] = self._password
+        env["OPENCODE_PASSWORD"] = self._password
+        cmd = [self.bin]
+        if port:
+            cmd.extend(["--server", f"http://127.0.0.1:{port}"])
+        else:
+            cmd.append("--standalone")
+        cmd.extend(["run", "-m", self.model, "--archived", "--auto", "--format", "json", prompt])
+
+        t0 = time.perf_counter()
+        try:
+            p = subprocess.run(
+                cmd,
+                cwd=str(self.workdir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            texts: list[str] = []
+            for line in (p.stdout or "").splitlines():
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        ev = json.loads(line)
+                        if ev.get("type") == "text":
+                            txt = (ev.get("part") or {}).get("text")
+                            if txt:
+                                texts.append(txt)
+                    except Exception:
+                        pass
+            joined = " ".join(texts).strip()
+            return {"ok": bool(joined), "provider": self.name, "model": self.model, "latency_ms": round(elapsed_ms, 2), "text": joined}
+        except Exception as exc:
+            return {"ok": False, "error": f"Error OpenCode CLI: {type(exc).__name__}"}
+
+    def shutdown(self) -> None:
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
