@@ -49,7 +49,9 @@ class CognitivePlanner:
                 "analisis", "inversión", "inversion", "invertir", "financier", "decisión",
                 "decision", "mercado", "trading", "portafolio", "cartera", "acciones", "cripto",
                 "btc", "eth", "oro", "nvda", "comprar", "vender", "deuda", "flujo", "van",
-                "tir", "rentabilidad", "escanea", "organiza",
+                "tir", "rentabilidad", "escanea", "organiza", "selecciona", "clic", "click",
+                "mouse", "gráfico", "grafico", "pestaña", "pestana", "predicción",
+                "prediccion", "escenario", "qué podría pasar", "que podria pasar", "cambia",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

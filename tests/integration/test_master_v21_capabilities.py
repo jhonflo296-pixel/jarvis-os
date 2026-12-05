@@ -503,3 +503,140 @@ def test_v22_investment_decision_paper_api_and_orchestrator_summary(monkeypatch:
         rt.shutdown()
         _restore_file(perm_file, saved_perm)
         _restore_file(paper_file, saved_paper)
+
+
+def test_v23_visual_cursor_agent_offscreen_thinking_and_predict_api(monkeypatch: Any) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
+    from jarvis.ui.indicator import DesktopIndicatorWidget
+
+    repo = Path(__file__).resolve().parents[2]
+    perm_file = repo / "data" / "permissions_state.json"
+    saved_perm = _snapshot_file(perm_file)
+    rt = build_runtime(repo, offline=True)
+    app = QApplication.instance() or QApplication([])
+
+    cursor_events: list[dict[str, Any]] = []
+    sub_cur = rt.event_bus.subscribe("agent.cursor", lambda _t, p: cursor_events.append(p))
+
+    try:
+        # 1. Offscreen agent cursor & thinking indicator state transitions
+        cursor_w = JarvisAgentCursorWidget(rt)
+        ind_w = DesktopIndicatorWidget(rt)
+
+        rt.event_bus.publish("agent.thinking", {"active": True})
+        assert ind_w._read_state() == ("thinking", 0.38)
+        rt.event_bus.publish("agent.thinking", {"active": False})
+        assert ind_w._read_state()[0] == "idle"
+
+        rt.event_bus.publish("agent.cursor", {"state": "click", "x": 320, "y": 240, "label": "Botón Tesla"})
+        cursor_w.process_pending_events()
+        assert cursor_w._state == "click"
+        assert cursor_w._target_x == 320.0 and cursor_w._target_y == 240.0
+
+        cursor_w.close()
+        ind_w.close()
+        app.processEvents()
+
+        # 2. Visual interaction tools in dry_run with deterministic capture + grounding_override
+        monkeypatch.setattr(
+            rt.capture,
+            "capture_screen",
+            lambda **_kw: {
+                "ok": True,
+                "blocked": False,
+                "width": 1920,
+                "height": 1080,
+                "jpeg_bytes": b"fake-jpeg-bytes",
+                "screen_changed": True,
+                "window_title": "TradingView — Google Chrome",
+            },
+        )
+
+        r_int, _, _ = rt.executor.execute_step(
+            task_id="t_v23_vis",
+            step_id="s1",
+            correlation_id="c_v23",
+            tool_name="interact_with_screen",
+            arguments={
+                "goal": "Seleccionar botón",
+                "target_description": "Botón comprar",
+                "action": "click",
+                "dry_run": True,
+                "grounding_override": {"thought": "Control encontrado", "found": True, "x_norm": 500, "y_norm": 250, "element_label": "Botón Comprar"},
+            },
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_int.ok and r_int.verified
+        assert r_int.output["target_xy"] == [960, 270]
+        assert any(ev.get("state") == "thinking" for ev in cursor_events)
+        assert any(ev.get("state") == "click" for ev in cursor_events)
+
+        r_ch, _, _ = rt.executor.execute_step(
+            task_id="t_v23_chart",
+            step_id="s1",
+            correlation_id="c_v23",
+            tool_name="switch_trading_chart",
+            arguments={
+                "symbol": "Tesla",
+                "dry_run": True,
+                "grounding_override": {"thought": "Buscador ticker", "found": True, "x_norm": 100, "y_norm": 120, "element_label": "Search"},
+            },
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_ch.ok and r_ch.verified
+        assert r_ch.output["symbol"] == "TSLA"
+        assert r_ch.output["target_xy"] == [192, 130]
+
+        r_tab, _, _ = rt.executor.execute_step(
+            task_id="t_v23_tab",
+            step_id="s1",
+            correlation_id="c_v23",
+            tool_name="control_chrome_tabs",
+            arguments={
+                "action": "goto",
+                "tab_hint": "Binance",
+                "dry_run": True,
+                "grounding_override": {"thought": "Pestaña Binance", "found": True, "x_norm": 400, "y_norm": 30, "element_label": "Binance Tab"},
+            },
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_tab.ok and r_tab.verified
+        assert r_tab.output["target_xy"] == [768, 32]
+
+        # 3. API /v1/trading/predict + Orchestrator predictive summary
+        bull_c = [100.0 + i * 1.15 + ((i % 3) * 0.2) for i in range(80)]
+        bull_h = [x + 1.2 for x in bull_c]
+        bull_lo = [x - 0.8 for x in bull_c]
+
+        client = TestClient(create_api_app(rt))
+        headers = {"X-Jarvis-Token": rt.api_token}
+        r_pred = client.post(
+            "/v1/trading/predict",
+            headers=headers,
+            json={"symbol": "BTC", "horizon_days": 30, "closes_1d": bull_c, "highs_1d": bull_h, "lows_1d": bull_lo},
+        )
+        assert r_pred.status_code == 200 and r_pred.json()["prob_profit_pct"] > 50.0
+
+        import jarvis.tools.trading as trd_mod
+
+        monkeypatch.setattr(
+            trd_mod,
+            "fetch_market_analysis",
+            lambda sym, interval="1d", range_period="6mo": {
+                "ok": True,
+                "symbol": sym,
+                "closes": bull_c,
+                "highs": bull_h,
+                "lows": bull_lo,
+            },
+        )
+        t_pred = rt.orchestrator.run_mission(UserRequest(text="¿Qué podría pasar con BTC?"))
+        assert t_pred.status == TaskStatus.SUCCEEDED
+        assert "Escenarios" in t_pred.response_text
+    finally:
+        rt.event_bus.unsubscribe(sub_cur)
+        rt.shutdown()
+        _restore_file(perm_file, saved_perm)

@@ -39,6 +39,7 @@ from jarvis.tools.files import register_file_tools
 from jarvis.tools.hardware import collect_real_hardware_telemetry, register_hardware_tools
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
+from jarvis.tools.visual_agent import register_visual_agent_tools
 from jarvis.tools.windows import register_windows_tools
 from jarvis.tools.windows_control import register_advanced_windows_tools
 from jarvis.vision.analysis import register_vision_tools
@@ -106,7 +107,17 @@ class JarvisRuntime:
             cancel_token=self.cancel_token,
             permission_checker=self.persistent_permissions.is_application_allowed,
         )
-        register_advanced_windows_tools(self.registry, workspace_root=config.repo_root)
+        register_advanced_windows_tools(
+            self.registry,
+            workspace_root=config.repo_root,
+            event_bus=self.event_bus,
+        )
+        register_visual_agent_tools(
+            self.registry,
+            capture_service=self.capture,
+            secrets=self.secrets,
+            event_bus=self.event_bus,
+        )
         register_browser_tools(self.registry, sandbox=self.sandbox)
         register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
         register_vision_tools(self.registry, capture_service=self.capture)
@@ -228,8 +239,10 @@ class JarvisRuntime:
         from jarvis.voice.live_session import LiveVoiceBridge
 
         p_cfg = self.config.providers_raw.get("providers", {})
-        live_model = p_cfg.get("gemini", {}).get("live_model", "gemini-3.8-live")
-        self.live_voice = LiveVoiceBridge(self, model=live_model)
+        gem_cfg = p_cfg.get("gemini", {})
+        live_model = gem_cfg.get("live_model", "gemini-3.8-live-extended-thinking")
+        thinking_level = gem_cfg.get("thinking_level", "low")
+        self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
         self.live_voice.start()
         return True
 

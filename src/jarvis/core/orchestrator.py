@@ -27,7 +27,21 @@ def _format_mission_results(task: TaskState) -> str:
         out = sr.get("output") if isinstance(sr, dict) else None
         if not isinstance(out, dict):
             continue
-        if "verdict" in out and "conviction_score" in out:
+        if "own_decision" in out and "bull_case" in out and "bear_case" in out:
+            bull = out["bull_case"]
+            bear = out["bear_case"]
+            base = out.get("base_case") or {}
+            lines.append(
+                f"{out.get('symbol')}: {out['own_decision']} (Prob. éxito {out.get('prob_profit_pct')}% | EV {out.get('expected_value_pct')}%)"
+            )
+            lines.append(
+                f"Escenarios ({out.get('horizon_days')}d): Alcista {bull.get('target_price')} ({bull.get('return_pct')}%) | "
+                f"Base {base.get('target_price')} | Bajista {bear.get('target_price')} ({bear.get('return_pct')}%)"
+            )
+            plan_if = out.get("if_then_plan") or {}
+            if plan_if.get("if_invalidation"):
+                lines.append(str(plan_if["if_invalidation"]))
+        elif "verdict" in out and "conviction_score" in out:
             sym = out.get("symbol", "")
             lines.append(
                 f"{sym}: {out['verdict']} (Score {out['conviction_score']}/100, Confianza {out.get('confidence_pct')}%)"
@@ -68,6 +82,10 @@ def _format_mission_results(task: TaskState) -> str:
             )
         elif "moved_count" in out:
             lines.append(f"Archivos organizados: {out['moved_count']} en {out.get('directory')}")
+        elif "target_xy" in out and ("thought" in out or "element_label" in out):
+            lines.append(
+                f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
+            )
     return "\n".join(lines[:5])
 
 

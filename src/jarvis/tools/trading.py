@@ -890,6 +890,137 @@ def analyze_financial_scenario(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def run_predictive_scenarios(
+    symbol: str,
+    closes_1d: list[float],
+    highs_1d: list[float],
+    lows_1d: list[float],
+    volumes_1d: list[float] | None = None,
+    *,
+    closes_1h: list[float] | None = None,
+    horizon_days: int = 30,
+    simulations: int = 1500,
+    capital_usd: float = 10000.0,
+    risk_percent: float = 1.5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """
+    Predictive scenario engine ('¿Qué podría pasar?') using multi-factor evaluation + vectorized Monte Carlo GBM.
+    Produces Bull (P80), Base (P50), and Bear (P20 / VaR95) paths, TP-before-SL probability,
+    autonomous if-then contingency plan, and JARVIS's own actionable decision.
+    """
+    base = compute_quantitative_decision(
+        symbol,
+        closes_1d,
+        highs_1d,
+        lows_1d,
+        volumes_1d,
+        closes_1h=closes_1h,
+        capital_usd=capital_usd,
+        risk_percent=risk_percent,
+    )
+    sym = base["symbol"]
+    ind = base["indicators"]
+    entry_price = float(base["entry_price"])
+    sl = float(base["stop_loss"])
+    tp1 = float(base["take_profit_1"])
+    sup = float(ind["support_recent"])
+    res = float(ind["resistance_recent"])
+    score = int(base["conviction_score"])
+
+    c = np.asarray(closes_1d, dtype=np.float64)
+    log_rets = np.diff(np.log(np.maximum(c, 1e-12)))
+    mu = float(np.mean(log_rets)) if len(log_rets) else 0.0
+    sigma = max(1e-4, float(np.std(log_rets))) if len(log_rets) else 0.015
+    drift = mu - 0.5 * (sigma**2)
+    h_days = max(5, min(365, int(horizon_days)))
+    n_sims = max(200, min(5000, int(simulations)))
+
+    rng = np.random.default_rng(seed)
+    shocks = rng.normal(drift, sigma, size=(n_sims, h_days))
+    paths = entry_price * np.exp(np.cumsum(shocks, axis=1))
+    finals = paths[:, -1]
+
+    bull_px = float(np.percentile(finals, 80))
+    base_px = float(np.percentile(finals, 50))
+    p35_px = float(np.percentile(finals, 35))
+    p65_px = float(np.percentile(finals, 65))
+    bear_px = float(np.percentile(finals, 20))
+    var95_px = float(np.percentile(finals, 5))
+
+    def _ret_pct(target: float) -> float:
+        return round(((target - entry_price) / max(entry_price, 1e-12)) * 100.0, 2)
+
+    prob_profit_pct = round(float(np.mean(finals > entry_price)) * 100.0, 1)
+    if score >= 0:
+        hit_tp = paths >= tp1
+        hit_sl = paths <= sl
+    else:
+        hit_tp = paths <= tp1
+        hit_sl = paths >= sl
+    tp_any = np.any(hit_tp, axis=1)
+    sl_any = np.any(hit_sl, axis=1)
+    tp_day = np.where(tp_any, np.argmax(hit_tp, axis=1), h_days + 1)
+    sl_day = np.where(sl_any, np.argmax(hit_sl, axis=1), h_days + 1)
+    prob_hit_tp_before_sl_pct = round(float(np.mean(tp_day < sl_day)) * 100.0, 1)
+    expected_value_pct = round(float(np.mean((finals - entry_price) / max(entry_price, 1e-12)) * 100.0), 2)
+
+    if score >= 25 and prob_hit_tp_before_sl_pct >= 45.0 and expected_value_pct >= 1.5:
+        own_decision = "EJECUTAR ENTRADA LONG AUTÓNOMA"
+    elif score >= 10 and expected_value_pct > 0.0:
+        own_decision = "ACUMULAR EN RETROCESO A SOPORTE"
+    elif score <= -20:
+        own_decision = "REDUCIR EXPOSICIÓN / SALIR"
+    else:
+        own_decision = "MANTENER LIQUIDEZ / ESPERAR RUPTURA"
+
+    if_then_plan = {
+        "if_bull_breakout": f"Si consolida sobre resistencia {res}, proyecta escenario alcista hacia {round(bull_px, 4)} tomando parciales en {tp1} y {base['take_profit_2']}.",
+        "if_pullback": f"Si retrocede hacia soporte {sup} sin perder {sl}, es zona óptima de recompra escalonada para mejorar ratio R:R.",
+        "if_invalidation": f"Si perfora con cierre de vela el Stop Loss en {sl}, invalidar tesis alcista inmediatamente para evitar caída hacia {round(var95_px, 4)}.",
+    }
+
+    return {
+        "ok": True,
+        "symbol": sym,
+        "horizon_days": h_days,
+        "simulations": n_sims,
+        "own_decision": own_decision,
+        "verdict": base["verdict"],
+        "conviction_score": score,
+        "entry_price": entry_price,
+        "stop_loss": sl,
+        "take_profit_1": tp1,
+        "take_profit_2": base["take_profit_2"],
+        "recommended_capital_usd": base["recommended_capital_usd"],
+        "prob_profit_pct": prob_profit_pct,
+        "prob_hit_tp_before_sl_pct": prob_hit_tp_before_sl_pct,
+        "expected_value_pct": expected_value_pct,
+        "bull_case": {
+            "percentile": "P80",
+            "target_price": round(bull_px, 4),
+            "return_pct": _ret_pct(bull_px),
+            "probability_pct": 20.0,
+            "catalyst": f"Ruptura sostenida de resistencia ({res}) con volumen relativo.",
+        },
+        "base_case": {
+            "percentile": "P50",
+            "target_price": round(base_px, 4),
+            "return_pct": _ret_pct(base_px),
+            "band_p35_p65": [round(p35_px, 4), round(p65_px, 4)],
+        },
+        "bear_case": {
+            "percentile": "P20 / VaR95",
+            "target_price": round(bear_px, 4),
+            "return_pct": _ret_pct(bear_px),
+            "var95_price": round(var95_px, 4),
+            "invalidation_sl": sl,
+        },
+        "if_then_plan": if_then_plan,
+        "thesis": base["thesis"],
+    }
+
+
 def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: PaperTradingEngine | None = None) -> None:
     def analyze_market_handler(args: dict[str, Any]) -> dict[str, Any]:
         out = fetch_market_analysis(
@@ -1105,6 +1236,64 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
             evidence={"decision": (out or {}).get("decision"), "npv_usd": (out or {}).get("npv_usd")},
         )
 
+    def predict_handler(args: dict[str, Any]) -> dict[str, Any]:
+        sym = str(args.get("symbol") or "BTC-USD")
+        horizon_days = int(args.get("horizon_days") or 30)
+        default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
+        capital_usd = float(args.get("capital_usd") or default_cap or 10000.0)
+        risk_pct = float(args.get("risk_percent") or 1.5)
+        closes_ov = args.get("closes_1d")
+        highs_ov = args.get("highs_1d")
+        lows_ov = args.get("lows_1d")
+
+        if closes_ov:
+            c1d = [float(x) for x in closes_ov]
+            h1d = [float(x) for x in highs_ov] if highs_ov else [x * 1.01 for x in c1d]
+            l1d = [float(x) for x in lows_ov] if lows_ov else [x * 0.99 for x in c1d]
+            c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
+        else:
+            d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+            if not d1.get("ok"):
+                return d1
+            d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
+            c1d, h1d, l1d = d1["closes"], d1["highs"], d1["lows"]
+            c1h = d1h.get("closes") if d1h.get("ok") else None
+
+        pred = run_predictive_scenarios(
+            sym,
+            c1d,
+            h1d,
+            l1d,
+            closes_1h=c1h,
+            horizon_days=horizon_days,
+            capital_usd=capital_usd,
+            risk_percent=risk_pct,
+        )
+        if bool(args.get("auto_execute_paper")) and paper_engine is not None and pred.get("own_decision") == "EJECUTAR ENTRADA LONG AUTÓNOMA":
+            rep = paper_engine.report()
+            amt = min(float(pred["recommended_capital_usd"]), float(rep.get("cash_usd", 0.0)) * 0.25)
+            if amt >= 10.0:
+                pred["paper_execution"] = paper_engine.execute_paper_order(
+                    symbol=pred["symbol"],
+                    side="BUY",
+                    usd_amount=round(amt, 2),
+                    price=float(pred["entry_price"]),
+                    stop_loss=float(pred["stop_loss"]),
+                )
+        return pred
+
+    def verify_predict(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and "own_decision" in out
+        return VerificationResult(
+            verified=ok,
+            strategy="monte_carlo_scenario_prediction",
+            evidence={
+                "symbol": (out or {}).get("symbol"),
+                "own_decision": (out or {}).get("own_decision"),
+                "prob_profit_pct": (out or {}).get("prob_profit_pct"),
+            },
+        )
+
     registry.register(
         ToolSpec(
             name="analyze_market_ticker",
@@ -1202,4 +1391,17 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
         ),
         financial_scenario_handler,
         verify_financial,
+    )
+    registry.register(
+        ToolSpec(
+            name="simulate_future_scenarios",
+            description="Simula escenarios futuros Monte Carlo ('¿Qué podría pasar?'): Alcista P80, Base P50, Bajista P20/VaR95, probabilidad de éxito, plan si-entonces y decisión propia autónoma.",
+            risk_level=RiskLevel.R1,
+            side_effects=["predictive_simulation_and_optional_paper"],
+            reversible=True,
+            verification_strategy="monte_carlo_scenario_prediction",
+            parameters_schema={"symbol": "string", "horizon_days": "integer", "capital_usd": "number", "auto_execute_paper": "boolean"},
+        ),
+        predict_handler,
+        verify_predict,
     )

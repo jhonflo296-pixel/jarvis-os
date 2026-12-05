@@ -37,6 +37,7 @@ def register_coding_tools(
             for k, v in os.environ.items()
             if not k.startswith("COV_CORE") and not k.startswith("PYTEST_")
         }
+        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
         p = subprocess.run(
             cmd,
             cwd=str(repo),

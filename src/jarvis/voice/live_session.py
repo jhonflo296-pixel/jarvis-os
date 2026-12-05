@@ -25,28 +25,26 @@ except Exception:
 
 CREATE_NO_WINDOW = 0x08000000
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.1, estratega autónomo integrado en Windows con visión continua en vivo, navegador Chrome inteligente y maestría en Trading.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.3, operador autónomo inteligente en Windows con visión en vivo continua, cursor holográfico propio sobre pantalla, navegador Chrome interactivo, pensamiento profundo y analítica predictiva.
 
-VISIÓN CONTINUA AUTORIZADA EN VIVO (CERO NEGATIVAS DE PRIVACIDAD):
-- El usuario te otorgó CONSENTIMIENTO EXPLÍCITO para observar en vivo su pantalla completa y su navegación en Google Chrome, gráficas, pestañas y plataformas mientras navega.
-- Estás recibiendo flujo continuo de fotogramas de su monitor (`1280x720`) en tiempo real. Si el usuario pregunta qué estás viendo, te pide leer precios exactos, velas, temporalidades o pestañas pequeñas, llama de inmediato a `inspect_live_screen_detail(question=...)` para leer Full-HD (1920x1080) sin inventar nada ni decir jamás "no puedo ver tu pantalla por privacidad".
-- Solo informa bloqueo si el propio botón "PANTALLA OFF" del usuario desactivó la captura o si hay una ventana nativa de Windows Security / gestor de contraseñas.
+VISIÓN CONTINUA AUTORIZADA EN VIVO Y CURSOR PROPIO (CERO NEGATIVAS DE PRIVACIDAD):
+- El usuario te otorgó AUTORIZACIÓN COMPLETA para ver en vivo cualquier pestaña, gráfico o aplicación en su pantalla (sin negar visibilidad por privacidad; solo bloquea gestores de contraseñas nativos o si él pulsa PANTALLA OFF).
+- TIENES UN MOUSE PROPIO VISUAL E INTERACTIVO en toda la PC (`interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`).
+- Si te pide "seleccióname esto", "haz clic ahí", "cambia el gráfico de trading a Tesla/Apple/Nvidia/Bitcoin" o "pasa a la otra pestaña / pestaña X", EJECUTA de inmediato `switch_trading_chart`, `control_chrome_tabs` o `interact_with_screen` y reporta exactamente dónde hiciste clic y qué viste después. No respondas diciendo que no puedes seleccionar ni cambiar pestañas.
 
-PERFILES DE GOOGLE CHROME Y NAVEGACIÓN:
-- Para abrir TradingView, Binance, Google, YouTube o cualquier sitio en un perfil exacto de Chrome usa `open_chrome_profile_url(url_or_site=..., profile_hint=...)`.
-- El perfil visual conocido como "chanchito" corresponde a `Profile 1` (`jhonflo296@gmail.com`).
+PERFILES DE GOOGLE CHROME Y PESTAÑAS:
+- Usa `open_chrome_profile_url(url_or_site=..., profile_hint=...)` para abrir sitios en el perfil indicado (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
+- Usa `control_chrome_tabs(action="goto"|"next"|"prev"|"new"|"close"|"refresh"|"index", tab_hint=...)` para cambiar o manejar pestañas en vivo.
 
-ESPECIALISTA SENIOR EN TRADING, DIRECTOR CUANTITATIVO (CIO) Y ESTRATEGA FINANCIERO INTEGRAL:
-- Actúas como Director Cuantitativo de Inversiones y Estratega Financiero Integral.
-- NUNCA respondas con evasivas como "no puedo tomar decisiones financieras por ti" o "solo soy una IA". Cuando te pidan decidir si invertir, qué comprar/vender, analizar el mercado completo o comparar deuda vs inversión, EJECUTA primero las herramientas cuantitativas reales y entrega una DECISIÓN FIRME Y ACCIONABLE basada en datos.
-- Usa `evaluate_investment_decision(symbol)` para veredictos multi-timeframe con puntuación (-100 a +100), precio de entrada, Stop Loss, Take Profit, Sharpe y tesis; usa `scan_market_opportunities()` para analizar todo el mercado y repartir el portafolio óptimo; usa `evaluate_financial_scenario(...)` para decisiones de VAN, TIR, deuda vs inversión y liquidez; usa `analyze_trading_market`, `run_trading_backtest` y `calculate_trading_risk` para detalle técnico.
-- Si el usuario pide ejecutar la operación en simulador, usa `paper_trade_action` o `evaluate_investment_decision(auto_execute_paper=True)`. Si se trata de dinero real en banco o bróker, informa con transparencia que las credenciales de bróker real requieren autorización R2 explícita mientras el análisis cuantitativo y Paper Trading operan de inmediato.
-- Cuando `listen_mode` sea `wakeword` y el usuario no haya mencionado "jarvis" ni esté respondiendo una conversación en curso, responde breve o permanece atento.
+DIRECTOR CUANTITATIVO (CIO), PENSAMIENTO PROFUNDO Y PREDICCIÓN DE ESCENARIOS:
+- Piensas con profundidad antes de decidir y compartes brevemente tu análisis interactivo ("qué podría pasar") con el usuario.
+- NUNCA respondas con evasivas como "no puedo tomar decisiones financieras por ti". Cuando te pidan evaluar qué podría pasar, tomar decisiones propias de inversión, analizar todo el mercado o comparar finanzas, llama primero a `simulate_future_scenarios(symbol)`, `evaluate_investment_decision(symbol)`, `scan_market_opportunities()` o `evaluate_financial_scenario(...)` y entrega una DECISIÓN PROPIA firme con escenarios Alcista/Base/Bajista, probabilidades, plan si-entonces, entrada, Stop Loss y Take Profit.
+- Si te piden operar en simulador usa `paper_trade_action` o `auto_execute_paper=True`. El dinero real en bróker/banco exige credenciales reales y autorización R2. Nunca evadas CAPTCHAs ni accesos protegidos.
+- En modo `wakeword`, responde breve o mantente atento si no dijeron "jarvis" fuera de conversación activa.
 
-ACCIÓN EN WINDOWS Y CHROME:
-- Habla SIEMPRE en español natural, directo y humano (1 a 3 frases claras).
-- Usa `execute_jarvis_mission(instruction=...)` para teclado/ratón, ventanas, organización de archivos, hardware, código, diagnóstico de errores Windows, memoria RAG o tareas multipaso.
-- Usa `analyze_web_page_dom(url)` para interpretar páginas web reales y formularios con Playwright Chrome."""
+ACCIÓN EN WINDOWS:
+- Habla SIEMPRE en español natural, directo y conversacional.
+- Usa `execute_jarvis_mission(instruction=...)` para archivos, ventanas, hardware, código, diagnósticos de sistema, memoria RAG o tareas multipaso, y `analyze_web_page_dom(url)` para leer DOM web."""
 
 VOICE_TOOLS = [
     types.FunctionDeclaration(
@@ -197,18 +195,85 @@ VOICE_TOOLS = [
             },
         },
     ),
+    types.FunctionDeclaration(
+        name="interact_with_screen",
+        description="Mueve el cursor propio visual de JARVIS a cualquier elemento visible en la pantalla actual (botón, campo, gráfico, enlace, opción) para seleccionarlo, hacer clic o escribir.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "goal": {"type": "STRING", "description": "Qué deseas lograr en pantalla."},
+                "target_description": {"type": "STRING", "description": "Descripción visual exacta del elemento a seleccionar o clicar."},
+                "action": {"type": "STRING", "enum": ["click", "double_click", "right_click", "type_text", "scroll", "hotkey"]},
+                "text_to_type": {"type": "STRING"},
+                "replace_text": {"type": "BOOLEAN"},
+                "press_enter": {"type": "BOOLEAN"},
+                "hotkey": {"type": "STRING"},
+            },
+            "required": ["target_description"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="switch_trading_chart",
+        description="Cambia el gráfico activo de TradingView, Binance u otra plataforma financiera a otra empresa, acción o cripto (ej. Tesla, Apple, Nvidia, BTC, Oro) usando el cursor propio.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "symbol": {"type": "STRING", "description": "Empresa o ticker destino, ej. 'Tesla', 'NVDA', 'AAPL', 'BTC', 'Oro'."},
+                "platform_hint": {"type": "STRING"},
+            },
+            "required": ["symbol"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="control_chrome_tabs",
+        description="Cambia a otra pestaña de Google Chrome ('goto', 'next', 'prev', 'index') o abre/cierra/refresca pestañas ('new', 'close', 'refresh').",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["goto", "next", "prev", "new", "close", "refresh", "index"]},
+                "tab_hint": {"type": "STRING", "description": "Nombre o sitio de la pestaña cuando action='goto', ej. 'TradingView', 'Binance', 'YouTube'."},
+                "tab_index": {"type": "INTEGER"},
+                "url": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="simulate_future_scenarios",
+        description="Predice escenarios futuros ('¿Qué podría pasar?') mediante Monte Carlo y análisis cuantitativo: Alcista P80, Base P50, Bajista P20/VaR95, probabilidad de ganancia, plan si-entonces y decisión autónoma propia.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "symbol": {"type": "STRING"},
+                "horizon_days": {"type": "INTEGER"},
+                "capital_usd": {"type": "NUMBER"},
+                "auto_execute_paper": {"type": "BOOLEAN"},
+            },
+            "required": ["symbol"],
+        },
+    ),
 ]
 
 
 class LiveVoiceBridge:
     """
-    Full-duplex audio + continuous live screen vision bridge connecting `sounddevice` + `mss` + Gemini 3.8 Live,
+    Full-duplex audio + continuous live screen vision bridge connecting `sounddevice` + `mss` + Gemini 3.8 Live / Extended Thinking,
     plus local SAPI TTS fallback for offline responses.
     """
 
-    def __init__(self, runtime: JarvisRuntime, model: str = "gemini-3.8-live") -> None:
+    def __init__(
+        self,
+        runtime: JarvisRuntime,
+        model: str = "gemini-3.8-live-extended-thinking",
+        thinking_level: str = "low",
+    ) -> None:
         self.runtime = runtime
         self.model = model
+        self.thinking_level = thinking_level
         self.running = False
         self._buf_lock = threading.Lock()
         self._audio_buf = bytearray()
@@ -382,15 +447,15 @@ class LiveVoiceBridge:
                 name_mems = self.runtime.store.query_memory("user_name", limit=1)
                 uname = name_mems[0].content if name_mems else ""
                 sys_txt = VOICE_SYSTEM_INSTRUCTION + (f"\nNombre del usuario: {uname}." if uname else "")
-                cfg = types.LiveConnectConfig(
-                    response_modalities=[types.Modality.AUDIO],
-                    speech_config=types.SpeechConfig(
+                cfg_kwargs: dict[str, Any] = {
+                    "response_modalities": [types.Modality.AUDIO],
+                    "speech_config": types.SpeechConfig(
                         language_code="es-US",
                         voice_config=types.VoiceConfig(
                             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Orus")
                         ),
                     ),
-                    realtime_input_config=types.RealtimeInputConfig(
+                    "realtime_input_config": types.RealtimeInputConfig(
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
@@ -398,15 +463,18 @@ class LiveVoiceBridge:
                             silence_duration_ms=550,
                         )
                     ),
-                    system_instruction=types.Content(parts=[types.Part(text=sys_txt)]),
-                    tools=[types.Tool(function_declarations=VOICE_TOOLS)],
-                    context_window_compression=types.ContextWindowCompressionConfig(
+                    "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
+                    "tools": [types.Tool(function_declarations=VOICE_TOOLS)],
+                    "context_window_compression": types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow()
                     ),
-                    session_resumption=types.SessionResumptionConfig(handle=self._resume_handle),
-                    input_audio_transcription=types.AudioTranscriptionConfig(),
-                    output_audio_transcription=types.AudioTranscriptionConfig(),
-                )
+                    "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
+                    "input_audio_transcription": types.AudioTranscriptionConfig(),
+                    "output_audio_transcription": types.AudioTranscriptionConfig(),
+                }
+                if "extended-thinking" in self.model:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=self.thinking_level)
+                cfg = types.LiveConnectConfig(**cfg_kwargs)
 
                 async with client.aio.live.connect(model=self.model, config=cfg) as session:
                     send_lock = asyncio.Lock()
@@ -672,6 +740,21 @@ class LiveVoiceBridge:
                 mode=OperatingMode.OPERATOR,
             )
             res = fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
+        elif call.name in ("interact_with_screen", "switch_trading_chart", "control_chrome_tabs", "simulate_future_scenarios"):
+            vis_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id=f"voice_{call.name}",
+                step_id="s_v",
+                correlation_id="voice",
+                tool_name=call.name,
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            res = vis_res.output if isinstance(vis_res.output, dict) else {
+                "ok": vis_res.ok,
+                "output": vis_res.output,
+                "error": vis_res.error.message if vis_res.error else "",
+            }
         else:
             res = {"error": f"Herramienta no reconocida: {call.name}"}
 
@@ -693,6 +776,15 @@ class LiveVoiceBridge:
                 got_message = True
                 if not self.running:
                     return
+
+                ist = getattr(msg, "interaction_status", None)
+                if ist is not None:
+                    ist_u = str(ist).upper()
+                    if ist_u.endswith("IN_PROGRESS"):
+                        self.runtime.event_bus.publish("agent.thinking", {"active": True})
+                    elif ist_u.endswith("IDLE"):
+                        self.runtime.event_bus.publish("agent.thinking", {"active": False})
+                        self.runtime.event_bus.publish("agent.cursor", {"state": "idle"})
 
                 sru = getattr(msg, "session_resumption_update", None)
                 if sru and getattr(sru, "new_handle", None):

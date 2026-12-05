@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.2)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.3)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`34`)
+## 1. Catálogo Verificado de Herramientas Registradas (`38`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `analyze_web_page` | `R0` | `playwright_dom_readback` | Carga e interpreta DOM real con Playwright + Google Chrome (`channel="chrome"`), detecta marcadores CAPTCHA/auth y aísla texto en `<untrusted_data>`. |
 | `backtest_strategy` | `R0` | `deterministic_backtest` | Ejecuta backtesting histórico de estrategia `EMA 9/21 + RSI` con comisiones, drawdown máximo, win-rate y profit factor. |
 | `calculate_trading_risk` | `R0` | `deterministic_risk_math` | Calcula tamaño exacto de posición, riesgo monetario, ratio R:R y tasa de acierto de equilibrio. |
+| `control_chrome_tabs` | `R1` | `chrome_tab_action` | Cambia, abre, cierra, refresca o selecciona visualmente una pestaña específica de Google Chrome usando atajos Win32 o grounding visual. |
 | `delete_file` | `R2` | `file_absent` | Elimina un archivo autorizado (siempre exige aprobación humana vinculada por hash). |
 | `diagnose_system_errors` | `R0` | `windows_event_log` | Inspecciona errores críticos recientes (Nivel 2) en los registros `System` y `Application` de Windows y propone acciones. |
 | `evaluate_financial_scenario` | `R0` | `financial_npv_irr_decision` | Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y colchón de liquidez). |
@@ -19,6 +20,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
 | `inspect_window_uia` | `R0` | `uia_controls_found` | Obtiene controles semánticos reales mediante Windows UI Automation. |
+| `interact_with_screen` | `R1` | `visual_action_post_check` | Ubica controles en pantalla con Gemini Vision grounding (`0..1000`), desliza el cursor holográfico propio de JARVIS (`JarvisAgentCursorWidget`) y ejecuta clic/teclado verificados. |
 | `keyboard_mouse_action` | `R1` | `win32_cursor_readback` | Control real de teclado y ratón (`move`, `click`, `double_click`, `right_click`, `scroll`, `type_text`, `hotkey`) vía Win32 `SendInput`. |
 | `list_directory` | `R0` | `dir_exists` | Lista archivos y subdirectorios dentro de una raíz autorizada por el sandbox. |
 | `list_processes` | `R0` | `process_count` | Lista procesos activos ordenados por consumo real de RAM. |
@@ -37,11 +39,13 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `search_files` | `R0` | `filesystem_glob` | Busca archivos y carpetas recursivamente dentro de una raíz autorizada. |
 | `search_rag_memory` | `R0` | `sqlite_fts5_vector_provenance` | Busca conocimiento con citas exactas en RAG híbrido (`FTS5` + vectores 384d) y memoria SQLite multicapa. |
 | `send_external_message` | `R2` | `none` | Prepara/envía un mensaje externo (siempre exige aprobación humana explícita `R2`). |
+| `simulate_future_scenarios` | `R1` | `monte_carlo_scenario_prediction` | Simula escenarios futuros Monte Carlo (`Alcista P80`, `Base P50`, `Bajista P20/VaR95`), probabilidad de éxito, plan si-entonces y decisión autónoma propia. |
+| `switch_trading_chart` | `R1` | `chart_switch_verified` | Cambia el gráfico activo de TradingView, Binance u otra plataforma financiera a otra empresa/ticker mediante cursor propio y verificación posterior. |
 | `terminate_process` | `R2` | `pid_absent` | Finaliza un proceso no crítico aprobado explícitamente por PID (bloquea procesos críticos de Windows como `R3`). |
 | `web_search` | `R0` | `playwright_search_results` | Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados estructurados. |
 | `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
 
 ## 2. Subsistema de Voz, Visión y Permisos Persistentes
-- **Voz en Vivo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional Gemini Live (`gemini-3.8-live`, voz `Orus`, 16 kHz / 24 kHz) con *jitter pre-buffer* circular continuo (`160 ms`), callback PortAudio `RawOutputStream` sin bloqueos ni cortes entre paquetes, reanudación de sesión (`SessionResumptionConfig`), supresión de eco y *barge-in* sostenido (`2` fotogramas, `2600` RMS) + modos de escucha (`continuous`, `wakeword`, `push_to_talk`).
+- **Voz en Vivo con Pensamiento Extendido (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional `gemini-3.8-live-extended-thinking` (`thinking_level="low"`, voz `Orus`, 16 kHz / 24 kHz) con herramientas `NON_BLOCKING`, indicador visual de pensamiento (`agent.thinking` en `DesktopIndicatorWidget`), cursor propio (`JarvisAgentCursorWidget`), *jitter pre-buffer* circular continuo (`160 ms`), callback PortAudio `RawOutputStream`, reanudación de sesión (`SessionResumptionConfig`), supresión de eco y *barge-in* sostenido (`2` fotogramas, `2600` RMS).
 - **Visión Continua Segura**: Transmisión en vivo `1280x720` cuando está autorizada y captura Full-HD bajo demanda con detección de cambios y OCR local (`Windows.Media.Ocr`), bloqueando únicamente gestores de secretos nativos (`KeePass`, `1Password`, `Bitwarden`, `LastPass`, `Windows Security`, `CredentialUIBroker`, `User Account Control`) o cuando el usuario apaga `PANTALLA OFF`.
 - **Permisos Persistentes y Temporales (`PersistentPermissionManager`)**: Controles por recurso (`screen`, `microphone`, `files`, `keyboard_mouse`, `shell_commands`, `browser`, `trading_paper`), concesiones permanentes o con expiración TTL en minutos por herramienta o aplicación, revocación inmediata desde UI o API (`/v1/permissions/*`) y bloqueo estricto de concesión persistente ciega sobre acciones irreversibles o financieras (`IRREVERSIBLE_OR_FINANCIAL_TOOLS`).

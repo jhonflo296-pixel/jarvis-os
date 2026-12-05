@@ -38,6 +38,7 @@ class DesktopIndicatorWidget(QWidget):
         self._edge = os.environ.get("JARVIS_INDICATOR_POS", "bottom").strip().lower()
         self._margin = 6
         self._thinking_until = 0.0
+        self._active_thinking = False
 
         width = int(os.environ.get("JARVIS_INDICATOR_WIDTH", "320") or 320)
 
@@ -57,6 +58,7 @@ class DesktopIndicatorWidget(QWidget):
         self.resize(width, 24)
 
         self._sub_id = runtime.event_bus.subscribe("voice.transcript", self._on_transcript)
+        self._think_sub_id = runtime.event_bus.subscribe("agent.thinking", self._on_thinking)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(self.TICK_MS)
@@ -68,6 +70,11 @@ class DesktopIndicatorWidget(QWidget):
             self._thinking_until = time.monotonic() + 12.0
         elif speaker.upper().startswith("JARVIS"):
             self._thinking_until = 0.0
+
+    def _on_thinking(self, _topic: str, payload: dict[str, Any]) -> None:
+        active = bool(payload.get("active")) if isinstance(payload, dict) else False
+        self._active_thinking = active
+        self._thinking_until = (time.monotonic() + 20.0) if active else 0.0
 
     def _read_state(self) -> tuple[str, float]:
         gate = getattr(getattr(self.runtime, "voice", None), "gate", None)
@@ -81,6 +88,8 @@ class DesktopIndicatorWidget(QWidget):
             level = 0.0
         if bool(getattr(gate, "is_speaking", False)):
             return "speaking", max(level, 0.55)
+        if self._active_thinking:
+            return "thinking", 0.38
         if now - float(getattr(gate, "last_user_ts", 0.0) or 0.0) < 1.4 or level > 0.06:
             return "listening", level
         if now < self._thinking_until:
@@ -162,10 +171,11 @@ class DesktopIndicatorWidget(QWidget):
     # ------------------------------------------------------------------ ciclo
     def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
         self._timer.stop()
-        try:
-            self.runtime.event_bus.unsubscribe(self._sub_id)
-        except Exception:
-            pass
+        for sub_id in (self._sub_id, self._think_sub_id):
+            try:
+                self.runtime.event_bus.unsubscribe(sub_id)
+            except Exception:
+                pass
         super().closeEvent(event)
 
 

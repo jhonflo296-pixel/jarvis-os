@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v2.2 (Advanced Autonomous Operator)
+# PROGRESS — JARVIS v2.3 (Advanced Autonomous Operator)
 
-## Registro de Fases Completadas (F0 → F11)
+## Registro de Fases Completadas (F0 → F12)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -22,6 +22,13 @@
   - **Estabilidad de voz en vivo (`live_session.py`, `vad.py`, `audio.py`, `main.py`)**: Sustituido el stream bloqueante por callback continuo `sd.RawOutputStream` con *jitter pre-buffer* (`7680` bytes / `160 ms`) y `flush_turn_audio()`, eliminado el bypass de eco residual (`rms >= 50`), endurecido *barge-in* sostenido (`barge_in_frames_required=2`, `2600` RMS, `tail_seconds=0.45`), configurada sensibilidad VAD baja + `SessionResumptionConfig`, desacoplada la subida de vídeo cuando JARVIS habla y movida `_enforce_single_gui_instance()` antes de `build_runtime()`.
   - **Director Cuantitativo y Estratega Financiero Integral (`tools/trading.py`, `planner.py`, `llm.py`, `orchestrator.py`, `desktop.py`, `routes.py`)**: Implementadas `evaluate_investment_decision`, `scan_market_opportunities` y `evaluate_financial_scenario` (multi-timeframe, Sharpe/Sortino, puntuación `-100..+100`, ATR SL/TP1/TP2, asignación de portafolio, VAN/TIR/Payback y deuda vs inversión), síntesis automática de resultados reales en `orchestrator.py`, botones IA en UI y rutas API `/v1/trading/decision` y `/v1/trading/scan`.
   - **Verificación v2.2**: `ruff check` (`0` errores), `scripts/test.ps1` (**`44/44` pruebas aprobadas**, `72%` cobertura global) y `--doctor` (**`34` herramientas registradas**).
+- [x] **F12 — Cursor Visual Propio, Interacción Live en Pantalla/Gráficos/Pestañas, Pensamiento Extendido y Predicción (v2.3)**:
+  - **Cursor visual holográfico e indicador `thinking` (`ui/agent_cursor.py`, `ui/indicator.py`, `ui/desktop.py`)**: Nuevo `JarvisAgentCursorWidget` click-through con estela, ripple al clic y etiqueta en tiempo real sobre cualquier app o pestaña; rayita inferior enlazada a `agent.thinking`.
+  - **Control Win32 rápido + Agente Visual (`tools/windows_control.py`, `tools/visual_agent.py`)**: Combinaciones nativas `send_vk_combo` vía `SendInput` sin PowerShell, desplazamiento suave `smooth_move_cursor` / `perform_click_at`, grounding visual con `gemini-3.1-flash-lite` y herramientas `interact_with_screen`, `switch_trading_chart` y `control_chrome_tabs`.
+  - **Predicción Monte Carlo (`tools/trading.py`, `api/routes.py`)**: `run_predictive_scenarios` (`simulate_future_scenarios`) calcula escenarios Alcista P80, Base P50 y Bajista P20/VaR95, probabilidad TP antes de SL, plan si-entonces y decisión autónoma propia + endpoint `POST /v1/trading/predict` y botón UI `"Predicción Escenarios"`.
+  - **Pensamiento Extendido Live (`configs/providers.json`, `voice/live_session.py`, `app.py`)**: Configurado `gemini-3.8-live-extended-thinking` (`thinking_level="low"`) con lectura de `interaction_status` (`IN_PROGRESS`/`IDLE`) y declaraciones `NON_BLOCKING` para control visual y escenarios futuros.
+  - **Fix de fiabilidad en pruebas de código (`tools/coding.py`)**: Desactivado bytecode cache (`PYTHONDONTWRITEBYTECODE=1`) en `run_code_checks` para evitar falsos negativos por `.pyc` obsoletos dentro del mismo segundo tras parchear.
+  - **Verificación v2.3**: `ruff check` (`0` errores), `scripts/test.ps1` (**`47/47` pruebas aprobadas**, `71%` cobertura global) y `--doctor` (**`38` herramientas registradas**).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

@@ -55,6 +55,16 @@ class TradingDecisionBody(BaseModel):
     lows_1d: list[float] | None = None
 
 
+class TradingPredictBody(BaseModel):
+    symbol: str = "BTC-USD"
+    horizon_days: int = 30
+    capital_usd: float | None = None
+    auto_execute_paper: bool = False
+    closes_1d: list[float] | None = None
+    highs_1d: list[float] | None = None
+    lows_1d: list[float] | None = None
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
     auth_dep = make_auth_dependency(runtime.api_token)
@@ -196,6 +206,21 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/trading/scan", dependencies=[auth_dep])
     def scan_trading_markets(capital_usd: float = 10000.0) -> dict[str, Any]:
         return scan_market_opportunities(capital_usd=capital_usd)
+
+    @app.post("/v1/trading/predict", dependencies=[auth_dep])
+    def predict_trading_scenarios(body: TradingPredictBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_trading_predict",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="simulate_future_scenarios",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
 
     @app.get("/v1/integrations", dependencies=[auth_dep])
     def get_integrations() -> list[dict[str, Any]]:

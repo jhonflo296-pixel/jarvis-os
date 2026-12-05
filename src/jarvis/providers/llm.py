@@ -194,6 +194,44 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Estado de pruebas y compilación con salida real",
                 "idempotent": True,
             })
+        elif any(k in unquoted_low for k in ("qué podría pasar", "que podria pasar", "predicción", "prediccion", "escenarios futuros", "simula escenarios")):
+            sym = "BTC-USD"
+            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
+                if token.lower() in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Simular escenarios futuros y decisión propia ({sym})",
+                "tool_name": "simulate_future_scenarios",
+                "arguments": {"symbol": sym, "horizon_days": 30, "capital_usd": 10000.0},
+                "expected_outcome": "Escenarios Alcista/Base/Bajista, probabilidades y decisión autónoma",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("cambia el gráfico", "cambia gráfico", "cambiar gráfico", "cambia el grafico", "cambia grafico", "cambiar grafico")):
+            sym = "TSLA"
+            for token in ("tesla", "apple", "nvidia", "amazon", "microsoft", "google", "meta", "bitcoin", "btc", "eth", "sol", "oro", "gold", "nvda", "aapl", "tsla", "msft"):
+                if token in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Cambiar gráfico de trading a {sym}",
+                "tool_name": "switch_trading_chart",
+                "arguments": {"symbol": sym},
+                "expected_outcome": "Gráfico cambiado con cursor visual y captura verificada",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("otra pestaña", "cambia de pestaña", "siguiente pestaña", "pestaña anterior", "otra pestana", "cambia de pestana")):
+            act = "prev" if "anterior" in unquoted_low else "next"
+            steps.append({
+                "step_id": "s1",
+                "title": "Cambiar pestaña activa de Google Chrome",
+                "tool_name": "control_chrome_tabs",
+                "arguments": {"action": act},
+                "expected_outcome": "Pestaña cambiada en ventana de Chrome",
+                "idempotent": True,
+            })
         elif any(
             k in unquoted_low
             for k in (

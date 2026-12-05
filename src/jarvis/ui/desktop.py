@@ -36,6 +36,7 @@ from jarvis.tools.trading import (
     run_strategy_backtest,
     scan_market_opportunities,
 )
+from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
 
 
@@ -334,6 +335,8 @@ class JarvisMainWindow(QMainWindow):
         b_trd_dec.clicked.connect(self._run_investment_decision)
         b_trd_scan = QPushButton("Escáner Global + Portafolio")
         b_trd_scan.clicked.connect(self._run_global_scanner)
+        b_trd_pred = QPushButton("Predicción Escenarios")
+        b_trd_pred.clicked.connect(self._run_scenario_prediction)
         b_trd_exec = QPushButton("Ejecutar Decisión en Paper")
         b_trd_exec.clicked.connect(self._execute_ai_paper_decision)
         b_trd_rst = QPushButton("Reiniciar Paper $10,000")
@@ -341,6 +344,7 @@ class JarvisMainWindow(QMainWindow):
         trd_top.addWidget(b_trd_an)
         trd_top.addWidget(b_trd_dec)
         trd_top.addWidget(b_trd_scan)
+        trd_top.addWidget(b_trd_pred)
         trd_top.addWidget(b_trd_exec)
         trd_top.addWidget(b_trd_rst)
         trd_lay.addLayout(trd_top)
@@ -361,6 +365,7 @@ class JarvisMainWindow(QMainWindow):
         self.tabs.addTab(tab_eco, "Visión, Chrome y Conectores")
 
         self.compact_orb = CompactOrbWidget(runtime, on_expand=self.restore_from_compact)
+        self.agent_cursor = JarvisAgentCursorWidget(runtime)
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
         )
@@ -387,11 +392,13 @@ class JarvisMainWindow(QMainWindow):
         act_show = menu.addAction("Abrir Centro de Mando")
         act_orb = menu.addAction("Modo Orbe 3D Compacto")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
+        act_cur = menu.addAction("Mostrar/Ocultar Cursor de JARVIS")
         act_stop = menu.addAction("STOP de Emergencia")
         act_quit = menu.addAction("Salir de JARVIS")
         act_show.triggered.connect(self.restore_from_compact)
         act_orb.triggered.connect(self.switch_to_compact)
         act_ind.triggered.connect(self._toggle_indicator)
+        act_cur.triggered.connect(self._toggle_agent_cursor)
         act_stop.triggered.connect(self._trigger_stop)
         act_quit.triggered.connect(self.close_cleanly)
         tray.setContextMenu(menu)
@@ -409,6 +416,9 @@ class JarvisMainWindow(QMainWindow):
             self.indicator.hide()
         else:
             self.indicator.show()
+
+    def _toggle_agent_cursor(self) -> None:
+        self.agent_cursor.set_manual_visible(not self.agent_cursor.isVisible())
 
     def restore_from_compact(self) -> None:
         self.compact_orb.hide()
@@ -438,6 +448,7 @@ class JarvisMainWindow(QMainWindow):
         self.runtime.event_bus.unsubscribe(self._voice_sub_id)
         if self.indicator is not None:
             self.indicator.close()
+        self.agent_cursor.close()
         self.compact_orb.close()
         self.tray.hide()
         self.runtime.shutdown()
@@ -577,6 +588,34 @@ class JarvisMainWindow(QMainWindow):
 
     def _execute_ai_paper_decision(self) -> None:
         self._run_investment_decision(auto_execute_paper=True)
+
+    def _run_scenario_prediction(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_scenario_prediction",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="simulate_future_scenarios",
+            arguments={"symbol": sym, "horizon_days": 30},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo simular escenarios para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        bull, base, bear = out["bull_case"], out["base_case"], out["bear_case"]
+        plan_if = out.get("if_then_plan") or {}
+        lines = [
+            f"DECISIÓN AUTÓNOMA {out['symbol']} ({out['horizon_days']}d): {out['own_decision']} | Score {out['conviction_score']}/100",
+            f"Probabilidad ganancia: {out['prob_profit_pct']}% | TP antes SL: {out['prob_hit_tp_before_sl_pct']}% | EV: {out['expected_value_pct']}%",
+            f"Escenario Alcista (P80): {bull['target_price']} ({bull['return_pct']}%) | {bull['catalyst']}",
+            f"Escenario Base (P50): {base['target_price']} ({base['return_pct']}%) | Banda {base['band_p35_p65']}",
+            f"Escenario Bajista (P20 / VaR95): {bear['target_price']} ({bear['return_pct']}%) | VaR95={bear['var95_price']} | SL={bear['invalidation_sl']}",
+            f"Si rompe arriba: {plan_if.get('if_bull_breakout', '')}",
+            f"Si retrocede: {plan_if.get('if_pullback', '')}",
+            f"Si invalida: {plan_if.get('if_invalidation', '')}",
+        ]
+        self.trd_view.setPlainText("\n".join(lines))
 
     def _refresh_ecosystem(self) -> None:
         mons = self.runtime.capture.list_monitors()

@@ -68,6 +68,112 @@ def _send_unicode_text(text: str) -> int:
     return int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
 
 
+send_unicode_text = _send_unicode_text
+
+VK_MAP: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "escape": 0x1B,
+    "esc": 0x1B,
+    "backspace": 0x08,
+    "tab": 0x09,
+    "space": 0x20,
+    "f5": 0x74,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "slash": 0xBF,
+    "/": 0xBF,
+    **{str(i): 0x30 + i for i in range(10)},
+    **{chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)},
+}
+
+
+def send_vk_combo(combo: str) -> bool:
+    """Dispatches instant Win32 keystrokes via SendInput (zero PowerShell overhead)."""
+    if os.name != "nt":
+        return False
+    parts = [p.strip().lower() for p in (combo or "").split("+") if p.strip()]
+    if not parts or any(p not in VK_MAP for p in parts):
+        return False
+    vks = [VK_MAP[p] for p in parts]
+    inputs: list[_INPUT] = []
+    for vk in vks:
+        inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))))
+    for vk in reversed(vks):
+        inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))))
+    arr = (_INPUT * len(inputs))(*inputs)
+    sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    return sent == len(inputs)
+
+
+def smooth_move_cursor(
+    tx: int,
+    ty: int,
+    *,
+    event_bus: Any = None,
+    label: str = "",
+    steps: int = 16,
+    duration_s: float = 0.22,
+) -> tuple[int, int]:
+    """Moves cursor with an ease-out cubic trajectory while broadcasting JARVIS visual pointer."""
+    if os.name != "nt":
+        return tx, ty
+    user32 = ctypes.windll.user32
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    sx, sy = int(pt.x), int(pt.y)
+    steps_n = max(1, int(steps))
+    delay = max(0.004, float(duration_s) / steps_n)
+    for i in range(1, steps_n + 1):
+        t = i / steps_n
+        ease = 1.0 - ((1.0 - t) ** 3)
+        cx = int(round(sx + (tx - sx) * ease))
+        cy = int(round(sy + (ty - sy) * ease))
+        user32.SetCursorPos(cx, cy)
+        if event_bus is not None and (i == 1 or i % 2 == 0 or i == steps_n):
+            event_bus.publish("agent.cursor", {"state": "move", "x": cx, "y": cy, "label": label})
+        time.sleep(delay)
+    after_pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(after_pt))
+    return int(after_pt.x), int(after_pt.y)
+
+
+def perform_click_at(
+    tx: int,
+    ty: int,
+    *,
+    action: str = "click",
+    event_bus: Any = None,
+    label: str = "",
+) -> tuple[int, int]:
+    """Smoothly moves JARVIS cursor + OS pointer and executes a verified Win32 mouse action."""
+    ax, ay = smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
+    if os.name != "nt":
+        return ax, ay
+    user32 = ctypes.windll.user32
+    if event_bus is not None:
+        event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
+    if action == "click":
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+    elif action == "double_click":
+        for _ in range(2):
+            user32.mouse_event(0x0002, 0, 0, 0, 0)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(0.035)
+    elif action == "right_click":
+        user32.mouse_event(0x0008, 0, 0, 0, 0)
+        user32.mouse_event(0x0010, 0, 0, 0, 0)
+    return ax, ay
+
+
 def _enum_visible_windows() -> list[dict[str, Any]]:
     if os.name != "nt":
         return []
@@ -90,7 +196,12 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
     return wins
 
 
-def register_advanced_windows_tools(registry: InMemoryToolRegistry, *, workspace_root: Any) -> None:
+def register_advanced_windows_tools(
+    registry: InMemoryToolRegistry,
+    *,
+    workspace_root: Any,
+    event_bus: Any = None,
+) -> None:
     def keyboard_mouse_action(args: dict[str, Any]) -> dict[str, Any]:
         if os.name != "nt":
             raise RuntimeError("Control Win32 de teclado y ratón solo disponible en Windows.")
@@ -99,6 +210,7 @@ def register_advanced_windows_tools(registry: InMemoryToolRegistry, *, workspace
         y = args.get("y")
         text = str(args.get("text") or "")
         scroll_delta = int(args.get("scroll_delta") or -360)
+        label = str(args.get("label") or action)
 
         user32 = ctypes.windll.user32
         pt = wintypes.POINT()
@@ -106,40 +218,33 @@ def register_advanced_windows_tools(registry: InMemoryToolRegistry, *, workspace
         tx = int(x) if x is not None else pt.x
         ty = int(y) if y is not None else pt.y
 
-        if action in ("move", "click", "double_click", "right_click"):
-            user32.SetCursorPos(tx, ty)
-            time.sleep(0.02)
-            if action == "click":
-                user32.mouse_event(0x0002, 0, 0, 0, 0)
-                user32.mouse_event(0x0004, 0, 0, 0, 0)
-            elif action == "double_click":
-                for _ in range(2):
-                    user32.mouse_event(0x0002, 0, 0, 0, 0)
-                    user32.mouse_event(0x0004, 0, 0, 0, 0)
-                    time.sleep(0.03)
-            elif action == "right_click":
-                user32.mouse_event(0x0008, 0, 0, 0, 0)
-                user32.mouse_event(0x0010, 0, 0, 0, 0)
+        if action == "move":
+            smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
+        elif action in ("click", "double_click", "right_click"):
+            perform_click_at(tx, ty, action=action, event_bus=event_bus, label=label)
         elif action == "scroll":
+            if event_bus is not None:
+                event_bus.publish("agent.cursor", {"state": "move", "x": tx, "y": ty, "label": "Desplazando"})
             user32.mouse_event(0x0800, 0, 0, scroll_delta, 0)
         elif action == "type_text":
             if x is not None and y is not None:
-                user32.SetCursorPos(tx, ty)
-                user32.mouse_event(0x0002, 0, 0, 0, 0)
-                user32.mouse_event(0x0004, 0, 0, 0, 0)
-                time.sleep(0.04)
+                perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
+                time.sleep(0.05)
             _send_unicode_text(text)
         elif action == "hotkey":
-            safe = text.replace("'", "''")
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", f"$w=New-Object -ComObject WScript.Shell; $w.SendKeys('{safe}')"],
-                capture_output=True,
-                timeout=5,
-                creationflags=CREATE_NO_WINDOW,
-            )
+            if not send_vk_combo(text):
+                safe = text.replace("'", "''")
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", f"$w=New-Object -ComObject WScript.Shell; $w.SendKeys('{safe}')"],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=CREATE_NO_WINDOW,
+                )
         else:
             raise ValueError(f"Acción de teclado/ratón no válida: {action}")
 
+        if event_bus is not None:
+            event_bus.publish("agent.cursor", {"state": "idle", "x": tx, "y": ty, "label": ""})
         after_pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(after_pt))
         return {"action": action, "target_xy": [tx, ty], "actual_xy": [after_pt.x, after_pt.y], "text_len": len(text)}

@@ -7,7 +7,9 @@ from jarvis.tools.trading import (
     compute_quantitative_decision,
     compute_technical_indicators,
     normalize_ticker_symbol,
+    run_predictive_scenarios,
 )
+from jarvis.tools.visual_agent import normalize_chart_symbol, parse_grounding_json
 
 
 def test_trading_technical_indicators_uptrend_and_all_fields() -> None:
@@ -130,3 +132,30 @@ def test_quantitative_decision_bullish_bearish_and_financial_scenarios() -> None
     assert fin_proj["npv_usd"] is not None and fin_proj["npv_usd"] > 0
     assert fin_proj["irr_annual_pct"] is not None and fin_proj["irr_annual_pct"] > 10.0
     assert "APROBAR" in fin_proj["decision"]
+
+
+def test_predictive_scenarios_bull_base_bear_and_if_then_plan() -> None:
+    bull_c = [100.0 + i * 1.15 + ((i % 4) * 0.25) for i in range(80)]
+    bull_h = [x + 1.3 for x in bull_c]
+    bull_lo = [x - 0.8 for x in bull_c]
+    pred = run_predictive_scenarios("BTC", bull_c, bull_h, bull_lo, horizon_days=30, simulations=600)
+    assert pred["ok"] is True
+    assert pred["prob_profit_pct"] > 50.0
+    assert pred["bull_case"]["target_price"] > pred["base_case"]["target_price"] > pred["bear_case"]["target_price"]
+    assert all(k in pred["if_then_plan"] for k in ("if_bull_breakout", "if_pullback", "if_invalidation"))
+    assert bool(pred["own_decision"])
+
+
+def test_visual_agent_symbol_normalization_and_grounding_json() -> None:
+    assert normalize_chart_symbol("Tesla") == "TSLA"
+    assert normalize_chart_symbol("oro") == "XAUUSD"
+    assert normalize_chart_symbol("Bitcoin") == "BTCUSD"
+
+    fenced = '```json\n{"thought": "Buscador superior", "found": true, "x_norm": 250, "y_norm": 500, "element_label": "Search", "suggested_action": "click"}\n```'
+    parsed = parse_grounding_json(fenced, 1920, 1080)
+    assert parsed["ok"] is True and parsed["found"] is True
+    assert parsed["px"] == 480 and parsed["py"] == 540
+    assert parsed["element_label"] == "Search"
+
+    not_found = parse_grounding_json('{"thought": "Ausente", "found": false}', 1920, 1080)
+    assert not_found["ok"] is True and not_found["found"] is False
