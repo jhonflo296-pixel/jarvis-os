@@ -82,6 +82,31 @@ def _format_mission_results(task: TaskState) -> str:
             )
         elif "moved_count" in out:
             lines.append(f"Archivos organizados: {out['moved_count']} en {out.get('directory')}")
+        elif "tab_name" in out and "raw_title" in out:
+            lines.append(f"Pestaña activa: {out['tab_name'] or 'ninguna'} ({out.get('app') or ''})")
+        elif "typed_chars" in out and "mode" in out:
+            lines.append(f"Texto escrito al instante ({out['typed_chars']} caracteres, modo {out['mode']}).")
+        elif "memory_key" in out and "learned_preview" in out:
+            lines.append(f"Aprendido [{out.get('category', 'general')}]: {out['learned_preview']}")
+        elif "lessons" in out and "summary" in out:
+            lines.append(f"Conocimiento recuperado ({out.get('count', 0)}): {out['summary']}")
+        elif "action" in out and ("skills" in out or ("name" in out and "version" in out)):
+            if out.get("action") == "list":
+                names = ", ".join(s.get("name", "") for s in (out.get("skills") or [])[:6])
+                lines.append(f"Skills Hermes ({out.get('count', 0)}): {names or 'ninguna todavía'}")
+            else:
+                lines.append(f"Skill Hermes '{out.get('name')}' v{out.get('version')} ({out.get('action')}) lista.")
+        elif "instructions" in out and "name" in out:
+            lines.append(f"Skill '{out['name']}' v{out.get('version')}: {out.get('description') or out['instructions'][:120]}")
+        elif "missions" in out and "summary" in out:
+            lines.append(f"Búsqueda cross-session: {out['summary']}")
+        elif ("profile" in out and "summary" in out) or ("section" in out and "key" in out and "value" in out):
+            if "section" in out and "key" in out:
+                lines.append(f"Perfil actualizado [{out['section']}] {out['key']}: {out.get('value')}")
+            else:
+                lines.append("Perfil evolutivo: " + (", ".join(out.get("summary") or []) or "sin rasgos aún"))
+        elif "role" in out and "tool_name" in out:
+            lines.append(f"Delegación [{out['role']} -> {out['tool_name']}]: ok={out.get('ok')}")
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
@@ -106,6 +131,8 @@ class MissionOrchestrator:
         event_bus: BoundedEventBus,
         fact_provider: Callable[[], list[WorldFact]] | None = None,
         task_persister: Callable[[TaskState], None] | None = None,
+        learning: Any = None,
+        hermes: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -114,6 +141,8 @@ class MissionOrchestrator:
         self.event_bus = event_bus
         self.fact_provider = fact_provider
         self.task_persister = task_persister
+        self.learning = learning
+        self.hermes = hermes
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
 
@@ -207,12 +236,21 @@ class MissionOrchestrator:
 
         facts = self.perceive_world()
         intent = self.planner.classify_intent(task.goal)
+        learned_hints = self.learning.recall_for_prompt(task.goal, limit=4) if self.learning is not None else []
+        hermes_skills = self.hermes.progressive_disclosure_index(limit=12) if self.hermes is not None else []
+        user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
 
         if task.plan is None:
             task.plan = self.planner.build_plan(
                 task.task_id,
                 task.goal,
-                {"mode": req.mode.value, "facts": facts},
+                {
+                    "mode": req.mode.value,
+                    "facts": facts,
+                    "learned_knowledge": learned_hints,
+                    "hermes_skills_index": hermes_skills,
+                    "user_profile": user_profile,
+                },
                 sensitivity=req.sensitivity,
             )
 
@@ -321,6 +359,11 @@ class MissionOrchestrator:
                 task.error = res.error
                 task.response_text = f"Falló el paso '{step.title}': {res.error.message if res.error else 'Error desconocido'}"
                 self._persist(task)
+                if self.learning is not None:
+                    try:
+                        self.learning.capture_mission_lesson(task)
+                    except Exception:
+                        pass
                 return task
 
             step.status = TaskStatus.SUCCEEDED
@@ -336,6 +379,16 @@ class MissionOrchestrator:
         summary = _format_mission_results(task)
         task.response_text = f"{base_msg}\n{summary}" if summary else base_msg
         self._persist(task)
+        if self.learning is not None:
+            try:
+                self.learning.capture_mission_lesson(task)
+            except Exception:
+                pass
+        if self.hermes is not None:
+            try:
+                self.hermes.review_and_crystallize_mission(task)
+            except Exception:
+                pass
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
         return task
 

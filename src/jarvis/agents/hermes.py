@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import threading
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from jarvis.agents.supervisor import SupervisorAgent
+from jarvis.core.contracts import (
+    MemoryRecord,
+    OperatingMode,
+    RiskLevel,
+    TaskState,
+    TaskStatus,
+    ToolSpec,
+    VerificationResult,
+)
+from jarvis.memory.ingestion import RagIngestionPipeline
+from jarvis.memory.retrieval import HybridRagRetriever
+from jarvis.memory.store import SQLiteMemoryStore
+from jarvis.observability.logging import redact_secrets
+from jarvis.security.sandbox import PathSandbox
+from jarvis.tools.registry import InMemoryToolRegistry
+
+
+def _slugify_skill(name: str, max_len: int = 44) -> str:
+    nfkd = unicodedata.normalize("NFKD", name or "")
+    ascii_low = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_low).strip("-")
+    return (slug[:max_len].strip("-")) or f"skill-{int(time.time())}"
+
+
+def _resolve_skills_dir(sandbox: PathSandbox) -> Path:
+    for root in sandbox.allowed_roots:
+        if root.name.lower() == "workspace":
+            return (root / "skills").resolve()
+    return (sandbox.allowed_roots[0] / "skills").resolve()
+
+
+def parse_skill_markdown(raw_text: str, fallback_name: str = "") -> dict[str, Any]:
+    """Parses an `agentskills.io`-compatible `SKILL.md` file with YAML-like frontmatter."""
+    meta: dict[str, Any] = {
+        "name": fallback_name,
+        "description": "",
+        "category": "general",
+        "triggers": [],
+        "version": 1,
+        "usage_count": 0,
+        "updated_at": "",
+    }
+    body = raw_text or ""
+    if body.startswith("---"):
+        parts = body.split("---", 2)
+        if len(parts) == 3:
+            fm, body = parts[1], parts[2].strip()
+            for line in fm.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                k_clean = k.strip().lower()
+                v_clean = v.strip().strip('"').strip("'")
+                if k_clean in ("version", "usage_count"):
+                    try:
+                        meta[k_clean] = int(v_clean)
+                    except ValueError:
+                        pass
+                elif k_clean == "triggers":
+                    raw_items = v_clean.strip("[]")
+                    meta["triggers"] = [x.strip().strip('"').strip("'") for x in raw_items.split(",") if x.strip()]
+                elif k_clean in meta:
+                    meta[k_clean] = v_clean
+    meta["body"] = body.strip()
+    return meta
+
+
+def render_skill_markdown(
+    *,
+    name: str,
+    description: str,
+    body: str,
+    category: str = "general",
+    triggers: list[str] | None = None,
+    version: int = 1,
+    usage_count: int = 0,
+) -> str:
+    trig_str = ", ".join(str(t).strip() for t in (triggers or []) if str(t).strip())
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    return (
+        "---\n"
+        f"name: {name}\n"
+        f"description: {description}\n"
+        f"category: {category}\n"
+        f"triggers: [{trig_str}]\n"
+        f"version: {version}\n"
+        f"usage_count: {usage_count}\n"
+        f"updated_at: {ts}\n"
+        "---\n\n"
+        f"{body.strip()}\n"
+    )
+
+
+class HermesUserProfile:
+    """
+    Evolving cross-session user model (inspired by Hermes Agent / Honcho user modeling).
+    Tracks persistent preferences, active projects, trading style, communication tone,
+    and recurring habits without storing credentials or secrets.
+    """
+
+    DEFAULT_SECTIONS = (
+        "identity",
+        "preferences",
+        "trading_style",
+        "active_projects",
+        "workflows",
+    )
+
+    def __init__(self, profile_path: Path, store: SQLiteMemoryStore) -> None:
+        self.profile_path = profile_path
+        self.store = store
+        self._lock = threading.RLock()
+        self._data: dict[str, Any] = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "identity": {},
+            "preferences": {},
+            "trading_style": {},
+            "active_projects": {},
+            "workflows": {},
+            "interaction_count": 0,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        if self.profile_path.exists():
+            try:
+                loaded = json.loads(self.profile_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k in base:
+                        if k in loaded:
+                            base[k] = loaded[k]
+            except Exception:
+                pass
+        return base
+
+    def _save(self) -> None:
+        self.profile_path.parent.mkdir(parents=True, exist_ok=True)
+        self._data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.profile_path.write_bytes(
+            json.dumps(self._data, indent=2, ensure_ascii=False).encode("utf-8")
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._data))
+
+    def update_trait(self, section: str, key: str, value: str, *, source: str = "hermes_profile") -> dict[str, Any]:
+        sec = section.strip().lower()
+        if sec not in self.DEFAULT_SECTIONS:
+            sec = "preferences"
+        clean_key = redact_secrets(key.strip())[:64]
+        clean_val = redact_secrets(value.strip())[:240]
+        if not clean_key or not clean_val:
+            return {"ok": False, "error": "Se requieren clave y valor para actualizar el perfil."}
+        with self._lock:
+            bucket = self._data.setdefault(sec, {})
+            if not isinstance(bucket, dict):
+                bucket = {}
+                self._data[sec] = bucket
+            prev = bucket.get(clean_key)
+            bucket[clean_key] = clean_val
+            self._save()
+        contradictions = self.store.put_memory(
+            MemoryRecord(
+                layer="semantic",
+                key=f"profile:{sec}:{_slugify_skill(clean_key, 32)}",
+                content=f"{clean_key}: {clean_val}",
+                source=source,
+                confidence=0.95,
+                project_id="user_profile",
+            )
+        )
+        return {
+            "ok": True,
+            "section": sec,
+            "key": clean_key,
+            "value": clean_val,
+            "previous": prev,
+            "contradictions": contradictions,
+        }
+
+    def observe_goal(self, goal: str, tools_used: list[str]) -> None:
+        """Incrementally enriches user workflow habits from observed interactions."""
+        low = (goal or "").lower()
+        with self._lock:
+            self._data["interaction_count"] = int(self._data.get("interaction_count", 0)) + 1
+            workflows = self._data.setdefault("workflows", {})
+            if any(t in tools_used for t in ("evaluate_investment_decision", "simulate_future_scenarios", "switch_trading_chart")):
+                workflows["trading_active"] = "Monitorea gráficos y decisiones cuantitativas/predictivas"
+            if any(t in tools_used for t in ("type_instant_message", "get_instant_active_tab")):
+                workflows["fast_messaging"] = "Prefiere respuestas y escritura instantánea en chats web"
+            if "chanchito" in low:
+                self._data.setdefault("preferences", {})["chrome_profile"] = "chanchito (Profile 1)"
+            self._save()
+
+    def compact_summary(self, max_items: int = 8) -> list[str]:
+        snap = self.snapshot()
+        lines: list[str] = []
+        for sec in self.DEFAULT_SECTIONS:
+            bucket = snap.get(sec)
+            if isinstance(bucket, dict):
+                for k, v in bucket.items():
+                    lines.append(f"[{sec}] {k}: {v}")
+                    if len(lines) >= max_items:
+                        return lines
+        return lines
+
+
+class HermesCoreEngine:
+    """
+    Closed-loop self-improving agent architecture inspired by Nous Research's Hermes Agent:
+    1. Autonomous `agentskills.io` `SKILL.md` library with Progressive Disclosure (`progressive_disclosure_index` / `view_skill`)
+       and dynamic self-patching (`manage_skill`).
+    2. Post-mission closed-loop skill crystallization (`review_and_crystallize_mission`).
+    3. Cross-session recall (`search_sessions`) over SQLite missions + memories + preference history + RAG.
+    4. Evolving Honcho-style User Profile (`HermesUserProfile`).
+    5. Bounded sub-agent delegation (`delegate_subtask`) via `SupervisorAgent`.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SQLiteMemoryStore,
+        ingestion: RagIngestionPipeline,
+        retriever: HybridRagRetriever,
+        supervisor: SupervisorAgent,
+        profile_path: Path,
+        skills_dir: Path | None = None,
+    ) -> None:
+        self.store = store
+        self.ingestion = ingestion
+        self.retriever = retriever
+        self.supervisor = supervisor
+        self.skills_dir = skills_dir or _resolve_skills_dir(ingestion.sandbox)
+        self.profile = HermesUserProfile(profile_path, store)
+        self._lock = threading.RLock()
+
+    def list_skills(self) -> list[dict[str, Any]]:
+        """Returns lightweight metadata index for Progressive Disclosure (flat token budget)."""
+        if not self.skills_dir.exists():
+            return []
+        items: list[dict[str, Any]] = []
+        for md in sorted(self.skills_dir.glob("*/SKILL.md")):
+            try:
+                parsed = parse_skill_markdown(md.read_text(encoding="utf-8", errors="replace"), fallback_name=md.parent.name)
+                items.append({
+                    "name": parsed["name"] or md.parent.name,
+                    "description": parsed["description"],
+                    "category": parsed["category"],
+                    "triggers": parsed["triggers"],
+                    "version": parsed["version"],
+                    "usage_count": parsed["usage_count"],
+                    "path": str(md),
+                })
+            except Exception:
+                continue
+        return items
+
+    def progressive_disclosure_index(self, limit: int = 16) -> list[str]:
+        """Compact 1-line index injected into system prompts so token cost stays flat."""
+        skills = self.list_skills()
+        skills.sort(key=lambda x: (int(x.get("usage_count", 0)), int(x.get("version", 1))), reverse=True)
+        return [
+            f"{s['name']} (v{s['version']}, {s['category']}): {s['description'][:120]}"
+            for s in skills[:limit]
+        ]
+
+    def view_skill(self, name: str) -> dict[str, Any]:
+        """On-demand full `SKILL.md` reader; increments `usage_count`."""
+        slug = _slugify_skill(name)
+        md_path = self.skills_dir / slug / "SKILL.md"
+        if not md_path.exists():
+            for candidate in self.list_skills():
+                if slug in _slugify_skill(candidate["name"]) or name.strip().lower() in candidate["description"].lower():
+                    md_path = Path(candidate["path"])
+                    slug = md_path.parent.name
+                    break
+        if not md_path.exists():
+            return {"ok": False, "error": f"Skill no encontrada: '{name}'", "available": [s["name"] for s in self.list_skills()]}
+
+        with self._lock:
+            parsed = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
+            parsed["usage_count"] = int(parsed.get("usage_count", 0)) + 1
+            updated_md = render_skill_markdown(
+                name=parsed["name"] or slug,
+                description=parsed["description"],
+                body=parsed["body"],
+                category=parsed["category"],
+                triggers=parsed["triggers"],
+                version=int(parsed.get("version", 1)),
+                usage_count=parsed["usage_count"],
+            )
+            md_path.write_bytes(updated_md.encode("utf-8"))
+        return {
+            "ok": True,
+            "name": parsed["name"] or slug,
+            "description": parsed["description"],
+            "category": parsed["category"],
+            "version": parsed["version"],
+            "usage_count": parsed["usage_count"],
+            "instructions": parsed["body"],
+            "path": str(md_path),
+        }
+
+    def manage_skill(
+        self,
+        action: str,
+        *,
+        name: str = "",
+        description: str = "",
+        instructions: str = "",
+        category: str = "general",
+        triggers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        act = (action or "list").strip().lower()
+        if act == "list":
+            items = self.list_skills()
+            return {"ok": True, "action": "list", "count": len(items), "skills": items}
+
+        slug = _slugify_skill(name)
+        skill_dir = self.skills_dir / slug
+        md_path = skill_dir / "SKILL.md"
+
+        if act == "delete":
+            if not skill_dir.exists():
+                return {"ok": False, "action": "delete", "error": f"No existe la skill '{slug}'."}
+            with self._lock:
+                if md_path.exists():
+                    try:
+                        self.ingestion.delete_document_by_path(md_path)
+                    except Exception:
+                        pass
+                shutil.rmtree(skill_dir, ignore_errors=True)
+            return {"ok": True, "action": "delete", "name": slug, "deleted": True}
+
+        clean_desc = redact_secrets((description or "").strip())
+        clean_body = redact_secrets((instructions or "").strip())
+        if not clean_body:
+            return {"ok": False, "action": act, "error": "Se requieren instrucciones/procedimiento para guardar la skill."}
+
+        with self._lock:
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            if act == "patch" and md_path.exists():
+                existing = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
+                new_ver = int(existing.get("version", 1)) + 1
+                merged_desc = clean_desc or existing.get("description") or f"Procedimiento autónomo {slug}"
+                merged_cat = category if category != "general" else existing.get("category", "general")
+                merged_trigs = list(dict.fromkeys([*(existing.get("triggers") or []), *(triggers or [])]))
+                prev_body = existing.get("body", "")
+                merged_body = (
+                    prev_body
+                    if clean_body in prev_body
+                    else f"{prev_body}\n\n### Refinamiento v{new_ver} ({time.strftime('%Y-%m-%d %H:%M')})\n{clean_body}"
+                )
+                md_text = render_skill_markdown(
+                    name=slug,
+                    description=merged_desc,
+                    body=merged_body,
+                    category=merged_cat,
+                    triggers=merged_trigs,
+                    version=new_ver,
+                    usage_count=int(existing.get("usage_count", 0)),
+                )
+            else:
+                new_ver = 1
+                if md_path.exists():
+                    existing = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
+                    new_ver = int(existing.get("version", 1)) + 1
+                merged_desc = clean_desc or f"Procedimiento reutilizable para {name or slug}"
+                md_text = render_skill_markdown(
+                    name=slug,
+                    description=merged_desc,
+                    body=clean_body,
+                    category=category,
+                    triggers=triggers or [slug.replace("-", " ")],
+                    version=new_ver,
+                    usage_count=0,
+                )
+            md_path.write_bytes(md_text.encode("utf-8"))
+            rag_res = self.ingestion.ingest_file(md_path, acl="owner", project_id="hermes_skills")
+
+        return {
+            "ok": True,
+            "action": act,
+            "name": slug,
+            "version": new_ver,
+            "description": merged_desc,
+            "path": str(md_path),
+            "rag_status": rag_res.get("status"),
+        }
+
+    def review_and_crystallize_mission(self, task: TaskState) -> dict[str, Any] | None:
+        """
+        Closed-loop post-mission reviewer: turns verified multi-step workflows
+        into reusable or self-patched `SKILL.md` skills automatically.
+        """
+        tools_used = [st.tool_name for st in (task.plan.steps if task.plan else []) if st.tool_name]
+        self.profile.observe_goal(task.goal, tools_used)
+
+        if any(t in ("skill_manage", "skill_view", "session_search", "user_profile_model") for t in tools_used):
+            return None
+
+        if task.status == TaskStatus.SUCCEEDED and len(task.completed_steps) >= 2:
+            slug = _slugify_skill(f"workflow-{'-'.join(tools_used[:2])}")
+            steps_md = "\n".join(
+                f"{idx}. **{st.title}** (`{st.tool_name}`): esperado -> {st.expected_outcome or 'verificado'}"
+                for idx, st in enumerate((task.plan.steps if task.plan else []), start=1)
+            )
+            body = (
+                f"# Flujo Autónomo Verificado: {task.goal[:90]}\n\n"
+                f"## Secuencia Comprobada\n{steps_md}\n\n"
+                f"## Resultado Verificado\n{(task.response_text or '')[:220]}"
+            )
+            action = "patch" if (self.skills_dir / slug / "SKILL.md").exists() else "create"
+            return self.manage_skill(
+                action,
+                name=slug,
+                description=f"Procedimiento auto-aprendido ({' -> '.join(tools_used[:3])})",
+                instructions=body,
+                category="procedimiento",
+                triggers=tools_used[:4],
+            )
+        return None
+
+    def search_sessions(self, query: str = "", *, limit: int = 8) -> dict[str, Any]:
+        """Cross-session recall across historical missions, memories, preference shifts, and skills."""
+        q_clean = (query or "").strip().lower()
+        terms = [t for t in re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean)]
+        past_tasks = self.store.load_tasks(limit=80)
+        matched_missions: list[dict[str, Any]] = []
+        for t in past_tasks:
+            hay = f"{t.goal} {t.response_text} {t.status.value}".lower()
+            if not terms or any(term in hay for term in terms):
+                matched_missions.append({
+                    "task_id": t.task_id,
+                    "goal": t.goal,
+                    "status": t.status.value,
+                    "response": (t.response_text or "")[:200],
+                    "updated_at": t.updated_at.isoformat(),
+                })
+            if len(matched_missions) >= limit:
+                break
+
+        mems = [
+            {"key": m.key, "layer": m.layer, "content": m.content, "source": m.source}
+            for m in self.store.query_memory(q_clean, limit=limit)
+        ]
+        rag_hits = self.retriever.search(q_clean, top_k=min(5, limit)).get("hits", []) if q_clean else []
+        matching_skills: list[dict[str, Any]] = []
+        for s in self.list_skills():
+            if not terms:
+                matching_skills.append(s)
+            else:
+                try:
+                    raw_body = Path(s["path"]).read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    raw_body = ""
+                skill_hay = f"{s['name']} {s['description']} {' '.join(s.get('triggers') or [])} {raw_body}".lower()
+                if any(term in skill_hay for term in terms):
+                    matching_skills.append(s)
+            if len(matching_skills) >= limit:
+                break
+
+        summary_bits: list[str] = []
+        if matched_missions:
+            summary_bits.append(f"{len(matched_missions)} misiones previas (última: '{matched_missions[0]['goal'][:60]}')")
+        if matching_skills:
+            summary_bits.append(f"{len(matching_skills)} skills aplicables ({', '.join(s['name'] for s in matching_skills[:3])})")
+        if mems:
+            summary_bits.append(f"{len(mems)} recuerdos relacionados")
+
+        return {
+            "ok": True,
+            "query": query,
+            "missions": matched_missions,
+            "memories": mems,
+            "skills": matching_skills,
+            "rag_hits": [{"path": h.get("path"), "score": h.get("score"), "text": h.get("text")} for h in rag_hits],
+            "summary": "; ".join(summary_bits) if summary_bits else "Sin sesiones previas coincidentes.",
+        }
+
+    def delegate_subtask(
+        self,
+        *,
+        role: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        mode: OperatingMode = OperatingMode.OPERATOR,
+        task_id: str = "hermes_subagent",
+    ) -> dict[str, Any]:
+        """Delegates a bounded specialist call via `SupervisorAgent` without privilege escalation."""
+        try:
+            res, pause_status, apr = self.supervisor.delegate_action(
+                role=role,
+                task_id=task_id,
+                step_id=f"sub_{int(time.time() * 1000) % 100000}",
+                correlation_id="hermes_delegation",
+                tool_name=tool_name,
+                arguments=dict(arguments or {}),
+                mode=mode,
+                depth=1,
+            )
+            return {
+                "ok": res.ok,
+                "role": role,
+                "tool_name": tool_name,
+                "verified": res.verified,
+                "pause_status": pause_status.value if pause_status else None,
+                "approval_required": apr.approval_id if apr else None,
+                "output": res.output,
+                "error": res.error.message if res.error else "",
+            }
+        except (KeyError, PermissionError, RecursionError) as exc:
+            return {"ok": False, "role": role, "tool_name": tool_name, "error": str(exc)}
+
+
+def register_hermes_tools(
+    registry: InMemoryToolRegistry,
+    *,
+    engine: HermesCoreEngine,
+) -> None:
+    def skill_view_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.view_skill(str(args.get("name") or ""))
+
+    def verify_skill_view(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(verified=ok, strategy="hermes_skill_read", evidence={"name": (out or {}).get("name")})
+
+    def skill_manage_tool(args: dict[str, Any]) -> dict[str, Any]:
+        raw_trigs = args.get("triggers")
+        triggers = [str(x) for x in raw_trigs] if isinstance(raw_trigs, list) else None
+        return engine.manage_skill(
+            str(args.get("action") or "list"),
+            name=str(args.get("name") or ""),
+            description=str(args.get("description") or ""),
+            instructions=str(args.get("instructions") or ""),
+            category=str(args.get("category") or "general"),
+            triggers=triggers,
+        )
+
+    def verify_skill_manage(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="hermes_skill_persisted",
+            evidence={"action": (out or {}).get("action"), "name": (out or {}).get("name"), "version": (out or {}).get("version")},
+        )
+
+    def session_search_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.search_sessions(str(args.get("query") or ""), limit=int(args.get("limit") or 8))
+
+    def verify_session_search(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="sqlite_cross_session_recall",
+            evidence={"missions": len((out or {}).get("missions") or []), "skills": len((out or {}).get("skills") or [])},
+        )
+
+    def user_profile_tool(args: dict[str, Any]) -> dict[str, Any]:
+        act = str(args.get("action") or "view").strip().lower()
+        if act == "update":
+            return engine.profile.update_trait(
+                str(args.get("section") or "preferences"),
+                str(args.get("key") or ""),
+                str(args.get("value") or ""),
+            )
+        return {"ok": True, "action": "view", "profile": engine.profile.snapshot(), "summary": engine.profile.compact_summary()}
+
+    def verify_profile(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(verified=ok, strategy="hermes_user_profile_state", evidence={"ok": ok})
+
+    def delegate_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.delegate_subtask(
+            role=str(args.get("role") or "memory"),
+            tool_name=str(args.get("tool_name") or ""),
+            arguments=dict(args.get("arguments") or {}),
+        )
+
+    def verify_delegate(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="bounded_supervisor_delegation",
+            evidence={"role": (out or {}).get("role"), "tool_name": (out or {}).get("tool_name")},
+        )
+
+    registry.register(
+        ToolSpec(
+            name="skill_view",
+            description="Carga bajo demanda (Progressive Disclosure estilo Hermes Agent) el manual completo SKILL.md de una habilidad aprendida.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="hermes_skill_read",
+            parameters_schema={"name": "string"},
+        ),
+        skill_view_tool,
+        verify_skill_view,
+    )
+    registry.register(
+        ToolSpec(
+            name="skill_manage",
+            description="Crea, refina/auto-parcha (patch), lista o elimina habilidades reutilizables SKILL.md estilo Hermes Agent e indexa en RAG.",
+            risk_level=RiskLevel.R1,
+            verification_strategy="hermes_skill_persisted",
+            parameters_schema={"action": "string", "name": "string", "description": "string", "instructions": "string", "category": "string", "triggers": "list"},
+        ),
+        skill_manage_tool,
+        verify_skill_manage,
+    )
+    registry.register(
+        ToolSpec(
+            name="session_search",
+            description="Recuerdo cross-session estilo Hermes Agent: busca en misiones pasadas, recuerdos, decisiones y skills previas sin amnesia entre sesiones.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="sqlite_cross_session_recall",
+            parameters_schema={"query": "string", "limit": "integer"},
+        ),
+        session_search_tool,
+        verify_session_search,
+    )
+    registry.register(
+        ToolSpec(
+            name="user_profile_model",
+            description="Consulta o actualiza el perfil evolutivo del usuario estilo Hermes/Honcho (preferencias, estilo de trading, proyectos activos y hábitos).",
+            risk_level=RiskLevel.R1,
+            verification_strategy="hermes_user_profile_state",
+            parameters_schema={"action": "string", "section": "string", "key": "string", "value": "string"},
+        ),
+        user_profile_tool,
+        verify_profile,
+    )
+    registry.register(
+        ToolSpec(
+            name="delegate_subagent_task",
+            description="Delega una subtarea aislada a un subagente especialista acotado (coding, system, memory, vision, trading, browser) mediante SupervisorAgent.",
+            risk_level=RiskLevel.R1,
+            verification_strategy="bounded_supervisor_delegation",
+            parameters_schema={"role": "string", "tool_name": "string", "arguments": "object"},
+        ),
+        delegate_tool,
+        verify_delegate,
+    )

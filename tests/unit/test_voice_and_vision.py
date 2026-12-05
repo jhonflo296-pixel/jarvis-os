@@ -6,7 +6,11 @@ from types import SimpleNamespace
 
 from jarvis.vision.capture import ScreenCaptureService
 from jarvis.voice.audio import VoiceSubsystem
-from jarvis.voice.live_session import LiveVoiceBridge
+from jarvis.voice.live_session import (
+    LiveVoiceBridge,
+    build_local_fallback_greeting,
+    build_natural_startup_greeting_prompt,
+)
 from jarvis.voice.vad import AdaptiveVoiceGate
 
 
@@ -75,12 +79,13 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
     _, s2, b2 = gate.process_frame(spike, now=5.10)
     assert s2 is True and b2 is True and gate.is_speaking is False
 
-    # Jitter buffer holds until 7680 bytes (or flush_turn_audio) and serves contiguous 1920-byte frames
+    # Jitter buffer holds until 4800 bytes (100 ms, or flush_turn_audio) and serves contiguous 1920-byte frames
     vs = VoiceSubsystem(language="es")
     assert vs.gate.barge_in_frames_required == 2
     bridge = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
+    assert bridge._prebuffer_bytes == 4800
     try:
-        bridge.enqueue_pcm(b"\x01\x02" * 1000)  # 2000 bytes < 7680 prebuffer
+        bridge.enqueue_pcm(b"\x01\x02" * 1000)  # 2000 bytes < 4800 prebuffer
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
         assert vs.gate.is_speaking is False
 
@@ -100,3 +105,29 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
     finally:
         bridge.stop()
+
+
+def test_natural_time_of_day_greetings_vary_and_avoid_robotic_phrases() -> None:
+    p_morn_0 = build_natural_startup_greeting_prompt("Richie", local_hour=8, variant_idx=0)
+    p_morn_1 = build_natural_startup_greeting_prompt("Richie", local_hour=8, variant_idx=1)
+    p_aft = build_natural_startup_greeting_prompt("Richie", local_hour=15, variant_idx=0)
+    p_night = build_natural_startup_greeting_prompt("", local_hour=22, variant_idx=2)
+
+    assert "Buenos días" in p_morn_0 and "mañana" in p_morn_0
+    assert p_morn_0 != p_morn_1
+    assert "Buenas tardes" in p_aft and "tarde" in p_aft
+    assert "Buenas noches" in p_night and "noche" in p_night
+    assert "SALUDO INICIAL NATURAL" in p_morn_0
+
+    f_m0 = build_local_fallback_greeting("Richie", local_hour=9, variant_idx=0)
+    f_m1 = build_local_fallback_greeting("Richie", local_hour=9, variant_idx=1)
+    f_aft = build_local_fallback_greeting("Richie", local_hour=16, variant_idx=2)
+    f_night = build_local_fallback_greeting("", local_hour=23, variant_idx=3)
+
+    assert f_m0.startswith("Buenos días") and f_m0 != f_m1
+    assert f_aft.startswith("Buenas tardes")
+    assert f_night.startswith("Buenas noches")
+    for text in (f_m0, f_m1, f_aft, f_night):
+        low = text.lower()
+        assert "ya tengo acceso" not in low
+        assert "ya veo tu monitor" not in low

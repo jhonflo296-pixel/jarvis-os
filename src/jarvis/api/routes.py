@@ -65,6 +65,29 @@ class TradingPredictBody(BaseModel):
     lows_1d: list[float] | None = None
 
 
+class LearnBody(BaseModel):
+    topic: str = ""
+    knowledge: str
+    category: str = "auto"
+    tags: list[str] = []
+
+
+class SkillManageBody(BaseModel):
+    action: str = "create"
+    name: str = ""
+    description: str = ""
+    instructions: str = ""
+    category: str = "general"
+    triggers: list[str] = []
+
+
+class ProfileUpdateBody(BaseModel):
+    action: str = "update"
+    section: str = "preferences"
+    key: str = ""
+    value: str = ""
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
     auth_dep = make_auth_dependency(runtime.api_token)
@@ -225,5 +248,66 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/integrations", dependencies=[auth_dep])
     def get_integrations() -> list[dict[str, Any]]:
         return runtime.integrations.list_status()
+
+    @app.get("/v1/learning", dependencies=[auth_dep])
+    def recall_learning(q: str = "", category: str | None = None, top_k: int = 8) -> dict[str, Any]:
+        return runtime.learning.recall(q, category=category, top_k=top_k)
+
+    @app.post("/v1/learning", dependencies=[auth_dep])
+    def capture_learning(body: LearnBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_learning",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="learn_knowledge",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/hermes/skills", dependencies=[auth_dep])
+    def list_hermes_skills() -> dict[str, Any]:
+        return {"skills": runtime.hermes.list_skills()}
+
+    @app.post("/v1/hermes/skills", dependencies=[auth_dep])
+    def manage_hermes_skill(body: SkillManageBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_hermes_skill",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="skill_manage",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=(res.error.message if res.error else str(out.get("error") or out)))
+        return out
+
+    @app.get("/v1/hermes/profile", dependencies=[auth_dep])
+    def get_hermes_profile() -> dict[str, Any]:
+        return runtime.hermes.profile.snapshot()
+
+    @app.post("/v1/hermes/profile", dependencies=[auth_dep])
+    def update_hermes_profile(body: ProfileUpdateBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_hermes_profile",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="user_profile_model",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=(res.error.message if res.error else str(out.get("error") or out)))
+        return out
+
+    @app.get("/v1/hermes/sessions", dependencies=[auth_dep])
+    def search_hermes_sessions(q: str = "", limit: int = 8) -> dict[str, Any]:
+        return runtime.hermes.search_sessions(q, limit=limit)
 
     return app

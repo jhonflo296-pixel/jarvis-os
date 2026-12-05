@@ -5,6 +5,7 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+from jarvis.agents.hermes import HermesCoreEngine, register_hermes_tools
 from jarvis.agents.supervisor import SupervisorAgent
 from jarvis.automation.scheduler import PersistentScheduler
 from jarvis.core.config import JarvisConfig, load_config
@@ -16,6 +17,7 @@ from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockMa
 from jarvis.execution.executor import SafeToolExecutor
 from jarvis.integrations.hub import IntegrationHub
 from jarvis.memory.ingestion import RagIngestionPipeline
+from jarvis.memory.learning import ContinuousLearningEngine, register_learning_tools
 from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
 from jarvis.memory.store import SQLiteMemoryStore
 from jarvis.observability.logging import configure_logging
@@ -87,6 +89,11 @@ class JarvisRuntime:
         self.registry = InMemoryToolRegistry()
         self.rag_ingestion = RagIngestionPipeline(self.store, self.sandbox)
         self.rag_retriever = HybridRagRetriever(self.store)
+        self.learning = ContinuousLearningEngine(
+            store=self.store,
+            ingestion=self.rag_ingestion,
+            retriever=self.rag_retriever,
+        )
         self.paper_trading = PaperTradingEngine(self.data_dir / "paper_trading.json")
         self.integrations = IntegrationHub(self.secrets)
         self.capture = ScreenCaptureService(
@@ -120,6 +127,7 @@ class JarvisRuntime:
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
         register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
+        register_learning_tools(self.registry, engine=self.learning)
         register_vision_tools(self.registry, capture_service=self.capture)
         register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
         register_trading_tools(self.registry, paper_engine=self.paper_trading)
@@ -168,6 +176,14 @@ class JarvisRuntime:
         )
         self.session = SessionState(mode=config.operating_mode)
         self.supervisor = SupervisorAgent(executor=self.executor, locks=self.locks, event_bus=self.event_bus)
+        self.hermes = HermesCoreEngine(
+            store=self.store,
+            ingestion=self.rag_ingestion,
+            retriever=self.rag_retriever,
+            supervisor=self.supervisor,
+            profile_path=self.data_dir / "user_profile.json",
+        )
+        register_hermes_tools(self.registry, engine=self.hermes)
 
         def _facts() -> list[WorldFact]:
             hw = collect_real_hardware_telemetry()
@@ -185,6 +201,8 @@ class JarvisRuntime:
             event_bus=self.event_bus,
             fact_provider=_facts,
             task_persister=self.store.save_task,
+            learning=self.learning,
+            hermes=self.hermes,
         )
         self.scheduler = PersistentScheduler(
             store=self.store,
@@ -240,7 +258,7 @@ class JarvisRuntime:
 
         p_cfg = self.config.providers_raw.get("providers", {})
         gem_cfg = p_cfg.get("gemini", {})
-        live_model = gem_cfg.get("live_model", "gemini-3.8-live-extended-thinking")
+        live_model = gem_cfg.get("live_model", "gemini-3.8-live")
         thinking_level = gem_cfg.get("thinking_level", "low")
         self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
         self.live_voice.start()

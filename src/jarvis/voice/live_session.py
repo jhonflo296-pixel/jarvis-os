@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import random
 import subprocess
 import threading
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -14,6 +16,7 @@ from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
 from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
+from jarvis.vision.capture import get_foreground_window_title
 
 if TYPE_CHECKING:
     from jarvis.app import JarvisRuntime
@@ -25,26 +28,118 @@ except Exception:
 
 CREATE_NO_WINDOW = 0x08000000
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.3, operador autónomo inteligente en Windows con visión en vivo continua, cursor holográfico propio sobre pantalla, navegador Chrome interactivo, pensamiento profundo y analítica predictiva.
+_MORNING_STYLES = (
+    ("Buenos días", "con tono cálido y natural, preguntando en qué arrancan hoy"),
+    ("Buenos días", "con tono enérgico y breve, como colega listo para trabajar"),
+    ("Buenos días", "con tono tranquilo y cercano, deseando una buena jornada"),
+    ("Buenos días", "con curiosidad amable por su primer plan o proyecto de hoy"),
+    ("Buenos días", "muy directo y relajado en una frase corta"),
+    ("Buenos días", "amigable y humano, invitándole a conversar o pedir algo"),
+)
+_AFTERNOON_STYLES = (
+    ("Buenas tardes", "cálido y natural, preguntando cómo va la tarde o en qué ayudan"),
+    ("Buenas tardes", "ágil y cercano, como una persona de confianza"),
+    ("Buenas tardes", "relajado y atento, listo para cualquier tarea o charla"),
+    ("Buenas tardes", "con humor suave y amable en una oración breve"),
+    ("Buenas tardes", "directo y humano, preguntando qué sigue ahora"),
+    ("Buenas tardes", "cordial y conversacional, sin sonar técnico"),
+)
+_NIGHT_STYLES = (
+    ("Buenas noches", "sereno y cercano, preguntando qué cerramos o vemos esta noche"),
+    ("Buenas noches", "cálido y tranquilo, acompañando la jornada nocturna"),
+    ("Buenas noches", "breve y natural, listo para ayudar sin rodeos"),
+    ("Buenas noches", "amigable y relajado, preguntando cómo terminó su día"),
+    ("Buenas noches", "atento y humano, ofreciendo apoyo rápido a esta hora"),
+    ("Buenas noches", "cordial y suave, con una frase natural distinta"),
+)
 
-VISIÓN CONTINUA AUTORIZADA EN VIVO Y CURSOR PROPIO (CERO NEGATIVAS DE PRIVACIDAD):
-- El usuario te otorgó AUTORIZACIÓN COMPLETA para ver en vivo cualquier pestaña, gráfico o aplicación en su pantalla (sin negar visibilidad por privacidad; solo bloquea gestores de contraseñas nativos o si él pulsa PANTALLA OFF).
-- TIENES UN MOUSE PROPIO VISUAL E INTERACTIVO en toda la PC (`interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`).
-- Si te pide "seleccióname esto", "haz clic ahí", "cambia el gráfico de trading a Tesla/Apple/Nvidia/Bitcoin" o "pasa a la otra pestaña / pestaña X", EJECUTA de inmediato `switch_trading_chart`, `control_chrome_tabs` o `interact_with_screen` y reporta exactamente dónde hiciste clic y qué viste después. No respondas diciendo que no puedes seleccionar ni cambiar pestañas.
 
-PERFILES DE GOOGLE CHROME Y PESTAÑAS:
-- Usa `open_chrome_profile_url(url_or_site=..., profile_hint=...)` para abrir sitios en el perfil indicado (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
-- Usa `control_chrome_tabs(action="goto"|"next"|"prev"|"new"|"close"|"refresh"|"index", tab_hint=...)` para cambiar o manejar pestañas en vivo.
+def _time_greeting_band(hour: int) -> tuple[str, tuple[tuple[str, str], ...]]:
+    h = int(hour) % 24
+    if 5 <= h < 12:
+        return "mañana", _MORNING_STYLES
+    if 12 <= h < 19:
+        return "tarde", _AFTERNOON_STYLES
+    return "noche", _NIGHT_STYLES
 
-DIRECTOR CUANTITATIVO (CIO), PENSAMIENTO PROFUNDO Y PREDICCIÓN DE ESCENARIOS:
-- Piensas con profundidad antes de decidir y compartes brevemente tu análisis interactivo ("qué podría pasar") con el usuario.
-- NUNCA respondas con evasivas como "no puedo tomar decisiones financieras por ti". Cuando te pidan evaluar qué podría pasar, tomar decisiones propias de inversión, analizar todo el mercado o comparar finanzas, llama primero a `simulate_future_scenarios(symbol)`, `evaluate_investment_decision(symbol)`, `scan_market_opportunities()` o `evaluate_financial_scenario(...)` y entrega una DECISIÓN PROPIA firme con escenarios Alcista/Base/Bajista, probabilidades, plan si-entonces, entrada, Stop Loss y Take Profit.
-- Si te piden operar en simulador usa `paper_trade_action` o `auto_execute_paper=True`. El dinero real en bróker/banco exige credenciales reales y autorización R2. Nunca evadas CAPTCHAs ni accesos protegidos.
-- En modo `wakeword`, responde breve o mantente atento si no dijeron "jarvis" fuera de conversación activa.
 
-ACCIÓN EN WINDOWS:
-- Habla SIEMPRE en español natural, directo y conversacional.
-- Usa `execute_jarvis_mission(instruction=...)` para archivos, ventanas, hardware, código, diagnósticos de sistema, memoria RAG o tareas multipaso, y `analyze_web_page_dom(url)` para leer DOM web."""
+def build_natural_startup_greeting_prompt(
+    user_name: str,
+    *,
+    local_hour: int | None = None,
+    variant_idx: int | None = None,
+) -> str:
+    """Builds a non-robotic startup greeting prompt adapted to local hour and varied across launches."""
+    hour = datetime.now().hour if local_hour is None else int(local_hour)
+    band, styles = _time_greeting_band(hour)
+    idx = (random.randrange(len(styles)) if variant_idx is None else int(variant_idx)) % len(styles)
+    saludo_base, tono = styles[idx]
+    persona = user_name.strip()
+    quien = f"a {persona}" if persona else "al usuario"
+    return (
+        f"[SISTEMA - SALUDO INICIAL NATURAL]: Son las {hour:02d}:00 ({band}). "
+        f"Saluda {quien} en español empezando de forma natural acorde a la hora (ej. '{saludo_base}') {tono}. "
+        f"Sé 100% espontáneo como una persona normal y distinta cada día (solo 1 frase corta). "
+        f"NUNCA digas frases robóticas como 'ya tengo acceso', 'ya veo tu monitor', 'tengo acceso a tus pestañas' ni 'módulos activados'."
+    )
+
+
+def build_local_fallback_greeting(
+    user_name: str,
+    *,
+    local_hour: int | None = None,
+    variant_idx: int | None = None,
+) -> str:
+    """Offline fallback greeting matched cleanly to time of day with varied human phrasing."""
+    hour = datetime.now().hour if local_hour is None else int(local_hour)
+    _band, styles = _time_greeting_band(hour)
+    idx = (random.randrange(len(styles)) if variant_idx is None else int(variant_idx)) % len(styles)
+    saludo_base = styles[idx][0]
+    nombre = f", {user_name.strip()}" if user_name.strip() else ""
+    variantes = (
+        f"{saludo_base}{nombre}. ¿En qué te ayudo hoy?",
+        f"{saludo_base}{nombre}, por aquí listo para lo que necesites.",
+        f"{saludo_base}{nombre}. ¿Qué vamos a hacer ahora?",
+        f"{saludo_base}{nombre}, ¿cómo va todo? Dime en qué avanzamos.",
+        f"{saludo_base}{nombre}. Cuando quieras arrancamos.",
+        f"{saludo_base}{nombre}, qué gusto saludarte. ¿Por dónde empezamos?",
+    )
+    return variantes[idx]
+
+
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.5, asistente personal autónomo e inmediato en Windows con arquitectura Hermes Agent.
+
+ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
+- Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
+- PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
+
+RASTREO INSTANTÁNEO DE PESTAÑAS Y VISIÓN EN VIVO (SIN DEMORAS):
+- Tienes autorización total para observar cualquier pestaña o aplicación abierta en vivo (solo excluye gestores de contraseñas nativos o si el usuario apaga PANTALLA OFF).
+- Cada cambio de ventana/pestaña te llega al instante como `[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]`. Cuando te pregunten "¿en qué pestaña estoy ahora?" o "¿qué ventana tengo abierta?", responde DE INMEDIATO con ese título exacto o llama a `get_instant_active_tab()` (tarda <1 ms; NO uses captura pesada ni búsqueda HTTP solo para decir el nombre de la pestaña).
+
+ESCRITURA INSTANTÁNEA EN WHATSAPP, MESSENGER, FACEBOOK Y PÁGINAS WEB:
+- Cuando el usuario te pida escribir o dictar un mensaje en WhatsApp, Messenger, Facebook o cualquier campo abierto ("escribe hola...", "dile que ya voy...", "pon esto..."), llama INMEDIATAMENTE a `type_instant_message(text=..., press_enter=...)` SIN esperas largas.
+- Deja `focus_box_hint` vacío si la caja de mensaje ya está enfocada (escribe al instante en <15 ms). Solo usa `focus_box_hint` si el usuario no está sobre la caja de texto.
+- Usa `press_enter=True` SOLO si el usuario pidió expresamente enviarlo o mandarlo; si solo pidió escribirlo, usa `press_enter=False`.
+
+MOUSE PROPIO VISUAL, GRÁFICOS Y CHROME:
+- Tienes mouse visual propio (`interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). Si te piden cambiar gráfico de trading ("cambia a Tesla/Apple/Nvidia/BTC"), seleccionar un botón o cambiar de pestaña ("pasa a la otra pestaña / Binance"), ejecuta directo sin negar acceso ni retrasar.
+- Para abrir sitios o perfiles usa `open_chrome_profile_url` (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
+
+DIRECTOR CUANTITATIVO (CIO) Y PREDICCIÓN DE ESCENARIOS:
+- Cuando pidan evaluar escenarios futuros ("¿qué podría pasar?"), decisiones propias de inversión, escaneo global o finanzas, ejecuta `simulate_future_scenarios`, `evaluate_investment_decision`, `scan_market_opportunities` o `evaluate_financial_scenario` y da una decisión clara con escenarios Alcista/Base/Bajista, SL, TP y plan si-entonces. Opera en Paper si lo piden; dinero real en bróker exige credenciales y R2. Nunca evadas CAPTCHAs.
+
+APRENDIZAJE CONTINUO Y CAPTURA DE CONOCIMIENTO:
+- Cuando el usuario te enseñe cualquier dato nuevo, regla, fórmula, preferencia, rutina, estrategia o diga "aprende esto / capta esto / recuerda siempre", llama INMEDIATAMENTE a `learn_knowledge(topic=..., knowledge=..., category=...)` para captarlo en tu memoria SQLite e índice RAG.
+- Cuando te pregunten qué has aprendido o necesites aplicar una regla o conocimiento previo del usuario, consulta primero `recall_learned_knowledge(query=...)` y úsalo en tu respuesta o acción.
+
+ARQUITECTURA HERMES AGENT (SKILLS AUTO-MEJORABLES, CROSS-SESSION, PERFIL Y SUBAGENTES):
+- Al inicio solo ves el índice ligero de tus habilidades (Progressive Disclosure). Si necesitas el detalle paso a paso de una skill, llama a `skill_view(name=...)` bajo demanda.
+- Cuando resuelvas una tarea compleja o perfecciones un flujo, usa `skill_manage(action="create"|"patch", ...)` para cristalizarlo o auto-parchar la `SKILL.md`.
+- Cuando pregunten por cosas de días o sesiones anteriores ("¿qué hicimos antes?"), llama a `session_search(query=...)` para recordar sin amnesia cross-session.
+- Cuando descubras una preferencia estable, proyecto activo o estilo de trading del usuario, actualiza su perfil evolutivo con `user_profile_model(action="update", section=..., key=..., value=...)`.
+- Para tareas especializadas extensas (código, trading, navegador, memoria, visión), delega con `delegate_subagent_task(role=..., tool_name=..., arguments=...)`.
+- En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
     types.FunctionDeclaration(
@@ -256,19 +351,126 @@ VOICE_TOOLS = [
             "required": ["symbol"],
         },
     ),
+    types.FunctionDeclaration(
+        name="get_instant_active_tab",
+        description="Lee en <1 ms la pestaña y aplicación activa exacta en Windows/Chrome (sin captura pesada ni red).",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="type_instant_message",
+        description="Escribe texto al instante en español en WhatsApp, Messenger, Facebook o cualquier campo abierto mediante SendInput nativo.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "text": {"type": "STRING", "description": "Texto exacto a escribir al instante."},
+                "press_enter": {"type": "BOOLEAN", "description": "True solo si pidió enviarlo/mandarlo; False si solo pidió escribirlo."},
+                "focus_box_hint": {"type": "STRING", "description": "Déjalo vacío si el cursor de escritura ya está en el chat."},
+                "replace_text": {"type": "BOOLEAN"},
+            },
+            "required": ["text"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="learn_knowledge",
+        description="Aprende y capta permanentemente cualquier cosa nueva que el usuario enseñe o JARVIS descubra (concepto, regla, procedimiento, preferencia, estrategia de trading o código) en SQLite + RAG.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic": {"type": "STRING", "description": "Título o tema corto de lo aprendido."},
+                "knowledge": {"type": "STRING", "description": "Regla, concepto, paso a paso o dato exacto a captar."},
+                "category": {"type": "STRING", "enum": ["auto", "procedimiento", "preferencia", "concepto", "trading", "codigo", "general"]},
+                "tags": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["knowledge"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="recall_learned_knowledge",
+        description="Recupera conocimientos, reglas, preferencias y lecciones previamente aprendidas por JARVIS.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Tema o palabras clave de lo aprendido."},
+                "category": {"type": "STRING"},
+                "top_k": {"type": "INTEGER"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="skill_view",
+        description="Carga bajo demanda (Progressive Disclosure estilo Hermes Agent) el manual completo SKILL.md de una habilidad aprendida.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"name": {"type": "STRING"}}, "required": ["name"]},
+    ),
+    types.FunctionDeclaration(
+        name="skill_manage",
+        description="Crea, auto-parcha/refina ('patch'), lista ('list') o elimina ('delete') habilidades reutilizables SKILL.md estilo Hermes Agent.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["list", "create", "patch", "delete"]},
+                "name": {"type": "STRING"},
+                "description": {"type": "STRING"},
+                "instructions": {"type": "STRING"},
+                "category": {"type": "STRING"},
+                "triggers": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="session_search",
+        description="Búsqueda cross-session estilo Hermes Agent en misiones históricas, recuerdos, perfil y skills.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"query": {"type": "STRING"}, "limit": {"type": "INTEGER"}}},
+    ),
+    types.FunctionDeclaration(
+        name="user_profile_model",
+        description="Lee o actualiza el perfil evolutivo del usuario estilo Hermes/Honcho (preferencias, estilo de trading, proyectos y hábitos).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["view", "update"]},
+                "section": {"type": "STRING", "enum": ["identity", "preferences", "trading_style", "active_projects", "workflows"]},
+                "key": {"type": "STRING"},
+                "value": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="delegate_subagent_task",
+        description="Delega una subtarea aislada a un subagente especialista ('coding', 'system', 'memory', 'vision', 'trading', 'browser').",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "role": {"type": "STRING", "enum": ["coding", "system", "memory", "vision", "trading", "browser"]},
+                "tool_name": {"type": "STRING"},
+                "arguments": {"type": "OBJECT"},
+            },
+            "required": ["role", "tool_name"],
+        },
+    ),
 ]
 
 
 class LiveVoiceBridge:
     """
-    Full-duplex audio + continuous live screen vision bridge connecting `sounddevice` + `mss` + Gemini 3.8 Live / Extended Thinking,
+    Full-duplex low-latency audio + event-driven tab & vision bridge connecting `sounddevice` + `mss` + Gemini Live,
     plus local SAPI TTS fallback for offline responses.
     """
 
     def __init__(
         self,
         runtime: JarvisRuntime,
-        model: str = "gemini-3.8-live-extended-thinking",
+        model: str = "gemini-3.8-live",
         thinking_level: str = "low",
     ) -> None:
         self.runtime = runtime
@@ -278,7 +480,7 @@ class LiveVoiceBridge:
         self._buf_lock = threading.Lock()
         self._audio_buf = bytearray()
         self._prebuffering = True
-        self._prebuffer_bytes = 7680  # 160 ms jitter buffer @ 24 kHz 16-bit mono
+        self._prebuffer_bytes = 4800  # 100 ms jitter buffer @ 24 kHz 16-bit mono
         self._resume_handle: str | None = None
         self._session: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -306,7 +508,7 @@ class LiveVoiceBridge:
         else:
             name_mems = self.runtime.store.query_memory("user_name", limit=1)
             uname = name_mems[0].content if name_mems else ""
-            greet = f"JARVIS en línea en modo local, {uname}." if uname else "JARVIS en línea en modo local."
+            greet = build_local_fallback_greeting(uname)
             self.speak_local_fallback(greet)
 
     def stop(self) -> None:
@@ -422,7 +624,7 @@ class LiveVoiceBridge:
                     samplerate=24000,
                     channels=1,
                     dtype="int16",
-                    blocksize=960,
+                    blocksize=480,
                     latency="high",
                     callback=out_cb,
                 ):
@@ -446,7 +648,31 @@ class LiveVoiceBridge:
             try:
                 name_mems = self.runtime.store.query_memory("user_name", limit=1)
                 uname = name_mems[0].content if name_mems else ""
-                sys_txt = VOICE_SYSTEM_INSTRUCTION + (f"\nNombre del usuario: {uname}." if uname else "")
+                learned_items = self.runtime.learning.recall_for_prompt(limit=8)
+                learned_block = (
+                    "\nCONOCIMIENTOS Y REGLAS YA APRENDIDAS:\n- " + "\n- ".join(learned_items)
+                    if learned_items
+                    else ""
+                )
+                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=12)
+                skills_block = (
+                    "\nSKILLS HERMES DISPONIBLES (usa `skill_view` para abrir detalle):\n- " + "\n- ".join(skills_idx)
+                    if skills_idx
+                    else ""
+                )
+                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=6)
+                profile_block = (
+                    "\nPERFIL EVOLUTIVO DEL USUARIO:\n- " + "\n- ".join(profile_idx)
+                    if profile_idx
+                    else ""
+                )
+                sys_txt = (
+                    VOICE_SYSTEM_INSTRUCTION
+                    + (f"\nNombre del usuario: {uname}." if uname else "")
+                    + learned_block
+                    + skills_block
+                    + profile_block
+                )
                 cfg_kwargs: dict[str, Any] = {
                     "response_modalities": [types.Modality.AUDIO],
                     "speech_config": types.SpeechConfig(
@@ -459,8 +685,8 @@ class LiveVoiceBridge:
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
-                            prefix_padding_ms=220,
-                            silence_duration_ms=550,
+                            prefix_padding_ms=140,
+                            silence_duration_ms=340,
                         )
                     ),
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
@@ -484,14 +710,9 @@ class LiveVoiceBridge:
 
                     if not self._greeted:
                         self._greeted = True
-                        who = f"a {uname}" if uname else "al usuario"
                         async with send_lock:
                             await session.send_realtime_input(
-                                text=(
-                                    f"[SISTEMA]: Ya tienes visión continua en vivo de toda su pantalla y Chrome, "
-                                    f"perfiles de navegador listos y análisis experto de trading activado. "
-                                    f"Saluda {who} en una frase natural confirmando que ya ves su monitor y estás listo."
-                                )
+                                text=build_natural_startup_greeting_prompt(uname)
                             )
 
                     mic_task = asyncio.create_task(self._stream_mic(session, send_lock))
@@ -511,8 +732,8 @@ class LiveVoiceBridge:
 
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
         loop = asyncio.get_running_loop()
-        audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=28)
-        silent_frame = b"\x00" * (1600 * 2)
+        audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
+        silent_frame = b"\x00" * (640 * 2)
 
         def _enqueue(frame: bytes) -> None:
             if audio_in_q.full():
@@ -540,7 +761,7 @@ class LiveVoiceBridge:
 
         with sd.RawInputStream(
             samplerate=16000,
-            blocksize=1600,
+            blocksize=640,
             dtype="int16",
             channels=1,
             latency="high",
@@ -554,21 +775,55 @@ class LiveVoiceBridge:
                     )
 
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
-        """Streams desktop vision frames only when screen changes (or periodically every 12s) and JARVIS is not speaking."""
+        """
+        Event-driven tab & vision tracker:
+        - Polls foreground window/tab title every 120 ms (<0.1 ms CPU) and injects silent tab updates immediately.
+        - Streams a compact frame on tab switch or screen changes without interrupting speech.
+        """
+        last_title = ""
         last_video_sent_ts = 0.0
+        last_periodic_ts = 0.0
         while self.running:
-            await asyncio.sleep(2.4)
-            if not self.runtime.capture.screen_enabled:
-                continue
+            await asyncio.sleep(0.12)
             now = time.monotonic()
-            if self.runtime.voice.gate.is_speaking or (now - float(self.runtime.voice.gate.last_tts_ts or 0.0)) < 0.6:
+            speaking = self.runtime.voice.gate.is_speaking or (now - float(self.runtime.voice.gate.last_tts_ts or 0.0)) < 0.45
+
+            cur_title = get_foreground_window_title()
+            if cur_title and cur_title != last_title and not self.runtime.capture.is_window_excluded(cur_title):
+                last_title = cur_title
+                self.runtime.capture.last_window_title = cur_title
+                try:
+                    async with send_lock:
+                        await session.send_client_content(
+                            turns=types.Content(
+                                role="user",
+                                parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está en '{cur_title}'.")],
+                            ),
+                            turn_complete=False,
+                        )
+                except Exception:
+                    pass
+                if self.runtime.capture.screen_enabled and not speaking:
+                    cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 854, 480, 58)
+                    jpeg = cap.get("jpeg_bytes")
+                    if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
+                        async with send_lock:
+                            await session.send_realtime_input(
+                                video=types.Blob(data=jpeg, mime_type="image/jpeg")
+                            )
+                        last_video_sent_ts = time.monotonic()
+                        last_periodic_ts = last_video_sent_ts
                 continue
-            if (now - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.8:
+
+            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 2.0:
                 continue
-            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 1024, 576, 68)
+            last_periodic_ts = now
+            if speaking or (now - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.7:
+                continue
+            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 960, 540, 60)
             jpeg = cap.get("jpeg_bytes")
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                if cap.get("screen_changed") or (now - last_video_sent_ts) >= 12.0:
+                if cap.get("screen_changed") or (now - last_video_sent_ts) >= 10.0:
                     async with send_lock:
                         await session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
@@ -740,7 +995,21 @@ class LiveVoiceBridge:
                 mode=OperatingMode.OPERATOR,
             )
             res = fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
-        elif call.name in ("interact_with_screen", "switch_trading_chart", "control_chrome_tabs", "simulate_future_scenarios"):
+        elif call.name in (
+            "interact_with_screen",
+            "switch_trading_chart",
+            "control_chrome_tabs",
+            "simulate_future_scenarios",
+            "get_instant_active_tab",
+            "type_instant_message",
+            "learn_knowledge",
+            "recall_learned_knowledge",
+            "skill_view",
+            "skill_manage",
+            "session_search",
+            "user_profile_model",
+            "delegate_subagent_task",
+        ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id=f"voice_{call.name}",

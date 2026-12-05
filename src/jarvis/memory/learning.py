@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+import re
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from jarvis.core.contracts import (
+    MemoryRecord,
+    RiskLevel,
+    TaskState,
+    TaskStatus,
+    ToolSpec,
+    VerificationResult,
+)
+from jarvis.memory.ingestion import RagIngestionPipeline
+from jarvis.memory.retrieval import HybridRagRetriever
+from jarvis.memory.store import SQLiteMemoryStore
+from jarvis.observability.logging import redact_secrets
+from jarvis.security.sandbox import PathSandbox
+from jarvis.tools.registry import InMemoryToolRegistry
+
+_CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("trading", ("trading", "inversion", "btc", "eth", "nvda", "oro", "rsi", "macd", "stop loss", "take profit", "van", "tir", "mercado", "accion")),
+    ("codigo", ("python", "codigo", "script", "pytest", "ruff", "git", "api", "fastapi", "pyside6", "bug", "error", "funcion", "clase")),
+    ("preferencia", ("prefiero", "me gusta", "siempre", "nunca", "idioma", "tono", "horario", "nombre", "alias", "perfil", "correo")),
+    ("procedimiento", ("paso", "flujo", "como ", "procedimiento", "cuando ", "si ocurre", "rutina", "automatiza", "whatsapp", "chrome")),
+    ("concepto", ("significa", "definicion", "concepto", "teoria", "formula", "regla", "principio", "estrategia")),
+)
+
+_HIGH_VALUE_ACTION_TOOLS = {
+    "patch_file_diff",
+    "organize_directory",
+    "open_browser_url",
+    "playwright_multi_step",
+    "switch_trading_chart",
+    "evaluate_investment_decision",
+    "simulate_future_scenarios",
+    "type_instant_message",
+    "interact_with_screen",
+}
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _slugify(text: str, max_len: int = 44) -> str:
+    ascii_low = _strip_accents(text).lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_low).strip("_")
+    return (slug[:max_len].strip("_")) or f"nota_{int(time.time())}"
+
+
+def infer_learning_category(text: str) -> str:
+    low = _strip_accents(text).lower()
+    for category, tokens in _CATEGORY_KEYWORDS:
+        if any(tok in low for tok in tokens):
+            return category
+    return "general"
+
+
+def parse_learning_instruction(raw_text: str) -> tuple[str, str]:
+    """Extracts a clean `(topic, knowledge)` pair from natural Spanish teaching sentences."""
+    clean = (raw_text or "").strip()
+    stripped = re.sub(
+        r"^(?:por favor\s+)?(?:aprende(?:\s+esto)?|capta(?:\s+esto)?|captura(?:\s+esto)?|recuerda\s+siempre|ten\s+en\s+cuenta|guarda\s+(?:esta\s+)?regla|apunta)\s*(?:que|:|-)?\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    knowledge = stripped or clean
+    if ":" in knowledge:
+        head, tail = knowledge.split(":", 1)
+        if 2 <= len(head.strip()) <= 64 and len(tail.strip()) >= 4:
+            return head.strip(), tail.strip()
+    words = re.findall(r"[^\s,;:.!?]+", knowledge)
+    topic = " ".join(words[:6]) if words else "Conocimiento general"
+    return topic, knowledge
+
+
+def _resolve_knowledge_dir(sandbox: PathSandbox) -> Path:
+    for root in sandbox.allowed_roots:
+        if root.name.lower() == "workspace":
+            return (root / "knowledge").resolve()
+    return (sandbox.allowed_roots[0] / "knowledge").resolve()
+
+
+class ContinuousLearningEngine:
+    """
+    Captures, deduplicates, persists, and indexes new knowledge, procedures, preferences,
+    and mission lessons into SQLite semantic/procedural memory + Markdown Hybrid RAG notebooks.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SQLiteMemoryStore,
+        ingestion: RagIngestionPipeline,
+        retriever: HybridRagRetriever,
+        knowledge_dir: Path | None = None,
+    ) -> None:
+        self.store = store
+        self.ingestion = ingestion
+        self.retriever = retriever
+        self.knowledge_dir = knowledge_dir or _resolve_knowledge_dir(ingestion.sandbox)
+
+    def learn(
+        self,
+        topic: str,
+        knowledge: str,
+        *,
+        category: str = "auto",
+        source: str = "user_taught",
+        confidence: float = 0.92,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_knowledge = redact_secrets((knowledge or "").strip())
+        if not clean_knowledge:
+            return {"ok": False, "error": "El contenido a aprender está vacío."}
+
+        clean_topic = redact_secrets((topic or "").strip())
+        if not clean_topic:
+            clean_topic, clean_knowledge = parse_learning_instruction(clean_knowledge)
+
+        cat = category.strip().lower() if category and category.strip().lower() != "auto" else infer_learning_category(f"{clean_topic} {clean_knowledge}")
+        layer = "procedural" if cat in ("procedimiento", "codigo") else "semantic"
+        mem_key = f"learn:{cat}:{_slugify(clean_topic)}"
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:8]
+        tag_line = f" (tags: {', '.join(clean_tags)})" if clean_tags else ""
+        stored_value = f"{clean_topic} — {clean_knowledge}{tag_line}" if clean_topic.lower() not in clean_knowledge.lower() else f"{clean_knowledge}{tag_line}"
+
+        rec = MemoryRecord(
+            layer=layer,
+            key=mem_key,
+            content=stored_value,
+            source=source,
+            confidence=max(0.1, min(1.0, float(confidence))),
+            is_fact=True,
+            project_id=f"knowledge_{cat}",
+            acl="owner",
+        )
+        contradictions = self.store.put_memory(rec)
+
+        self.knowledge_dir.mkdir(parents=True, exist_ok=True)
+        nb_path = self.knowledge_dir / f"{_slugify(cat, 24)}.md"
+        existing_text = nb_path.read_text(encoding="utf-8") if nb_path.exists() else f"# Base de Conocimiento Aprendido: {cat}\n\n"
+        entry_body = f"## {clean_topic}\n- **Fecha**: {time.strftime('%Y-%m-%d %H:%M')}\n- **Fuente**: {source}\n- **Conocimiento**: {clean_knowledge}{tag_line}\n\n"
+        if clean_knowledge not in existing_text:
+            nb_path.write_bytes((existing_text + entry_body).encode("utf-8"))
+
+        rag_res = self.ingestion.ingest_file(nb_path, acl="owner", project_id=f"knowledge_{cat}")
+        return {
+            "ok": True,
+            "topic": clean_topic,
+            "category": cat,
+            "layer": layer,
+            "memory_key": mem_key,
+            "contradictions": contradictions,
+            "notebook_path": str(nb_path),
+            "rag_status": rag_res.get("status"),
+            "learned_preview": stored_value[:200],
+        }
+
+    def recall(self, query: str = "", *, category: str | None = None, top_k: int = 6) -> dict[str, Any]:
+        q_clean = (query or "").strip()
+        all_learned = self.store.query_memory("", limit=150)
+        cat_prefix = f"learn:{category.strip().lower()}:" if category and category.strip() else "learn:"
+        terms = [
+            _strip_accents(t).lower()
+            for t in re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean)
+        ]
+
+        scored_lessons: list[tuple[int, dict[str, Any]]] = []
+        for rec in all_learned:
+            if not rec.key.startswith(cat_prefix):
+                continue
+            hay = _strip_accents(f"{rec.key} {rec.content}").lower()
+            score = sum(1 for t in terms if t in hay) if terms else 1
+            if terms and score == 0:
+                continue
+            parts = rec.key.split(":", 2)
+            item_cat = parts[1] if len(parts) > 1 else "general"
+            scored_lessons.append((
+                score,
+                {
+                    "key": rec.key,
+                    "category": item_cat,
+                    "layer": rec.layer,
+                    "content": rec.content,
+                    "source": rec.source,
+                    "confidence": rec.confidence,
+                },
+            ))
+
+        scored_lessons.sort(key=lambda x: x[0], reverse=True)
+        lessons = [item for _s, item in scored_lessons[: max(1, int(top_k))]]
+
+        rag_hits: list[dict[str, Any]] = []
+        if q_clean:
+            rag_res = self.retriever.search(q_clean, top_k=max(1, int(top_k)))
+            rag_hits = [
+                {
+                    "path": h.get("path"),
+                    "score": h.get("score"),
+                    "text": h.get("text"),
+                }
+                for h in (rag_res.get("hits") or [])
+                if "knowledge" in str(h.get("path") or "").lower() or float(h.get("score") or 0) >= 0.08
+            ][:top_k]
+
+        if not lessons and not rag_hits and not terms:
+            # Fallback empty query: list latest general/semantic memories if no learn: prefix yet
+            lessons = [
+                {
+                    "key": m.key,
+                    "category": m.project_id or "general",
+                    "layer": m.layer,
+                    "content": m.content,
+                    "source": m.source,
+                    "confidence": m.confidence,
+                }
+                for m in all_learned[:top_k]
+            ]
+
+        summary_lines = [f"[{x['category']}] {x['content']}" for x in lessons[:4]]
+        return {
+            "ok": True,
+            "query": q_clean,
+            "count": len(lessons),
+            "lessons": lessons,
+            "rag_hits": rag_hits,
+            "summary": " | ".join(summary_lines) if summary_lines else "Todavía no hay aprendizajes registrados para esa consulta.",
+        }
+
+    def recall_for_prompt(self, query: str = "", *, limit: int = 6) -> list[str]:
+        res = self.recall(query, top_k=limit)
+        out: list[str] = []
+        for item in res.get("lessons") or []:
+            txt = str(item.get("content") or "").strip()[:180]
+            if txt:
+                out.append(f"[{item.get('category', 'general')}] {txt}")
+        return out[:limit]
+
+    def capture_mission_lesson(self, task: TaskState) -> dict[str, Any] | None:
+        """Automatically extracts useful procedural or error-avoidance lessons after a mission finishes."""
+        tools_used = [
+            step.tool_name
+            for step in (task.plan.steps if task.plan else [])
+            if step.tool_name
+        ]
+        if any(t in ("learn_knowledge", "recall_learned_knowledge") for t in tools_used):
+            return None
+
+        if task.status == TaskStatus.FAILED and task.error:
+            topic = f"Evitar fallo en {tools_used[-1] if tools_used else 'mision'}"
+            detail = f"En '{task.goal[:90]}', ocurrió error ({task.error.code}): {task.error.message[:180]}"
+            return self.learn(topic, detail, category="procedimiento", source="mission_failure", confidence=0.8)
+
+        if task.status == TaskStatus.SUCCEEDED and (
+            len(task.completed_steps) >= 2 or any(t in _HIGH_VALUE_ACTION_TOOLS for t in tools_used)
+        ):
+            chain = " -> ".join(tools_used[:4])
+            topic = f"Flujo verificado: {task.goal[:52]}"
+            detail = f"Objetivo resuelto usando herramientas [{chain}]. Resultado: {(task.response_text or '')[:180]}"
+            return self.learn(topic, detail, category="procedimiento", source="mission_experience", confidence=0.88)
+
+        return None
+
+
+def register_learning_tools(
+    registry: InMemoryToolRegistry,
+    *,
+    engine: ContinuousLearningEngine,
+) -> None:
+    def learn_tool(args: dict[str, Any]) -> dict[str, Any]:
+        topic = str(args.get("topic") or "").strip()
+        knowledge = str(args.get("knowledge") or args.get("content") or "").strip()
+        category = str(args.get("category") or "auto").strip()
+        source = str(args.get("source") or "user_taught").strip()
+        raw_tags = args.get("tags")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        return engine.learn(topic, knowledge, category=category, source=source, tags=tags)
+
+    def verify_learn(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and bool(out.get("memory_key"))
+        return VerificationResult(
+            verified=ok,
+            strategy="sqlite_and_rag_knowledge_persisted",
+            evidence={"memory_key": (out or {}).get("memory_key"), "category": (out or {}).get("category")},
+        )
+
+    def recall_tool(args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        cat = str(args.get("category") or "").strip() or None
+        top_k = int(args.get("top_k") or 6)
+        return engine.recall(query, category=cat, top_k=top_k)
+
+    def verify_recall(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="learned_knowledge_recalled",
+            evidence={"count": (out or {}).get("count", 0)},
+        )
+
+    registry.register(
+        ToolSpec(
+            name="learn_knowledge",
+            description="Aprende y capta permanentemente cualquier nuevo conocimiento, regla, preferencia, estrategia de trading, código o procedimiento en memoria SQLite y base RAG.",
+            risk_level=RiskLevel.R1,
+            verification_strategy="sqlite_and_rag_knowledge_persisted",
+            parameters_schema={"topic": "string", "knowledge": "string", "category": "string", "tags": "list"},
+        ),
+        learn_tool,
+        verify_learn,
+    )
+    registry.register(
+        ToolSpec(
+            name="recall_learned_knowledge",
+            description="Consulta conocimientos, reglas, preferencias, técnicas o lecciones aprendidas previamente por JARVIS.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="learned_knowledge_recalled",
+            parameters_schema={"query": "string", "category": "string", "top_k": "integer"},
+        ),
+        recall_tool,
+        verify_recall,
+    )

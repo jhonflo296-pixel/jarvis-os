@@ -52,6 +52,14 @@ class CognitivePlanner:
                 "tir", "rentabilidad", "escanea", "organiza", "selecciona", "clic", "click",
                 "mouse", "gráfico", "grafico", "pestaña", "pestana", "predicción",
                 "prediccion", "escenario", "qué podría pasar", "que podria pasar", "cambia",
+                "whatsapp", "messenger", "facebook", "mensaje", "escribe en",
+                "en qué pestaña", "en que pestana", "qué pestaña", "que pestana",
+                "aprende", "capta", "captura esto", "guarda esta regla", "ten en cuenta",
+                "qué aprendiste", "que aprendiste", "qué has aprendido", "que has aprendido",
+                "qué sabes sobre", "que sabes sobre", "recuerda siempre",
+                "skill", "habilidad", "habilidades", "hermes", "sesiones pasadas",
+                "qué hicimos", "que hicimos", "perfil de usuario", "mi perfil",
+                "subagente", "delega",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

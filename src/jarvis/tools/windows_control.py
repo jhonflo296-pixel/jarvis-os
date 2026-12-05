@@ -59,9 +59,11 @@ def _send_unicode_text(text: str) -> int:
             inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))))
             inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))))
         else:
-            code = ord(ch)
-            inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0))))
-            inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0))))
+            raw_u16 = ch.encode("utf-16-le")
+            for idx in range(0, len(raw_u16), 2):
+                code_unit = int.from_bytes(raw_u16[idx : idx + 2], "little")
+                inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, 0))))
+                inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0))))
     if not inputs:
         return 0
     arr = (_INPUT * len(inputs))(*inputs)
@@ -119,8 +121,8 @@ def smooth_move_cursor(
     *,
     event_bus: Any = None,
     label: str = "",
-    steps: int = 16,
-    duration_s: float = 0.22,
+    steps: int = 8,
+    duration_s: float = 0.085,
 ) -> tuple[int, int]:
     """Moves cursor with an ease-out cubic trajectory while broadcasting JARVIS visual pointer."""
     if os.name != "nt":

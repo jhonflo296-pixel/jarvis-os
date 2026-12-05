@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from jarvis.core.interfaces import SecretStore
+from jarvis.memory.learning import parse_learning_instruction
 from jarvis.observability.metrics import MetricsRegistry
 
 CREATE_NO_WINDOW = 0x08000000
@@ -67,7 +68,133 @@ class LocalHeuristicPlannerProvider:
         steps: list[dict[str, Any]] = []
 
         # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
-        if any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
+        if any(k in unquoted_low for k in ("en qué pestaña", "en que pestana", "qué pestaña", "que pestana")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Consultar al instante la pestaña o ventana activa",
+                "tool_name": "get_instant_active_tab",
+                "arguments": {},
+                "expected_outcome": "Nombre exacto de la pestaña y aplicación en foco",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("whatsapp", "messenger", "facebook")) and any(w in unquoted_low for w in ("escribe", "escribir", "manda", "envía", "envia", "dile", "pon ")):
+            m_txt = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            msg_txt = m_txt.group(1) if m_txt else re.sub(r".*?\b(escribe|dile|manda|envía|envia|pon)\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
+            steps.append({
+                "step_id": "s1",
+                "title": "Escribir mensaje instantáneo en el chat activo",
+                "tool_name": "type_instant_message",
+                "arguments": {
+                    "text": msg_txt or "Hola",
+                    "press_enter": any(w in unquoted_low for w in ("envía", "envia", "manda")),
+                },
+                "expected_outcome": "Mensaje escrito mediante SendInput directo",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("crea una skill", "crea skill", "mejora la skill", "parcha la skill", "actualiza la skill")):
+            _, raw_body = parse_learning_instruction(goal_text)
+            clean_body = re.sub(
+                r"^(?:crea\s+una?\s+skill|mejora\s+la\s+skill|parcha\s+la\s+skill|actualiza\s+la\s+skill)\s*(?:de|sobre|para)?\s*",
+                "",
+                goal_text,
+                flags=re.IGNORECASE,
+            ).strip() or raw_body
+            if ":" in clean_body:
+                s_name, s_inst = clean_body.split(":", 1)
+            else:
+                words = clean_body.split()
+                s_name = " ".join(words[:4]) or "skill-personalizada"
+                s_inst = clean_body
+            act = "patch" if any(w in unquoted_low for w in ("mejora", "parcha", "actualiza")) else "create"
+            steps.append({
+                "step_id": "s1",
+                "title": f"{'Refinar' if act == 'patch' else 'Crear'} skill Hermes ({s_name.strip()[:36]})",
+                "tool_name": "skill_manage",
+                "arguments": {
+                    "action": act,
+                    "name": s_name.strip(),
+                    "description": f"Habilidad Hermes para {s_name.strip()}",
+                    "instructions": s_inst.strip() or clean_body,
+                    "category": "procedimiento",
+                },
+                "expected_outcome": "Archivo SKILL.md guardado e indexado en RAG",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("lista skills", "qué skills", "que skills", "mis habilidades", "habilidades aprendidas")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Listar índice ligero de skills Hermes",
+                "tool_name": "skill_manage",
+                "arguments": {"action": "list"},
+                "expected_outcome": "Catálogo de habilidades disponibles",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("ver skill", "muestra skill", "abre skill")):
+            s_name = re.sub(r".*?\b(?:ver|muestra|abre)\s+skill\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
+            steps.append({
+                "step_id": "s1",
+                "title": f"Cargar skill Hermes bajo demanda ({s_name or 'ultima'})",
+                "tool_name": "skill_view",
+                "arguments": {"name": s_name or "workflow"},
+                "expected_outcome": "Manual SKILL.md completo cargado",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("busca en sesiones", "sesiones pasadas", "qué hicimos", "que hicimos")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Buscar historial cross-session Hermes",
+                "tool_name": "session_search",
+                "arguments": {"query": goal_text, "limit": 8},
+                "expected_outcome": "Misiones previas, recuerdos y skills coincidentes",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("perfil de usuario", "mi perfil")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Consultar modelo evolutivo de perfil de usuario",
+                "tool_name": "user_profile_model",
+                "arguments": {"action": "view"},
+                "expected_outcome": "Preferencias y hábitos del usuario",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("delega a", "delega al", "subagente")):
+            role, tool_name, tool_args = "memory", "session_search", {"query": goal_text}
+            if "trading" in unquoted_low:
+                role, tool_name, tool_args = "trading", "scan_market_opportunities", {"capital_usd": 10000.0}
+            elif "vision" in unquoted_low or "pantalla" in unquoted_low or "pestaña" in unquoted_low:
+                role, tool_name, tool_args = "vision", "get_instant_active_tab", {}
+            elif "browser" in unquoted_low or "chrome" in unquoted_low:
+                role, tool_name, tool_args = "browser", "get_chrome_profiles", {}
+            elif "coding" in unquoted_low or "código" in unquoted_low or "codigo" in unquoted_low:
+                role, tool_name, tool_args = "coding", "list_directory", {"path": "."}
+            steps.append({
+                "step_id": "s1",
+                "title": f"Delegar subtarea a especialista ({role})",
+                "tool_name": "delegate_subagent_task",
+                "arguments": {"role": role, "tool_name": tool_name, "arguments": tool_args},
+                "expected_outcome": "Subtarea ejecutada dentro del perímetro del especialista",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("aprende ", "aprende:", "aprende esto", "capta ", "captura esto", "guarda esta regla", "ten en cuenta que", "recuerda siempre")):
+            topic, knowledge = parse_learning_instruction(goal_text)
+            steps.append({
+                "step_id": "s1",
+                "title": f"Aprender y captar conocimiento ({topic[:40]})",
+                "tool_name": "learn_knowledge",
+                "arguments": {"topic": topic, "knowledge": knowledge, "category": "auto"},
+                "expected_outcome": "Conocimiento captado en memoria SQLite e índice RAG",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("qué has aprendido", "que has aprendido", "qué aprendiste", "que aprendiste", "qué sabes sobre", "que sabes sobre", "consulta lo aprendido")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Consultar conocimientos aprendidos previamente",
+                "tool_name": "recall_learned_knowledge",
+                "arguments": {"query": goal_text, "top_k": 6},
+                "expected_outcome": "Lecciones y reglas aprendidas recuperadas",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
             steps.append({
                 "step_id": "s1",
                 "title": "Observar pantalla autorizada con UIA y OCR",

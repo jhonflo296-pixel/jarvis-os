@@ -42,6 +42,9 @@ def _foreground_title() -> str:
         return ""
 
 
+get_foreground_window_title = _foreground_title
+
+
 def _open_sct():
     # Support mss.MSS (newer mss) cleanly while staying compatible with mss.mss
     factory = getattr(mss, "MSS", None) or getattr(mss, "mss", None)

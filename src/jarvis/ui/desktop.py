@@ -241,20 +241,31 @@ class JarvisMainWindow(QMainWindow):
         tel_lay.addWidget(btn_ref_tel)
         self.tabs.addTab(tab_tel, "Telemetría y Proveedores")
 
-        # Tab 4: Memory & RAG Explorer
+        # Tab 4: Memory & RAG Explorer + Quick Continuous Learning
         tab_mem = QWidget()
         mem_lay = QVBoxLayout(tab_mem)
         mem_top = QHBoxLayout()
         self.mem_search = QLineEdit()
-        self.mem_search.setPlaceholderText("Buscar recuerdos o fragmentos RAG...")
+        self.mem_search.setPlaceholderText("Buscar recuerdos, conocimiento aprendido o fragmentos RAG...")
         mem_top.addWidget(self.mem_search)
         b_mem_q = QPushButton("Buscar")
         b_mem_q.clicked.connect(self._refresh_memory)
         mem_top.addWidget(b_mem_q)
         mem_lay.addLayout(mem_top)
+        learn_row = QHBoxLayout()
+        self.learn_topic_in = QLineEdit()
+        self.learn_topic_in.setPlaceholderText("Tema (ej. Regla Trading)")
+        self.learn_text_in = QLineEdit()
+        self.learn_text_in.setPlaceholderText("Enséñale a JARVIS una nueva regla, dato o procedimiento...")
+        b_learn_add = QPushButton("Aprender y Captar")
+        b_learn_add.clicked.connect(self._learn_from_ui)
+        learn_row.addWidget(self.learn_topic_in, 1)
+        learn_row.addWidget(self.learn_text_in, 3)
+        learn_row.addWidget(b_learn_add)
+        mem_lay.addLayout(learn_row)
         self.mem_list = QListWidget()
         mem_lay.addWidget(self.mem_list)
-        self.tabs.addTab(tab_mem, "Memoria y RAG")
+        self.tabs.addTab(tab_mem, "Memoria, Aprendizaje y Skills")
 
         # Tab 5: Audit & Schedules
         tab_aud = QWidget()
@@ -716,6 +727,25 @@ class JarvisMainWindow(QMainWindow):
         q = self.mem_search.text().strip()
         for m in self.runtime.store.query_memory(q, limit=25):
             self.mem_list.addItem(f"[{m.layer}] {m.key}: {m.content} (fuente={m.source})")
+        q_low = q.lower()
+        for s in self.runtime.hermes.list_skills():
+            if not q_low or q_low in f"{s['name']} {s['description']}".lower():
+                self.mem_list.addItem(f"[SKILL v{s['version']}] {s['name']} — {s['description']} (usos={s['usage_count']})")
+        for p in self.runtime.hermes.profile.compact_summary(max_items=6):
+            if not q_low or q_low in p.lower():
+                self.mem_list.addItem(f"[PERFIL] {p}")
+
+    def _learn_from_ui(self) -> None:
+        txt = self.learn_text_in.text().strip()
+        if not txt:
+            return
+        topic = self.learn_topic_in.text().strip()
+        out = self.runtime.learning.learn(topic, txt, source="ui_taught")
+        if out.get("ok"):
+            self.learn_topic_in.clear()
+            self.learn_text_in.clear()
+            self.chat_log.append(f"<i>[Aprendizaje] Captado [{out['category']}]: {out['learned_preview']}</i>")
+            self._refresh_memory()
 
     def _refresh_audit(self) -> None:
         lines = [

@@ -9,7 +9,11 @@ from jarvis.tools.trading import (
     normalize_ticker_symbol,
     run_predictive_scenarios,
 )
-from jarvis.tools.visual_agent import normalize_chart_symbol, parse_grounding_json
+from jarvis.tools.visual_agent import (
+    normalize_chart_symbol,
+    parse_active_window_tab,
+    parse_grounding_json,
+)
 
 
 def test_trading_technical_indicators_uptrend_and_all_fields() -> None:
@@ -159,3 +163,17 @@ def test_visual_agent_symbol_normalization_and_grounding_json() -> None:
 
     not_found = parse_grounding_json('{"thought": "Ausente", "found": false}', 1920, 1080)
     assert not_found["ok"] is True and not_found["found"] is False
+
+
+def test_parse_active_window_tab_handles_browsers_and_suffixes() -> None:
+    wa = parse_active_window_tab("WhatsApp - Google Chrome")
+    assert wa["tab_name"] == "WhatsApp" and wa["app"] == "Google Chrome"
+
+    tv = parse_active_window_tab("NVDA 135.40 — TradingView - Google Chrome")
+    assert tv["tab_name"] == "NVDA 135.40 — TradingView" and tv["app"] == "Google Chrome"
+
+    ed = parse_active_window_tab("Messenger - Microsoft Edge")
+    assert ed["tab_name"] == "Messenger" and ed["app"] == "Microsoft Edge"
+
+    plain = parse_active_window_tab("Bloc de notas")
+    assert plain["tab_name"] == "Bloc de notas" and plain["app"] == "Bloc de notas"

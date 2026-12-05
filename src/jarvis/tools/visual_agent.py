@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
 import time
@@ -13,7 +14,46 @@ from jarvis.core.interfaces import SecretStore
 from jarvis.tools.browser import focus_chrome_foreground
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.windows_control import perform_click_at, send_unicode_text, send_vk_combo
-from jarvis.vision.capture import ScreenCaptureService
+from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
+
+_VISION_HTTP = httpx.Client(timeout=10.0)
+
+
+def parse_active_window_tab(raw_title: str) -> dict[str, str]:
+    """Parses active window titles (e.g. 'WhatsApp - Google Chrome') cleanly into tab name and host app."""
+    raw = (raw_title or "").strip()
+    if not raw:
+        return {"raw_title": "", "tab_name": "", "app": ""}
+    for suffix, app_name in (
+        (" - Google Chrome", "Google Chrome"),
+        (" - Microsoft Edge", "Microsoft Edge"),
+        (" - Visual Studio Code", "Visual Studio Code"),
+        (" - Mozilla Firefox", "Mozilla Firefox"),
+    ):
+        if raw.lower().endswith(suffix.lower()):
+            return {"raw_title": raw, "tab_name": raw[: -len(suffix)].strip(), "app": app_name}
+    parts = [p.strip() for p in raw.rsplit(" - ", 1)]
+    if len(parts) == 2 and parts[1]:
+        return {"raw_title": raw, "tab_name": parts[0], "app": parts[1]}
+    return {"raw_title": raw, "tab_name": raw, "app": raw}
+
+
+def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 960, max_h: int = 540, quality: int = 62) -> bytes:
+    if not jpeg_bytes:
+        return jpeg_bytes
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+            if img.width <= max_w and img.height <= max_h:
+                return jpeg_bytes
+            copy_img = img.convert("RGB")
+            copy_img.thumbnail((max_w, max_h), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            copy_img.save(out, format="JPEG", quality=quality)
+            return out.getvalue()
+    except Exception:
+        return jpeg_bytes
 
 CHART_SYMBOL_ALIASES: dict[str, str] = {
     "tesla": "TSLA",
@@ -122,26 +162,25 @@ def locate_element_on_screen(
         '"x_norm": 0..1000, "y_norm": 0..1000, '
         '"element_label": "etiqueta breve del control", "suggested_action": "click|double_click|type_text"}'
     )
-    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes)).decode("ascii")
     try:
-        with httpx.Client(timeout=12.0) as client:
-            resp = client.post(
-                "https://generativelanguage.googleapis.com/v1/interactions",
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json={
-                    "model": "gemini-3.1-flash-lite",
-                    "store": False,
-                    "input": [
-                        {
-                            "type": "user_input",
-                            "content": [
-                                {"type": "image", "data": b64, "mime_type": "image/jpeg"},
-                                {"type": "text", "text": prompt},
-                            ],
-                        }
-                    ],
-                },
-            )
+        resp = _VISION_HTTP.post(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": "gemini-3.1-flash-lite",
+                "store": False,
+                "input": [
+                    {
+                        "type": "user_input",
+                        "content": [
+                            {"type": "image", "data": b64, "mime_type": "image/jpeg"},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
+            },
+        )
         if resp.status_code != 200:
             return {"ok": False, "found": False, "error": f"HTTP {resp.status_code} en grounding visual."}
         txt = ""
@@ -179,7 +218,8 @@ def register_visual_agent_tools(
         replace_text = bool(args.get("replace_text", False))
         press_enter = bool(args.get("press_enter", False))
         hotkey = str(args.get("hotkey") or "").strip()
-        verify_after = bool(args.get("verify_after", True))
+        default_verify = False if action == "type_text" else True
+        verify_after = bool(args.get("verify_after", default_verify))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
 
@@ -262,7 +302,7 @@ def register_visual_agent_tools(
         post_changed = False
         post_title = cap.get("window_title", "")
         if verify_after:
-            time.sleep(0.4)
+            time.sleep(0.18)
             post_cap = capture_service.capture_screen(with_local_ocr=False)
             post_changed = bool(post_cap.get("screen_changed"))
             post_title = str(post_cap.get("window_title") or post_title)
@@ -353,13 +393,13 @@ def register_visual_agent_tools(
             }
 
         perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Seleccionar {ticker}")
-        time.sleep(0.18)
+        time.sleep(0.08)
         send_vk_combo("ctrl+a")
         send_vk_combo("backspace")
         send_unicode_text(ticker)
-        time.sleep(0.55)
+        time.sleep(0.30)
         send_vk_combo("enter")
-        time.sleep(0.65)
+        time.sleep(0.25)
         post_cap = capture_service.capture_screen(with_local_ocr=False)
         _emit_cursor("idle", x=px, y=py, label="")
         return {
@@ -472,6 +512,117 @@ def register_visual_agent_tools(
             evidence={"action": (out or {}).get("action"), "window_title": (out or {}).get("window_title")},
         )
 
+    def get_instant_active_tab(args: dict[str, Any]) -> dict[str, Any]:
+        ov = args.get("title_override")
+        raw_title = str(ov) if ov is not None else get_foreground_window_title()
+        parsed = parse_active_window_tab(raw_title)
+        capture_service.last_window_title = parsed["raw_title"]
+        return {
+            "ok": True,
+            "raw_title": parsed["raw_title"],
+            "tab_name": parsed["tab_name"],
+            "app": parsed["app"],
+            "screen_enabled": capture_service.screen_enabled,
+        }
+
+    def verify_instant_tab(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="win32_instant_title",
+            evidence={"tab_name": (out or {}).get("tab_name"), "app": (out or {}).get("app")},
+        )
+
+    def type_instant_message(args: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        text = str(args.get("text") or "")
+        if not text:
+            raise ValueError("El texto a escribir no puede estar vacío.")
+        press_enter = bool(args.get("press_enter", False))
+        focus_box_hint = str(args.get("focus_box_hint") or "").strip()
+        replace_text = bool(args.get("replace_text", False))
+        dry_run = bool(args.get("dry_run", False))
+        grounding_ov = args.get("grounding_override")
+
+        cur_title = get_foreground_window_title() if not dry_run else capture_service.last_window_title
+        if not focus_box_hint:
+            _emit_cursor("move", label="Escribiendo...")
+            if not dry_run:
+                if replace_text:
+                    send_vk_combo("ctrl+a")
+                    send_vk_combo("backspace")
+                send_unicode_text(text)
+                if press_enter:
+                    time.sleep(0.03)
+                    send_vk_combo("enter")
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "mode": "instant_direct",
+                "typed_chars": len(text),
+                "press_enter": press_enter,
+                "window_title": cur_title,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "dry_run": dry_run,
+            }
+
+        # Focused box path via fast persistent-HTTP visual grounding (zero 0.4s post sleep)
+        cap = capture_service.capture_screen(with_local_ocr=False)
+        if not cap.get("ok"):
+            _emit_cursor("idle", label="")
+            return {"ok": False, "blocked": bool(cap.get("blocked")), "reason": cap.get("reason", "Captura no disponible.")}
+        w = int(cap.get("width") or 1920)
+        h = int(cap.get("height") or 1080)
+        loc = locate_element_on_screen(
+            cap.get("jpeg_bytes") or b"",
+            w,
+            h,
+            focus_box_hint,
+            api_key=secrets.get_secret("GEMINI_API_KEY") or "",
+            goal=f"Enfocar caja de texto ({focus_box_hint}) y escribir al instante",
+            override_result=grounding_ov,
+        )
+        if not loc.get("ok") or not loc.get("found"):
+            _emit_cursor("idle", label="")
+            return {"ok": False, "found": False, "thought": loc.get("thought") or "Caja de texto no localizada."}
+
+        px, py = int(loc["px"]), int(loc["py"])
+        if not dry_run:
+            perform_click_at(px, py, action="click", event_bus=event_bus, label=loc.get("element_label") or "Caja de texto")
+            time.sleep(0.06)
+            if replace_text:
+                send_vk_combo("ctrl+a")
+                send_vk_combo("backspace")
+            send_unicode_text(text)
+            if press_enter:
+                time.sleep(0.03)
+                send_vk_combo("enter")
+        else:
+            _emit_cursor("click", x=px, y=py, label=loc.get("element_label") or "Caja de texto")
+        _emit_cursor("idle", x=px, y=py, label="")
+        return {
+            "ok": True,
+            "mode": "visual_focused_instant",
+            "typed_chars": len(text),
+            "press_enter": press_enter,
+            "target_xy": [px, py],
+            "window_title": str(cap.get("window_title") or cur_title),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "dry_run": dry_run,
+        }
+
+    def verify_instant_message(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="instant_unicode_sendinput",
+            evidence={
+                "mode": (out or {}).get("mode"),
+                "typed_chars": (out or {}).get("typed_chars"),
+                "elapsed_ms": (out or {}).get("elapsed_ms"),
+            },
+        )
+
     registry.register(
         ToolSpec(
             name="interact_with_screen",
@@ -510,4 +661,28 @@ def register_visual_agent_tools(
         ),
         control_chrome_tabs,
         verify_tabs,
+    )
+    registry.register(
+        ToolSpec(
+            name="get_instant_active_tab",
+            description="Lee al instante (<1 ms) la pestaña y aplicación activa actual en Windows/Chrome sin demoras de red.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="win32_instant_title",
+            parameters_schema={},
+        ),
+        get_instant_active_tab,
+        verify_instant_tab,
+        untrusted_output=True,
+    )
+    registry.register(
+        ToolSpec(
+            name="type_instant_message",
+            description="Escribe texto al instante en español (tildes, ñ, emojis) en WhatsApp, Messenger, Facebook o cualquier campo abierto mediante SendInput nativo.",
+            risk_level=RiskLevel.R1,
+            side_effects=["instant_text_input"],
+            verification_strategy="instant_unicode_sendinput",
+            parameters_schema={"text": "string", "press_enter": "boolean", "focus_box_hint": "string", "replace_text": "boolean"},
+        ),
+        type_instant_message,
+        verify_instant_message,
     )

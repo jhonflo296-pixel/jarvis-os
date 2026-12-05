@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v2.3 (Advanced Autonomous Operator)
+# PROGRESS — JARVIS v2.5 (Advanced Autonomous Operator + Hermes Agent)
 
-## Registro de Fases Completadas (F0 → F12)
+## Registro de Fases Completadas (F0 → F14)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -29,6 +29,16 @@
   - **Pensamiento Extendido Live (`configs/providers.json`, `voice/live_session.py`, `app.py`)**: Configurado `gemini-3.8-live-extended-thinking` (`thinking_level="low"`) con lectura de `interaction_status` (`IN_PROGRESS`/`IDLE`) y declaraciones `NON_BLOCKING` para control visual y escenarios futuros.
   - **Fix de fiabilidad en pruebas de código (`tools/coding.py`)**: Desactivado bytecode cache (`PYTHONDONTWRITEBYTECODE=1`) en `run_code_checks` para evitar falsos negativos por `.pyc` obsoletos dentro del mismo segundo tras parchear.
   - **Verificación v2.3**: `ruff check` (`0` errores), `scripts/test.ps1` (**`47/47` pruebas aprobadas**, `71%` cobertura global) y `--doctor` (**`38` herramientas registradas**).
+- [x] **F13 — Rastreo Instantáneo de Pestañas, Escritura Directa en Chats y Saludos Naturales (v2.4)**:
+  - **Rastreo de ventana/pestaña en `120 ms` (`vision/capture.py`, `tools/visual_agent.py`, `voice/live_session.py`)**: Exportado `get_foreground_window_title`, agregados `parse_active_window_tab` y herramienta `R0` local `get_instant_active_tab` (`<1 ms`), más inyección inmediata sin disparo automático de voz vía `send_client_content(..., turn_complete=False)` y fotograma ligero `854x480` al cambiar de pestaña/ventana.
+  - **Escritura instantánea UTF-16LE (`tools/windows_control.py`, `tools/visual_agent.py`, `security/policy.py`)**: Mejorado `_send_unicode_text` con codificación UTF-16LE nativa (tildes, `ñ`, signos de español y emojis por pares sustitutos en un único `SendInput`) y registrada herramienta `type_instant_message` (`R1`) para escribir al instante en WhatsApp, Messenger, Facebook o cualquier campo activo (`<15 ms`) más ruta rápida keep-alive `_VISION_HTTP` + `_downscale_jpeg_for_grounding` cuando se requiere enfocar una caja específica.
+  - **Voz Live de baja latencia y saludos humanos por hora (`configs/providers.json`, `app.py`, `voice/live_session.py`, `planner.py`, `llm.py`, `orchestrator.py`)**: Cambio de modelo por defecto a `gemini-3.8-live`, pre-buffer de audio de `100 ms` (`4800` bytes), fotogramas mic de `40 ms`, VAD rápido (`140 ms` / `340 ms`) y generadores `build_natural_startup_greeting_prompt` / `build_local_fallback_greeting` con estilos variados según hora local (`Buenos días` / `Buenas tardes` / `Buenas noches`) evitando saludos robóticos.
+  - **Módulo de Aprendizaje Continuo y Captura (`memory/learning.py`, `api/routes.py`, `ui/desktop.py`, `voice/live_session.py`, `core/orchestrator.py`)**: Registro de `learn_knowledge` (`R1`) y `recall_learned_knowledge` (`R0`), cuadernos Markdown indexados automáticamente en Hybrid RAG (`FTS5` + vectores) + historial de contradicciones en SQLite, captura automática de lecciones tras misiones (`capture_mission_lesson`), inyección en prompts/voz al inicio, rutas `/v1/learning` y barra rápida en Tab `Memoria y RAG`.
+  - **Verificación v2.4**: `ruff check` (`0` errores), `scripts/test.ps1` (**`52/52` pruebas aprobadas**) y `--doctor` (**`42` herramientas registradas**).
+- [x] **F14 — Arquitectura Hermes Agent: Skills Auto-Mejorables, Recuerdo Cross-Session, Perfil Evolutivo y Delegación Acotada (v2.5)**:
+  - **Motor Hermes (`src/jarvis/agents/hermes.py`, `src/jarvis/agents/supervisor.py`, `src/jarvis/security/policy.py`)**: Sistema de habilidades `SKILL.md` (`agentskills.io`) con **Progressive Disclosure** (`progressive_disclosure_index` + `skill_view` bajo demanda), creación/parchado/borrado automático con indexación RAG (`skill_manage`), cristalización cerrada post-misión (`review_and_crystallize_mission`), búsqueda unificada cross-session (`session_search`), perfil evolutivo estilo Honcho (`HermesUserProfile` / `user_profile_model` persistido en `data/user_profile.json` + SQLite), y delegación acotada (`delegate_subagent_task`) añadiendo especialistas `"trading"` y `"browser"`.
+  - **Integración Completa (`app.py`, `orchestrator.py`, `planner.py`, `llm.py`, `voice/live_session.py`, `api/routes.py`, `ui/desktop.py`)**: Inyección del índice ligero de skills y resumen del perfil en voz Live y orquestador, 5 herramientas `NON_BLOCKING` en `LiveVoiceBridge`, rutas `/v1/hermes/skills`, `/v1/hermes/profile`, `/v1/hermes/sessions` y visualización en Tab `"Memoria, Aprendizaje y Skills"`.
+  - **Verificación v2.5**: `ruff check` (`0` errores), `scripts/test.ps1` (**`55/55` pruebas aprobadas**) y `--doctor` (**`47` herramientas registradas**).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

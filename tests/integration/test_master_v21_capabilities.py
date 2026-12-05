@@ -636,6 +636,52 @@ def test_v23_visual_cursor_agent_offscreen_thinking_and_predict_api(monkeypatch:
         t_pred = rt.orchestrator.run_mission(UserRequest(text="¿Qué podría pasar con BTC?"))
         assert t_pred.status == TaskStatus.SUCCEEDED
         assert "Escenarios" in t_pred.response_text
+
+        # 4. Instant active tab & instant direct/focused messaging (<50 ms direct)
+        r_it, _, _ = rt.executor.execute_step(
+            task_id="t_v24_tab",
+            step_id="s1",
+            correlation_id="c_v24",
+            tool_name="get_instant_active_tab",
+            arguments={"title_override": "WhatsApp - Google Chrome"},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_it.ok and r_it.verified
+        assert r_it.output["tab_name"] == "WhatsApp"
+        assert r_it.output["app"] == "Google Chrome"
+
+        r_msg, _, _ = rt.executor.execute_step(
+            task_id="t_v24_msg",
+            step_id="s1",
+            correlation_id="c_v24",
+            tool_name="type_instant_message",
+            arguments={"text": "Hola, ¿cómo estás? 😀", "press_enter": True, "dry_run": True},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_msg.ok and r_msg.verified
+        assert r_msg.output["mode"] == "instant_direct"
+        assert r_msg.output["elapsed_ms"] < 50.0
+
+        r_msg_foc, _, _ = rt.executor.execute_step(
+            task_id="t_v24_msg_foc",
+            step_id="s1",
+            correlation_id="c_v24",
+            tool_name="type_instant_message",
+            arguments={
+                "text": "Te envío el gráfico ahora",
+                "focus_box_hint": "Caja de escribir mensaje abajo",
+                "dry_run": True,
+                "grounding_override": {"thought": "Caja WhatsApp", "found": True, "x_norm": 600, "y_norm": 920, "element_label": "Chat Input"},
+            },
+            mode=OperatingMode.OPERATOR,
+        )
+        assert r_msg_foc.ok and r_msg_foc.verified
+        assert r_msg_foc.output["mode"] == "visual_focused_instant"
+        assert r_msg_foc.output["target_xy"] == [1152, 994]
+
+        t_tab_mis = rt.orchestrator.run_mission(UserRequest(text="¿En qué pestaña estoy ahora?"))
+        assert t_tab_mis.status == TaskStatus.SUCCEEDED
+        assert "Pestaña activa:" in t_tab_mis.response_text
     finally:
         rt.event_bus.unsubscribe(sub_cur)
         rt.shutdown()
