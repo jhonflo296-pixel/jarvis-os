@@ -473,7 +473,14 @@ class HermesCoreEngine:
             if len(matching_skills) >= limit:
                 break
 
+        conv_turns = self.store.search_conversation_turns(q_clean, limit=limit)
+
         summary_bits: list[str] = []
+        if conv_turns:
+            last_t = conv_turns[0]
+            summary_bits.append(
+                f"{len(conv_turns)} mensajes conversados (último: '{last_t['speaker']}: {last_t['content'][:110]}')"
+            )
         if matched_missions:
             summary_bits.append(f"{len(matched_missions)} misiones previas (última: '{matched_missions[0]['goal'][:60]}')")
         if matching_skills:
@@ -484,6 +491,7 @@ class HermesCoreEngine:
         return {
             "ok": True,
             "query": query,
+            "conversation_turns": conv_turns,
             "missions": matched_missions,
             "memories": mems,
             "skills": matching_skills,

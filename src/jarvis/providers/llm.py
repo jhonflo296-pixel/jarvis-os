@@ -207,7 +207,25 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Manual SKILL.md completo cargado",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("busca en sesiones", "sesiones pasadas", "qué hicimos", "que hicimos")):
+        elif any(
+            k in unquoted_low
+            for k in (
+                "busca en sesiones",
+                "sesiones pasadas",
+                "qué hicimos",
+                "que hicimos",
+                "de qué estábamos hablando",
+                "de que estabamos hablando",
+                "de qué hablamos",
+                "de que hablamos",
+                "qué hablamos",
+                "que hablamos",
+                "qué platicamos",
+                "que platicamos",
+                "hablamos hace un rato",
+                "platicamos hace un rato",
+            )
+        ):
             steps.append({
                 "step_id": "s1",
                 "title": "Buscar historial cross-session Hermes",
@@ -216,7 +234,22 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Misiones previas, recuerdos y skills coincidentes",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("perfil de usuario", "mi perfil")):
+        elif any(k in unquoted_low for k in ("perfil de usuario", "mi perfil")) and not any(
+            w in unquoted_low
+            for w in (
+                "chrome",
+                "meet",
+                "zoom",
+                "teams",
+                "jitsi",
+                "webex",
+                "whereby",
+                "chanchito",
+                "llamada",
+                "reunión",
+                "reunion",
+            )
+        ):
             steps.append({
                 "step_id": "s1",
                 "title": "Consultar modelo evolutivo de perfil de usuario",
@@ -261,6 +294,93 @@ class LocalHeuristicPlannerProvider:
                 "arguments": {"query": goal_text, "top_k": 6},
                 "expected_outcome": "Lecciones y reglas aprendidas recuperadas",
                 "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("resume la reunión", "resume la reunion", "resume la llamada", "toma notas de la reunión", "toma notas de la llamada")):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Resumir videollamada en curso y guardar notas",
+                "tool_name": "summarize_live_meeting",
+                "arguments": {"focus_topic": goal_text, "save_to_memory": True},
+                "expected_outcome": "Resumen de reunión capturado y guardado en memoria",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "silencia la llamada",
+                "silencia mi micrófono en la llamada",
+                "activa micrófono en la llamada",
+                "apaga la cámara",
+                "apaga mi cámara",
+                "enciende la cámara",
+                "levanta la mano",
+                "activa subtítulos",
+                "activa subtitulos",
+                "sal de la llamada",
+                "cuelga la llamada",
+            )
+        ):
+            m_act = "toggle_mic"
+            if "cámara" in unquoted_low or "camara" in unquoted_low:
+                m_act = "toggle_cam"
+            elif "mano" in unquoted_low:
+                m_act = "raise_hand"
+            elif "subtítulos" in unquoted_low or "subtitulos" in unquoted_low:
+                m_act = "toggle_captions"
+            elif "sal " in unquoted_low or "cuelga" in unquoted_low:
+                m_act = "leave"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Controlar videollamada activa ({m_act})",
+                "tool_name": "control_video_meeting",
+                "arguments": {"action": m_act},
+                "expected_outcome": f"Control '{m_act}' aplicado en la llamada",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "únete",
+                "unete",
+                "entra a la llamada",
+                "entra a la reunión",
+                "entra a la reunion",
+                "entra al meet",
+                "google meet",
+                "meet.google.com",
+                "zoom.us",
+                "teams.microsoft.com",
+                "meet.jit.si",
+                "webex.com",
+                "whereby.com",
+            )
+        ):
+            m_url = re.search(r"https?://[^\s'\"]+", goal_text)
+            m_meet = re.search(r"\b[a-z]{3}-?[a-z]{4}-?[a-z]{3}\b", goal_text, flags=re.IGNORECASE)
+            m_zoom = re.search(r"\b\d{9,11}\b", goal_text)
+            target_meet = (
+                m_url.group(0)
+                if m_url
+                else (m_meet.group(0) if m_meet else (m_zoom.group(0) if m_zoom else ("new" if "nueva" in unquoted_low or "crear" in unquoted_low else "")))
+            )
+            m_email = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
+            prof_hint = m_email.group(0) if m_email else ("chanchito" if "chanchito" in unquoted_low else "")
+            plat_hint = "zoom" if "zoom" in unquoted_low else ("teams" if "teams" in unquoted_low else ("jitsi" if "jitsi" in unquoted_low else ("webex" if "webex" in unquoted_low else ("whereby" if "whereby" in unquoted_low else "google_meet"))))
+            mute_mic = not any(w in unquoted_low for w in ("con micrófono", "con microfono", "micro encendido"))
+            dis_cam = not any(w in unquoted_low for w in ("con cámara", "con camara", "camara encendida", "cámara encendida"))
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Unirse a videollamada ({plat_hint})",
+                "tool_name": "join_video_meeting",
+                "arguments": {
+                    "link_or_code": target_meet,
+                    "platform_hint": plat_hint,
+                    "profile_hint": prof_hint,
+                    "mute_mic_on_join": mute_mic,
+                    "disable_cam_on_join": dis_cam,
+                },
+                "expected_outcome": "Antesala configurada e ingreso iniciado en la videollamada",
+                "idempotent": False,
             })
         elif any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
             steps.append({

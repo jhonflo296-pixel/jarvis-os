@@ -88,6 +88,26 @@ class ProfileUpdateBody(BaseModel):
     value: str = ""
 
 
+class MeetingJoinBody(BaseModel):
+    link_or_code: str = ""
+    platform_hint: str = ""
+    profile_hint: str = ""
+    mute_mic_on_join: bool = True
+    disable_cam_on_join: bool = True
+    auto_click_join: bool = True
+    guest_name: str = ""
+    dry_run: bool = False
+    lobby_override: dict[str, Any] | None = None
+
+
+class MeetingControlBody(BaseModel):
+    action: str = "status"
+    chat_message: str = ""
+    platform_hint: str = ""
+    dry_run: bool = False
+    grounding_override: dict[str, Any] | None = None
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
     auth_dep = make_auth_dependency(runtime.api_token)
@@ -309,5 +329,44 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/hermes/sessions", dependencies=[auth_dep])
     def search_hermes_sessions(q: str = "", limit: int = 8) -> dict[str, Any]:
         return runtime.hermes.search_sessions(q, limit=limit)
+
+    @app.post("/v1/meetings/join", dependencies=[auth_dep])
+    def join_meeting(body: MeetingJoinBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_meeting_join",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="join_video_meeting",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/meetings/control", dependencies=[auth_dep])
+    def control_meeting(body: MeetingControlBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_meeting_ctrl",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="control_video_meeting",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/conversations", dependencies=[auth_dep])
+    def get_conversations(limit: int = 30, q: str = "") -> dict[str, Any]:
+        turns = (
+            runtime.store.search_conversation_turns(q, limit=limit)
+            if q.strip()
+            else runtime.store.get_recent_conversation_turns(limit=limit)
+        )
+        return {"turns": turns}
 
     return app

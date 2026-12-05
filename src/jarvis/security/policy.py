@@ -48,6 +48,9 @@ class DeterministicPolicyEngine:
         "skill_manage": "files",
         "user_profile_model": "files",
         "switch_trading_chart": "keyboard_mouse",
+        "join_video_meeting": "browser",
+        "control_video_meeting": "keyboard_mouse",
+        "summarize_live_meeting": "screen",
         "control_chrome_tabs": "browser",
         "simulate_future_scenarios": "trading_paper",
     }

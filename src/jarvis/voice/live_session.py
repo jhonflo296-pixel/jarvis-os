@@ -107,7 +107,7 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.6, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.8, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
 - Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
@@ -140,6 +140,14 @@ ARQUITECTURA HERMES AGENT (SKILLS AUTO-MEJORABLES, CROSS-SESSION, PERFIL Y SUBAG
 - Cuando descubras una preferencia estable, proyecto activo o estilo de trading del usuario, actualiza su perfil evolutivo con `user_profile_model(action="update", section=..., key=..., value=...)`.
 - Para tareas especializadas extensas (código, trading, navegador, memoria, visión), delega con `delegate_subagent_task(role=..., tool_name=..., arguments=...)`.
 - Para órdenes complejas con múltiples consultas o acciones en una misma frase, agrúpalas en una sola llamada a `execute_parallel_batch(steps=[...])` para ejecutarlas en paralelo en un único turno.
+
+VIDEOLLAMADAS Y REUNIONES (GOOGLE MEET, ZOOM, TEAMS, JITSI, WEBEX, DISCORD):
+- Para abrir e ingresar a una videollamada (enlace, código Meet `xxx-xxxx-xxx`, ID Zoom o sala ya en pantalla), usa `join_video_meeting(link_or_code=..., platform_hint=..., profile_hint=..., mute_mic_on_join=..., disable_cam_on_join=...)`. Por defecto entra con micrófono silenciado y cámara apagada salvo petición expresa; si aparece inicio de sesión o CAPTCHA, informa de inmediato sin evadirlo y no afirmes haber entrado si quedó en "Solicitar unirse".
+- Dentro de una reunión activa usa `control_video_meeting(action=...)` (`toggle_mic`, `toggle_cam`, `raise_hand`, `toggle_captions`, `send_chat`, `leave`, `status`) y `summarize_live_meeting()` para tomar notas y guardarlas en memoria.
+
+CONTINUIDAD DE CONVERSACIÓN ENTRE REINICIOS:
+- En tu contexto recibes el bloque `HISTORIAL RECIENTE DE CONVERSACIÓN` cargado desde SQLite (`jarvis.db`) con lo que tú y el usuario hablaron antes de cerrar y volver a abrir la app.
+- Si el usuario te pregunta "¿de qué estábamos hablando hace un rato?", "¿qué platicamos antes?" o retoma un tema previo, responde con total naturalidad usando ese historial (o llama a `session_search` si busca algo más antiguo). NUNCA digas que no recuerdas por haberse reiniciado la aplicación.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -482,6 +490,48 @@ VOICE_TOOLS = [
             "required": ["steps"],
         },
     ),
+    types.FunctionDeclaration(
+        name="join_video_meeting",
+        description="Abre e ingresa a llamadas de Google Meet, Zoom, Microsoft Teams, Jitsi, Webex, Whereby o cualquier WebRTC configurando mic/cámara y respetando CAPTCHA/login.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "link_or_code": {"type": "STRING", "description": "URL completa, código Meet (abc-defg-hij), ID Zoom o vacío para pantalla actual."},
+                "platform_hint": {"type": "STRING"},
+                "profile_hint": {"type": "STRING"},
+                "mute_mic_on_join": {"type": "BOOLEAN"},
+                "disable_cam_on_join": {"type": "BOOLEAN"},
+                "guest_name": {"type": "STRING"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="control_video_meeting",
+        description="Controla una videollamada activa ('toggle_mic', 'toggle_cam', 'raise_hand', 'toggle_captions', 'send_chat', 'leave', 'status').",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["toggle_mic", "toggle_cam", "raise_hand", "toggle_captions", "send_chat", "leave", "status"]},
+                "chat_message": {"type": "STRING"},
+                "platform_hint": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="summarize_live_meeting",
+        description="Resume participantes, subtítulos o diapositivas visibles de una videollamada en curso y guarda notas en memoria.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "focus_topic": {"type": "STRING"},
+                "save_to_memory": {"type": "BOOLEAN"},
+            },
+        },
+    ),
 ]
 
 
@@ -690,12 +740,19 @@ class LiveVoiceBridge:
                     if profile_idx
                     else ""
                 )
+                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=18)
+                dialogue_block = (
+                    "\nHISTORIAL RECIENTE DE CONVERSACIÓN (PERSISTIDO EN BASE DE DATOS):\n" + recent_dialogue
+                    if recent_dialogue
+                    else ""
+                )
                 sys_txt = (
                     VOICE_SYSTEM_INSTRUCTION
                     + (f"\nNombre del usuario: {uname}." if uname else "")
                     + learned_block
                     + skills_block
                     + profile_block
+                    + dialogue_block
                 )
                 cfg_kwargs: dict[str, Any] = {
                     "response_modalities": [types.Modality.AUDIO],
@@ -751,6 +808,7 @@ class LiveVoiceBridge:
             except Exception as exc:
                 self.runtime.logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}")
                 self._session = None
+                self._resume_handle = None
                 if self.running:
                     await asyncio.sleep(1.2)
 
@@ -1038,6 +1096,9 @@ class LiveVoiceBridge:
             "user_profile_model",
             "delegate_subagent_task",
             "execute_parallel_batch",
+            "join_video_meeting",
+            "control_video_meeting",
+            "summarize_live_meeting",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
@@ -1069,62 +1130,86 @@ class LiveVoiceBridge:
     async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
         await self._handle_tool_batch(session, send_lock, [call])
 
+    def _persist_voice_buffers(self, in_buf: list[str], out_buf: list[str]) -> None:
+        u_txt = "".join(in_buf).strip()
+        j_txt = "".join(out_buf).strip()
+        in_buf.clear()
+        out_buf.clear()
+        if u_txt:
+            self.runtime.event_bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
+            try:
+                self.runtime.store.append_conversation_turn(
+                    role="user",
+                    speaker="Tú",
+                    content=u_txt,
+                    channel="voice",
+                )
+            except Exception:
+                pass
+        if j_txt:
+            self.runtime.event_bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
+            try:
+                self.runtime.store.append_conversation_turn(
+                    role="assistant",
+                    speaker="JARVIS",
+                    content=j_txt,
+                    channel="voice",
+                )
+            except Exception:
+                pass
+
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []
         out_buf: list[str] = []
 
-        while self.running:
-            got_message = False
-            async for msg in session.receive():
-                got_message = True
-                if not self.running:
-                    return
+        try:
+            while self.running:
+                got_message = False
+                async for msg in session.receive():
+                    got_message = True
+                    if not self.running:
+                        return
 
-                ist = getattr(msg, "interaction_status", None)
-                if ist is not None:
-                    ist_u = str(ist).upper()
-                    if ist_u.endswith("IN_PROGRESS"):
-                        self.runtime.event_bus.publish("agent.thinking", {"active": True})
-                    elif ist_u.endswith("IDLE"):
-                        self.runtime.event_bus.publish("agent.thinking", {"active": False})
-                        self.runtime.event_bus.publish("agent.cursor", {"state": "idle"})
+                    ist = getattr(msg, "interaction_status", None)
+                    if ist is not None:
+                        ist_u = str(ist).upper()
+                        if ist_u.endswith("IN_PROGRESS"):
+                            self.runtime.event_bus.publish("agent.thinking", {"active": True})
+                        elif ist_u.endswith("IDLE"):
+                            self.runtime.event_bus.publish("agent.thinking", {"active": False})
+                            self.runtime.event_bus.publish("agent.cursor", {"state": "idle"})
 
-                sru = getattr(msg, "session_resumption_update", None)
-                if sru and getattr(sru, "new_handle", None):
-                    self._resume_handle = sru.new_handle
+                    sru = getattr(msg, "session_resumption_update", None)
+                    if sru and getattr(sru, "new_handle", None):
+                        self._resume_handle = sru.new_handle
 
-                sc = msg.server_content
-                if sc:
-                    if sc.interrupted is True:
-                        self.interrupt_audio()
-                        out_buf.clear()
+                    sc = msg.server_content
+                    if sc:
+                        if sc.interrupted is True:
+                            self.interrupt_audio()
+                            self._persist_voice_buffers(in_buf, out_buf)
 
-                    if sc.model_turn and sc.model_turn.parts:
-                        for part in sc.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                self.enqueue_pcm(part.inline_data.data)
+                        if sc.model_turn and sc.model_turn.parts:
+                            for part in sc.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    self.enqueue_pcm(part.inline_data.data)
 
-                    if sc.input_transcription and sc.input_transcription.text:
-                        in_buf.append(sc.input_transcription.text)
+                        if sc.input_transcription and sc.input_transcription.text:
+                            in_buf.append(sc.input_transcription.text)
 
-                    if sc.output_transcription and sc.output_transcription.text:
-                        out_buf.append(sc.output_transcription.text)
+                        if sc.output_transcription and sc.output_transcription.text:
+                            out_buf.append(sc.output_transcription.text)
 
-                    if sc.turn_complete:
-                        self.flush_turn_audio()
-                        u_txt = "".join(in_buf).strip()
-                        j_txt = "".join(out_buf).strip()
-                        if u_txt:
-                            self.runtime.event_bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
-                        if j_txt:
-                            self.runtime.event_bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
-                        in_buf.clear()
-                        out_buf.clear()
+                        if sc.turn_complete:
+                            self.flush_turn_audio()
+                            self._persist_voice_buffers(in_buf, out_buf)
 
-                if msg.tool_call and msg.tool_call.function_calls:
-                    asyncio.create_task(
-                        self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
-                    )
+                    if msg.tool_call and msg.tool_call.function_calls:
+                        asyncio.create_task(
+                            self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
+                        )
 
-            if not got_message:
-                break
+                if not got_message:
+                    break
+        finally:
+            self._persist_voice_buffers(in_buf, out_buf)

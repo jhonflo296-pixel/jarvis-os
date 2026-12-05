@@ -364,16 +364,30 @@ class JarvisMainWindow(QMainWindow):
         trd_lay.addWidget(self.trd_view)
         self.tabs.addTab(tab_trd, "Trading y Simulador")
 
-        # Tab 8: Vision, Chrome & Tools/Connectors
+        # Tab 8: Vision, Meet, Chrome & Tools/Connectors
         tab_eco = QWidget()
         eco_lay = QVBoxLayout(tab_eco)
+        meet_bar = QHBoxLayout()
+        self.meet_link_in = QLineEdit()
+        self.meet_link_in.setPlaceholderText("Enlace o código Meet / Zoom / Teams / Jitsi (ej. abc-defg-hij)...")
+        b_meet_join = QPushButton("Unirse a Llamada (Mic/Cam OFF)")
+        b_meet_join.clicked.connect(self._join_meeting_from_ui)
+        b_meet_mic = QPushButton("Alternar Mic")
+        b_meet_mic.clicked.connect(self._toggle_meeting_mic_from_ui)
+        b_meet_leave = QPushButton("Salir de Llamada")
+        b_meet_leave.clicked.connect(self._leave_meeting_from_ui)
+        meet_bar.addWidget(self.meet_link_in, 2)
+        meet_bar.addWidget(b_meet_join)
+        meet_bar.addWidget(b_meet_mic)
+        meet_bar.addWidget(b_meet_leave)
+        eco_lay.addLayout(meet_bar)
         self.eco_view = QTextEdit()
         self.eco_view.setReadOnly(True)
         eco_lay.addWidget(self.eco_view)
-        b_eco_ref = QPushButton("Refrescar Visión, Chrome e Integraciones")
+        b_eco_ref = QPushButton("Refrescar Visión, Meet, Chrome e Integraciones")
         b_eco_ref.clicked.connect(self._refresh_ecosystem)
         eco_lay.addWidget(b_eco_ref)
-        self.tabs.addTab(tab_eco, "Visión, Chrome y Conectores")
+        self.tabs.addTab(tab_eco, "Visión, Meet y Conectores")
 
         self.compact_orb = CompactOrbWidget(runtime, on_expand=self.restore_from_compact)
         self.agent_cursor = JarvisAgentCursorWidget(runtime)
@@ -396,6 +410,24 @@ class JarvisMainWindow(QMainWindow):
         self._refresh_permissions()
         self._refresh_trading()
         self._refresh_ecosystem()
+        self._restore_chat_history()
+
+    def _restore_chat_history(self) -> None:
+        try:
+            turns = self.runtime.store.get_recent_conversation_turns(limit=20)
+        except Exception:
+            turns = []
+        if not turns:
+            return
+        self.chat_log.append("<i>— Conversación reciente restaurada de tu sesión anterior —</i>")
+        for t in turns:
+            spk = str(t.get("speaker") or "JARVIS")
+            txt = str(t.get("content") or "").strip()
+            if txt:
+                col = "#38bdf8" if spk == "Tú" else "#fbbf24"
+                ch = str(t.get("channel") or "voice")
+                tag = "voz" if ch == "voice" else ch
+                self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {txt}")
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
@@ -746,6 +778,45 @@ class JarvisMainWindow(QMainWindow):
             self.learn_text_in.clear()
             self.chat_log.append(f"<i>[Aprendizaje] Captado [{out['category']}]: {out['learned_preview']}</i>")
             self._refresh_memory()
+
+    def _join_meeting_from_ui(self) -> None:
+        link = self.meet_link_in.text().strip()
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_meet_join",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="join_video_meeting",
+            arguments={"link_or_code": link, "mute_mic_on_join": True, "disable_cam_on_join": True},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        self.chat_log.append(
+            f"<i>[Videollamada] {out.get('platform', 'meet')}: estado={out.get('meeting_status', res.ok)}</i>"
+        )
+
+    def _toggle_meeting_mic_from_ui(self) -> None:
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_meet_mic",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="control_video_meeting",
+            arguments={"action": "toggle_mic"},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        self.chat_log.append(f"<i>[Videollamada] Micrófono alternado ({out.get('method', 'ok')}).</i>")
+
+    def _leave_meeting_from_ui(self) -> None:
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_meet_leave",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="control_video_meeting",
+            arguments={"action": "leave"},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        self.chat_log.append(f"<i>[Videollamada] Salida solicitada ({out.get('method', 'ok')}).</i>")
 
     def _refresh_audit(self) -> None:
         lines = [

@@ -62,6 +62,13 @@ class CognitivePlanner:
                 "skill", "habilidad", "habilidades", "hermes", "sesiones pasadas",
                 "qué hicimos", "que hicimos", "perfil de usuario", "mi perfil",
                 "subagente", "delega",
+                "meet", "zoom", "teams", "jitsi", "webex", "whereby", "videollamada",
+                "únete", "unete", "entra a la llamada", "entra a la reunión",
+                "entra a la reunion", "levanta la mano", "sal de la llamada",
+                "resume la reunión", "resume la reunion",
+                "de qué estábamos hablando", "de que estabamos hablando",
+                "de qué hablamos", "de que hablamos", "qué hablamos", "que hablamos",
+                "qué platicamos", "que platicamos", "hablamos hace un rato", "platicamos hace un rato",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

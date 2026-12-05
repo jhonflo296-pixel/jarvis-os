@@ -50,6 +50,7 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
             "inspect_window_uia",
             "get_active_window",
             "get_instant_active_tab",
+            "summarize_live_meeting",
         }),
         max_risk=RiskLevel.R0,
     ),
@@ -69,7 +70,7 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
     ),
     "browser": SpecialistSpec(
         role="browser",
-        description="Navegación Chrome con perfiles, control de pestañas y análisis DOM Playwright.",
+        description="Navegación Chrome con perfiles, control de pestañas, videollamadas y análisis DOM Playwright.",
         allowed_tools=frozenset({
             "get_chrome_profiles",
             "open_browser_url",
@@ -77,6 +78,8 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
             "web_search",
             "control_chrome_tabs",
             "get_instant_active_tab",
+            "join_video_meeting",
+            "control_video_meeting",
         }),
         max_risk=RiskLevel.R1,
     ),

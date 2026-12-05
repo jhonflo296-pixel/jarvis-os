@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from typing import Any
 
 from jarvis.core.contracts import AuditEvent, MemoryRecord, TaskState, new_id
 from jarvis.memory.migrations import run_migrations
-from jarvis.observability.logging import redact_dict
+from jarvis.observability.logging import redact_dict, redact_secrets
 
 
 class SQLiteMemoryStore:
@@ -235,3 +236,110 @@ class SQLiteMemoryStore:
                 ),
             )
             self._conn.commit()
+
+    def append_conversation_turn(
+        self,
+        *,
+        role: str,
+        speaker: str,
+        content: str,
+        channel: str = "voice",
+        session_id: str = "default",
+    ) -> str | None:
+        clean = redact_secrets((content or "").strip())
+        if not clean:
+            return None
+        turn_id = new_id("trn")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO conversation_turns(turn_id, session_id, channel, role, speaker, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (turn_id, session_id, channel, role, speaker, clean, ts),
+            )
+            self._conn.execute(
+                "INSERT INTO conversation_turns_fts(turn_id, speaker, content) VALUES (?, ?, ?)",
+                (turn_id, speaker, clean),
+            )
+            self._conn.commit()
+        return turn_id
+
+    def get_recent_conversation_turns(self, limit: int = 24) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT turn_id, session_id, channel, role, speaker, content, created_at
+                FROM conversation_turns
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def search_conversation_turns(self, query: str = "", limit: int = 12) -> list[dict[str, Any]]:
+        q_clean = (query or "").strip()
+        if not q_clean:
+            return self.get_recent_conversation_turns(limit=limit)
+        safe_limit = max(1, min(100, int(limit)))
+        terms = re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean.lower())
+        seen_ids: set[str] = set()
+        hits: list[dict[str, Any]] = []
+
+        with self._lock:
+            if terms:
+                fts_q = " OR ".join(f'"{t}"' for t in terms[:10])
+                try:
+                    fts_rows = self._conn.execute(
+                        """
+                        SELECT t.turn_id, t.session_id, t.channel, t.role, t.speaker, t.content, t.created_at
+                        FROM conversation_turns_fts f
+                        JOIN conversation_turns t ON t.turn_id = f.turn_id
+                        WHERE conversation_turns_fts MATCH ?
+                        ORDER BY t.rowid DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, safe_limit),
+                    ).fetchall()
+                    for r in fts_rows:
+                        tid = str(r["turn_id"])
+                        if tid not in seen_ids:
+                            seen_ids.add(tid)
+                            hits.append(dict(r))
+                except Exception:
+                    pass
+
+            like_patterns = [f"%{t}%" for t in terms[:6]] or [f"%{q_clean.lower()}%"]
+            where_like = " OR ".join("LOWER(content) LIKE ?" for _ in like_patterns)
+            like_rows = self._conn.execute(
+                f"""
+                SELECT turn_id, session_id, channel, role, speaker, content, created_at
+                FROM conversation_turns
+                WHERE {where_like}
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                [*like_patterns, safe_limit],
+            ).fetchall()
+            for r in like_rows:
+                tid = str(r["turn_id"])
+                if tid not in seen_ids:
+                    seen_ids.add(tid)
+                    hits.append(dict(r))
+
+        return hits[:safe_limit]
+
+    def format_recent_dialogue_context(self, limit: int = 18, max_chars_per_turn: int = 220) -> str:
+        turns = self.get_recent_conversation_turns(limit=limit)
+        lines: list[str] = []
+        for t in turns:
+            ts_short = str(t.get("created_at") or "")[:16].replace("T", " ")
+            spk = str(t.get("speaker") or t.get("role") or "JARVIS")
+            ch = str(t.get("channel") or "voice")
+            txt = str(t.get("content") or "").replace("\n", " ").strip()[:max_chars_per_turn]
+            if txt:
+                lines.append(f"[{ts_short}] {spk} ({ch}): {txt}")
+        return "\n".join(lines)

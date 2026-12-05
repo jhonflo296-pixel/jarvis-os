@@ -32,6 +32,13 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "gmail": "https://mail.google.com",
     "whatsapp": "https://web.whatsapp.com",
     "messenger": "https://www.messenger.com",
+    "meet": "https://meet.google.com",
+    "google meet": "https://meet.google.com",
+    "zoom": "https://app.zoom.us/wc",
+    "teams": "https://teams.microsoft.com",
+    "jitsi": "https://meet.jit.si",
+    "webex": "https://web.webex.com",
+    "whereby": "https://whereby.com",
 }
 
 DEFAULT_PROFILE_ALIASES: dict[str, str] = {

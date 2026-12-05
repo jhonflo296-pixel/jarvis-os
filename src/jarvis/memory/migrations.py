@@ -103,6 +103,26 @@ CREATE TABLE IF NOT EXISTS job_runs (
 );
 """
 
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    turn_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    role TEXT NOT NULL,
+    speaker TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_turns_created ON conversation_turns(created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_turns_fts USING fts5(
+    turn_id UNINDEXED,
+    speaker UNINDEXED,
+    content
+);
+"""
+
 
 def run_migrations(conn: sqlite3.Connection) -> int:
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -118,4 +138,11 @@ def run_migrations(conn: sqlite3.Connection) -> int:
         )
         conn.commit()
         cur_ver = 1
+    if cur_ver < 2:
+        conn.executescript(SCHEMA_V2)
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'))"
+        )
+        conn.commit()
+        cur_ver = 2
     return cur_ver

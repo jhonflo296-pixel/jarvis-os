@@ -198,6 +198,9 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
     return wins
 
 
+enum_visible_windows = _enum_visible_windows
+
+
 def register_advanced_windows_tools(
     registry: InMemoryToolRegistry,
     *,

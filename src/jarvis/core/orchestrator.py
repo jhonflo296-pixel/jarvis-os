@@ -113,6 +113,18 @@ def _format_mission_results(task: TaskState) -> str:
                 f"Lote paralelo: {out.get('succeeded')}/{out.get('total_steps')} pasos en {out.get('elapsed_ms')} ms "
                 f"(aceleración {out.get('speedup_factor')}x)"
             )
+        elif "meeting_status" in out and "platform" in out:
+            lines.append(
+                f"Videollamada [{out['platform']}]: estado={out['meeting_status']} ({out.get('url') or 'en pantalla'})"
+            )
+        elif "meeting_action" in out:
+            lines.append(
+                f"Control de llamada [{out.get('platform')}]: {out['meeting_action']} ({out.get('method', 'ok')})"
+            )
+        elif "meeting_summary" in out:
+            lines.append(
+                f"Resumen de reunión [{out.get('platform')}]: {str(out['meeting_summary'])[:180]}"
+            )
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
@@ -139,6 +151,7 @@ class MissionOrchestrator:
         task_persister: Callable[[TaskState], None] | None = None,
         learning: Any = None,
         hermes: Any = None,
+        store: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -149,11 +162,24 @@ class MissionOrchestrator:
         self.task_persister = task_persister
         self.learning = learning
         self.hermes = hermes
+        self.store = store
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
         self._bg_futures: list[concurrent.futures.Future[Any]] = []
         self._bg_lock = threading.Lock()
+
+    def _record_mission_dialogue(self, req: UserRequest, response_text: str) -> None:
+        if self.store is None or req.source in ("voice", "bench"):
+            return
+        try:
+            self.store.append_conversation_turn(role="user", speaker="Tú", content=req.text, channel=req.source)
+            if response_text.strip():
+                self.store.append_conversation_turn(
+                    role="assistant", speaker="JARVIS", content=response_text, channel=req.source
+                )
+        except Exception:
+            pass
 
     def _schedule_post_mission(self, task: TaskState) -> None:
         if self.learning is None and self.hermes is None:
@@ -289,6 +315,7 @@ class MissionOrchestrator:
         learned_hints = self.learning.recall_for_prompt(task.goal, limit=4) if self.learning is not None else []
         hermes_skills = self.hermes.progressive_disclosure_index(limit=12) if self.hermes is not None else []
         user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
+        recent_conv = self.store.format_recent_dialogue_context(limit=10) if self.store is not None else ""
 
         if task.plan is None:
             task.plan = self.planner.build_plan(
@@ -300,6 +327,7 @@ class MissionOrchestrator:
                     "learned_knowledge": learned_hints,
                     "hermes_skills_index": hermes_skills,
                     "user_profile": user_profile,
+                    "recent_conversation": recent_conv,
                 },
                 sensitivity=req.sensitivity,
             )
@@ -312,14 +340,20 @@ class MissionOrchestrator:
 
         if not task.plan.steps or not intent.requires_tools and len(task.plan.steps) == 0:
             # Pure conversational turn
+            conv_prompt = (
+                f"HISTORIAL RECIENTE:\n{recent_conv}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
+                if recent_conv
+                else req.text
+            )
             reply = self.router.route_and_generate(
-                req.text,
+                conv_prompt,
                 sensitivity=req.sensitivity,
-                system="Eres JARVIS, asistente técnico preciso, calmado y natural en español. No inventes acciones ni resultados de herramientas.",
+                system="Eres JARVIS, asistente técnico preciso, calmado y natural en español. Usa el historial reciente si retoman un tema previo. No inventes acciones ni resultados de herramientas.",
             )
             task.status = TaskStatus.SUCCEEDED
             task.response_text = str(reply.get("text") or "Operando en modo conversación local.")
             self._persist(task)
+            self._record_mission_dialogue(req, task.response_text)
             return task
 
         task.status = TaskStatus.RUNNING
@@ -439,6 +473,7 @@ class MissionOrchestrator:
                     task.error = res.error
                     task.response_text = f"Falló el paso '{s.title}': {res.error.message if res.error else 'Error desconocido'}"
                     self._persist(task)
+                    self._record_mission_dialogue(req, task.response_text)
                     self._schedule_post_mission(task)
                     return task
 
@@ -451,6 +486,7 @@ class MissionOrchestrator:
         summary = _format_mission_results(task)
         task.response_text = f"{base_msg}\n{summary}" if summary else base_msg
         self._persist(task)
+        self._record_mission_dialogue(req, task.response_text)
         self._schedule_post_mission(task)
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
         return task
