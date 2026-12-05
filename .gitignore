@@ -1,0 +1,27 @@
+# Runtime local y secretos
+data/
+logs/
+.env
+*.bak
+*.pid
+*.log
+
+# Datos locales v1 preservados fuera de Git
+jarvis_memory.json
+jarvis_private_vault.bin
+jarvis_agenda.json
+err_check.txt
+
+# Python & QA
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Empaquetado
+dist/
+build/
+*.spec

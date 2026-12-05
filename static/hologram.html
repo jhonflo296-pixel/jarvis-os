@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>J.A.R.V.I.S. Holograma 3D</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background: radial-gradient(circle at center, rgba(8, 33, 62, 0.96) 0%, rgba(2, 8, 18, 0.98) 78%);
+      color: #e2f1ff;
+      font-family: Consolas, 'Segoe UI', monospace;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      box-shadow: inset 0 0 38px rgba(56, 189, 248, 0.18);
+      position: relative;
+    }
+    .drag-bar {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      padding: 12px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      z-index: 10;
+      -webkit-app-region: drag;
+    }
+    .title {
+      font-size: 14px;
+      letter-spacing: 2px;
+      color: #7dd3fc;
+      text-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
+    }
+    .sub {
+      font-size: 11px;
+      color: #7aa2c4;
+      margin-top: 3px;
+    }
+    .close-btn {
+      -webkit-app-region: no-drag;
+      background: rgba(14, 42, 71, 0.65);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .close-btn:hover { background: rgba(239, 68, 68, 0.45); border-color: #ef4444; color: #fff; }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    .footer-hint {
+      position: absolute;
+      bottom: 10px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: rgba(125, 211, 252, 0.65);
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="drag-bar pywebview-drag-region">
+    <div>
+      <div class="title" id="hTitle">PROYECCIÓN HOLOGRÁFICA 3D</div>
+      <div class="sub" id="hSub">Arrastra para rotar · Rueda para zoom</div>
+    </div>
+    <button class="close-btn" onclick="closeHolo()" title="Cerrar proyección">✕</button>
+  </div>
+  <canvas id="c"></canvas>
+  <div class="footer-hint">
+    <span id="hTag">J.A.R.V.I.S. // HUD 3D</span>
+    <span>ARRASTRAR = ROTAR · SCROLL = ZOOM</span>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    let state = {
+      preset: params.get('preset') || 'atom',
+      title: params.get('title') || 'ÁTOMO DE CARBONO (Z=6)',
+      subtitle: params.get('subtitle') || 'Proyección cuántica interactiva',
+      z: parseInt(params.get('z') || '6', 10),
+      nodes: (params.get('nodes') || 'Núcleo,Impacto,Sistema,Red').split(',').filter(Boolean)
+    };
+
+    function calcShells(z) {
+      const caps = [2, 8, 18, 32, 32, 18, 8];
+      let rem = Math.max(1, Math.min(118, z || 6));
+      const out = [];
+      for (const cap of caps) {
+        if (rem <= 0) break;
+        const k = Math.min(rem, cap);
+        out.push(k);
+        rem -= k;
+      }
+      return out;
+    }
+
+    function applyState(s) {
+      state = { ...state, ...s };
+      state.shells = calcShells(state.z);
+      document.getElementById('hTitle').textContent = (state.title || '').toUpperCase();
+      document.getElementById('hSub').textContent = state.subtitle || `Capas electrónicas: [${state.shells.join(', ')}]`;
+      document.getElementById('hTag').textContent = `MODO // ${(state.preset || 'ATOM').toUpperCase()}`;
+    }
+    window.updateHologram = applyState;
+    applyState(state);
+
+    function closeHolo() {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.close_window) {
+        window.pywebview.api.close_window();
+      } else {
+        window.close();
+      }
+    }
+
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    let rotX = 0.45, rotY = 0.55, zoom = 1.05, drag = false, lx = 0, ly = 0, t = 0;
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = innerWidth * dpr;
+      canvas.height = innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    addEventListener('resize', resize);
+    resize();
+
+    canvas.addEventListener('pointerdown', (e) => { drag = true; lx = e.clientX; ly = e.clientY; });
+    addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      rotY += (e.clientX - lx) * 0.009;
+      rotX += (e.clientY - ly) * 0.009;
+      lx = e.clientX; ly = e.clientY;
+    });
+    addEventListener('pointerup', () => { drag = false; });
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      zoom = Math.max(0.55, Math.min(2.2, zoom - e.deltaY * 0.001));
+    }, { passive: false });
+
+    function r3(x, y, z, ax, ay) {
+      const cy = Math.cos(ay), sy = Math.sin(ay);
+      const x1 = x * cy - z * sy, z1 = z * cy + x * sy;
+      const cx = Math.cos(ax), sx = Math.sin(ax);
+      return { x: x1, y: y * cx - z1 * sx, z: z1 * cx + y * sx };
+    }
+
+    function draw() {
+      t += 0.02;
+      if (!drag) rotY += 0.006;
+      const w = innerWidth, h = innerHeight, cx = w / 2, cy = h / 2 + 10;
+      ctx.clearRect(0, 0, w, h);
+
+      // HUD reticle
+      const rr = Math.min(w, h) * 0.41;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.26)';
+      ctx.setLineDash([7, 6]);
+      ctx.beginPath(); ctx.arc(cx, cy, rr, t * 0.25, t * 0.25 + Math.PI * 1.7); ctx.stroke();
+      ctx.setLineDash([2, 8]);
+      ctx.beginPath(); ctx.arc(cx, cy, rr * 0.86, -t * 0.35, -t * 0.35 + Math.PI * 1.45); ctx.stroke();
+      ctx.restore();
+
+      const fov = 400;
+      const proj = (p) => {
+        const s = (fov / (fov + p.z)) * zoom;
+        return { x: cx + p.x * s, y: cy + p.y * s, s };
+      };
+
+      if (state.preset === 'dna') {
+        for (let i = -16; i <= 16; i++) {
+          const y = i * 9, a = i * 0.38 + t * 2;
+          const p1 = proj(r3(Math.cos(a) * 58, y, Math.sin(a) * 58, rotX, rotY));
+          const p2 = proj(r3(Math.cos(a + Math.PI) * 58, y, Math.sin(a + Math.PI) * 58, rotX, rotY));
+          ctx.strokeStyle = 'rgba(56,189,248,0.4)';
+          ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+          [p1, p2].forEach((p, idx) => {
+            ctx.beginPath(); ctx.arc(p.x, p.y, 4.6 * p.s, 0, Math.PI * 2);
+            ctx.fillStyle = idx === 0 ? '#38bdf8' : '#10b981'; ctx.fill();
+          });
+        }
+      } else if (state.preset === 'solar_system') {
+        const sun = proj(r3(0, 0, 0, rotX, rotY));
+        ctx.beginPath(); ctx.arc(sun.x, sun.y, 18 * sun.s, 0, Math.PI * 2);
+        ctx.fillStyle = '#f59e0b'; ctx.shadowBlur = 24; ctx.shadowColor = '#f59e0b'; ctx.fill(); ctx.shadowBlur = 0;
+        [46, 74, 106, 140, 175].forEach((rad, idx) => {
+          ctx.beginPath();
+          for (let k = 0; k <= 44; k++) {
+            const a = (k / 44) * Math.PI * 2;
+            const pt = proj(r3(Math.cos(a) * rad, 0, Math.sin(a) * rad, rotX, rotY));
+            k === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y);
+          }
+          ctx.strokeStyle = 'rgba(56,189,248,0.22)'; ctx.stroke();
+          const ang = t * (1.9 / (idx + 1)) + idx;
+          const pl = proj(r3(Math.cos(ang) * rad, 0, Math.sin(ang) * rad, rotX, rotY));
+          ctx.beginPath(); ctx.arc(pl.x, pl.y, 5.2 * pl.s, 0, Math.PI * 2);
+          ctx.fillStyle = ['#94a3b8', '#fbbf24', '#38bdf8', '#f87171', '#c084fc'][idx]; ctx.fill();
+        });
+      } else if (state.preset === 'network') {
+        const pts = state.nodes.map((label, idx) => {
+          if (idx === 0) return { label, ...proj(r3(0, 0, 0, rotX, rotY)) };
+          const a = ((idx - 1) / Math.max(1, state.nodes.length - 1)) * Math.PI * 2 + t * 0.35;
+          return { label, ...proj(r3(Math.cos(a) * 115, Math.sin(a) * 82, ((idx % 2) * 2 - 1) * 40, rotX, rotY)) };
+        });
+        for (let i = 1; i < pts.length; i++) {
+          ctx.strokeStyle = 'rgba(56,189,248,0.48)';
+          ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[i].x, pts[i].y); ctx.stroke();
+        }
+        pts.forEach((p, idx) => {
+          ctx.beginPath(); ctx.arc(p.x, p.y, (idx === 0 ? 10 : 6.5) * p.s, 0, Math.PI * 2);
+          ctx.fillStyle = idx === 0 ? '#f59e0b' : '#38bdf8'; ctx.fill();
+          ctx.font = '12px Consolas, monospace'; ctx.fillStyle = '#e2f1ff';
+          ctx.fillText(p.label, p.x + 10, p.y + 4);
+        });
+      } else if (state.preset === 'arc_reactor') {
+        [38, 68, 98, 128].forEach((rad, idx) => {
+          const segs = 12 + idx * 4;
+          for (let i = 0; i < segs; i++) {
+            const a = (i / segs) * Math.PI * 2 + t * (idx % 2 === 0 ? 0.6 : -0.5);
+            const p = proj(r3(Math.cos(a) * rad, Math.sin(a) * rad, (idx - 1.5) * 16, rotX, rotY));
+            ctx.beginPath(); ctx.arc(p.x, p.y, (idx === 0 ? 4.2 : 2.9) * p.s, 0, Math.PI * 2);
+            ctx.fillStyle = idx === 0 ? '#fff' : '#38bdf8'; ctx.fill();
+          }
+        });
+        const core = proj(r3(0, 0, 0, rotX, rotY));
+        ctx.beginPath(); ctx.arc(core.x, core.y, 22 * core.s, 0, Math.PI * 2);
+        ctx.fillStyle = '#7dd3fc'; ctx.shadowBlur = 32; ctx.shadowColor = '#38bdf8'; ctx.fill(); ctx.shadowBlur = 0;
+      } else {
+        // Atom 3D
+        state.shells.forEach((count, sIdx) => {
+          const rad = 48 + sIdx * 28;
+          for (let i = 0; i < count; i++) {
+            const tiltA = (i / Math.max(1, count)) * Math.PI + sIdx * 0.52;
+            const tiltB = ((i % 3) - 1) * 0.65;
+            if (i < 6) {
+              ctx.beginPath();
+              for (let k = 0; k <= 38; k++) {
+                const a = (k / 38) * Math.PI * 2;
+                const q = r3(Math.cos(a) * rad, Math.sin(a) * rad, 0, tiltA, tiltB);
+                const pt = proj(r3(q.x, q.y, q.z, rotX, rotY));
+                k === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y);
+              }
+              ctx.strokeStyle = 'rgba(56,189,248,0.22)'; ctx.stroke();
+            }
+            const ang = t * (2.1 - sIdx * 0.2) + (i / count) * Math.PI * 2;
+            const q = r3(Math.cos(ang) * rad, Math.sin(ang) * rad, 0, tiltA, tiltB);
+            const pt = proj(r3(q.x, q.y, q.z, rotX, rotY));
+            ctx.beginPath(); ctx.arc(pt.x, pt.y, Math.max(2.6, 4.3 * pt.s), 0, Math.PI * 2);
+            ctx.fillStyle = '#7dd3fc'; ctx.shadowBlur = 12; ctx.shadowColor = '#38bdf8'; ctx.fill(); ctx.shadowBlur = 0;
+          }
+        });
+        const nuc = Math.min(28, Math.max(2, state.z * 2));
+        for (let i = 0; i < nuc; i++) {
+          const phi = Math.acos(1 - 2 * (i + 0.5) / nuc);
+          const th = Math.PI * (1 + Math.sqrt(5)) * i;
+          const p = proj(r3(12 * Math.sin(phi) * Math.cos(th), 12 * Math.sin(phi) * Math.sin(th), 12 * Math.cos(phi), rotX + t, rotY - t));
+          ctx.beginPath(); ctx.arc(p.x, p.y, 5 * p.s, 0, Math.PI * 2);
+          ctx.fillStyle = i % 2 === 0 ? '#38bdf8' : '#f59e0b'; ctx.fill();
+        }
+      }
+      requestAnimationFrame(draw);
+    }
+    draw();
+  </script>
+</body>
+</html>
