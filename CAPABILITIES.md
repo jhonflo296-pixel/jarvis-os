@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.1)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.2)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`31`)
+## 1. Catálogo Verificado de Herramientas Registradas (`34`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -13,6 +13,8 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `calculate_trading_risk` | `R0` | `deterministic_risk_math` | Calcula tamaño exacto de posición, riesgo monetario, ratio R:R y tasa de acierto de equilibrio. |
 | `delete_file` | `R2` | `file_absent` | Elimina un archivo autorizado (siempre exige aprobación humana vinculada por hash). |
 | `diagnose_system_errors` | `R0` | `windows_event_log` | Inspecciona errores críticos recientes (Nivel 2) en los registros `System` y `Application` de Windows y propone acciones. |
+| `evaluate_financial_scenario` | `R0` | `financial_npv_irr_decision` | Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y colchón de liquidez). |
+| `evaluate_investment_decision` | `R1` | `quantitative_investment_decision` | Emite veredicto cuantitativo multi-timeframe (`COMPRAR/MANTENER/VENDER`), puntuación `-100..100`, entrada, SL, TP1/TP2, Sharpe y ejecución opcional en Paper. |
 | `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
 | `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
@@ -31,6 +33,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `read_text_file` | `R0` | `file_sha256` | Lee texto de un archivo autorizado marcado como observación no confiable (`PromptInjectionGuard`). |
 | `run_approved_shell` | `R2` | `subprocess_exit_code` | Ejecuta comandos autorizados de PowerShell o CMD (`shell=False`) dentro del workspace; comandos destructivos escalan a `R3`. |
 | `run_code_checks` | `R0` | `pytest_exit_code` | Ejecuta `pytest` dentro de un proyecto autorizado devolviendo comando, código de salida real y fecha. |
+| `scan_market_opportunities` | `R0` | `multi_asset_portfolio_ranking` | Escanea activos globales (cripto, acciones, S&P 500, oro, divisas), detecta régimen de mercado y construye asignación óptima de portafolio. |
 | `search_files` | `R0` | `filesystem_glob` | Busca archivos y carpetas recursivamente dentro de una raíz autorizada. |
 | `search_rag_memory` | `R0` | `sqlite_fts5_vector_provenance` | Busca conocimiento con citas exactas en RAG híbrido (`FTS5` + vectores 384d) y memoria SQLite multicapa. |
 | `send_external_message` | `R2` | `none` | Prepara/envía un mensaje externo (siempre exige aprobación humana explícita `R2`). |
@@ -39,6 +42,6 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
 
 ## 2. Subsistema de Voz, Visión y Permisos Persistentes
-- **Voz en Vivo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional Gemini Live (`gemini-3.8-live`, voz `Orus`, 16 kHz / 24 kHz) + indicador visual en borde inferior (`DesktopIndicatorWidget`) + supresión de eco y *barge-in* (`AdaptiveVoiceGate`) + modos de escucha seleccionables (`continuous`, `wakeword` `"JARVIS"`, `push_to_talk`) y respaldo local `SAPI`.
+- **Voz en Vivo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional Gemini Live (`gemini-3.8-live`, voz `Orus`, 16 kHz / 24 kHz) con *jitter pre-buffer* circular continuo (`160 ms`), callback PortAudio `RawOutputStream` sin bloqueos ni cortes entre paquetes, reanudación de sesión (`SessionResumptionConfig`), supresión de eco y *barge-in* sostenido (`2` fotogramas, `2600` RMS) + modos de escucha (`continuous`, `wakeword`, `push_to_talk`).
 - **Visión Continua Segura**: Transmisión en vivo `1280x720` cuando está autorizada y captura Full-HD bajo demanda con detección de cambios y OCR local (`Windows.Media.Ocr`), bloqueando únicamente gestores de secretos nativos (`KeePass`, `1Password`, `Bitwarden`, `LastPass`, `Windows Security`, `CredentialUIBroker`, `User Account Control`) o cuando el usuario apaga `PANTALLA OFF`.
 - **Permisos Persistentes y Temporales (`PersistentPermissionManager`)**: Controles por recurso (`screen`, `microphone`, `files`, `keyboard_mouse`, `shell_commands`, `browser`, `trading_paper`), concesiones permanentes o con expiración TTL en minutos por herramienta o aplicación, revocación inmediata desde UI o API (`/v1/permissions/*`) y bloqueo estricto de concesión persistente ciega sobre acciones irreversibles o financieras (`IRREVERSIBLE_OR_FINANCIAL_TOOLS`).

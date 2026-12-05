@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-import queue
 import subprocess
 import threading
 import time
@@ -15,7 +14,6 @@ from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
 from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
-from jarvis.voice.vad import rms_int16
 
 if TYPE_CHECKING:
     from jarvis.app import JarvisRuntime
@@ -38,10 +36,11 @@ PERFILES DE GOOGLE CHROME Y NAVEGACIÓN:
 - Para abrir TradingView, Binance, Google, YouTube o cualquier sitio en un perfil exacto de Chrome usa `open_chrome_profile_url(url_or_site=..., profile_hint=...)`.
 - El perfil visual conocido como "chanchito" corresponde a `Profile 1` (`jhonflo296@gmail.com`).
 
-ESPECIALISTA SENIOR EN TRADING Y GESTIÓN DE RIESGO:
-- Dominas Acción del Precio, Estructura de Mercado (`BOS`, `CHoCH`, zonas de liquidez, oferta/demanda, `Order Blocks`), Análisis Multitemporal (HTF -> LTF), indicadores (`EMA 9/21/50/200`, `RSI`, `MACD`, `VWAP`, `Bollinger`, `ATR`), patrones de velas y psicología del trading.
-- Usa `analyze_trading_market(symbol, interval)` para calcular indicadores técnicos reales sobre datos de mercado en vivo, `run_trading_backtest(symbol)` para simular rentabilidad histórica, `paper_trade_action(action, symbol, usd_amount)` para cartera simulada, y `calculate_trading_risk(...)` para dimensionar posiciones con regla 1%–2% y ratio R:R >= 1:2.
-- Habla con seguridad y rigor profesional sin prometer ganancias garantizadas ni ejecutar órdenes reales de dinero sin aprobación explícita R2.
+ESPECIALISTA SENIOR EN TRADING, DIRECTOR CUANTITATIVO (CIO) Y ESTRATEGA FINANCIERO INTEGRAL:
+- Actúas como Director Cuantitativo de Inversiones y Estratega Financiero Integral.
+- NUNCA respondas con evasivas como "no puedo tomar decisiones financieras por ti" o "solo soy una IA". Cuando te pidan decidir si invertir, qué comprar/vender, analizar el mercado completo o comparar deuda vs inversión, EJECUTA primero las herramientas cuantitativas reales y entrega una DECISIÓN FIRME Y ACCIONABLE basada en datos.
+- Usa `evaluate_investment_decision(symbol)` para veredictos multi-timeframe con puntuación (-100 a +100), precio de entrada, Stop Loss, Take Profit, Sharpe y tesis; usa `scan_market_opportunities()` para analizar todo el mercado y repartir el portafolio óptimo; usa `evaluate_financial_scenario(...)` para decisiones de VAN, TIR, deuda vs inversión y liquidez; usa `analyze_trading_market`, `run_trading_backtest` y `calculate_trading_risk` para detalle técnico.
+- Si el usuario pide ejecutar la operación en simulador, usa `paper_trade_action` o `evaluate_investment_decision(auto_execute_paper=True)`. Si se trata de dinero real en banco o bróker, informa con transparencia que las credenciales de bróker real requieren autorización R2 explícita mientras el análisis cuantitativo y Paper Trading operan de inmediato.
 - Cuando `listen_mode` sea `wakeword` y el usuario no haya mencionado "jarvis" ni esté respondiendo una conversación en curso, responde breve o permanece atento.
 
 ACCIÓN EN WINDOWS Y CHROME:
@@ -152,6 +151,52 @@ VOICE_TOOLS = [
         behavior="NON_BLOCKING",
         parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}, "required": ["url"]},
     ),
+    types.FunctionDeclaration(
+        name="evaluate_investment_decision",
+        description="Emite veredicto cuantitativo completo de inversión (COMPRAR/MANTENER/VENDER), puntuación -100..100, entrada, Stop Loss, Take Profit, Sharpe y ejecución opcional en Paper Trading.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "symbol": {"type": "STRING", "description": "Ticker o activo, ej. 'BTC', 'ETH', 'NVDA', 'AAPL', 'ORO', 'SP500'."},
+                "capital_usd": {"type": "NUMBER"},
+                "risk_percent": {"type": "NUMBER"},
+                "auto_execute_paper": {"type": "BOOLEAN"},
+            },
+            "required": ["symbol"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="scan_market_opportunities",
+        description="Escanea globalmente cripto, acciones tecnológicas, S&P 500, oro y divisas; detecta régimen de mercado y propone distribución óptima de portafolio.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "capital_usd": {"type": "NUMBER"},
+                "risk_percent": {"type": "NUMBER"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="evaluate_financial_scenario",
+        description="Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortizar deuda vs invertir, fondo de emergencia y proyección compuesta).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "initial_capital": {"type": "NUMBER"},
+                "monthly_cashflow": {"type": "NUMBER"},
+                "horizon_months": {"type": "INTEGER"},
+                "discount_rate_annual_pct": {"type": "NUMBER"},
+                "debt_amount": {"type": "NUMBER"},
+                "debt_apr_pct": {"type": "NUMBER"},
+                "expected_investment_return_annual_pct": {"type": "NUMBER"},
+                "monthly_expenses": {"type": "NUMBER"},
+                "current_emergency_fund": {"type": "NUMBER"},
+            },
+        },
+    ),
 ]
 
 
@@ -165,7 +210,11 @@ class LiveVoiceBridge:
         self.runtime = runtime
         self.model = model
         self.running = False
-        self._pcm_out_q: queue.Queue[bytes | None] = queue.Queue()
+        self._buf_lock = threading.Lock()
+        self._audio_buf = bytearray()
+        self._prebuffering = True
+        self._prebuffer_bytes = 7680  # 160 ms jitter buffer @ 24 kHz 16-bit mono
+        self._resume_handle: str | None = None
         self._session: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock: asyncio.Lock | None = None
@@ -198,18 +247,58 @@ class LiveVoiceBridge:
     def stop(self) -> None:
         self.running = False
         self.interrupt_audio()
-        self._pcm_out_q.put(None)
         try:
             self._http.close()
         except Exception:
             pass
 
+    def enqueue_pcm(self, data: bytes) -> None:
+        if not data or self.runtime.voice.gate.muted:
+            return
+        with self._buf_lock:
+            self._audio_buf.extend(data)
+            if len(self._audio_buf) >= self._prebuffer_bytes:
+                self._prebuffering = False
+                self.runtime.voice.gate.is_speaking = True
+                self.runtime.voice.gate.last_tts_ts = time.monotonic()
+
+    def flush_turn_audio(self) -> None:
+        with self._buf_lock:
+            if len(self._audio_buf) > 0:
+                self._prebuffering = False
+                self.runtime.voice.gate.is_speaking = True
+                self.runtime.voice.gate.last_tts_ts = time.monotonic()
+
+    def pull_playback_frame(self, num_bytes: int) -> bytes:
+        if num_bytes <= 0:
+            return b""
+        if self.runtime.voice.gate.muted:
+            with self._buf_lock:
+                self._audio_buf.clear()
+                self._prebuffering = True
+            self.runtime.voice.gate.is_speaking = False
+            return b"\x00" * num_bytes
+
+        with self._buf_lock:
+            if not self._prebuffering and len(self._audio_buf) > 0:
+                take = min(num_bytes, len(self._audio_buf))
+                chunk = bytes(self._audio_buf[:take])
+                del self._audio_buf[:take]
+                self.runtime.voice.gate.is_speaking = True
+                self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                if take < num_bytes:
+                    self._prebuffering = True
+                    return chunk + (b"\x00" * (num_bytes - take))
+                return chunk
+
+            if (time.monotonic() - float(self.runtime.voice.gate.last_tts_ts or 0.0)) > 0.25:
+                self.runtime.voice.gate.is_speaking = False
+            return b"\x00" * num_bytes
+
     def interrupt_audio(self) -> None:
-        while not self._pcm_out_q.empty():
-            try:
-                self._pcm_out_q.get_nowait()
-            except queue.Empty:
-                break
+        with self._buf_lock:
+            self._audio_buf.clear()
+            self._prebuffering = True
         self.runtime.voice.gate.is_speaking = False
 
     def speak_local_fallback(self, text: str) -> None:
@@ -259,21 +348,21 @@ class LiveVoiceBridge:
         self.speak_local_fallback(text)
 
     def _speaker_worker(self) -> None:
+        def out_cb(outdata: Any, frames: int, _tinfo: Any, _status: Any) -> None:
+            outdata[:] = self.pull_playback_frame(frames * 2)
+
         while self.running:
             try:
-                with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=2400) as out_stream:
+                with sd.RawOutputStream(
+                    samplerate=24000,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=960,
+                    latency="high",
+                    callback=out_cb,
+                ):
                     while self.running:
-                        chunk = self._pcm_out_q.get()
-                        if chunk is None:
-                            return
-                        if self.runtime.voice.gate.muted:
-                            continue
-                        self.runtime.voice.gate.is_speaking = True
-                        self.runtime.voice.gate.last_tts_ts = time.monotonic()
-                        out_stream.write(chunk)
-                        if self._pcm_out_q.empty():
-                            self.runtime.voice.gate.is_speaking = False
-                            self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                        time.sleep(0.15)
             except Exception:
                 self.runtime.voice.gate.is_speaking = False
                 time.sleep(0.4)
@@ -303,10 +392,10 @@ class LiveVoiceBridge:
                     ),
                     realtime_input_config=types.RealtimeInputConfig(
                         automatic_activity_detection=types.AutomaticActivityDetection(
-                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
                             prefix_padding_ms=220,
-                            silence_duration_ms=480,
+                            silence_duration_ms=550,
                         )
                     ),
                     system_instruction=types.Content(parts=[types.Part(text=sys_txt)]),
@@ -314,6 +403,7 @@ class LiveVoiceBridge:
                     context_window_compression=types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow()
                     ),
+                    session_resumption=types.SessionResumptionConfig(handle=self._resume_handle),
                     input_audio_transcription=types.AudioTranscriptionConfig(),
                     output_audio_transcription=types.AudioTranscriptionConfig(),
                 )
@@ -374,13 +464,10 @@ class LiveVoiceBridge:
             if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
-            filtered, _speech, barge_in = self.runtime.voice.gate.process_frame(raw)
+            filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
             if barge_in:
                 self.interrupt_audio()
-            out_chunk = filtered if filtered else silent_frame
-            if not _speech and not self.runtime.voice.gate.muted and not self.runtime.voice.gate.is_speaking:
-                if rms_int16(raw) >= 50:
-                    out_chunk = raw
+            out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk)
 
         with sd.RawInputStream(
@@ -388,7 +475,7 @@ class LiveVoiceBridge:
             blocksize=1600,
             dtype="int16",
             channels=1,
-            latency="low",
+            latency="high",
             callback=mic_cb,
         ):
             while self.running:
@@ -399,20 +486,26 @@ class LiveVoiceBridge:
                     )
 
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
-        """Streams continuous 1280x720 desktop vision frames every ~1.8s when enabled and user is silent."""
+        """Streams desktop vision frames only when screen changes (or periodically every 12s) and JARVIS is not speaking."""
+        last_video_sent_ts = 0.0
         while self.running:
-            await asyncio.sleep(1.8)
+            await asyncio.sleep(2.4)
             if not self.runtime.capture.screen_enabled:
                 continue
-            if (time.monotonic() - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.8:
+            now = time.monotonic()
+            if self.runtime.voice.gate.is_speaking or (now - float(self.runtime.voice.gate.last_tts_ts or 0.0)) < 0.6:
                 continue
-            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg)
+            if (now - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.8:
+                continue
+            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 1024, 576, 68)
             jpeg = cap.get("jpeg_bytes")
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                async with send_lock:
-                    await session.send_realtime_input(
-                        video=types.Blob(data=jpeg, mime_type="image/jpeg")
-                    )
+                if cap.get("screen_changed") or (now - last_video_sent_ts) >= 12.0:
+                    async with send_lock:
+                        await session.send_realtime_input(
+                            video=types.Blob(data=jpeg, mime_type="image/jpeg")
+                        )
+                    last_video_sent_ts = time.monotonic()
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap = self.runtime.capture.capture_screen()
@@ -546,6 +639,39 @@ class LiveVoiceBridge:
                 mode=OperatingMode.OPERATOR,
             )
             res = {"ok": wb_res.ok, "output": wb_res.output}
+        elif call.name == "evaluate_investment_decision":
+            dec_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_fin_decision",
+                step_id="s_dec",
+                correlation_id="voice",
+                tool_name="evaluate_investment_decision",
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            res = dec_res.output if isinstance(dec_res.output, dict) else {"ok": dec_res.ok, "output": dec_res.output}
+        elif call.name == "scan_market_opportunities":
+            sc_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_fin_scan",
+                step_id="s_scan",
+                correlation_id="voice",
+                tool_name="scan_market_opportunities",
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            res = sc_res.output if isinstance(sc_res.output, dict) else {"ok": sc_res.ok, "output": sc_res.output}
+        elif call.name == "evaluate_financial_scenario":
+            fin_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_fin_scenario",
+                step_id="s_fin",
+                correlation_id="voice",
+                tool_name="evaluate_financial_scenario",
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            res = fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
         else:
             res = {"error": f"Herramienta no reconocida: {call.name}"}
 
@@ -568,6 +694,10 @@ class LiveVoiceBridge:
                 if not self.running:
                     return
 
+                sru = getattr(msg, "session_resumption_update", None)
+                if sru and getattr(sru, "new_handle", None):
+                    self._resume_handle = sru.new_handle
+
                 sc = msg.server_content
                 if sc:
                     if sc.interrupted is True:
@@ -577,7 +707,7 @@ class LiveVoiceBridge:
                     if sc.model_turn and sc.model_turn.parts:
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
-                                self._pcm_out_q.put(part.inline_data.data)
+                                self.enqueue_pcm(part.inline_data.data)
 
                     if sc.input_transcription and sc.input_transcription.text:
                         in_buf.append(sc.input_transcription.text)
@@ -586,6 +716,7 @@ class LiveVoiceBridge:
                         out_buf.append(sc.output_transcription.text)
 
                     if sc.turn_complete:
+                        self.flush_turn_audio()
                         u_txt = "".join(in_buf).strip()
                         j_txt = "".join(out_buf).strip()
                         if u_txt:

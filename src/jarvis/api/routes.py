@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from jarvis.api.authentication import make_auth_dependency
 from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import MemoryRecord, OperatingMode, UserRequest
+from jarvis.tools.trading import scan_market_opportunities
 
 
 class MissionSubmit(BaseModel):
@@ -42,6 +43,16 @@ class ResourcePermissionBody(BaseModel):
 class GrantPermissionBody(BaseModel):
     tool_name: str
     ttl_minutes: int | None = None
+
+
+class TradingDecisionBody(BaseModel):
+    symbol: str = "BTC-USD"
+    capital_usd: float | None = None
+    risk_percent: float = 1.5
+    auto_execute_paper: bool = False
+    closes_1d: list[float] | None = None
+    highs_1d: list[float] | None = None
+    lows_1d: list[float] | None = None
 
 
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
@@ -166,6 +177,25 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/trading/paper", dependencies=[auth_dep])
     def get_paper_portfolio() -> dict[str, Any]:
         return runtime.paper_trading.report()
+
+    @app.post("/v1/trading/decision", dependencies=[auth_dep])
+    def evaluate_trading_decision(body: TradingDecisionBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_trading_decision",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="evaluate_investment_decision",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/trading/scan", dependencies=[auth_dep])
+    def scan_trading_markets(capital_usd: float = 10000.0) -> dict[str, Any]:
+        return scan_market_opportunities(capital_usd=capital_usd)
 
     @app.get("/v1/integrations", dependencies=[auth_dep])
     def get_integrations() -> list[dict[str, Any]]:

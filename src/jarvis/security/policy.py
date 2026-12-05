@@ -40,6 +40,8 @@ class DeterministicPolicyEngine:
         "analyze_web_page": "browser",
         "web_search": "browser",
         "playwright_multi_step": "browser",
+        "evaluate_investment_decision": "trading_paper",
+        "paper_trade_simulator": "trading_paper",
     }
 
     def __init__(

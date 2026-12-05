@@ -194,6 +194,52 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Estado de pruebas y compilación con salida real",
                 "idempotent": True,
             })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "análisis de todo",
+                "analisis de todo",
+                "dónde invertir",
+                "donde invertir",
+                "portafolio",
+                "mejores inversiones",
+                "escanea el mercado",
+                "decisiones financieras",
+                "decisiones de inversión",
+                "decisiones de inversion",
+            )
+        ):
+            steps.append({
+                "step_id": "s1",
+                "title": "Escanear oportunidades globales y asignar portafolio óptimo",
+                "tool_name": "scan_market_opportunities",
+                "arguments": {"capital_usd": 10000.0, "risk_percent": 1.5},
+                "expected_outcome": "Ranking cuantitativo multi-activo y asignación recomendada",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("deuda", "flujo de caja", "escenario financiero", "negocio", "préstamo", "prestamo", "van ", "tir ")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Evaluar escenario financiero integral (VAN, TIR y deuda)",
+                "tool_name": "evaluate_financial_scenario",
+                "arguments": {},
+                "expected_outcome": "Decisión financiera objetiva con VAN, TIR y comparativa deuda vs inversión",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("decisión de inversión", "decision de inversion", "decisión financiera", "decision financiera", "toma una decisión", "invertir en", "debo comprar", "conviene comprar")):
+            sym = "BTC-USD"
+            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
+                if token.lower() in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Evaluar decisión cuantitativa de inversión ({sym})",
+                "tool_name": "evaluate_investment_decision",
+                "arguments": {"symbol": sym, "capital_usd": 10000.0, "risk_percent": 1.5},
+                "expected_outcome": "Veredicto, puntuación -100..100, entrada, SL y TP",
+                "idempotent": True,
+            })
         elif any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")):
             email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
             prof_hint = email_m.group(0) if email_m else ("chanchito" if "chanchito" in unquoted_low else "")

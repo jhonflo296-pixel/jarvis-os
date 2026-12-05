@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from jarvis.tools.browser import resolve_chrome_profile
 from jarvis.tools.trading import (
+    analyze_financial_scenario,
     calculate_position_risk,
+    compute_quantitative_decision,
     compute_technical_indicators,
     normalize_ticker_symbol,
 )
@@ -67,3 +69,64 @@ def test_chrome_profile_resolution_aliases_and_fuzzy_email() -> None:
 
     p_exact = resolve_chrome_profile("jhonflo296@gmail.com", profiles_map=fake_profiles)
     assert p_exact == ("Profile 1", "jhonflo296@gmail.com")
+
+
+def test_quantitative_decision_bullish_bearish_and_financial_scenarios() -> None:
+    # Strong steady uptrend -> BUY / STRONG BUY
+    bull_c = [100.0 + i * 1.15 + ((i % 4) * 0.2) for i in range(80)]
+    bull_h = [x + 1.4 for x in bull_c]
+    bull_lo = [x - 0.8 for x in bull_c]
+    bull_v = [1000.0 for _ in range(75)] + [1800.0 for _ in range(5)]
+    dec_bull = compute_quantitative_decision(
+        "BTC",
+        bull_c,
+        bull_h,
+        bull_lo,
+        bull_v,
+        closes_1h=[x * 1.001 for x in bull_c[-30:]],
+        capital_usd=10000.0,
+        risk_percent=1.5,
+    )
+    assert dec_bull["ok"] is True
+    assert dec_bull["conviction_score"] >= 20
+    assert "COMPRAR" in dec_bull["verdict"]
+    assert dec_bull["stop_loss"] < dec_bull["entry_price"] < dec_bull["take_profit_1"] < dec_bull["take_profit_2"]
+    assert dec_bull["risk_metrics"]["sharpe_ratio"] > 0.0
+    assert len(dec_bull["thesis"]) >= 3
+
+    # Clear downtrend -> SELL / STRONG SELL
+    bear_c = [250.0 - i * 1.3 for i in range(80)]
+    bear_h = [x + 0.9 for x in bear_c]
+    bear_lo = [x - 1.4 for x in bear_c]
+    dec_bear = compute_quantitative_decision("NVDA", bear_c, bear_h, bear_lo, bull_v)
+    assert dec_bear["conviction_score"] <= -20
+    assert "VENDER" in dec_bear["verdict"] or "EVITAR" in dec_bear["verdict"]
+
+    # Financial scenario 1: expensive debt (28% APR > 10% expected return)
+    fin_debt = analyze_financial_scenario(
+        {
+            "initial_capital": 5000.0,
+            "debt_amount": 4000.0,
+            "debt_apr_pct": 28.0,
+            "expected_investment_return_annual_pct": 10.0,
+            "monthly_expenses": 1000.0,
+            "current_emergency_fund": 4000.0,
+        }
+    )
+    assert fin_debt["decision"] == "PRIORIZAR PAGO DE DEUDA CARA"
+    assert fin_debt["debt_interest_saved"] > 0
+
+    # Financial scenario 2: positive NPV / IRR project
+    fin_proj = analyze_financial_scenario(
+        {
+            "initial_capital": 5000.0,
+            "monthly_cashflow": 350.0,
+            "horizon_months": 24,
+            "discount_rate_annual_pct": 10.0,
+            "monthly_expenses": 1000.0,
+            "current_emergency_fund": 5000.0,
+        }
+    )
+    assert fin_proj["npv_usd"] is not None and fin_proj["npv_usd"] > 0
+    assert fin_proj["irr_annual_pct"] is not None and fin_proj["irr_annual_pct"] > 10.0
+    assert "APROBAR" in fin_proj["decision"]

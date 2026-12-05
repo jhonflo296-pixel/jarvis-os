@@ -31,7 +31,11 @@ from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import OperatingMode, UserRequest
 from jarvis.tools.browser import list_chrome_profiles
 from jarvis.tools.hardware import collect_real_hardware_telemetry
-from jarvis.tools.trading import fetch_market_analysis, run_strategy_backtest
+from jarvis.tools.trading import (
+    fetch_market_analysis,
+    run_strategy_backtest,
+    scan_market_opportunities,
+)
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
 
 
@@ -326,9 +330,18 @@ class JarvisMainWindow(QMainWindow):
         trd_top.addWidget(self.trd_symbol)
         b_trd_an = QPushButton("Analizar y Backtest")
         b_trd_an.clicked.connect(self._run_trading_preview)
+        b_trd_dec = QPushButton("Decisión IA (Activo)")
+        b_trd_dec.clicked.connect(self._run_investment_decision)
+        b_trd_scan = QPushButton("Escáner Global + Portafolio")
+        b_trd_scan.clicked.connect(self._run_global_scanner)
+        b_trd_exec = QPushButton("Ejecutar Decisión en Paper")
+        b_trd_exec.clicked.connect(self._execute_ai_paper_decision)
         b_trd_rst = QPushButton("Reiniciar Paper $10,000")
         b_trd_rst.clicked.connect(self._reset_paper_portfolio)
         trd_top.addWidget(b_trd_an)
+        trd_top.addWidget(b_trd_dec)
+        trd_top.addWidget(b_trd_scan)
+        trd_top.addWidget(b_trd_exec)
         trd_top.addWidget(b_trd_rst)
         trd_lay.addLayout(trd_top)
         self.trd_view = QTextEdit()
@@ -516,6 +529,54 @@ class JarvisMainWindow(QMainWindow):
             f"Backtest EMA 9/21+RSI ({bt['candles']} velas): Retorno={bt['total_return_pct']}% vs Buy&Hold={bt['buy_and_hold_pct']}%\n"
             f"Max Drawdown: {bt['max_drawdown_pct']}% | Win Rate: {bt['win_rate_pct']}% | Trades: {bt['trades_count']}"
         )
+
+    def _run_investment_decision(self, *, auto_execute_paper: bool = False) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_trading_decision",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="evaluate_investment_decision",
+            arguments={"symbol": sym, "risk_percent": 1.5, "auto_execute_paper": auto_execute_paper},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo evaluar decisión para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        lines = [
+            f"VEREDICTO {out['symbol']}: {out['verdict']} | Score: {out['conviction_score']}/100 (Confianza {out['confidence_pct']}%)",
+            f"Entrada: {out['entry_price']} | Stop Loss: {out['stop_loss']} | TP1: {out['take_profit_1']} | TP2: {out['take_profit_2']}",
+            f"Capital sugerido: ${out['recommended_capital_usd']} USD | R:R {out['position_plan'].get('rr_ratio')}:1 | Sharpe: {out['risk_metrics'].get('sharpe_ratio')}",
+            "Tesis cuantitativa:",
+            *[f"  • {t}" for t in out.get("thesis", [])],
+        ]
+        if out.get("paper_execution"):
+            lines.append(f"Ejecución Paper: {out['paper_execution']}")
+        rep = self.runtime.paper_trading.report()
+        lines.append(f"Portafolio Paper -> Cash: ${rep['cash_usd']} USD | Posiciones: {rep['positions']}")
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _run_global_scanner(self) -> None:
+        cash = float(self.runtime.paper_trading.report().get("cash_usd") or 10000.0)
+        res = scan_market_opportunities(capital_usd=cash)
+        if not res.get("ok"):
+            self.trd_view.setPlainText(f"Error en escáner global: {res.get('error')}")
+            return
+        lines = [
+            f"Régimen de mercado: {res['market_regime']} | Activos analizados: {res['scanned_count']} | Capital: ${res['capital_usd']} USD",
+            f"Mejor oportunidad: {res['top_pick']['symbol']} ({res['top_pick']['verdict']}, Score {res['top_pick']['conviction_score']})",
+            "\nAsignación recomendada de portafolio:",
+        ]
+        for a in res.get("portfolio_allocation", []):
+            lines.append(f"  - {a['symbol']}: {a['allocation_pct']}% (${a['amount_usd']} USD) — {a['verdict']}")
+        lines.append("\nRanking completo:")
+        for r in res.get("ranking", []):
+            lines.append(f"  * {r['symbol']}: {r['verdict']} | Score {r['conviction_score']} | Sharpe {r['sharpe_ratio']} | Entrada {r['entry_price']}")
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _execute_ai_paper_decision(self) -> None:
+        self._run_investment_decision(auto_execute_paper=True)
 
     def _refresh_ecosystem(self) -> None:
         mons = self.runtime.capture.list_monitors()

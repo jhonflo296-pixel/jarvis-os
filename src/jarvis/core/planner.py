@@ -45,7 +45,11 @@ class CognitivePlanner:
                 "abre ", "abrir ", "crea ", "crear ", "escribe ", "lee ", "borra ", "elimina ",
                 "hardware", "cpu", "ram", "disco", "proceso", "memoria", "busca ", "recuerda",
                 "proyecto", "compila", "pruebas", "pytest", "ventana", "pantalla", "recordatorio",
-                "avísame", "avisame", "programa", "chrome", "perfil",
+                "avísame", "avisame", "programa", "chrome", "perfil", "analiza", "análisis",
+                "analisis", "inversión", "inversion", "invertir", "financier", "decisión",
+                "decision", "mercado", "trading", "portafolio", "cartera", "acciones", "cripto",
+                "btc", "eth", "oro", "nvda", "comprar", "vender", "deuda", "flujo", "van",
+                "tir", "rentabilidad", "escanea", "organiza",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

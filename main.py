@@ -102,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.autostart:
         return handle_autostart(args.autostart)
 
+    if not (args.doctor or args.prompt or args.cli):
+        _enforce_single_gui_instance()
+
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     try:
         if args.doctor:
@@ -147,7 +150,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         # GUI Mode + Loopback API server
-        _enforce_single_gui_instance()
         if not args.no_api:
             import uvicorn
 

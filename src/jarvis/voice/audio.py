@@ -98,7 +98,12 @@ class VoiceSubsystem:
         self.save_raw_audio = save_raw_audio  # False by default
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
-        self.gate = AdaptiveVoiceGate()
+        self.gate = AdaptiveVoiceGate(
+            base_floor=110.0,
+            barge_in_rms=2600.0,
+            tail_seconds=0.45,
+            barge_in_frames_required=2,
+        )
         self.devices = probe_audio_devices()
         self.stt = FasterWhisperRecognizer()
         self.tts = EdgeTTSSynthesizer()

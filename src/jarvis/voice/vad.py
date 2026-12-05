@@ -28,10 +28,12 @@ class AdaptiveVoiceGate:
         base_floor: float = 110.0,
         barge_in_rms: float = 1350.0,
         tail_seconds: float = 0.25,
+        barge_in_frames_required: int = 1,
     ) -> None:
         self.ambient_floor = base_floor
         self.barge_in_rms = barge_in_rms
         self.tail_seconds = tail_seconds
+        self.barge_in_frames_required = max(1, int(barge_in_frames_required))
         self.is_speaking = False
         self.last_tts_ts = 0.0
         self.muted = False
@@ -41,6 +43,7 @@ class AdaptiveVoiceGate:
         self.last_frame_ts = 0.0
         self._hp_x = 0.0
         self._hp_y = 0.0
+        self._barge_streak = 0
 
     def process_frame(self, raw_pcm16: bytes, *, now: float | None = None) -> tuple[bytes, bool, bool]:
         """
@@ -59,11 +62,18 @@ class AdaptiveVoiceGate:
         # Self-voice echo suppression while TTS active or within acoustic tail
         if self.is_speaking or (ts - self.last_tts_ts) < self.tail_seconds:
             if rms < self.barge_in_rms:
+                self._barge_streak = 0
                 return b"\x00" * len(raw_pcm16), False, False
-            # Strong user barge-in detected -> stop TTS immediately
+            self._barge_streak += 1
+            if self._barge_streak < self.barge_in_frames_required:
+                return b"\x00" * len(raw_pcm16), False, False
+            # Sustained user barge-in detected -> stop TTS immediately
+            self._barge_streak = 0
             self.is_speaking = False
             self.last_user_ts = ts
             return raw_pcm16, True, True
+
+        self._barge_streak = 0
 
         if rms < self.ambient_floor * 1.35:
             self.ambient_floor = max(45.0, min(260.0, self.ambient_floor * 0.94 + rms * 0.06))

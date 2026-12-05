@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import threading
@@ -457,6 +458,438 @@ def calculate_position_risk(
     }
 
 
+DEFAULT_SCAN_UNIVERSE: tuple[str, ...] = (
+    "BTC-USD",
+    "ETH-USD",
+    "SOL-USD",
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "GC=F",
+    "^GSPC",
+    "EURUSD=X",
+)
+
+
+def compute_quantitative_decision(
+    symbol: str,
+    closes_1d: list[float],
+    highs_1d: list[float],
+    lows_1d: list[float],
+    volumes_1d: list[float] | None = None,
+    *,
+    closes_1h: list[float] | None = None,
+    capital_usd: float = 10000.0,
+    risk_percent: float = 1.5,
+) -> dict[str, Any]:
+    """
+    Deterministic multi-factor quantitative investment decision engine:
+    Combines daily/intraday trend structure, momentum, risk-adjusted Sharpe/Sortino,
+    backtest expectancy, relative volume, and ATR-based SL/TP + position sizing.
+    """
+    sym = normalize_ticker_symbol(symbol)
+    ind = compute_technical_indicators(closes_1d, highs_1d, lows_1d, volumes_1d)
+    bt = run_strategy_backtest(closes_1d, initial_capital=capital_usd) if len(closes_1d) >= 30 else None
+
+    c = np.asarray(closes_1d, dtype=np.float64)
+    h = np.asarray(highs_1d, dtype=np.float64)
+    lo = np.asarray(lows_1d, dtype=np.float64)
+
+    ret_5d = round(((float(c[-1]) - float(c[-6])) / max(float(c[-6]), 1e-12)) * 100.0, 2) if len(c) >= 6 else None
+    ret_20d = round(((float(c[-1]) - float(c[-21])) / max(float(c[-21]), 1e-12)) * 100.0, 2) if len(c) >= 21 else None
+    ret_60d = round(((float(c[-1]) - float(c[-61])) / max(float(c[-61]), 1e-12)) * 100.0, 2) if len(c) >= 61 else None
+
+    daily_rets = np.diff(c) / np.maximum(c[:-1], 1e-12)
+    rf_daily = 0.04 / 252.0
+    std_ret = float(np.std(daily_rets)) if len(daily_rets) else 0.0
+    mean_ret = float(np.mean(daily_rets)) if len(daily_rets) else 0.0
+    vol_ann_pct = round(std_ret * float(np.sqrt(252.0)) * 100.0, 2)
+    sharpe = round(((mean_ret - rf_daily) / std_ret) * float(np.sqrt(252.0)), 2) if std_ret > 1e-12 else 0.0
+    down_diff = np.minimum(daily_rets - rf_daily, 0.0)
+    down_dev = float(np.sqrt(np.mean(down_diff**2))) if len(down_diff) else 0.0
+    sortino = round(((mean_ret - rf_daily) / down_dev) * float(np.sqrt(252.0)), 2) if down_dev > 1e-12 else sharpe
+
+    # Asset max drawdown
+    peak = float(c[0])
+    asset_max_dd = 0.0
+    for px in c:
+        fv = float(px)
+        if fv > peak:
+            peak = fv
+        dd = ((peak - fv) / peak) * 100.0 if peak > 0 else 0.0
+        if dd > asset_max_dd:
+            asset_max_dd = dd
+
+    # Market structure (recent 20-bar halves)
+    win_n = min(20, len(h))
+    mid = max(2, win_n // 2)
+    h_slice, l_slice = h[-win_n:], lo[-win_n:]
+    if float(np.max(h_slice[mid:])) > float(np.max(h_slice[:mid])) and float(np.min(l_slice[mid:])) >= float(np.min(l_slice[:mid])):
+        market_structure = "HH_HL_ALCISTA"
+    elif float(np.max(h_slice[mid:])) <= float(np.max(h_slice[:mid])) and float(np.min(l_slice[mid:])) < float(np.min(l_slice[:mid])):
+        market_structure = "LH_LL_BAJISTA"
+    else:
+        market_structure = "CONSOLIDACION"
+
+    intraday_alignment = "neutral"
+    if closes_1h and len(closes_1h) >= 21:
+        c1h = np.asarray(closes_1h, dtype=np.float64)
+        e9_1h = float(_ema_series(c1h, 9)[-1])
+        e21_1h = float(_ema_series(c1h, 21)[-1])
+        if float(c1h[-1]) > e9_1h > e21_1h:
+            intraday_alignment = "alcista"
+        elif float(c1h[-1]) < e9_1h < e21_1h:
+            intraday_alignment = "bajista"
+
+    # Weighted 6-pillar scoring (-100 .. +100)
+    score = 0
+    thesis: list[str] = []
+    last_price = float(ind["last_price"])
+    ema9, ema21, ema50, sma200 = ind["ema_9"], ind["ema_21"], ind["ema_50"], ind["sma_200"]
+    rsi = float(ind["rsi_14"])
+    macd_h = float(ind["macd_hist"])
+    atr = max(float(ind["atr_14"]), last_price * 0.005)
+    sup = float(ind["support_recent"])
+
+    # Pillar 1: Daily Trend (-30..+30)
+    p1 = 0
+    if last_price > ema9 > ema21 > ema50:
+        p1 += 22
+        thesis.append(f"Tendencia diaria alineada al alza (precio {last_price} > EMA9/21/50, estructura {market_structure}).")
+    elif last_price < ema9 < ema21 < ema50:
+        p1 -= 22
+        thesis.append(f"Tendencia diaria bajista (precio {last_price} < EMA9/21/50, estructura {market_structure}).")
+    elif ema9 > ema21:
+        p1 += 8
+    else:
+        p1 -= 8
+    if sma200 is not None:
+        p1 += 8 if last_price > sma200 else -8
+    score += max(-30, min(30, p1))
+
+    # Pillar 2: Momentum MACD + RSI (-20..+20)
+    p2 = 0
+    p2 += 10 if macd_h > 0 else -10
+    if 48.0 <= rsi <= 68.0:
+        p2 += 10
+        thesis.append(f"Impulso saludable: RSI(14) en {rsi} y MACD histograma {ind['macd_hist']}.")
+    elif rsi > 78.0:
+        p2 -= 8
+        thesis.append(f"Alerta de sobrecompra en RSI(14)={rsi}; alto riesgo de retroceso táctico.")
+    elif rsi < 32.0:
+        p2 += 4 if macd_h > 0 else -6
+        thesis.append(f"RSI(14) en sobreventa ({rsi}); vigilar confirmación de giro antes de sobreexponer.")
+    else:
+        p2 += 2 if rsi >= 50.0 else -4
+    score += max(-20, min(20, p2))
+
+    # Pillar 3: Intraday 1h + Multi-horizon returns (-15..+15)
+    p3 = 0
+    if intraday_alignment == "alcista":
+        p3 += 7
+    elif intraday_alignment == "bajista":
+        p3 -= 7
+    if ret_20d is not None:
+        if ret_20d > 3.0 and (ret_5d is None or ret_5d > -2.0):
+            p3 += 8
+        elif ret_20d < -3.0:
+            p3 -= 8
+    score += max(-15, min(15, p3))
+
+    # Pillar 4: Risk-adjusted Sharpe (-15..+15)
+    p4 = 0
+    if sharpe >= 1.2:
+        p4 = 15
+    elif sharpe >= 0.5:
+        p4 = 8
+    elif sharpe <= -0.5:
+        p4 = -15
+    elif sharpe < 0.0:
+        p4 = -6
+    score += p4
+    thesis.append(f"Métrica riesgo-retorno: Sharpe {sharpe}, Sortino {sortino}, volatilidad anual {vol_ann_pct}%.")
+
+    # Pillar 5: Historical Backtest expectancy (-10..+10)
+    p5 = 0
+    if bt and bt.get("ok"):
+        pf = float(bt.get("profit_factor") or 0.0)
+        tot_ret = float(bt.get("total_return_pct") or 0.0)
+        if tot_ret > 0 and pf >= 1.2:
+            p5 = 10
+            thesis.append(f"Backtest favorable EMA9/21+RSI: +{tot_ret}% (Profit Factor {pf}, WinRate {bt.get('win_rate_pct')}%).")
+        elif tot_ret < -5.0 or (bt.get("trades_count", 0) > 2 and pf < 0.85):
+            p5 = -8
+            thesis.append(f"Backtest histórico débil ({tot_ret}%, PF {pf}); exige prudencia táctica.")
+    score += p5
+
+    # Pillar 6: Relative volume confirmation (-10..+10)
+    rel_vol = ind.get("relative_volume")
+    p6 = 0
+    if rel_vol is not None:
+        if float(rel_vol) >= 1.15:
+            p6 = 10 if score >= 0 else -10
+            thesis.append(f"Confirmación institucional de volumen relativo ({rel_vol}x sobre media).")
+        elif float(rel_vol) < 0.7:
+            p6 = -3 if score > 0 else 0
+    score = max(-100, min(100, int(score + p6)))
+
+    if score >= 45:
+        verdict = "COMPRAR FUERTE (STRONG BUY)"
+    elif score >= 20:
+        verdict = "COMPRAR / ACUMULAR (BUY)"
+    elif score > -20:
+        verdict = "MANTENER / ESPERAR MEJOR ENTRADA (HOLD)"
+    elif score > -45:
+        verdict = "VENDER / TOMAR GANANCIAS (SELL)"
+    else:
+        verdict = "EVITAR / SESGO BAJISTA FUERTE (STRONG SELL)"
+
+    # ATR operational levels
+    entry_price = last_price
+    if score >= 0:
+        candidate_sl = min(sup, last_price - 1.5 * atr) if sup > last_price * 0.88 else (last_price - 1.8 * atr)
+        stop_loss = round(max(0.0001, candidate_sl), 4)
+        risk_unit = max(entry_price - stop_loss, entry_price * 0.01)
+        tp1 = round(entry_price + 2.0 * risk_unit, 4)
+        tp2 = round(entry_price + 3.2 * risk_unit, 4)
+    else:
+        stop_loss = round(entry_price + 1.8 * atr, 4)
+        risk_unit = max(stop_loss - entry_price, entry_price * 0.01)
+        tp1 = round(max(0.0001, entry_price - 2.0 * risk_unit), 4)
+        tp2 = round(max(0.0001, entry_price - 3.2 * risk_unit), 4)
+
+    position_plan = calculate_position_risk(
+        capital=capital_usd,
+        risk_percent=risk_percent,
+        entry_price=entry_price,
+        stop_loss=stop_loss,
+        take_profit=tp1,
+    )
+    recommended_capital_usd = round(min(float(position_plan["notional_value"]), capital_usd * 0.25), 2)
+    confidence_pct = min(95, max(35, 50 + int(abs(score) * 0.45)))
+
+    return {
+        "ok": True,
+        "symbol": sym,
+        "verdict": verdict,
+        "conviction_score": score,
+        "confidence_pct": confidence_pct,
+        "entry_price": round(entry_price, 4),
+        "stop_loss": stop_loss,
+        "take_profit_1": tp1,
+        "take_profit_2": tp2,
+        "recommended_capital_usd": recommended_capital_usd,
+        "market_structure": market_structure,
+        "intraday_alignment": intraday_alignment,
+        "returns": {"ret_5d_pct": ret_5d, "ret_20d_pct": ret_20d, "ret_60d_pct": ret_60d},
+        "risk_metrics": {
+            "volatility_annual_pct": vol_ann_pct,
+            "sharpe_ratio": sharpe,
+            "sortino_ratio": sortino,
+            "asset_max_drawdown_pct": round(asset_max_dd, 2),
+        },
+        "indicators": ind,
+        "backtest_summary": bt,
+        "position_plan": position_plan,
+        "thesis": thesis[:6],
+    }
+
+
+def scan_market_opportunities(
+    symbols: list[str] | None = None,
+    *,
+    capital_usd: float = 10000.0,
+    risk_percent: float = 1.5,
+) -> dict[str, Any]:
+    """Scans multiple assets concurrently and constructs an optimal risk-capped portfolio allocation."""
+    universe = [normalize_ticker_symbol(s) for s in (symbols or list(DEFAULT_SCAN_UNIVERSE)) if str(s).strip()]
+
+    def _eval_one(sym: str) -> dict[str, Any] | None:
+        d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+        if not d1.get("ok"):
+            return None
+        d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
+        c1h = d1h.get("closes") if d1h.get("ok") else None
+        return compute_quantitative_decision(
+            sym,
+            d1["closes"],
+            d1["highs"],
+            d1["lows"],
+            None,
+            closes_1h=c1h,
+            capital_usd=capital_usd,
+            risk_percent=risk_percent,
+        )
+
+    evaluated: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        for res in pool.map(_eval_one, universe):
+            if res and res.get("ok"):
+                evaluated.append(res)
+
+    if not evaluated:
+        return {"ok": False, "error": "No se pudieron obtener cotizaciones reales de mercado."}
+
+    evaluated.sort(key=lambda x: int(x["conviction_score"]), reverse=True)
+    risk_assets = [e for e in evaluated if e["symbol"] != "GC=F"]
+    avg_risk_score = sum(e["conviction_score"] for e in risk_assets) / len(risk_assets) if risk_assets else 0.0
+    gold_item = next((e for e in evaluated if e["symbol"] == "GC=F"), None)
+
+    if avg_risk_score >= 18.0:
+        market_regime = "RISK-ON ALCISTA"
+    elif gold_item and avg_risk_score < 0.0 and gold_item["conviction_score"] > avg_risk_score:
+        market_regime = "DEFENSIVO / REFUGIO"
+    else:
+        market_regime = "SELECTIVO / ROTACIÓN"
+
+    candidates = [e for e in evaluated if int(e["conviction_score"]) >= 15][:4]
+    allocation: list[dict[str, Any]] = []
+    allocated_pct = 0.0
+    if candidates:
+        total_w = sum(max(1, int(c_item["conviction_score"])) for c_item in candidates)
+        for c_item in candidates:
+            raw_pct = (max(1, int(c_item["conviction_score"])) / total_w) * 80.0
+            pct = round(min(25.0, raw_pct), 2)
+            allocated_pct += pct
+            allocation.append({
+                "symbol": c_item["symbol"],
+                "allocation_pct": pct,
+                "amount_usd": round(capital_usd * (pct / 100.0), 2),
+                "verdict": c_item["verdict"],
+                "conviction_score": c_item["conviction_score"],
+                "entry_price": c_item["entry_price"],
+                "stop_loss": c_item["stop_loss"],
+                "take_profit_1": c_item["take_profit_1"],
+            })
+
+    cash_pct = round(max(20.0, 100.0 - allocated_pct), 2)
+    allocation.append({
+        "symbol": "LIQUIDEZ_USD (Reserva táctica)",
+        "allocation_pct": cash_pct,
+        "amount_usd": round(capital_usd * (cash_pct / 100.0), 2),
+        "verdict": "RESERVA TÁCTICA",
+        "conviction_score": 0,
+    })
+
+    ranking = [
+        {
+            "symbol": e["symbol"],
+            "verdict": e["verdict"],
+            "conviction_score": e["conviction_score"],
+            "confidence_pct": e["confidence_pct"],
+            "entry_price": e["entry_price"],
+            "stop_loss": e["stop_loss"],
+            "take_profit_1": e["take_profit_1"],
+            "sharpe_ratio": e["risk_metrics"]["sharpe_ratio"],
+        }
+        for e in evaluated
+    ]
+
+    return {
+        "ok": True,
+        "scanned_count": len(evaluated),
+        "capital_usd": round(capital_usd, 2),
+        "market_regime": market_regime,
+        "top_pick": ranking[0],
+        "ranking": ranking,
+        "portfolio_allocation": allocation,
+    }
+
+
+def analyze_financial_scenario(args: dict[str, Any]) -> dict[str, Any]:
+    """
+    Deterministic NPV / IRR / Debt-vs-Investment / Emergency-Buffer financial decision analyzer.
+    """
+    initial_capital = max(0.0, float(args.get("initial_capital", 5000.0)))
+    monthly_cashflow = float(args.get("monthly_cashflow", 0.0))
+    horizon_months = max(1, min(360, int(args.get("horizon_months", 24))))
+    discount_annual_pct = max(0.0, float(args.get("discount_rate_annual_pct", 10.0)))
+    debt_amount = max(0.0, float(args.get("debt_amount", 0.0)))
+    debt_apr_pct = max(0.0, float(args.get("debt_apr_pct", 0.0)))
+    expected_return_annual_pct = float(args.get("expected_investment_return_annual_pct", 12.0))
+    monthly_expenses = max(1.0, float(args.get("monthly_expenses", 1000.0)))
+    current_emergency_fund = max(0.0, float(args.get("current_emergency_fund", 3000.0)))
+
+    emergency_months = round(current_emergency_fund / monthly_expenses, 2)
+    r_m = (1.0 + discount_annual_pct / 100.0) ** (1.0 / 12.0) - 1.0
+
+    npv_usd: float | None = None
+    irr_annual_pct: float | None = None
+    roi_total_pct: float | None = None
+    payback_months: float | None = None
+
+    if monthly_cashflow > 0 and initial_capital > 0:
+        disc_flows = sum(monthly_cashflow / ((1.0 + r_m) ** t) for t in range(1, horizon_months + 1))
+        npv_usd = round(-initial_capital + disc_flows, 2)
+        total_in = monthly_cashflow * horizon_months
+        roi_total_pct = round(((total_in - initial_capital) / initial_capital) * 100.0, 2)
+        payback_months = round(initial_capital / monthly_cashflow, 1)
+
+        # Bisection for monthly IRR in [-0.5, 1.0]
+        def _npv_at(rm: float) -> float:
+            if rm <= -0.99:
+                return 1e12
+            return -initial_capital + sum(monthly_cashflow / ((1.0 + rm) ** t) for t in range(1, horizon_months + 1))
+
+        lo_r, hi_r = -0.45, 0.80
+        f_lo, f_hi = _npv_at(lo_r), _npv_at(hi_r)
+        if f_lo * f_hi <= 0:
+            for _ in range(50):
+                mid_r = (lo_r + hi_r) / 2.0
+                if _npv_at(mid_r) > 0:
+                    lo_r = mid_r
+                else:
+                    hi_r = mid_r
+            rm_est = (lo_r + hi_r) / 2.0
+            irr_annual_pct = round((((1.0 + rm_est) ** 12) - 1.0) * 100.0, 2)
+
+    years = horizon_months / 12.0
+    compounded_value = round(initial_capital * ((1.0 + expected_return_annual_pct / 100.0) ** years), 2)
+    projected_gain = round(compounded_value - initial_capital, 2)
+    payoff_amt = min(initial_capital, debt_amount)
+    debt_interest_saved = round(payoff_amt * ((1.0 + debt_apr_pct / 100.0) ** years - 1.0), 2)
+
+    reasons: list[str] = []
+    if emergency_months < 3.0 and initial_capital > 0:
+        decision = "COMPLETAR FONDO DE EMERGENCIA (3 MESES) Y LUEGO INVERTIR"
+        needed = round(max(0.0, 3.0 * monthly_expenses - current_emergency_fund), 2)
+        reasons.append(f"Tu colchón actual cubre {emergency_months} meses de gastos (< 3 meses mínimos). Reserva primero ${needed} USD líquidos.")
+    elif debt_amount > 0 and debt_apr_pct > max(discount_annual_pct, expected_return_annual_pct):
+        decision = "PRIORIZAR PAGO DE DEUDA CARA"
+        reasons.append(
+            f"La deuda al {debt_apr_pct}% APR cuesta más que el rendimiento esperado ({expected_return_annual_pct}%): "
+            f"amortizar ${payoff_amt} USD ahorra ~${debt_interest_saved} USD garantizados en {horizon_months} meses."
+        )
+    elif monthly_cashflow > 0 and npv_usd is not None:
+        if npv_usd > 0 and (irr_annual_pct is None or irr_annual_pct > discount_annual_pct):
+            decision = "APROBAR PROYECTO / INVERSIÓN (VAN POSITIVO Y TIR SUPERIOR AL COSTE DE CAPITAL)"
+            reasons.append(f"VAN=${npv_usd} USD, TIR anualizada≈{irr_annual_pct}%, ROI={roi_total_pct}% y recuperación en {payback_months} meses.")
+        else:
+            decision = "RECHAZAR PROYECTO E INVERTIR EN PORTAFOLIO DIVERSIFICADO"
+            reasons.append(f"VAN negativo (${npv_usd} USD) frente a tasa mínima del {discount_annual_pct}% anual; conviene alternativa diversificada.")
+    else:
+        decision = "INVERTIR GRADUALMENTE EN PORTAFOLIO DIVERSIFICADO"
+        reasons.append(
+            f"Colchón de emergencia saludable ({emergency_months} meses). ${initial_capital} USD al {expected_return_annual_pct}% anual "
+            f"proyectan ${compounded_value} USD (+${projected_gain} USD) en {horizon_months} meses."
+        )
+
+    return {
+        "ok": True,
+        "decision": decision,
+        "emergency_months_covered": emergency_months,
+        "initial_capital": round(initial_capital, 2),
+        "horizon_months": horizon_months,
+        "npv_usd": npv_usd,
+        "irr_annual_pct": irr_annual_pct,
+        "roi_total_pct": roi_total_pct,
+        "payback_months": payback_months,
+        "compounded_investment_value": compounded_value,
+        "debt_interest_saved": debt_interest_saved,
+        "reasons": reasons,
+    }
+
+
 def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: PaperTradingEngine | None = None) -> None:
     def analyze_market_handler(args: dict[str, Any]) -> dict[str, Any]:
         out = fetch_market_analysis(
@@ -574,6 +1007,104 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
             "reason": "Causa técnica: no hay conector de broker con dinero real autenticado; usa `paper_trade_simulator` mientras configuras credenciales API.",
         }
 
+    def decision_handler(args: dict[str, Any]) -> dict[str, Any]:
+        sym = str(args.get("symbol") or "BTC-USD")
+        default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
+        capital_usd = float(args.get("capital_usd") or default_cap or 10000.0)
+        risk_pct = float(args.get("risk_percent") or 1.5)
+        closes_ov = args.get("closes_1d")
+        highs_ov = args.get("highs_1d")
+        lows_ov = args.get("lows_1d")
+
+        if closes_ov:
+            c1d = [float(x) for x in closes_ov]
+            h1d = [float(x) for x in highs_ov] if highs_ov else [x * 1.01 for x in c1d]
+            l1d = [float(x) for x in lows_ov] if lows_ov else [x * 0.99 for x in c1d]
+            c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
+            vols = [float(x) for x in args["volumes_1d"]] if args.get("volumes_1d") else None
+        else:
+            d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+            if not d1.get("ok"):
+                return d1
+            d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
+            c1d, h1d, l1d = d1["closes"], d1["highs"], d1["lows"]
+            c1h = d1h.get("closes") if d1h.get("ok") else None
+            vols = None
+
+        dec = compute_quantitative_decision(
+            sym,
+            c1d,
+            h1d,
+            l1d,
+            vols,
+            closes_1h=c1h,
+            capital_usd=capital_usd,
+            risk_percent=risk_pct,
+        )
+        if bool(args.get("auto_execute_paper")) and paper_engine is not None and dec.get("ok"):
+            rep = paper_engine.report()
+            sc_val = int(dec["conviction_score"])
+            norm_sym = dec["symbol"]
+            px = float(dec["entry_price"])
+            if sc_val >= 20:
+                amt = min(float(dec["recommended_capital_usd"]), float(rep.get("cash_usd", 0.0)) * 0.25)
+                if amt >= 10.0:
+                    dec["paper_execution"] = paper_engine.execute_paper_order(
+                        symbol=norm_sym,
+                        side="BUY",
+                        usd_amount=round(amt, 2),
+                        price=px,
+                        stop_loss=float(dec["stop_loss"]),
+                    )
+            elif sc_val <= -20 and norm_sym in (rep.get("positions") or {}):
+                units = float(rep["positions"][norm_sym]["units"])
+                dec["paper_execution"] = paper_engine.execute_paper_order(
+                    symbol=norm_sym,
+                    side="SELL",
+                    usd_amount=round(units * px, 2),
+                    price=px,
+                )
+        return dec
+
+    def verify_decision(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and "verdict" in out
+        return VerificationResult(
+            verified=ok,
+            strategy="quantitative_investment_decision",
+            evidence={
+                "symbol": (out or {}).get("symbol"),
+                "verdict": (out or {}).get("verdict"),
+                "score": (out or {}).get("conviction_score"),
+            },
+        )
+
+    def scanner_handler(args: dict[str, Any]) -> dict[str, Any]:
+        default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
+        return scan_market_opportunities(
+            args.get("symbols"),
+            capital_usd=float(args.get("capital_usd") or default_cap or 10000.0),
+            risk_percent=float(args.get("risk_percent") or 1.5),
+        )
+
+    def verify_scanner(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and len(out.get("portfolio_allocation") or []) > 0
+        return VerificationResult(
+            verified=ok,
+            strategy="multi_asset_portfolio_ranking",
+            evidence={"scanned": (out or {}).get("scanned_count", 0), "regime": (out or {}).get("market_regime")},
+        )
+
+    def financial_scenario_handler(args: dict[str, Any]) -> dict[str, Any]:
+        return analyze_financial_scenario(args)
+
+    def verify_financial(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and bool(out.get("decision"))
+        return VerificationResult(
+            verified=ok,
+            strategy="financial_npv_irr_decision",
+            evidence={"decision": (out or {}).get("decision"), "npv_usd": (out or {}).get("npv_usd")},
+        )
+
     registry.register(
         ToolSpec(
             name="analyze_market_ticker",
@@ -636,4 +1167,39 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
             parameters_schema={"symbol": "string", "side": "string", "capital_usd": "number", "stop_loss": "number"},
         ),
         real_trade_handler,
+    )
+    registry.register(
+        ToolSpec(
+            name="evaluate_investment_decision",
+            description="Emite veredicto cuantitativo de inversión multi-timeframe (COMPRAR/MANTENER/VENDER), puntuación -100..100, entrada, SL, TP1/TP2, Sharpe y ejecución opcional en Paper.",
+            risk_level=RiskLevel.R1,
+            side_effects=["quantitative_decision_and_optional_paper"],
+            reversible=True,
+            verification_strategy="quantitative_investment_decision",
+            parameters_schema={"symbol": "string", "capital_usd": "number", "risk_percent": "number", "auto_execute_paper": "boolean"},
+        ),
+        decision_handler,
+        verify_decision,
+    )
+    registry.register(
+        ToolSpec(
+            name="scan_market_opportunities",
+            description="Escanea múltiples activos globales (cripto, acciones, índices, oro, divisas), detecta régimen de mercado y asigna un portafolio óptimo.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="multi_asset_portfolio_ranking",
+            parameters_schema={"symbols": "array", "capital_usd": "number", "risk_percent": "number"},
+        ),
+        scanner_handler,
+        verify_scanner,
+    )
+    registry.register(
+        ToolSpec(
+            name="evaluate_financial_scenario",
+            description="Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y fondo de emergencia).",
+            risk_level=RiskLevel.R0,
+            verification_strategy="financial_npv_irr_decision",
+            parameters_schema={"initial_capital": "number", "monthly_cashflow": "number", "horizon_months": "integer", "debt_amount": "number", "debt_apr_pct": "number"},
+        ),
+        financial_scenario_handler,
+        verify_financial,
     )

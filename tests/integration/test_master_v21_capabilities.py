@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -428,3 +429,77 @@ def test_section13_master_acceptance_missions() -> None:
             report_out.unlink()
         rt.shutdown()
         _restore_file(perm_file, saved_perm)
+
+
+def test_v22_investment_decision_paper_api_and_orchestrator_summary(monkeypatch: Any) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    perm_file = repo / "data" / "permissions_state.json"
+    paper_file = repo / "data" / "paper_trading.json"
+    saved_perm = _snapshot_file(perm_file)
+    saved_paper = _snapshot_file(paper_file)
+
+    rt = build_runtime(repo, offline=True)
+    bull_c = [100.0 + i * 1.1 + ((i % 3) * 0.15) for i in range(80)]
+    bull_h = [x + 1.2 for x in bull_c]
+    bull_lo = [x - 0.8 for x in bull_c]
+
+    try:
+        # 1. Decision tool executes deterministically and auto-allocates in PaperTradingEngine
+        rt.paper_trading.reset(10000.0)
+        res, _, _ = rt.executor.execute_step(
+            task_id="t_v22_dec",
+            step_id="s1",
+            correlation_id="c_v22",
+            tool_name="evaluate_investment_decision",
+            arguments={
+                "symbol": "BTC",
+                "closes_1d": bull_c,
+                "highs_1d": bull_h,
+                "lows_1d": bull_lo,
+                "auto_execute_paper": True,
+            },
+            mode=OperatingMode.OPERATOR,
+        )
+        assert res.ok and res.verified
+        assert res.output["conviction_score"] >= 20
+        assert res.output.get("paper_execution", {}).get("ok") is True
+
+        # 2. FastAPI endpoints (/v1/trading/decision and /v1/trading/scan)
+        import jarvis.api.routes as api_routes
+
+        monkeypatch.setattr(
+            api_routes,
+            "scan_market_opportunities",
+            lambda capital_usd=10000.0: {
+                "ok": True,
+                "scanned_count": 2,
+                "capital_usd": capital_usd,
+                "market_regime": "RISK-ON ALCISTA",
+                "top_pick": {"symbol": "BTC-USD", "verdict": "COMPRAR FUERTE (STRONG BUY)", "conviction_score": 65},
+                "portfolio_allocation": [{"symbol": "BTC-USD", "allocation_pct": 25.0, "amount_usd": 2500.0, "verdict": "COMPRAR FUERTE"}],
+                "ranking": [],
+            },
+        )
+        client = TestClient(create_api_app(rt))
+        headers = {"X-Jarvis-Token": rt.api_token}
+
+        r_dec = client.post(
+            "/v1/trading/decision",
+            headers=headers,
+            json={"symbol": "BTC", "closes_1d": bull_c, "highs_1d": bull_h, "lows_1d": bull_lo},
+        )
+        assert r_dec.status_code == 200 and r_dec.json()["conviction_score"] >= 20
+
+        r_scan = client.get("/v1/trading/scan?capital_usd=5000", headers=headers)
+        assert r_scan.status_code == 200 and r_scan.json()["market_regime"] == "RISK-ON ALCISTA"
+
+        # 3. Orchestrator summarizes concrete decision in task.response_text
+        t_fin = rt.orchestrator.run_mission(
+            UserRequest(text="Evalúa escenario financiero con deuda al 28% vs inversión")
+        )
+        assert t_fin.status == TaskStatus.SUCCEEDED
+        assert "Decisión:" in t_fin.response_text
+    finally:
+        rt.shutdown()
+        _restore_file(perm_file, saved_perm)
+        _restore_file(paper_file, saved_paper)

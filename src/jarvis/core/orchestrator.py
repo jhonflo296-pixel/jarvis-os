@@ -20,6 +20,57 @@ from jarvis.execution.executor import SafeToolExecutor, reconcile_interrupted_ta
 from jarvis.execution.verification import summarize_step_evidence
 
 
+def _format_mission_results(task: TaskState) -> str:
+    """Synthesizes key verified outputs from `task.step_results` into a readable 2-5 line summary."""
+    lines: list[str] = []
+    for sr in task.step_results.values():
+        out = sr.get("output") if isinstance(sr, dict) else None
+        if not isinstance(out, dict):
+            continue
+        if "verdict" in out and "conviction_score" in out:
+            sym = out.get("symbol", "")
+            lines.append(
+                f"{sym}: {out['verdict']} (Score {out['conviction_score']}/100, Confianza {out.get('confidence_pct')}%)"
+            )
+            lines.append(
+                f"Entrada {out.get('entry_price')} | SL {out.get('stop_loss')} | "
+                f"TP1 {out.get('take_profit_1')} | Capital sugerido ${out.get('recommended_capital_usd')}"
+            )
+            thesis = out.get("thesis") or []
+            if thesis:
+                lines.append("Tesis: " + " ".join(str(t) for t in thesis[:2]))
+        elif "portfolio_allocation" in out:
+            top = out.get("top_pick") or {}
+            lines.append(
+                f"Régimen: {out.get('market_regime')} | Top: {top.get('symbol')} ({top.get('verdict')}, Score {top.get('conviction_score')})"
+            )
+            allocs = [
+                f"{a.get('symbol')} {a.get('allocation_pct')}%"
+                for a in (out.get("portfolio_allocation") or [])[:4]
+            ]
+            if allocs:
+                lines.append("Asignación: " + ", ".join(allocs))
+        elif "decision" in out and "reasons" in out:
+            lines.append(f"Decisión: {out['decision']}")
+            extra = []
+            if out.get("npv_usd") is not None:
+                extra.append(f"VAN=${out['npv_usd']}")
+            if out.get("irr_annual_pct") is not None:
+                extra.append(f"TIR={out['irr_annual_pct']}%")
+            if extra:
+                lines.append("Métricas: " + " | ".join(extra))
+            if out["reasons"]:
+                lines.append(str(out["reasons"][0]))
+        elif "cpu" in out and "ram" in out:
+            lines.append(
+                f"CPU {out['cpu'].get('usage_percent')}% | RAM {out['ram'].get('used_percent')}% | "
+                f"Disco C libre {out.get('disk_c', {}).get('free_gb')} GB"
+            )
+        elif "moved_count" in out:
+            lines.append(f"Archivos organizados: {out['moved_count']} en {out.get('directory')}")
+    return "\n".join(lines[:5])
+
+
 class MissionOrchestrator:
     """
     Runs the full cognitive cycle:
@@ -260,10 +311,12 @@ class MissionOrchestrator:
 
         task.status = TaskStatus.SUCCEEDED
         verified_count = sum(1 for e in task.evidence if e.get("verified"))
-        task.response_text = (
+        base_msg = (
             f"Misión completada: {len(task.completed_steps)}/{len(task.plan.steps)} pasos ejecutados "
             f"({verified_count} verificados con evidencia real)."
         )
+        summary = _format_mission_results(task)
+        task.response_text = f"{base_msg}\n{summary}" if summary else base_msg
         self._persist(task)
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
         return task
