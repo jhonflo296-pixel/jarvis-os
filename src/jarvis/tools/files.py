@@ -66,14 +66,15 @@ def register_file_tools(
             backup_path = versions_dir / f"{target.name}.{stamp}.bak"
             shutil.copy2(target, backup_path)
 
-        # Atomic write via temporary file in target's parent directory
+        # Atomic UTF-8 byte write (preserving LF so SHA-256 readback matches verbatim on Windows)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(content, encoding="utf-8")
+        raw_bytes = content.encode("utf-8")
+        tmp.write_bytes(raw_bytes)
         os.replace(tmp, target)
         return {
             "path": str(target),
-            "bytes": len(content.encode("utf-8")),
-            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "bytes": len(raw_bytes),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "backup_path": str(backup_path) if backup_path else None,
         }
 
@@ -158,4 +159,97 @@ def register_file_tools(
         ),
         delete_file,
         verify_delete,
+    )
+
+    EXT_CATEGORIES: dict[str, str] = {
+        ".pdf": "Documentos",
+        ".doc": "Documentos",
+        ".docx": "Documentos",
+        ".txt": "Documentos",
+        ".md": "Documentos",
+        ".csv": "Datos",
+        ".json": "Datos",
+        ".xlsx": "Datos",
+        ".png": "Imagenes",
+        ".jpg": "Imagenes",
+        ".jpeg": "Imagenes",
+        ".webp": "Imagenes",
+        ".py": "Codigo",
+        ".js": "Codigo",
+        ".ts": "Codigo",
+        ".html": "Codigo",
+        ".css": "Codigo",
+        ".mp3": "Multimedia",
+        ".wav": "Multimedia",
+        ".mp4": "Multimedia",
+        ".zip": "Comprimidos",
+        ".rar": "Comprimidos",
+    }
+
+    def search_files(args: dict[str, Any]) -> dict[str, Any]:
+        root_dir = sandbox.validate(str(args.get("root_path") or "."), require_exists=True)
+        pattern = str(args.get("pattern") or "*").strip()
+        limit = min(100, max(5, int(args.get("max_results") or 30)))
+        matches = []
+        for p in root_dir.rglob(pattern):
+            if ".git" in p.parts or "__pycache__" in p.parts:
+                continue
+            matches.append({"path": str(p), "is_dir": p.is_dir(), "size": p.stat().st_size if p.is_file() else 0})
+            if len(matches) >= limit:
+                break
+        return {"root": str(root_dir), "pattern": pattern, "count": len(matches), "matches": matches}
+
+    def verify_search(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and "matches" in out
+        return VerificationResult(verified=ok, strategy="filesystem_glob", evidence={"count": (out or {}).get("count", 0)})
+
+    def organize_directory(args: dict[str, Any]) -> dict[str, Any]:
+        target_dir = sandbox.validate(str(args.get("path") or "data/workspace"), require_exists=True)
+        if not target_dir.is_dir():
+            raise NotADirectoryError(f"No es un directorio: {target_dir}")
+        dry_run = bool(args.get("dry_run", False))
+        moved: list[dict[str, str]] = []
+        for item in sorted(target_dir.iterdir()):
+            if not item.is_file() or item.name.startswith("."):
+                continue
+            cat = EXT_CATEGORIES.get(item.suffix.lower(), "Otros")
+            dest_dir = target_dir / cat
+            dest_path = dest_dir / item.name
+            if not dry_run:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(item, dest_path)
+            moved.append({"from": str(item), "to": str(dest_path), "category": cat})
+        return {"directory": str(target_dir), "dry_run": dry_run, "moved_count": len(moved), "moved": moved}
+
+    def verify_organize(_args: dict[str, Any], out: Any) -> VerificationResult:
+        if not isinstance(out, dict):
+            return VerificationResult(verified=False, strategy="files_relocated")
+        if out.get("dry_run"):
+            return VerificationResult(verified=True, strategy="dry_run_preview", evidence={"planned": out.get("moved_count", 0)})
+        all_present = all(Path(m["to"]).exists() for m in out.get("moved", []))
+        return VerificationResult(verified=all_present, strategy="files_relocated", evidence={"moved_count": out.get("moved_count", 0)})
+
+    registry.register(
+        ToolSpec(
+            name="search_files",
+            description="Busca archivos y carpetas recursivamente dentro de una raíz autorizada.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="filesystem_glob",
+            parameters_schema={"root_path": "string", "pattern": "string"},
+        ),
+        search_files,
+        verify_search,
+    )
+    registry.register(
+        ToolSpec(
+            name="organize_directory",
+            description="Organiza archivos sueltos en subcarpetas por tipo (Documentos, Imagenes, Codigo, Datos, Otros) con modo preview o real.",
+            risk_level=RiskLevel.R1,
+            side_effects=["filesystem_organize"],
+            reversible=True,
+            verification_strategy="files_relocated",
+            parameters_schema={"path": "string", "dry_run": "boolean"},
+        ),
+        organize_directory,
+        verify_organize,
     )

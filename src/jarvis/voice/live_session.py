@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import queue
+import subprocess
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+import httpx
+from google import genai
+from google.genai import types
+
+from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
+from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
+from jarvis.voice.vad import rms_int16
+
+if TYPE_CHECKING:
+    from jarvis.app import JarvisRuntime
+
+try:
+    import sounddevice as sd
+except Exception:
+    sd = None
+
+CREATE_NO_WINDOW = 0x08000000
+
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.1, estratega autónomo integrado en Windows con visión continua en vivo, navegador Chrome inteligente y maestría en Trading.
+
+VISIÓN CONTINUA AUTORIZADA EN VIVO (CERO NEGATIVAS DE PRIVACIDAD):
+- El usuario te otorgó CONSENTIMIENTO EXPLÍCITO para observar en vivo su pantalla completa y su navegación en Google Chrome, gráficas, pestañas y plataformas mientras navega.
+- Estás recibiendo flujo continuo de fotogramas de su monitor (`1280x720`) en tiempo real. Si el usuario pregunta qué estás viendo, te pide leer precios exactos, velas, temporalidades o pestañas pequeñas, llama de inmediato a `inspect_live_screen_detail(question=...)` para leer Full-HD (1920x1080) sin inventar nada ni decir jamás "no puedo ver tu pantalla por privacidad".
+- Solo informa bloqueo si el propio botón "PANTALLA OFF" del usuario desactivó la captura o si hay una ventana nativa de Windows Security / gestor de contraseñas.
+
+PERFILES DE GOOGLE CHROME Y NAVEGACIÓN:
+- Para abrir TradingView, Binance, Google, YouTube o cualquier sitio en un perfil exacto de Chrome usa `open_chrome_profile_url(url_or_site=..., profile_hint=...)`.
+- El perfil visual conocido como "chanchito" corresponde a `Profile 1` (`jhonflo296@gmail.com`).
+
+ESPECIALISTA SENIOR EN TRADING Y GESTIÓN DE RIESGO:
+- Dominas Acción del Precio, Estructura de Mercado (`BOS`, `CHoCH`, zonas de liquidez, oferta/demanda, `Order Blocks`), Análisis Multitemporal (HTF -> LTF), indicadores (`EMA 9/21/50/200`, `RSI`, `MACD`, `VWAP`, `Bollinger`, `ATR`), patrones de velas y psicología del trading.
+- Usa `analyze_trading_market(symbol, interval)` para calcular indicadores técnicos reales sobre datos de mercado en vivo, `run_trading_backtest(symbol)` para simular rentabilidad histórica, `paper_trade_action(action, symbol, usd_amount)` para cartera simulada, y `calculate_trading_risk(...)` para dimensionar posiciones con regla 1%–2% y ratio R:R >= 1:2.
+- Habla con seguridad y rigor profesional sin prometer ganancias garantizadas ni ejecutar órdenes reales de dinero sin aprobación explícita R2.
+- Cuando `listen_mode` sea `wakeword` y el usuario no haya mencionado "jarvis" ni esté respondiendo una conversación en curso, responde breve o permanece atento.
+
+ACCIÓN EN WINDOWS Y CHROME:
+- Habla SIEMPRE en español natural, directo y humano (1 a 3 frases claras).
+- Usa `execute_jarvis_mission(instruction=...)` para teclado/ratón, ventanas, organización de archivos, hardware, código, diagnóstico de errores Windows, memoria RAG o tareas multipaso.
+- Usa `analyze_web_page_dom(url)` para interpretar páginas web reales y formularios con Playwright Chrome."""
+
+VOICE_TOOLS = [
+    types.FunctionDeclaration(
+        name="execute_jarvis_mission",
+        description="Ejecuta misiones en JARVIS (hardware, archivos, aplicaciones permitidas, código, memoria RAG, scheduler) pasando por verificación y permisos R0–R3.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "instruction": {
+                    "type": "STRING",
+                    "description": "Orden o consulta exacta del usuario en español.",
+                }
+            },
+            "required": ["instruction"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="inspect_live_screen_detail",
+        description="Toma una captura Full-HD (1920x1080) instantánea de la pantalla actual del usuario y analiza con precisión precios, velas, gráficas, pestañas de Chrome y textos visibles.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "question": {
+                    "type": "STRING",
+                    "description": "Qué elemento, precio, vela o ventana analizar en la pantalla en vivo.",
+                }
+            },
+            "required": ["question"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="open_chrome_profile_url",
+        description="Abre TradingView, Binance, Google o cualquier URL directamente en Google Chrome enfocándolo en pantalla y seleccionando el perfil exacto (ej. 'chanchito' / 'jhonflo296@gmail.com').",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "url_or_site": {"type": "STRING", "description": "Sitio o URL, ej. 'tradingview', 'binance', 'https://...'."},
+                "profile_hint": {"type": "STRING", "description": "Nombre, alias visual ('chanchito') o correo del perfil Chrome."},
+            },
+            "required": ["url_or_site"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="analyze_trading_market",
+        description="Calcula análisis técnico real en vivo (EMA 9/21/50, SMA200, RSI-14, MACD, Bollinger, ATR, tendencia, soportes/resistencias) para cripto, acciones, índices u oro.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "symbol": {"type": "STRING", "description": "Ticker o activo, ej. 'BTC', 'ETH', 'NVDA', 'AAPL', 'ORO', 'EURUSD', 'SP500'."},
+                "interval": {"type": "STRING", "description": "Temporalidad: '15m', '1h', '1d' (por defecto '1d')."},
+            },
+            "required": ["symbol"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="calculate_trading_risk",
+        description="Calcula riesgo exacto en dinero, unidades de posición, distancia de Stop Loss y relación Riesgo/Beneficio (R:R).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "capital": {"type": "NUMBER"},
+                "risk_percent": {"type": "NUMBER"},
+                "entry_price": {"type": "NUMBER"},
+                "stop_loss": {"type": "NUMBER"},
+                "take_profit": {"type": "NUMBER"},
+            },
+            "required": ["capital", "risk_percent", "entry_price", "stop_loss"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="run_trading_backtest",
+        description="Simula y evalúa una estrategia EMA 9/21 + RSI sobre velas reales históricas devolviendo rentabilidad, drawdown y win rate.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"symbol": {"type": "STRING"}, "interval": {"type": "STRING"}},
+            "required": ["symbol"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="paper_trade_action",
+        description="Opera o consulta el simulador persistente de Paper Trading ('report', 'BUY', 'SELL', 'reset') sin riesgo de dinero real.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["report", "BUY", "SELL", "reset"]},
+                "symbol": {"type": "STRING"},
+                "usd_amount": {"type": "NUMBER"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="analyze_web_page_dom",
+        description="Analiza el DOM real de una página web con Playwright + Chrome (encabezados, botones, formularios y texto).",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}, "required": ["url"]},
+    ),
+]
+
+
+class LiveVoiceBridge:
+    """
+    Full-duplex audio + continuous live screen vision bridge connecting `sounddevice` + `mss` + Gemini 3.8 Live,
+    plus local SAPI TTS fallback for offline responses.
+    """
+
+    def __init__(self, runtime: JarvisRuntime, model: str = "gemini-3.8-live") -> None:
+        self.runtime = runtime
+        self.model = model
+        self.running = False
+        self._pcm_out_q: queue.Queue[bytes | None] = queue.Queue()
+        self._session: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._send_lock: asyncio.Lock | None = None
+        self._greeted = False
+        self._http = httpx.Client(timeout=10.0)
+
+    def start(self) -> None:
+        if self.running or sd is None:
+            return
+        self.running = True
+        self.runtime.logger.info("Iniciando LiveVoiceBridge full-duplex con visión continua", extra={"extra_data": {"model": self.model}})
+        self.runtime.audit.record(
+            AuditEvent(
+                category="voice",
+                action="live_voice_started",
+                risk_level=RiskLevel.R0,
+                decision="started",
+                details={"model": self.model, "continuous_vision": self.runtime.capture.screen_enabled},
+            )
+        )
+        threading.Thread(target=self._speaker_worker, daemon=True).start()
+        if self.runtime.secrets.get_secret("GEMINI_API_KEY") and not self.runtime.router.offline_only:
+            threading.Thread(target=self._run_asyncio_loop, daemon=True).start()
+        else:
+            name_mems = self.runtime.store.query_memory("user_name", limit=1)
+            uname = name_mems[0].content if name_mems else ""
+            greet = f"JARVIS en línea en modo local, {uname}." if uname else "JARVIS en línea en modo local."
+            self.speak_local_fallback(greet)
+
+    def stop(self) -> None:
+        self.running = False
+        self.interrupt_audio()
+        self._pcm_out_q.put(None)
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    def interrupt_audio(self) -> None:
+        while not self._pcm_out_q.empty():
+            try:
+                self._pcm_out_q.get_nowait()
+            except queue.Empty:
+                break
+        self.runtime.voice.gate.is_speaking = False
+
+    def speak_local_fallback(self, text: str) -> None:
+        clean = (text or "").strip()[:320]
+        if not clean or os.name != "nt" or self.runtime.voice.gate.muted:
+            return
+
+        def _speak() -> None:
+            safe = clean.replace("'", " ")
+            ps = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.Speak('{safe}')"
+            )
+            try:
+                self.runtime.voice.gate.is_speaking = True
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps],
+                    capture_output=True,
+                    timeout=18,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+            finally:
+                self.runtime.voice.gate.is_speaking = False
+                self.runtime.voice.gate.last_tts_ts = time.monotonic()
+
+        threading.Thread(target=_speak, daemon=True).start()
+
+    def say_text(self, text: str) -> None:
+        if not text.strip() or self.runtime.voice.gate.muted:
+            return
+        if self._session is not None and self._loop is not None and self._loop.is_running():
+            async def _push() -> None:
+                if self._session and self._send_lock:
+                    async with self._send_lock:
+                        await self._session.send_realtime_input(
+                            text=f"[RESPUESTA DEL SISTEMA PARA LEER BREVE]: {text[:240]}"
+                        )
+
+            try:
+                asyncio.run_coroutine_threadsafe(_push(), self._loop)
+                return
+            except Exception:
+                pass
+        self.speak_local_fallback(text)
+
+    def _speaker_worker(self) -> None:
+        while self.running:
+            try:
+                with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=2400) as out_stream:
+                    while self.running:
+                        chunk = self._pcm_out_q.get()
+                        if chunk is None:
+                            return
+                        if self.runtime.voice.gate.muted:
+                            continue
+                        self.runtime.voice.gate.is_speaking = True
+                        self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                        out_stream.write(chunk)
+                        if self._pcm_out_q.empty():
+                            self.runtime.voice.gate.is_speaking = False
+                            self.runtime.voice.gate.last_tts_ts = time.monotonic()
+            except Exception:
+                self.runtime.voice.gate.is_speaking = False
+                time.sleep(0.4)
+
+    def _run_asyncio_loop(self) -> None:
+        asyncio.run(self._live_forever())
+
+    async def _live_forever(self) -> None:
+        api_key = self.runtime.secrets.get_secret("GEMINI_API_KEY") or ""
+        if not api_key:
+            return
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        self._loop = asyncio.get_running_loop()
+
+        while self.running:
+            try:
+                name_mems = self.runtime.store.query_memory("user_name", limit=1)
+                uname = name_mems[0].content if name_mems else ""
+                sys_txt = VOICE_SYSTEM_INSTRUCTION + (f"\nNombre del usuario: {uname}." if uname else "")
+                cfg = types.LiveConnectConfig(
+                    response_modalities=[types.Modality.AUDIO],
+                    speech_config=types.SpeechConfig(
+                        language_code="es-US",
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Orus")
+                        ),
+                    ),
+                    realtime_input_config=types.RealtimeInputConfig(
+                        automatic_activity_detection=types.AutomaticActivityDetection(
+                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                            prefix_padding_ms=220,
+                            silence_duration_ms=480,
+                        )
+                    ),
+                    system_instruction=types.Content(parts=[types.Part(text=sys_txt)]),
+                    tools=[types.Tool(function_declarations=VOICE_TOOLS)],
+                    context_window_compression=types.ContextWindowCompressionConfig(
+                        sliding_window=types.SlidingWindow()
+                    ),
+                    input_audio_transcription=types.AudioTranscriptionConfig(),
+                    output_audio_transcription=types.AudioTranscriptionConfig(),
+                )
+
+                async with client.aio.live.connect(model=self.model, config=cfg) as session:
+                    send_lock = asyncio.Lock()
+                    self._session = session
+                    self._send_lock = send_lock
+                    self.runtime.logger.info("Sesión de voz y visión continua Gemini 3.8 Live conectada")
+
+                    if not self._greeted:
+                        self._greeted = True
+                        who = f"a {uname}" if uname else "al usuario"
+                        async with send_lock:
+                            await session.send_realtime_input(
+                                text=(
+                                    f"[SISTEMA]: Ya tienes visión continua en vivo de toda su pantalla y Chrome, "
+                                    f"perfiles de navegador listos y análisis experto de trading activado. "
+                                    f"Saluda {who} en una frase natural confirmando que ya ves su monitor y estás listo."
+                                )
+                            )
+
+                    mic_task = asyncio.create_task(self._stream_mic(session, send_lock))
+                    vid_task = asyncio.create_task(self._stream_screen(session, send_lock))
+                    recv_task = asyncio.create_task(self._receive_loop(session, send_lock))
+                    done, pending = await asyncio.wait(
+                        [mic_task, vid_task, recv_task],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+            except Exception as exc:
+                self.runtime.logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}")
+                self._session = None
+                if self.running:
+                    await asyncio.sleep(1.2)
+
+    async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
+        loop = asyncio.get_running_loop()
+        audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=28)
+        silent_frame = b"\x00" * (1600 * 2)
+
+        def _enqueue(frame: bytes) -> None:
+            if audio_in_q.full():
+                try:
+                    audio_in_q.get_nowait()
+                except Exception:
+                    pass
+            try:
+                audio_in_q.put_nowait(frame)
+            except Exception:
+                pass
+
+        def mic_cb(indata: Any, _frames: int, _tinfo: Any, _status: Any) -> None:
+            if not self.running:
+                return
+            raw = bytes(indata)
+            if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
+                loop.call_soon_threadsafe(_enqueue, silent_frame)
+                return
+            filtered, _speech, barge_in = self.runtime.voice.gate.process_frame(raw)
+            if barge_in:
+                self.interrupt_audio()
+            out_chunk = filtered if filtered else silent_frame
+            if not _speech and not self.runtime.voice.gate.muted and not self.runtime.voice.gate.is_speaking:
+                if rms_int16(raw) >= 50:
+                    out_chunk = raw
+            loop.call_soon_threadsafe(_enqueue, out_chunk)
+
+        with sd.RawInputStream(
+            samplerate=16000,
+            blocksize=1600,
+            dtype="int16",
+            channels=1,
+            latency="low",
+            callback=mic_cb,
+        ):
+            while self.running:
+                chunk = await audio_in_q.get()
+                async with send_lock:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                    )
+
+    async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
+        """Streams continuous 1280x720 desktop vision frames every ~1.8s when enabled and user is silent."""
+        while self.running:
+            await asyncio.sleep(1.8)
+            if not self.runtime.capture.screen_enabled:
+                continue
+            if (time.monotonic() - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.8:
+                continue
+            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg)
+            jpeg = cap.get("jpeg_bytes")
+            if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
+                async with send_lock:
+                    await session.send_realtime_input(
+                        video=types.Blob(data=jpeg, mime_type="image/jpeg")
+                    )
+
+    def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
+        cap = self.runtime.capture.capture_screen()
+        if not cap.get("ok"):
+            return {"ok": False, "error": cap.get("reason", "No se pudo capturar pantalla")}
+        jpeg = cap.get("jpeg_bytes")
+        api_key = self.runtime.secrets.get_secret("GEMINI_API_KEY") or ""
+        info: dict[str, Any] = {
+            "ok": True,
+            "window_title": cap.get("window_title", ""),
+            "resolution": f"{cap.get('width')}x{cap.get('height')}",
+        }
+        if isinstance(jpeg, bytes) and api_key:
+            try:
+                b64 = base64.b64encode(jpeg).decode("ascii")
+                r = self._http.post(
+                    "https://generativelanguage.googleapis.com/v1/interactions",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "model": "gemini-3.1-flash-lite",
+                        "store": False,
+                        "input": [
+                            {
+                                "type": "user_input",
+                                "content": [
+                                    {"type": "image", "data": b64, "mime_type": "image/jpeg"},
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            f"Ventana activa: '{info['window_title']}' ({info['resolution']}). "
+                                            f"Lee con exactitud los precios, velas, indicadores, gráficas o pestañas visibles. "
+                                            f"Pregunta del usuario: {question}"
+                                        ),
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+                if r.status_code == 200:
+                    txt = ""
+                    for s in r.json().get("steps") or []:
+                        if s.get("type") == "model_output":
+                            for c in s.get("content") or []:
+                                if c.get("type") == "text":
+                                    txt += c.get("text", "")
+                    info["visual_analysis"] = txt.strip()
+            except Exception as exc:
+                info["vision_note"] = type(exc).__name__
+        return info
+
+    async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
+        args = dict(call.args) if call.args else {}
+        if call.name == "execute_jarvis_mission":
+            instruction = str(args.get("instruction") or "")
+            task = await asyncio.to_thread(
+                self.runtime.orchestrator.run_mission,
+                UserRequest(text=instruction, source="voice", mode=self.runtime.session.mode),
+            )
+            res: dict[str, Any] = {
+                "task_id": task.task_id,
+                "status": task.status.value,
+                "response": task.response_text,
+                "evidence": task.evidence,
+                "pending_approval": task.pending_approval.approval_id if task.pending_approval else None,
+            }
+        elif call.name == "inspect_live_screen_detail":
+            res = await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
+        elif call.name == "open_chrome_profile_url":
+            tool_res, _status, _apr = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_chrome",
+                step_id="s_open",
+                correlation_id="voice",
+                tool_name="open_browser_url",
+                arguments={
+                    "url": str(args.get("url_or_site") or "https://www.google.com"),
+                    "profile_hint": str(args.get("profile_hint") or ""),
+                },
+                mode=OperatingMode.OPERATOR,
+            )
+            res = {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
+        elif call.name == "analyze_trading_market":
+            res = await asyncio.to_thread(
+                fetch_market_analysis,
+                str(args.get("symbol") or "BTC-USD"),
+                str(args.get("interval") or "1d"),
+            )
+        elif call.name == "calculate_trading_risk":
+            try:
+                res = await asyncio.to_thread(
+                    calculate_position_risk,
+                    float(args.get("capital") or 0),
+                    float(args.get("risk_percent") or 1.0),
+                    float(args.get("entry_price") or 0),
+                    float(args.get("stop_loss") or 0),
+                    float(args.get("take_profit") or 0.0),
+                )
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+        elif call.name == "run_trading_backtest":
+            def _bt() -> dict[str, Any]:
+                sym = str(args.get("symbol") or "BTC-USD")
+                mkt = fetch_market_analysis(sym, str(args.get("interval") or "1d"), "6mo")
+                if not mkt.get("ok"):
+                    return mkt
+                out_bt = run_strategy_backtest(mkt["closes"])
+                out_bt["symbol"] = mkt["symbol"]
+                return out_bt
+
+            res = await asyncio.to_thread(_bt)
+        elif call.name == "paper_trade_action":
+            pt_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_paper",
+                step_id="s_pt",
+                correlation_id="voice",
+                tool_name="paper_trade_simulator",
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            res = {"ok": pt_res.ok, "output": pt_res.output}
+        elif call.name == "analyze_web_page_dom":
+            wb_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id="voice_web",
+                step_id="s_wb",
+                correlation_id="voice",
+                tool_name="analyze_web_page",
+                arguments={"url": str(args.get("url") or "https://example.com")},
+                mode=OperatingMode.OPERATOR,
+            )
+            res = {"ok": wb_res.ok, "output": wb_res.output}
+        else:
+            res = {"error": f"Herramienta no reconocida: {call.name}"}
+
+        try:
+            async with send_lock:
+                await session.send_tool_response(
+                    function_responses=[types.FunctionResponse(id=call.id, name=call.name, response={"result": res})]
+                )
+        except Exception:
+            pass
+
+    async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
+        in_buf: list[str] = []
+        out_buf: list[str] = []
+
+        while self.running:
+            got_message = False
+            async for msg in session.receive():
+                got_message = True
+                if not self.running:
+                    return
+
+                sc = msg.server_content
+                if sc:
+                    if sc.interrupted is True:
+                        self.interrupt_audio()
+                        out_buf.clear()
+
+                    if sc.model_turn and sc.model_turn.parts:
+                        for part in sc.model_turn.parts:
+                            if part.inline_data and part.inline_data.data:
+                                self._pcm_out_q.put(part.inline_data.data)
+
+                    if sc.input_transcription and sc.input_transcription.text:
+                        in_buf.append(sc.input_transcription.text)
+
+                    if sc.output_transcription and sc.output_transcription.text:
+                        out_buf.append(sc.output_transcription.text)
+
+                    if sc.turn_complete:
+                        u_txt = "".join(in_buf).strip()
+                        j_txt = "".join(out_buf).strip()
+                        if u_txt:
+                            self.runtime.event_bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
+                        if j_txt:
+                            self.runtime.event_bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
+                        in_buf.clear()
+                        out_buf.clear()
+
+                if msg.tool_call and msg.tool_call.function_calls:
+                    for fc in msg.tool_call.function_calls:
+                        asyncio.create_task(self._handle_tool_call(session, send_lock, fc))
+
+            if not got_message:
+                break

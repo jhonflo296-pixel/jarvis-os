@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,7 @@ def register_windows_tools(
     allowed_applications: list[str],
     protected_processes: set[str],
     cancel_token: CancellationToken | None = None,
+    permission_checker: Callable[[str], bool] | None = None,
 ) -> None:
     allowed_set = {a.lower() for a in allowed_applications}
 
@@ -99,7 +101,10 @@ def register_windows_tools(
         raw = str(args.get("app") or "").strip().lower()
         target = APP_ALIASES.get(raw, raw)
         exe_name = Path(target).name.lower()
-        if exe_name not in allowed_set and raw not in allowed_set:
+        dynamically_allowed = bool(
+            permission_checker and (permission_checker(raw) or permission_checker(exe_name))
+        )
+        if not dynamically_allowed and exe_name not in allowed_set and raw not in allowed_set:
             raise PermissionError(f"Aplicación no incluida en lista permitida: {raw}")
 
         # Launch safely with shell=False and reduced non-privileged arguments

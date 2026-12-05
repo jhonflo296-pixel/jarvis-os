@@ -66,8 +66,93 @@ class LocalHeuristicPlannerProvider:
         unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", goal_text).lower()
         steps: list[dict[str, Any]] = []
 
-        # Deterministic intent extraction for offline / fallback planning
-        if any(k in unquoted_low for k in ("elimina ", "borra ", "borrar ")):
+        # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
+        if any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Observar pantalla autorizada con UIA y OCR",
+                "tool_name": "analyze_screen_and_uia",
+                "arguments": {"with_ocr": True},
+                "expected_outcome": "Captura de pantalla y controles reales observados",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("organiza ", "organizar ", "ordena archivos")):
+            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            target_dir = m_path.group(1) if m_path else "data/workspace"
+            steps.append({
+                "step_id": "s1",
+                "title": "Organizar archivos dentro de carpeta autorizada",
+                "tool_name": "organize_directory",
+                "arguments": {"path": target_dir, "dry_run": False},
+                "expected_outcome": "Archivos clasificados por categoría y verificados en destino",
+                "idempotent": False,
+                "resource_key": target_dir,
+            })
+        elif any(k in unquoted_low for k in ("analiza esta página", "analiza pagina", "analiza web", "analiza esta web")):
+            url_m = re.search(r"https?://[^\s'\"]+", goal_text)
+            target_url = url_m.group(0) if url_m else "https://example.com"
+            steps.append({
+                "step_id": "s1",
+                "title": "Analizar estructura DOM de página web con Playwright",
+                "tool_name": "analyze_web_page",
+                "arguments": {"url": target_url},
+                "expected_outcome": "Título, enlaces y contenido aislados y verificados",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("simula una estrategia", "backtest", "paper trading", "simular trading")):
+            sym = "BTC-USD"
+            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
+                if token.lower() in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Analizar mercado e indicadores ({sym})",
+                "tool_name": "analyze_market_ticker",
+                "arguments": {"symbol": sym, "interval": "1d", "range_period": "6mo"},
+                "expected_outcome": "Indicadores técnicos reales calculados",
+                "idempotent": True,
+            })
+            steps.append({
+                "step_id": "s2",
+                "title": f"Ejecutar backtesting de estrategia ({sym})",
+                "tool_name": "backtest_strategy",
+                "arguments": {"symbol": sym, "interval": "1d", "initial_capital": 10000.0},
+                "depends_on": ["s1"],
+                "expected_outcome": "Informe de rentabilidad, drawdown y win-rate",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("busca información", "genera un informe")):
+            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            target = m_path.group(1) if m_path else "data/workspace/informe_jarvis.md"
+            steps.append({
+                "step_id": "s1",
+                "title": "Buscar evidencia en memoria y documentos locales",
+                "tool_name": "search_rag_memory",
+                "arguments": {"query": goal_text},
+                "expected_outcome": "Fuentes locales recuperadas con citas",
+                "idempotent": True,
+            })
+            steps.append({
+                "step_id": "s2",
+                "title": "Escribir informe verificado en archivo autorizado",
+                "tool_name": "write_text_file",
+                "arguments": {"path": target, "content": f"# Informe JARVIS\n\nSolicitud: {goal_text}\n"},
+                "depends_on": ["s1"],
+                "expected_outcome": "Informe guardado y verificado por hash SHA-256",
+                "idempotent": True,
+                "resource_key": target,
+            })
+        elif any(k in unquoted_low for k in ("errores del sistema", "diagnostica errores", "visor de eventos")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Diagnosticar errores recientes del sistema Windows",
+                "tool_name": "diagnose_system_errors",
+                "arguments": {},
+                "expected_outcome": "Lista real de errores y recomendaciones",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("elimina ", "borra ", "borrar ")):
             m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
             target = m_path.group(1) if m_path else "data/workspace/test.txt"
             steps.append({
@@ -107,6 +192,37 @@ class LocalHeuristicPlannerProvider:
                 "tool_name": "run_code_checks",
                 "arguments": {"repo_path": "."},
                 "expected_outcome": "Estado de pruebas y compilación con salida real",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")):
+            email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
+            prof_hint = email_m.group(0) if email_m else ("chanchito" if "chanchito" in unquoted_low else "")
+            if any(t in unquoted_low for t in ("trading", "acciones", "bolsa", "tradingview")):
+                target_url = "https://www.tradingview.com/chart/"
+            elif "binance" in unquoted_low:
+                target_url = "https://www.binance.com"
+            else:
+                target_url = "https://www.google.com"
+            steps.append({
+                "step_id": "s1",
+                "title": f"Abrir Chrome ({prof_hint or 'perfil actual'}) en {target_url}",
+                "tool_name": "open_browser_url",
+                "arguments": {"url": target_url, "profile_hint": prof_hint},
+                "expected_outcome": "Ventana de Chrome abierta en perfil y URL solicitados",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("analiza ", "cotización", "precio de", "btc", "eth", "rsi", "macd")):
+            sym = "BTC-USD"
+            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
+                if token.lower() in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": "s1",
+                "title": f"Analizar mercado en tiempo real ({sym})",
+                "tool_name": "analyze_market_ticker",
+                "arguments": {"symbol": sym, "interval": "1d", "range_period": "3mo"},
+                "expected_outcome": "Indicadores técnicos reales calculados",
                 "idempotent": True,
             })
         elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ")):

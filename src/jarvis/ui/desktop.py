@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import os
+import queue
 import sys
 from typing import Any
 
@@ -8,6 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -26,7 +29,10 @@ from PySide6.QtWidgets import (
 
 from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import OperatingMode, UserRequest
+from jarvis.tools.browser import list_chrome_profiles
 from jarvis.tools.hardware import collect_real_hardware_telemetry
+from jarvis.tools.trading import fetch_market_analysis, run_strategy_backtest
+from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
 
 
 def _build_orb_icon() -> QIcon:
@@ -150,6 +156,13 @@ class JarvisMainWindow(QMainWindow):
         top_bar.addWidget(QLabel("Modo:"))
         top_bar.addWidget(self.mode_combo)
 
+        self.listen_combo = QComboBox()
+        self.listen_combo.addItem("Voz: Continua", "continuous")
+        self.listen_combo.addItem("Palabra: JARVIS", "wakeword")
+        self.listen_combo.addItem("Push-to-Talk", "push_to_talk")
+        self.listen_combo.currentIndexChanged.connect(self._on_listen_mode_changed)
+        top_bar.addWidget(self.listen_combo)
+
         self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
@@ -249,20 +262,123 @@ class JarvisMainWindow(QMainWindow):
         aud_lay.addWidget(b_aud_ref)
         self.tabs.addTab(tab_aud, "Auditoría y Rutinas")
 
+        # Tab 6: Persistent Permissions & Allowed Apps
+        tab_perm = QWidget()
+        perm_lay = QVBoxLayout(tab_perm)
+        perm_res_row = QHBoxLayout()
+        self._res_checks: dict[str, QCheckBox] = {}
+        for rkey, rlabel in (
+            ("screen", "Pantalla"),
+            ("microphone", "Micrófono"),
+            ("files", "Archivos"),
+            ("keyboard_mouse", "Teclado/Ratón"),
+            ("shell_commands", "Shell PS/CMD"),
+            ("browser", "Chrome/Web"),
+            ("trading_paper", "Trading Paper"),
+        ):
+            cb = QCheckBox(rlabel)
+            cb.setChecked(runtime.persistent_permissions.is_resource_enabled(rkey))
+            cb.stateChanged.connect(lambda state, k=rkey: self._on_resource_perm_changed(k, state != 0))
+            self._res_checks[rkey] = cb
+            perm_res_row.addWidget(cb)
+        perm_lay.addLayout(perm_res_row)
+
+        perm_grant_row = QHBoxLayout()
+        self.perm_tool_combo = QComboBox()
+        for sp in runtime.registry.list_specs():
+            self.perm_tool_combo.addItem(f"{sp.name} [{sp.risk_level.value}]", sp.name)
+        perm_grant_row.addWidget(self.perm_tool_combo)
+        b_grant_perm = QPushButton("Conceder Permanente")
+        b_grant_perm.clicked.connect(lambda: self._grant_selected_tool(None))
+        b_grant_temp = QPushButton("Conceder 15 min")
+        b_grant_temp.clicked.connect(lambda: self._grant_selected_tool(15))
+        b_revoke_tool = QPushButton("Revocar")
+        b_revoke_tool.clicked.connect(self._revoke_selected_tool)
+        b_revoke_all = QPushButton("Revocar Todo")
+        b_revoke_all.setStyleSheet("background: #7f1d1d; color: white;")
+        b_revoke_all.clicked.connect(self._revoke_all_perms)
+        perm_grant_row.addWidget(b_grant_perm)
+        perm_grant_row.addWidget(b_grant_temp)
+        perm_grant_row.addWidget(b_revoke_tool)
+        perm_grant_row.addWidget(b_revoke_all)
+        perm_lay.addLayout(perm_grant_row)
+
+        app_row = QHBoxLayout()
+        self.perm_app_input = QLineEdit()
+        self.perm_app_input.setPlaceholderText("Añadir aplicación permitida (ej. calc.exe, code, chrome.exe)...")
+        app_row.addWidget(self.perm_app_input)
+        b_add_app = QPushButton("Permitir App")
+        b_add_app.clicked.connect(self._add_allowed_app)
+        app_row.addWidget(b_add_app)
+        perm_lay.addLayout(app_row)
+
+        self.perm_view = QTextEdit()
+        self.perm_view.setReadOnly(True)
+        perm_lay.addWidget(self.perm_view)
+        self.tabs.addTab(tab_perm, "Permisos y Apps")
+
+        # Tab 7: Trading & Paper Simulator
+        tab_trd = QWidget()
+        trd_lay = QVBoxLayout(tab_trd)
+        trd_top = QHBoxLayout()
+        self.trd_symbol = QLineEdit("BTC")
+        trd_top.addWidget(QLabel("Activo:"))
+        trd_top.addWidget(self.trd_symbol)
+        b_trd_an = QPushButton("Analizar y Backtest")
+        b_trd_an.clicked.connect(self._run_trading_preview)
+        b_trd_rst = QPushButton("Reiniciar Paper $10,000")
+        b_trd_rst.clicked.connect(self._reset_paper_portfolio)
+        trd_top.addWidget(b_trd_an)
+        trd_top.addWidget(b_trd_rst)
+        trd_lay.addLayout(trd_top)
+        self.trd_view = QTextEdit()
+        self.trd_view.setReadOnly(True)
+        trd_lay.addWidget(self.trd_view)
+        self.tabs.addTab(tab_trd, "Trading y Simulador")
+
+        # Tab 8: Vision, Chrome & Tools/Connectors
+        tab_eco = QWidget()
+        eco_lay = QVBoxLayout(tab_eco)
+        self.eco_view = QTextEdit()
+        self.eco_view.setReadOnly(True)
+        eco_lay.addWidget(self.eco_view)
+        b_eco_ref = QPushButton("Refrescar Visión, Chrome e Integraciones")
+        b_eco_ref.clicked.connect(self._refresh_ecosystem)
+        eco_lay.addWidget(b_eco_ref)
+        self.tabs.addTab(tab_eco, "Visión, Chrome y Conectores")
+
         self.compact_orb = CompactOrbWidget(runtime, on_expand=self.restore_from_compact)
+        self.indicator: DesktopIndicatorWidget | None = (
+            DesktopIndicatorWidget(runtime) if indicator_enabled() else None
+        )
+        if self.indicator is not None:
+            self.indicator.show()
         self.tray = self._setup_tray()
+        self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._voice_sub_id = runtime.event_bus.subscribe(
+            "voice.transcript",
+            lambda _t, p: self._voice_q.put(p),
+        )
+        self._voice_timer = QTimer(self)
+        self._voice_timer.timeout.connect(self._poll_voice_events)
+        self._voice_timer.start(250)
         self._refresh_telemetry()
         self._refresh_memory()
+        self._refresh_permissions()
+        self._refresh_trading()
+        self._refresh_ecosystem()
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
         menu = QMenu()
         act_show = menu.addAction("Abrir Centro de Mando")
         act_orb = menu.addAction("Modo Orbe 3D Compacto")
+        act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_stop = menu.addAction("STOP de Emergencia")
         act_quit = menu.addAction("Salir de JARVIS")
         act_show.triggered.connect(self.restore_from_compact)
         act_orb.triggered.connect(self.switch_to_compact)
+        act_ind.triggered.connect(self._toggle_indicator)
         act_stop.triggered.connect(self._trigger_stop)
         act_quit.triggered.connect(self.close_cleanly)
         tray.setContextMenu(menu)
@@ -273,13 +389,42 @@ class JarvisMainWindow(QMainWindow):
         self.hide()
         self.compact_orb.show()
 
+    def _toggle_indicator(self) -> None:
+        if self.indicator is None:
+            self.indicator = DesktopIndicatorWidget(self.runtime)
+        if self.indicator.isVisible():
+            self.indicator.hide()
+        else:
+            self.indicator.show()
+
     def restore_from_compact(self) -> None:
         self.compact_orb.hide()
         self.show()
         self.raise_()
         self.activateWindow()
 
+    def _poll_voice_events(self) -> None:
+        updated = False
+        try:
+            while True:
+                ev = self._voice_q.get_nowait()
+                spk = str(ev.get("speaker") or "JARVIS")
+                txt = str(ev.get("text") or "").strip()
+                if txt:
+                    col = "#38bdf8" if spk == "Tú" else "#fbbf24"
+                    self.chat_log.append(f"<b style='color:{col}'>{spk} (voz):</b> {txt}")
+                    updated = True
+        except queue.Empty:
+            pass
+        if updated:
+            self._refresh_approvals()
+            self._refresh_audit()
+
     def close_cleanly(self) -> None:
+        self._voice_timer.stop()
+        self.runtime.event_bus.unsubscribe(self._voice_sub_id)
+        if self.indicator is not None:
+            self.indicator.close()
         self.compact_orb.close()
         self.tray.hide()
         self.runtime.shutdown()
@@ -291,6 +436,105 @@ class JarvisMainWindow(QMainWindow):
             self.runtime.session.mode = mode
             self.chat_log.append(f"<i>[Sistema] Modo cambiado a: {mode.value}</i>")
 
+    def _on_listen_mode_changed(self) -> None:
+        lmode = str(self.listen_combo.currentData() or "continuous")
+        self.runtime.voice.set_listen_mode(lmode)
+        self.chat_log.append(f"<i>[Voz] Modo de escucha: {lmode}</i>")
+
+    def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
+        self.runtime.persistent_permissions.set_resource_permission(resource, enabled)
+        if resource == "screen":
+            self.runtime.capture.screen_enabled = enabled
+            self.btn_screen.setText("👁 PANTALLA ON" if enabled else "👁 PANTALLA OFF")
+        elif resource == "microphone":
+            self.runtime.voice.set_muted(not enabled)
+            self.btn_mute.setText("🔇 SILENCIADO" if not enabled else "🎙 VOZ ACTIVA")
+        self._refresh_permissions()
+
+    def _grant_selected_tool(self, ttl_minutes: int | None) -> None:
+        tname = str(self.perm_tool_combo.currentData() or "")
+        try:
+            self.runtime.persistent_permissions.grant_tool_permission(tname, ttl_minutes=ttl_minutes)
+            self.chat_log.append(f"<i>[Permisos] Concedido '{tname}' ({'permanente' if not ttl_minutes else f'{ttl_minutes} min'}).</i>")
+        except ValueError as exc:
+            self.chat_log.append(f"<span style='color:#f87171'>[Permisos] {exc}</span>")
+        self._refresh_permissions()
+
+    def _revoke_selected_tool(self) -> None:
+        tname = str(self.perm_tool_combo.currentData() or "")
+        self.runtime.persistent_permissions.revoke_tool_permission(tname)
+        self._refresh_permissions()
+
+    def _revoke_all_perms(self) -> None:
+        self.runtime.persistent_permissions.revoke_all()
+        self._refresh_permissions()
+
+    def _add_allowed_app(self) -> None:
+        app_name = self.perm_app_input.text().strip()
+        if app_name:
+            self.runtime.persistent_permissions.allow_application(app_name)
+            self.perm_app_input.clear()
+            self._refresh_permissions()
+
+    def _refresh_permissions(self) -> None:
+        snap = self.runtime.persistent_permissions.snapshot()
+        lines = [
+            f"Recursos activos: {snap['resources']}",
+            f"Aplicaciones permitidas: {snap['allowed_applications']}",
+            "\nPermisos por herramienta (persistentes / temporales):",
+        ]
+        for k, v in snap["tool_grants"].items():
+            lines.append(f"  - {k}: scope={v['scope']} | expires={v['expires_at']}")
+        if not snap["tool_grants"]:
+            lines.append("  (ninguno extra otorgado todavía; aplican reglas base R0-R3)")
+        self.perm_view.setPlainText("\n".join(lines))
+
+    def _refresh_trading(self) -> None:
+        rep = self.runtime.paper_trading.report()
+        lines = [
+            f"Modo: {rep['mode']} (sin dinero real)",
+            f"Saldo Paper: ${rep['cash_usd']} USD | PnL Realizado: ${rep['realized_pnl']} USD",
+            f"Posiciones abiertas: {rep['positions']}",
+            f"Operaciones cerradas: {len(rep['closed_trades'])}",
+        ]
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _reset_paper_portfolio(self) -> None:
+        self.runtime.paper_trading.reset(10000.0)
+        self._refresh_trading()
+
+    def _run_trading_preview(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        mkt = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+        if not mkt.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo consultar mercado para {sym}: {mkt.get('error')}")
+            return
+        bt = run_strategy_backtest(mkt["closes"])
+        ind = mkt["indicators"]
+        self.trd_view.setPlainText(
+            f"Activo: {mkt['symbol']} | Precio: {ind['last_price']} | Tendencia: {ind['trend']} | RSI(14): {ind['rsi_14']}\n"
+            f"Backtest EMA 9/21+RSI ({bt['candles']} velas): Retorno={bt['total_return_pct']}% vs Buy&Hold={bt['buy_and_hold_pct']}%\n"
+            f"Max Drawdown: {bt['max_drawdown_pct']}% | Win Rate: {bt['win_rate_pct']}% | Trades: {bt['trades_count']}"
+        )
+
+    def _refresh_ecosystem(self) -> None:
+        mons = self.runtime.capture.list_monitors()
+        profs = list_chrome_profiles()
+        conns = self.runtime.integrations.list_status()
+        tools = self.runtime.registry.list_specs()
+        lines = [
+            f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
+            f"Monitores detectados ({len(mons)}): {mons[:4]}",
+            f"Perfiles Chrome descubiertos: {len(profs)}",
+            "\nConectores e Integraciones Modulares:",
+        ]
+        for c in conns:
+            lines.append(f"  - {c['name']} [{c['category']}]: configured={c['configured']} (faltantes={c['missing_secrets']})")
+        lines.append(f"\nCatálogo de Herramientas ({len(tools)}):")
+        for sp in tools:
+            lines.append(f"  - [{sp.risk_level.value}] {sp.name}: {sp.description}")
+        self.eco_view.setPlainText("\n".join(lines))
+
     def _toggle_mute(self) -> None:
         new_state = not self.runtime.voice.gate.muted
         self.runtime.voice.set_muted(new_state)
@@ -301,6 +545,8 @@ class JarvisMainWindow(QMainWindow):
         self.btn_screen.setText("👁 PANTALLA ON" if self.runtime.capture.screen_enabled else "👁 PANTALLA OFF")
 
     def _trigger_stop(self) -> None:
+        if self.runtime.live_voice is not None:
+            self.runtime.live_voice.interrupt_audio()
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
         self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
 
@@ -313,6 +559,8 @@ class JarvisMainWindow(QMainWindow):
         req = UserRequest(text=text, source="gui", mode=self.runtime.session.mode)
         task = self.runtime.orchestrator.run_mission(req)
         self.chat_log.append(f"<b style='color:#fbbf24'>JARVIS [{task.status.value}]:</b> {task.response_text}")
+        if self.runtime.live_voice is not None and not self.runtime.voice.gate.muted:
+            self.runtime.live_voice.say_text(task.response_text)
         self._render_task_evidence(task)
         self._refresh_approvals()
         self._refresh_audit()
@@ -379,6 +627,8 @@ class JarvisMainWindow(QMainWindow):
 
 def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        runtime.start_live_voice()
     win = JarvisMainWindow(runtime)
     if compact:
         win.switch_to_compact()

@@ -91,11 +91,13 @@ class EdgeTTSSynthesizer:
 
 
 class VoiceSubsystem:
-    """Coordinates audio device state, mute, barge-in, and clean text fallback."""
+    """Coordinates audio device state, configurable listen modes (`continuous`, `wakeword`, `push_to_talk`), mute, and fallback."""
 
-    def __init__(self, *, language: str = "es", save_raw_audio: bool = False) -> None:
+    def __init__(self, *, language: str = "es", save_raw_audio: bool = False, listen_mode: str = "continuous") -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
+        self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
+        self.push_to_talk_active = False
         self.gate = AdaptiveVoiceGate()
         self.devices = probe_audio_devices()
         self.stt = FasterWhisperRecognizer()
@@ -104,9 +106,16 @@ class VoiceSubsystem:
     def set_muted(self, muted: bool) -> None:
         self.gate.muted = muted
 
+    def set_listen_mode(self, mode: str) -> str:
+        norm = mode.strip().lower()
+        if norm in ("continuous", "wakeword", "push_to_talk"):
+            self.listen_mode = norm
+        return self.listen_mode
+
     def status(self) -> dict[str, Any]:
         return {
             "audio_hardware_available": self.devices.get("available", False),
+            "listen_mode": self.listen_mode,
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),

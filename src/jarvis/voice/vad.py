@@ -35,6 +35,10 @@ class AdaptiveVoiceGate:
         self.is_speaking = False
         self.last_tts_ts = 0.0
         self.muted = False
+        # Telemetría ligera para el indicador de escritorio (0.0 - 1.0)
+        self.level = 0.0
+        self.last_user_ts = 0.0
+        self.last_frame_ts = 0.0
         self._hp_x = 0.0
         self._hp_y = 0.0
 
@@ -42,11 +46,15 @@ class AdaptiveVoiceGate:
         """
         Returns `(filtered_pcm, speech_detected, barge_in_triggered)`.
         """
+        ts = now if now is not None else time.monotonic()
         if self.muted or not raw_pcm16:
+            self.level = 0.0
+            self.last_frame_ts = ts
             return b"\x00" * len(raw_pcm16), False, False
 
-        ts = now if now is not None else time.monotonic()
         rms = rms_int16(raw_pcm16)
+        self.level = min(1.0, rms / 3200.0)
+        self.last_frame_ts = ts
 
         # Self-voice echo suppression while TTS active or within acoustic tail
         if self.is_speaking or (ts - self.last_tts_ts) < self.tail_seconds:
@@ -54,6 +62,7 @@ class AdaptiveVoiceGate:
                 return b"\x00" * len(raw_pcm16), False, False
             # Strong user barge-in detected -> stop TTS immediately
             self.is_speaking = False
+            self.last_user_ts = ts
             return raw_pcm16, True, True
 
         if rms < self.ambient_floor * 1.35:
@@ -75,4 +84,5 @@ class AdaptiveVoiceGate:
             v = int(y * gain)
             samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
         self._hp_x, self._hp_y = px, py
+        self.last_user_ts = ts
         return samples.tobytes(), True, False

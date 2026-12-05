@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-start "" pythonw.exe "%~dp0jarvis_daemon.py"
+start "" pythonw.exe "%~dp0main.py"
 exit

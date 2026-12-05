@@ -5,7 +5,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 # Ensure `src/` is on sys.path even without editable install
@@ -13,6 +15,15 @@ REPO_ROOT = Path(__file__).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+# Protect windowless `pythonw.exe` runs (where stdout/stderr are None and uvicorn checks .isatty())
+_GUI_LOG_DIR = REPO_ROOT / "logs"
+_GUI_LOG_DIR.mkdir(parents=True, exist_ok=True)
+_GUI_LOG_FILE = _GUI_LOG_DIR / "jarvis_gui.log"
+if sys.stdout is None:
+    sys.stdout = open(_GUI_LOG_FILE, "a", encoding="utf-8", buffering=1)
+if sys.stderr is None:
+    sys.stderr = open(_GUI_LOG_FILE, "a", encoding="utf-8", buffering=1)
 
 from jarvis.app import build_runtime  # noqa: E402
 from jarvis.core.contracts import UserRequest  # noqa: E402
@@ -54,6 +65,27 @@ def handle_autostart(action: str) -> int:
         print(json.dumps({"autostart_enabled": STARTUP_LNK.exists(), "path": str(STARTUP_LNK)}))
         return 0
     return 1
+
+
+def _enforce_single_gui_instance() -> None:
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
+    my_pid = os.getpid()
+    if pid_file.exists():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if old_pid != my_pid:
+                subprocess.run(
+                    ["taskkill", "/PID", str(old_pid), "/F", "/T"],
+                    capture_output=True,
+                    timeout=4,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                time.sleep(0.4)
+        except Exception:
+            pass
+    pid_file.write_text(str(my_pid), encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         # GUI Mode + Loopback API server
+        _enforce_single_gui_instance()
         if not args.no_api:
             import uvicorn
 

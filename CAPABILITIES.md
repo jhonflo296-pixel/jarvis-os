@@ -1,18 +1,44 @@
-# CAPABILITIES.md — Catálogo Vivo de Capacidades (JARVIS v2.0)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.1)
 
-| Capacidad | Estado | Nivel Riesgo | Dependencia / Requisitos | Evidencia / Degradación Explícita |
-| :--- | :--- | :--- | :--- | :--- |
-| Orquestación DAG + Replanificación + `STOP` + Reconciliación | **Demostrada** | Núcleo | Python 3.12, Pydantic | Verificada en `tests/integration/test_orchestrator_and_router.py` y `test_acceptance_scenarios.py` |
-| Gobernanza Determinista `R0–R3`, DPAPI Secrets, PathSandbox (NTFS Junctions), Anti-Replay | **Demostrada** | Seguridad | `win32crypt` / NTFS Windows | 0 violaciones en `tests/security/test_security_suite.py` |
-| Herramientas de Archivos (atómicas + backups), Procesos, Hardware Real (`psutil`) y UIA | **Demostrada** | R0–R2 | Windows 11, `psutil` | Sensores térmicos no expuestos marcados honestamente como `available: false`; verificado en `test_windows_and_files.py` |
-| Memoria Multicapa SQLite WAL + RAG Híbrido (`FTS5` + NumPy RRF + borrado total) | **Demostrada** | R0–R1 | SQLite 3.49.1 FTS5, NumPy | `recall@3 = 1.0` sobre corpus de referencia; borrado sin residuos probado en `test_memory_and_rag.py` |
-| Asistente de Programación (`run_code_checks`, `patch_file_diff` con respaldo) | **Demostrada** | R0–R1 | `pytest`, entorno aislado | Escenario S1 probado end-to-end en `test_multiagent_scheduler_coding.py` |
-| Scheduler Persistente (`PersistentScheduler`, Quiet Hours, Reglas de Salud) | **Demostrada** | R1 | SQLite WAL | Sin duplicados tras reinicio; Escenario S5 aprobado |
-| API Local Loopback (`FastAPI` `127.0.0.1` + `X-Jarvis-Token` + Origin Check) | **Demostrada** | Local API | `fastapi`, `uvicorn` | Todos los endpoints y rechazos `401/403` aprobados en `test_api_and_ui.py` |
-| Interfaz Desktop PySide6 + Modo Orbe 3D Compacto + Bandeja | **Demostrada** | UI | `PySide6-Essentials==6.12.1` | Probada en modo `QT_QPA_PLATFORM=offscreen` en `test_api_and_ui.py` |
-| Proveedor Nube Google Gemini (`gemini-3.1-flash-lite`) y Fallback Offline | **Demostrada** | Red/Local | `GEMINI_API_KEY` | Probe real `ok=true` (2543.95 ms) en `benchmark.py`; fallback local verificado sin red |
-| OpenCode CLI (`opencode/seaglass-alpha-free#low`) | **Experimental** | Hybrid CLI | `opencode-cli.exe` local | Detectado como `available: true` en `--doctor`; ejecución acotada por latencia externa |
-| Voz Full-Duplex (`AdaptiveVoiceGate` + `faster-whisper` + `edge-tts`) | **Parcial / Experimental** | Audio | Micrófono/Altavoz Windows | Compuerta anti-eco/barge-in/mute probada en `test_voice_and_vision.py`; transcripción viva con micrófono real en sesión interactiva pendiente de captura humana continua en v2 |
-| Visión de Pantalla (`mss` DPI 1080p) y Exclusión de Contraseñas | **Parcial** | Visión R0 | Sesión de escritorio activa | Bloqueo por ventana sensible y sanitización de prompt injection verificados en `test_voice_and_vision.py`; captura en sesiones no interactivas se degrada explícitamente |
-| Proveedores OpenAI / Anthropic / Ollama Local / CUDA GPU | **No disponible / No configurado** | Opcional | Claves API / Ollama / GPU NVIDIA | Marcados `available: false` en `--doctor` hasta instalar servidor local o configurar claves; `cuda_vram_available: false` en i5-1235U |
-| Cámara en vivo y Actuadores Físicos | **Desactivada por defecto** | Privacidad | Permiso explícito / Hardware | `camera_enabled: false` por defecto; sin actuadores conectados |
+Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
+
+## 1. Catálogo Verificado de Herramientas Registradas (`31`)
+
+| Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
+| :--- | :--- | :--- | :--- |
+| `analyze_market_ticker` | `R0` | `real_market_ohlcv_indicators` | Obtiene precios OHLCV reales (Yahoo Finance) e indicadores técnicos (`EMA 9/21/50`, `SMA 200`, `RSI`, `MACD`, `Bollinger`, `ATR`, soportes/resistencias). |
+| `analyze_screen_and_uia` | `R0` | `uia_or_capture_ocr` | Captura monitor real (`mss`), ejecuta OCR local (`Windows.Media.Ocr`), detecta cambios entre fotogramas y extrae controles UIA. |
+| `analyze_web_page` | `R0` | `playwright_dom_readback` | Carga e interpreta DOM real con Playwright + Google Chrome (`channel="chrome"`), detecta marcadores CAPTCHA/auth y aísla texto en `<untrusted_data>`. |
+| `backtest_strategy` | `R0` | `deterministic_backtest` | Ejecuta backtesting histórico de estrategia `EMA 9/21 + RSI` con comisiones, drawdown máximo, win-rate y profit factor. |
+| `calculate_trading_risk` | `R0` | `deterministic_risk_math` | Calcula tamaño exacto de posición, riesgo monetario, ratio R:R y tasa de acierto de equilibrio. |
+| `delete_file` | `R2` | `file_absent` | Elimina un archivo autorizado (siempre exige aprobación humana vinculada por hash). |
+| `diagnose_system_errors` | `R0` | `windows_event_log` | Inspecciona errores críticos recientes (Nivel 2) en los registros `System` y `Application` de Windows y propone acciones. |
+| `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
+| `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
+| `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
+| `inspect_window_uia` | `R0` | `uia_controls_found` | Obtiene controles semánticos reales mediante Windows UI Automation. |
+| `keyboard_mouse_action` | `R1` | `win32_cursor_readback` | Control real de teclado y ratón (`move`, `click`, `double_click`, `right_click`, `scroll`, `type_text`, `hotkey`) vía Win32 `SendInput`. |
+| `list_directory` | `R0` | `dir_exists` | Lista archivos y subdirectorios dentro de una raíz autorizada por el sandbox. |
+| `list_processes` | `R0` | `process_count` | Lista procesos activos ordenados por consumo real de RAM. |
+| `manage_window` | `R1` | `win32_hwnd_action` | Lista, enfoca, minimiza, maximiza o restaura ventanas de Windows por título. |
+| `open_application` | `R1` | `psutil_pid_or_process_table` | Abre una aplicación permitida dinámicamente (`PersistentPermissionManager`) con `shell=False` y confirma su PID. |
+| `open_browser_url` | `R1` | `chrome_process_active` | Abre URL, búsqueda o plataforma en perfil exacto de Chrome (directorio, correo o alias visual como `"chanchito"` -> `Profile 1`). |
+| `organize_directory` | `R1` | `files_relocated` | Organiza archivos sueltos en subcarpetas por tipo (`Documentos`, `Datos`, `Imagenes`, `Codigo`, `Multimedia`, `Comprimidos`, `Otros`) con modo `dry_run` o real. |
+| `paper_trade_simulator` | `R1` | `paper_portfolio_state` | Simulador persistente de Paper Trading (`data/paper_trading.json`): compras, ventas, cálculo de PnL, reporte o reinicio de saldo virtual. |
+| `patch_file_diff` | `R1` | `diff_applied_readback` | Edita código mediante diff verificando que no haya cambios externos incompatibles y guardando respaldo `.bak`. |
+| `place_real_trade_order` | `R2` | `none` | Orden con dinero real (siempre exige confirmación humana explícita, límite de capital positivo y `stop_loss`; informa honestamente si falta conector de broker autenticado). |
+| `playwright_multi_step` | `R1` | `playwright_post_action_dom` | Ejecuta interacciones web multipaso (`click`, `fill`, `press`, `upload` validado por sandbox, `wait`) en Playwright Chrome verificando DOM. |
+| `read_text_file` | `R0` | `file_sha256` | Lee texto de un archivo autorizado marcado como observación no confiable (`PromptInjectionGuard`). |
+| `run_approved_shell` | `R2` | `subprocess_exit_code` | Ejecuta comandos autorizados de PowerShell o CMD (`shell=False`) dentro del workspace; comandos destructivos escalan a `R3`. |
+| `run_code_checks` | `R0` | `pytest_exit_code` | Ejecuta `pytest` dentro de un proyecto autorizado devolviendo comando, código de salida real y fecha. |
+| `search_files` | `R0` | `filesystem_glob` | Busca archivos y carpetas recursivamente dentro de una raíz autorizada. |
+| `search_rag_memory` | `R0` | `sqlite_fts5_vector_provenance` | Busca conocimiento con citas exactas en RAG híbrido (`FTS5` + vectores 384d) y memoria SQLite multicapa. |
+| `send_external_message` | `R2` | `none` | Prepara/envía un mensaje externo (siempre exige aprobación humana explícita `R2`). |
+| `terminate_process` | `R2` | `pid_absent` | Finaliza un proceso no crítico aprobado explícitamente por PID (bloquea procesos críticos de Windows como `R3`). |
+| `web_search` | `R0` | `playwright_search_results` | Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados estructurados. |
+| `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
+
+## 2. Subsistema de Voz, Visión y Permisos Persistentes
+- **Voz en Vivo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional Gemini Live (`gemini-3.8-live`, voz `Orus`, 16 kHz / 24 kHz) + indicador visual en borde inferior (`DesktopIndicatorWidget`) + supresión de eco y *barge-in* (`AdaptiveVoiceGate`) + modos de escucha seleccionables (`continuous`, `wakeword` `"JARVIS"`, `push_to_talk`) y respaldo local `SAPI`.
+- **Visión Continua Segura**: Transmisión en vivo `1280x720` cuando está autorizada y captura Full-HD bajo demanda con detección de cambios y OCR local (`Windows.Media.Ocr`), bloqueando únicamente gestores de secretos nativos (`KeePass`, `1Password`, `Bitwarden`, `LastPass`, `Windows Security`, `CredentialUIBroker`, `User Account Control`) o cuando el usuario apaga `PANTALLA OFF`.
+- **Permisos Persistentes y Temporales (`PersistentPermissionManager`)**: Controles por recurso (`screen`, `microphone`, `files`, `keyboard_mouse`, `shell_commands`, `browser`, `trading_paper`), concesiones permanentes o con expiración TTL en minutos por herramienta o aplicación, revocación inmediata desde UI o API (`/v1/permissions/*`) y bloqueo estricto de concesión persistente ciega sobre acciones irreversibles o financieras (`IRREVERSIBLE_OR_FINANCIAL_TOOLS`).

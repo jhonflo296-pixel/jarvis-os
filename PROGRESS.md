@@ -1,32 +1,25 @@
-# PROGRESS — JARVIS v2.0 (Advanced Autonomous Operator)
+# PROGRESS — JARVIS v2.1 (Advanced Autonomous Operator)
 
-## Registro de Fases Completadas (F0 → F9)
+## Registro de Fases Completadas (F0 → F10)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
-  - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`, `86.45 GB` libres.
-  - Proceso v1 previo detenido y autoarranque desactivado por defecto (Secciones 16 y 29).
-  - Checkpoint Git inicial creado (`1c05ca6`) sin sobreescribir datos del usuario (`jarvis_memory.json` excluido en `.gitignore` y migrado de forma no destructiva a `data/jarvis.db`).
-  - Decisión documentada: se instaló `PySide6-Essentials==6.12.1` (`QtCore`, `QtGui`, `QtWidgets`) dado que `PySide6_Addons`/`WebEngine` (180+ MB) quedó estancado en descarga PyPI (~53 KB/s); toda la interfaz escritorio/Orbe 3D funciona nativamente con `PySide6-Essentials`.
-- [x] **F1 — Contratos Pydantic v2, Configs, Observabilidad y Seguridad Determinista (`R0–R3`)**:
-  - Implementado `contracts.py`, `interfaces.py`, `state.py`, `observability/logging.py` (redactor de secretos), `security/secrets.py` (DPAPI), `sandbox.py` (canonicalización + bloqueo de junctions NTFS + `PromptInjectionGuard`), `approvals.py`, `policy.py`, `audit.py`. **11/11 pruebas F1 aprobadas.**
-- [x] **F2 — Proveedores Híbridos, Router con Circuit Breaker, Planificador DAG y `STOP`**:
-  - Implementados `GeminiProvider`, `OpenAICompatibleProvider`, `AnthropicProvider`, `OpenCodeProvider`, `LocalHeuristicPlannerProvider`, `ModelRouter`, `CognitivePlanner`, `SafeToolExecutor`, `MissionOrchestrator`. **4/4 pruebas F2 aprobadas.**
-- [x] **F3 — Herramientas Windows, Archivos Atómicos, Hardware Real y Perfiles Chrome**:
-  - Implementados `tools/files.py` (backups + `os.replace` + SHA-256), `tools/hardware.py`, `tools/windows.py` (`shell=False`, verificación PID y UIA) y `tools/browser.py`. **4/4 pruebas F3 aprobadas.**
-- [x] **F4 — Memoria Multicapa SQLite WAL + RAG Híbrido (`FTS5` + NumPy 384d)**:
-  - Implementadas migraciones, historial de preferencias/contradicciones, migración v1 (`Richie`) y borrado total sin residuos. **2/2 pruebas F4 aprobadas.**
-- [x] **F5–F6 — Pipeline de Voz (`AdaptiveVoiceGate`) y Visión DPI-Aware Segura**:
-  - Implementado `voice/vad.py`, `voice/audio.py`, `vision/capture.py` y `vision/analysis.py`. **3/3 pruebas F5–F6 aprobadas.**
-- [x] **F7 — Supervisor Multiagente, Asistente de Programación y `PersistentScheduler`**:
-  - Implementados `agents/supervisor.py`, `tools/coding.py` (aislando entorno hijo de variables `COV_CORE*`/`PYTEST_*`), `automation/scheduler.py`. **2/2 pruebas F7 aprobadas.**
-- [x] **F8 — API Loopback Autenticada (`FastAPI`), GUI PySide6 + Orbe Compacto + Scripts PS1**:
-  - Implementados `src/jarvis/app.py`, `api/*`, `ui/desktop.py`, `main.py`, `jarvis_daemon.py` compatible y `scripts/{setup,doctor,run,test,benchmark}.*`. **2/2 pruebas integración API/UI aprobadas.**
-- [x] **F9 — Suite E2E S1–S12, Calidad Estática, Benchmark y Entregables**:
-  - `python -m ruff check src tests main.py scripts/benchmark.py` -> **`All checks passed!` (`0` errores)**.
-  - `powershell -ExecutionPolicy Bypass -File scripts/test.ps1` -> **`31/31` pruebas aprobadas**, **`82%` de cobertura global** (`>90%` en `core` y `security`).
-  - Entregables creados: `README.md`, `AGENTS.md`, `CAPABILITIES.md`, `EVALUATION.md`, `PROGRESS.md`.
+  - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
+  - Checkpoint Git inicial creado (`1c05ca6`), `PySide6-Essentials` instalado y migración SQLite segura desde memoria previa.
+- [x] **F1–F4 — Contratos, Seguridad (`R0–R3`), Router, DAG, Windows, Archivos y RAG Híbrido**:
+  - `DeterministicPolicyEngine`, `PathSandbox` (anti-junction/traversal + `PromptInjectionGuard`), `DPAPISecretStore`, redacción de secretos, `ModelRouter` con circuit breaker, `MissionOrchestrator` y `SQLiteMemoryStore` + `HybridRagRetriever`.
+- [x] **F5–F9 — Voz (`AdaptiveVoiceGate`), Visión Base, Supervisor, API Loopback, GUI PySide6 + Indicador Desktop (`v2.0`, commit `8fe95cf`)**:
+  - `DesktopIndicatorWidget` (franja inferior interactiva) + `CompactOrbWidget` + API Loopback FastAPI (`127.0.0.1:8765`) + `31/31` pruebas baseline.
+- [x] **F10 — Actualización Integral JARVIS v2.1 (Auditoría y Capacidades Completas)**:
+  - **Visión continua en vivo sin falsos bloqueos**: `ScreenCaptureService` (`capture_stream_jpeg`, `list_monitors`, detector de cambios `_compute_change_ratio`), OCR local Windows (`src/jarvis/vision/ocr.py` con `Windows.Media.Ocr`), exclusión acotada únicamente a bóvedas/pantallas de credenciales en `configs/permissions.json` y verificación estricta de acceso real.
+  - **Control avanzado Windows y archivos**: `src/jarvis/tools/windows_control.py` (`keyboard_mouse_action`, `manage_window`, `run_approved_shell`, `diagnose_system_errors`), `search_files` + `organize_directory` en `src/jarvis/tools/files.py`, y lista dinámica de aplicaciones permitidas en `src/jarvis/tools/windows.py`.
+  - **Google Chrome + Playwright + Hub de Integraciones**: Resolución de perfiles Chrome por alias/correo fuzzy (`"chanchito"` -> `Profile 1`), navegación e interacción DOM verificada (`analyze_web_page`, `web_search`, `playwright_multi_step`) con detección de marcadores CAPTCHA sin evasión, e `IntegrationHub` (`src/jarvis/integrations/hub.py`).
+  - **Permisos Persistentes y Temporales Configurables**: `PersistentPermissionManager` (`data/permissions_state.json`) con toggles por recurso, concesiones permanentes o TTL, revocación instantánea, bloqueo sobre acciones irreversibles/financieras y endpoints API `/v1/permissions*`.
+  - **Módulo de Trading y Paper Trading**: `src/jarvis/tools/trading.py` (`analyze_market_ticker`, `calculate_trading_risk`, `backtest_strategy`, `PaperTradingEngine`, `place_real_trade_order` bajo `R2`) + endpoint `/v1/trading/paper`.
+  - **Voz Live y Panel de Mando (8 pestañas)**: Modos de escucha (`continuous`, `wakeword`, `push_to_talk`) integrados en `VoiceSubsystem`, `LiveVoiceBridge` y UI (`Permisos y Apps`, `Trading y Simulador`, `Visión, Chrome y Conectores`).
+  - **Fix crítico de fiabilidad detectado por pruebas**: `write_text_file` pasó a escritura atómica UTF-8 binaria (`write_bytes`) evitando discrepancias SHA-256 provocadas por conversión CRLF en Windows en archivos multilínea.
+  - **Verificación v2.1**: `ruff check` (`0` errores) y `scripts/test.ps1` (**`41/41` pruebas aprobadas**, `71%` cobertura global, **`31` herramientas registradas**).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
-1. Las pruebas interactivas continuas de voz humana en sala (`faster-whisper` + altavoz real) y automatización visual interactiva sobre sesiones vivas requieren ejecución supervisada en sesión activa del usuario.
-2. Proveedores opcionales `openai_compatible` (Ollama/LM Studio) y `anthropic` figuran como `available: false` hasta que se instale un servidor local o se registren claves vía `DPAPISecretStore`.
-3. Archivos heredados de v1 (`voice_engine.py`, `live_seaglass_bridge.py`, etc.) permanecen en la raíz respaldados en el commit `1c05ca6`; pueden archivarse en una carpeta `legacy/` tras validar en uso diario que todo el flujo de voz en vivo quede cubierto en v2.
+1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).
+2. `place_real_trade_order` permanece bloqueado sin conector de bróker autenticado ni aprobación humana `R2`; utiliza `paper_trade_simulator` y `backtest_strategy` para simulación y análisis sin riesgo de capital real.
+3. Proveedores opcionales `openai_compatible` (Ollama/LM Studio), `anthropic` y correo `email_smtp_imap` figuran inactivos en `IntegrationHub` hasta registrar servidor o secretos locales vía `DPAPISecretStore`.

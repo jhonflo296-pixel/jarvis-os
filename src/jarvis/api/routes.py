@@ -34,8 +34,18 @@ class ScheduleCreateBody(BaseModel):
     payload: dict[str, Any] = {}
 
 
+class ResourcePermissionBody(BaseModel):
+    resource: str
+    enabled: bool
+
+
+class GrantPermissionBody(BaseModel):
+    tool_name: str
+    ttl_minutes: int | None = None
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
-    app = FastAPI(title="JARVIS v2.0 Local Control API", version="2.0.0")
+    app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
     auth_dep = make_auth_dependency(runtime.api_token)
 
     @app.get("/v1/health", dependencies=[auth_dep])
@@ -129,5 +139,36 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/audit", dependencies=[auth_dep])
     def recent_audit() -> list[dict[str, Any]]:
         return [e.model_dump(mode="json") for e in runtime.audit.list_recent(100)]
+
+    @app.get("/v1/permissions", dependencies=[auth_dep])
+    def get_permissions() -> dict[str, Any]:
+        return runtime.persistent_permissions.snapshot()
+
+    @app.post("/v1/permissions/resource", dependencies=[auth_dep])
+    def set_resource_permission(body: ResourcePermissionBody) -> dict[str, Any]:
+        resources = runtime.persistent_permissions.set_resource_permission(body.resource, body.enabled)
+        if body.resource == "screen":
+            runtime.capture.screen_enabled = bool(body.enabled)
+        return {"resources": resources}
+
+    @app.post("/v1/permissions/grant", dependencies=[auth_dep])
+    def grant_tool_permission(body: GrantPermissionBody) -> dict[str, Any]:
+        try:
+            entry = runtime.persistent_permissions.grant_tool_permission(body.tool_name, ttl_minutes=body.ttl_minutes)
+            return {"granted": body.tool_name, "entry": entry}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/permissions/grant/{tool_name}", dependencies=[auth_dep])
+    def revoke_tool_permission(tool_name: str) -> dict[str, Any]:
+        return {"revoked": runtime.persistent_permissions.revoke_tool_permission(tool_name), "tool_name": tool_name}
+
+    @app.get("/v1/trading/paper", dependencies=[auth_dep])
+    def get_paper_portfolio() -> dict[str, Any]:
+        return runtime.paper_trading.report()
+
+    @app.get("/v1/integrations", dependencies=[auth_dep])
+    def get_integrations() -> list[dict[str, Any]]:
+        return runtime.integrations.list_status()
 
     return app

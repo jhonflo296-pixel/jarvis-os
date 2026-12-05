@@ -1,51 +1,37 @@
-# JARVIS v2.0 — Advanced Autonomous Operator (Windows)
+# JARVIS v2.1 — Advanced Autonomous Operator (Windows)
 
-Asistente agéntico conversacional, modular y verificable para Windows 11/10, diseñado con arquitectura hexagonal, motor de seguridad determinista (`R0–R3`), memoria multicapa SQLite WAL + RAG híbrido (`FTS5` + NumPy), API loopback autenticada y Centro de Mando PySide6 con modo Orbe 3D compacto.
+Asistente agéntico autónomo, verificable y modular para Windows 11/10 con arquitectura hexagonal, motor de seguridad determinista (`R0–R3`), administrador persistente de permisos, visión continua con OCR local de Windows, automatización Chrome + Playwright, análisis técnico y simulador de Trading (Paper Trading), memoria multicapa SQLite WAL + RAG híbrido (`FTS5` + NumPy), voz en vivo (`gemini-3.8-live`) y Centro de Mando PySide6 de 8 pestañas con Orbe 3D e indicador de escritorio.
 
-## Requisitos Reales Verificados del Entorno
-- **OS**: Windows 11 / 10 (64 bits), pantalla `1920x1080` con soporte DPI (`SetProcessDpiAwareness(2)`).
-- **Hardware de referencia medido**: CPU `12th Gen Intel(R) Core(TM) i5-1235U` (10 núcleos / 12 hilos), **7.68 GB RAM**, GPU `Intel(R) UHD Graphics` integrada (perfil automático `equilibrado`, ~88.3 MB RSS en reposo).
-- **Python**: `3.12.10` (`>=3.11,<3.13`), SQLite `3.49.1` con `ENABLE_FTS5`.
-
-## Instalación Reproducible
-1. Clonar o abrir el directorio del proyecto: `C:\Users\HP\.gemini\antigravity\scratch\jarvis-os`
-2. Instalar dependencias verificadas y ejecutar autodiagnóstico:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
-   ```
-3. *(Opcional)* Copiar `.env.example` a `.env` o registrar `GEMINI_API_KEY` mediante variables de entorno o `DPAPISecretStore`. **Nunca guardes claves en el repositorio.**
+## Capacidades Principales (v2.1 — `31` Herramientas Verificadas)
+- **Visión de Pantalla en Tiempo Real (`mss` + `Windows.Media.Ocr` + UIA)**: Captura multi-monitor, detección de cambios entre fotogramas, lectura OCR local sin envío innecesario de datos y flujo en vivo hacia Gemini Live cuando el usuario lo autoriza, manteniendo bloqueadas únicamente ventanas sensibles del sistema o gestores de contraseñas.
+- **Control Avanzado de Windows y Archivos**: Teclado y ratón vía Win32 `SendInput`, gestión de ventanas (`listar`, `enfocar`, `minimizar`, `maximizar`, `restaurar`), búsqueda recursiva y organización automática de directorios por tipo, comandos PowerShell/CMD autorizados (`R2` con bloqueo `R3` de comandos destructivos) y diagnóstico de errores críticos del Visor de Eventos.
+- **Google Chrome Inteligente + Playwright**: Detección automática de perfiles Chrome con coincidencia por alias (`"chanchito"` -> `Profile 1`) y correo aproximado, apertura directa de plataformas, búsqueda web (`web_search`), lectura DOM verificada (`analyze_web_page`) y flujos multipaso (`playwright_multi_step`) con detección de CAPTCHAs sin evadir autenticación.
+- **Permisos Persistentes y Temporales**: Configuración de recursos (`Pantalla`, `Micrófono`, `Archivos`, `Teclado/Ratón`, `Shell`, `Chrome/Web`, `Trading Paper`), permisos permanentes o temporales (TTL), aplicaciones dinámicas permitidas y revocación inmediata desde la UI o la API `/v1/permissions*`, conservando confirmación humana obligatoria en acciones irreversibles o financieras (`R2`).
+- **Experto en Trading y Paper Trading**: Indicadores técnicos reales sobre OHLCV (`EMA 9/21/50`, `SMA 200`, `RSI 14`, `MACD`, `Bollinger`, `ATR`, soportes/resistencias), dimensionamiento de riesgo (`calculate_trading_risk`), backtesting determinista (`backtest_strategy`) y cartera virtual persistente (`PaperTradingEngine`).
+- **Voz Full-Duplex con Modos Seleccionables**: Modos `continuous`, `wakeword` (`"JARVIS"`) y `push_to_talk`, *barge-in* adaptativo y franja indicadora inferior en escritorio.
 
 ## Modos de Ejecución
-- **Centro de Mando Desktop (GUI PySide6 + API Loopback `127.0.0.1:8765`)**:
+- **Centro de Mando Desktop (GUI PySide6 8 pestañas + API Loopback `127.0.0.1:8765`)**:
   ```powershell
   python main.py
   ```
-- **Modo Orbe 3D Compacto con Bandeja del Sistema** (compatible también con `jarvis_daemon.py` y el acceso directo del Escritorio):
+- **Modo Orbe 3D Compacto con Bandeja del Sistema** (también vía `Iniciar_JARVIS.bat` o `jarvis_daemon.py`):
   ```powershell
   python main.py --compact
   ```
-- **Modo CLI Interactivo / Misión Única**:
+- **Modo CLI Interactivo / Misión Única / Offline**:
   ```powershell
   python main.py --cli
   python main.py --prompt "Consulta estado del hardware"
+  python main.py --offline --prompt "Organiza mis archivos"
   ```
-- **Modo Offline Estricto** (sin llamadas a la nube, 100% local):
-  ```powershell
-  python main.py --offline --prompt "Consulta estado del hardware"
-  ```
-- **Autodiagnóstico (`--doctor`) y Pruebas (`scripts\test.ps1`)**:
+- **Autodiagnóstico (`--doctor`) y Pruebas Completas (`scripts\test.ps1`)**:
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
   powershell -ExecutionPolicy Bypass -File scripts\test.ps1
   ```
-- **Inicio Automático con Windows (Desactivado por defecto, reversible)**:
-  ```powershell
-  python main.py --autostart status
-  python main.py --autostart enable
-  python main.py --autostart disable
-  ```
 
-## Respaldos, Actualización y Desinstalación
-- **Respaldo y Versiones**: Los archivos editados dentro del workspace generan copias automáticas previas en `data\versions\`. La base de datos SQLite (`data\jarvis.db`) admite copias atómicas vía `SQLiteMemoryStore.create_backup(data/backups)`.
-- **Recuperación tras Reinicio**: Al iniciar, `orchestrator.startup_reconcile()` detecta misiones interrumpidas; los pasos externos no idempotentes pasan a estado `interrupted` sin repetirse automáticamente.
-- **Desinstalación Limpia**: Ejecuta `python main.py --autostart disable`, detén cualquier proceso activo y elimina el directorio del proyecto (conservando o respaldando `data\jarvis.db` si deseas mantener tus recuerdos).
+## Respaldos, Seguridad y Desinstalación
+- **Respaldo y Versiones**: Las modificaciones de archivos en workspace generan copias previas `.bak` en `data\versions\`. Los permisos persistentes residen en `data\permissions_state.json` y la cartera virtual en `data\paper_trading.json`.
+- **Reconciliación tras Reinicio**: Al arrancar, `orchestrator.startup_reconcile()` marca pasos externos interrumpidos sin repetir efectos secundarios.
+- **Desinstalación Limpia**: Ejecuta `python main.py --autostart disable`, detén procesos activos de JARVIS y elimina la carpeta del proyecto (conservando `data\jarvis.db` si deseas mantener memoria histórica).

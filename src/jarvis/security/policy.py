@@ -12,14 +12,35 @@ from jarvis.core.contracts import (
     canonical_params_sha256,
 )
 from jarvis.security.approvals import ApprovalManager
+from jarvis.security.persistent_permissions import PersistentPermissionManager
 from jarvis.security.sandbox import PathSandbox, SandboxViolation
 
 
 class DeterministicPolicyEngine:
     """
     Deny-by-default deterministic authorization gate independent of LLM reasoning.
-    Evaluates: OperatingMode, RiskLevel, PathSandbox, ProtectedProcesses, and single-use ApprovalGrants.
+    Evaluates:
+    - Technical sandbox & protected processes (R3 deterministic block)
+    - Resource-level toggles (screen, microphone, files, keyboard_mouse, shell_commands, browser)
+    - Persistent & temporary tool/app grants from `PersistentPermissionManager`
+    - Single-use cryptographic `ApprovalGrant`s for irreversible / financial R2 actions
     """
+
+    TOOL_TO_RESOURCE: dict[str, str] = {
+        "read_text_file": "files",
+        "write_text_file": "files",
+        "list_directory": "files",
+        "delete_file": "files",
+        "search_files": "files",
+        "organize_directory": "files",
+        "keyboard_mouse_action": "keyboard_mouse",
+        "run_approved_shell": "shell_commands",
+        "analyze_screen_and_uia": "screen",
+        "open_browser_url": "browser",
+        "analyze_web_page": "browser",
+        "web_search": "browser",
+        "playwright_multi_step": "browser",
+    }
 
     def __init__(
         self,
@@ -28,17 +49,18 @@ class DeterministicPolicyEngine:
         approvals: ApprovalManager,
         protected_processes: set[str] | None = None,
         risk_overrides: dict[str, RiskLevel] | None = None,
+        persistent_permissions: PersistentPermissionManager | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.approvals = approvals
         self.protected_processes = {p.lower() for p in (protected_processes or set())}
         self.risk_overrides = risk_overrides or {}
+        self.persistent = persistent_permissions
 
     def effective_risk(self, spec: ToolSpec, request: ToolRequest) -> RiskLevel:
         risk = self.risk_overrides.get(spec.name, spec.risk_level)
 
-        # Path check on any path-bearing argument
-        for key in ("path", "target_path", "repo_path", "file_path", "directory"):
+        for key in ("path", "target_path", "repo_path", "file_path", "directory", "root_path"):
             val = request.arguments.get(key)
             if isinstance(val, str) and val.strip():
                 try:
@@ -46,10 +68,14 @@ class DeterministicPolicyEngine:
                 except SandboxViolation:
                     return RiskLevel.R3
 
-        # Critical Windows system process termination is always R3
         if spec.name in ("terminate_process", "terminate_own_or_approved_process"):
             pname = str(request.arguments.get("process_name") or "").strip().lower()
             if pname in self.protected_processes:
+                return RiskLevel.R3
+
+        if spec.name == "run_approved_shell":
+            cmd_low = str(request.arguments.get("command") or "").lower()
+            if any(bad in cmd_low for bad in ("format ", "diskpart", "cipher /w", "shutdown /s", "rd /s /q c:\\", "rm -rf /")):
                 return RiskLevel.R3
 
         return risk
@@ -81,8 +107,19 @@ class DeterministicPolicyEngine:
                 allowed=False,
                 requires_approval=False,
                 risk_level=RiskLevel.R3,
-                reason="Acción denegada deterministamente (R3: fuera de alcance o riesgo crítico del sistema).",
+                reason="Causa técnica: acción fuera del sandbox autorizado o sobre proceso/comando crítico del sistema (R3).",
             )
+
+        # Check explicit resource-level toggle if configured
+        if self.persistent is not None:
+            res_key = self.TOOL_TO_RESOURCE.get(spec.name)
+            if res_key and not self.persistent.is_resource_enabled(res_key):
+                return PermissionDecision(
+                    allowed=False,
+                    requires_approval=False,
+                    risk_level=risk,
+                    reason=f"Causa técnica: el permiso de recurso '{res_key}' está desactivado en el Administrador de Permisos.",
+                )
 
         if risk == RiskLevel.R0:
             return PermissionDecision(
@@ -97,10 +134,27 @@ class DeterministicPolicyEngine:
                 allowed=False,
                 requires_approval=False,
                 risk_level=risk,
-                reason=f"Modo conversación es de solo lectura: acción {risk.value} bloqueada.",
+                reason=f"Causa técnica: el modo Conversación es solo lectura y bloquea acciones {risk.value}.",
             )
 
-        needs_human = risk == RiskLevel.R2 or (request.mode == OperatingMode.COPILOT and risk == RiskLevel.R1)
+        # Check persistent / temporary grant BEFORE prompting for ordinary non-irreversible actions
+        has_persistent_grant = bool(self.persistent and self.persistent.has_tool_grant(spec.name))
+        is_irreversible = bool(
+            self.persistent and spec.name in self.persistent.IRREVERSIBLE_OR_FINANCIAL_TOOLS
+        )
+
+        if is_irreversible:
+            needs_human = True
+        elif has_persistent_grant:
+            return PermissionDecision(
+                allowed=True,
+                requires_approval=False,
+                risk_level=risk,
+                reason=f"Permiso persistente o temporal vigente para '{spec.name}'.",
+            )
+        else:
+            needs_human = risk == RiskLevel.R2 or (request.mode == OperatingMode.COPILOT and risk == RiskLevel.R1)
+
         if not needs_human:
             return PermissionDecision(
                 allowed=True,
@@ -109,7 +163,6 @@ class DeterministicPolicyEngine:
                 reason=f"Acción {risk.value} autorizada en modo {request.mode.value} dentro del alcance.",
             )
 
-        # Look up grant either passed directly or via request.approval_id
         resolved_grant = grant or self.approvals.get_grant(request.approval_id)
         ok, msg = self._validate_grant(request, resolved_grant)
         if ok:

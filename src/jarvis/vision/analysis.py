@@ -15,8 +15,12 @@ def register_vision_tools(
 ) -> None:
     def analyze_screen(args: dict[str, Any]) -> dict[str, Any]:
         hint = str(args.get("window_hint") or "")
+        mon_idx = int(args.get("monitor_index") or 1)
+        run_ocr = bool(args.get("with_ocr", True))
         cap = capture_service.capture_screen(
-            window_title_override=args.get("window_title_override")
+            monitor_index=mon_idx,
+            window_title_override=args.get("window_title_override"),
+            with_local_ocr=run_ocr,
         )
         if cap.get("blocked"):
             return {"ok": False, "blocked": True, "reason": cap.get("reason")}
@@ -27,7 +31,12 @@ def register_vision_tools(
                 "ok": cap.get("ok"),
                 "width": cap.get("width"),
                 "height": cap.get("height"),
+                "monitor_index": cap.get("monitor_index"),
+                "monitors_count": cap.get("monitors_count"),
                 "window_title": cap.get("window_title"),
+                "screen_changed": cap.get("screen_changed"),
+                "change_ratio": cap.get("change_ratio"),
+                "ocr_text": str(cap.get("ocr_text") or "")[:2000],
                 "reason": cap.get("reason"),
             },
             "uia": uia,
@@ -39,22 +48,25 @@ def register_vision_tools(
         if out.get("blocked"):
             return VerificationResult(verified=False, strategy="privacy_gate", message=str(out.get("reason")))
         ok = bool(out.get("ok"))
+        meta = out.get("capture_meta") or {}
         return VerificationResult(
             verified=ok,
-            strategy="uia_or_capture",
+            strategy="uia_or_capture_ocr",
             evidence={
-                "capture_ok": (out.get("capture_meta") or {}).get("ok"),
+                "capture_ok": meta.get("ok"),
+                "window_title": meta.get("window_title"),
                 "uia_found": (out.get("uia") or {}).get("found"),
+                "ocr_chars": len(str(meta.get("ocr_text") or "")),
             },
         )
 
     registry.register(
         ToolSpec(
             name="analyze_screen_and_uia",
-            description="Inspecciona ventana autorizada combinando UIA semántico y captura de pantalla respetando exclusiones de privacidad.",
+            description="Captura monitor real, ejecuta OCR local Windows y extrae controles UIA + detector de cambios.",
             risk_level=RiskLevel.R0,
-            verification_strategy="uia_or_capture",
-            parameters_schema={"window_hint": "string"},
+            verification_strategy="uia_or_capture_ocr",
+            parameters_schema={"window_hint": "string", "monitor_index": "integer", "with_ocr": "boolean"},
         ),
         analyze_screen,
         verify_screen,

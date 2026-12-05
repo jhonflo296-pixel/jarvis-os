@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import secrets
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from jarvis.core.planner import CognitivePlanner
 from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager, SessionState
 from jarvis.execution.executor import SafeToolExecutor
+from jarvis.integrations.hub import IntegrationHub
 from jarvis.memory.ingestion import RagIngestionPipeline
 from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
 from jarvis.memory.store import SQLiteMemoryStore
@@ -27,6 +29,7 @@ from jarvis.providers.llm import (
 )
 from jarvis.security.approvals import ApprovalManager
 from jarvis.security.audit import AuditLog
+from jarvis.security.persistent_permissions import PersistentPermissionManager
 from jarvis.security.policy import DeterministicPolicyEngine
 from jarvis.security.sandbox import PathSandbox
 from jarvis.security.secrets import DPAPISecretStore
@@ -35,7 +38,9 @@ from jarvis.tools.coding import register_coding_tools
 from jarvis.tools.files import register_file_tools
 from jarvis.tools.hardware import collect_real_hardware_telemetry, register_hardware_tools
 from jarvis.tools.registry import InMemoryToolRegistry
+from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
 from jarvis.tools.windows import register_windows_tools
+from jarvis.tools.windows_control import register_advanced_windows_tools
 from jarvis.vision.analysis import register_vision_tools
 from jarvis.vision.capture import ScreenCaptureService
 from jarvis.voice.audio import VoiceSubsystem
@@ -65,37 +70,48 @@ class JarvisRuntime:
             allowed_roots=config.allowed_roots,
             excluded_roots=config.excluded_roots,
         )
+        self.persistent_permissions = PersistentPermissionManager(
+            self.data_dir / "permissions_state.json",
+            default_apps=config.allowed_applications,
+        )
         self.approvals = ApprovalManager(ttl_seconds=config.approval_ttl_seconds)
         self.policy = DeterministicPolicyEngine(
             sandbox=self.sandbox,
             approvals=self.approvals,
             protected_processes=config.protected_processes,
             risk_overrides=config.tool_risk_overrides,
+            persistent_permissions=self.persistent_permissions,
         )
 
         self.registry = InMemoryToolRegistry()
         self.rag_ingestion = RagIngestionPipeline(self.store, self.sandbox)
         self.rag_retriever = HybridRagRetriever(self.store)
+        self.paper_trading = PaperTradingEngine(self.data_dir / "paper_trading.json")
+        self.integrations = IntegrationHub(self.secrets)
         self.capture = ScreenCaptureService(
             excluded_titles=config.excluded_window_titles,
-            screen_enabled=config.screen_capture_enabled,
+            screen_enabled=self.persistent_permissions.is_resource_enabled("screen") and config.screen_capture_enabled,
             camera_enabled=config.camera_enabled,
         )
         self.voice = VoiceSubsystem(language=config.language, save_raw_audio=config.save_raw_audio)
+        self.live_voice: Any = None
 
         # Register all typed tools
         register_file_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
         register_hardware_tools(self.registry)
         register_windows_tools(
             self.registry,
-            allowed_applications=config.allowed_applications,
+            allowed_applications=self.persistent_permissions.snapshot()["allowed_applications"],
             protected_processes=config.protected_processes,
             cancel_token=self.cancel_token,
+            permission_checker=self.persistent_permissions.is_application_allowed,
         )
-        register_browser_tools(self.registry)
+        register_advanced_windows_tools(self.registry, workspace_root=config.repo_root)
+        register_browser_tools(self.registry, sandbox=self.sandbox)
         register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
         register_vision_tools(self.registry, capture_service=self.capture)
         register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
+        register_trading_tools(self.registry, paper_engine=self.paper_trading)
 
         # Configure model providers & router
         p_cfg = config.providers_raw.get("providers", {})
@@ -198,7 +214,31 @@ class JarvisRuntime:
             "reconciled_tasks": self.reconcile_report,
         }
 
+    def start_live_voice(self) -> bool:
+        if (
+            not self.config.voice_enabled
+            or self.config.offline_only
+            or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        ):
+            return False
+        if not self.voice.devices.get("available"):
+            return False
+        if self.live_voice is not None:
+            return True
+        from jarvis.voice.live_session import LiveVoiceBridge
+
+        p_cfg = self.config.providers_raw.get("providers", {})
+        live_model = p_cfg.get("gemini", {}).get("live_model", "gemini-3.8-live")
+        self.live_voice = LiveVoiceBridge(self, model=live_model)
+        self.live_voice.start()
+        return True
+
     def shutdown(self) -> None:
+        if self.live_voice is not None:
+            try:
+                self.live_voice.stop()
+            except Exception:
+                pass
         self.orchestrator.stop_all("Apagado limpio del sistema")
         self.scheduler.stop()
         oc = self.router.providers.get("opencode")

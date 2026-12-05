@@ -1,16 +1,46 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.security.sandbox import PathSandbox, PromptInjectionGuard
 from jarvis.tools.registry import InMemoryToolRegistry
 
 CHROME_EXE = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+SW_RESTORE = 9
+VK_MENU = 0x12
+KEYEVENTF_KEYUP = 0x0002
+
+PLATFORM_SHORTCUTS: dict[str, str] = {
+    "tradingview": "https://www.tradingview.com/chart/",
+    "trading": "https://www.tradingview.com/chart/",
+    "binance": "https://www.binance.com",
+    "google finance": "https://www.google.com/finance/",
+    "yahoo finance": "https://finance.yahoo.com/",
+    "investing": "https://www.investing.com/",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "messenger": "https://www.messenger.com",
+}
+
+DEFAULT_PROFILE_ALIASES: dict[str, str] = {
+    "chanchito": "Profile 1",
+    "cerdito": "Profile 1",
+    "tu chrome": "Default",
+}
+
+_CAPTCHA_MARKERS = ("captcha", "recaptcha", "turnstile", "verify you are human", "hcaptcha")
 
 
 def list_chrome_profiles() -> dict[str, dict[str, str]]:
@@ -23,6 +53,7 @@ def list_chrome_profiles() -> dict[str, dict[str, str]]:
             dir_id: {
                 "name": str(meta.get("name") or ""),
                 "user_name": str(meta.get("user_name") or ""),
+                "gaia_name": str(meta.get("gaia_name") or ""),
             }
             for dir_id, meta in ic.items()
         }
@@ -30,7 +61,243 @@ def list_chrome_profiles() -> dict[str, dict[str, str]]:
         return {}
 
 
-def register_browser_tools(registry: InMemoryToolRegistry) -> None:
+def _normalize_fuzzy_token(text: str) -> str:
+    return text.lower().strip().replace("john", "jhon")
+
+
+def resolve_chrome_profile(
+    profile_hint: str,
+    extra_aliases: dict[str, str] | None = None,
+    *,
+    profiles_map: dict[str, dict[str, str]] | None = None,
+) -> tuple[str, str] | None:
+    """
+    Resolves spoken profile name, visual alias ('chanchito'), or email (with 'john'<->'jhon' normalization)
+    to `(profile_directory, display_label)`.
+    """
+    q = (profile_hint or "").strip().lower()
+    if not q:
+        return None
+    profiles = profiles_map if profiles_map is not None else list_chrome_profiles()
+    aliases = dict(DEFAULT_PROFILE_ALIASES)
+    if extra_aliases:
+        aliases.update({k.lower(): v for k, v in extra_aliases.items()})
+
+    for alias, target_dir in aliases.items():
+        if alias == q or alias in q:
+            meta = profiles.get(target_dir)
+            label = (meta or {}).get("user_name") or (meta or {}).get("name") or target_dir
+            return target_dir, label
+
+    if not profiles:
+        return None
+
+    for dir_id, m in profiles.items():
+        fields = [dir_id.lower(), m.get("name", "").lower(), m.get("gaia_name", "").lower(), m.get("user_name", "").lower()]
+        if q in fields:
+            return dir_id, m.get("user_name") or m.get("name") or dir_id
+
+    q_norm = _normalize_fuzzy_token(q)
+    for dir_id, m in profiles.items():
+        blob = _normalize_fuzzy_token(f"{dir_id} {m.get('name', '')} {m.get('gaia_name', '')} {m.get('user_name', '')}")
+        if q_norm in blob:
+            return dir_id, m.get("user_name") or m.get("name") or dir_id
+
+    if "@" in q_norm:
+        prefix = q_norm.split("@", 1)[0]
+        for dir_id, m in profiles.items():
+            u_norm = _normalize_fuzzy_token(m.get("user_name", ""))
+            if prefix and prefix in u_norm:
+                return dir_id, m.get("user_name") or m.get("name") or dir_id
+
+    return None
+
+
+def focus_chrome_foreground() -> bool:
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    found = {"hwnd": 0}
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        if user32.IsWindowVisible(hwnd):
+            ln = user32.GetWindowTextLengthW(hwnd)
+            if ln > 0:
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                if "Chrome" in buf.value:
+                    found["hwnd"] = hwnd
+                    return False
+        return True
+
+    try:
+        user32.EnumWindows(_cb, 0)
+        hwnd = found["hwnd"]
+        if hwnd:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.keybd_event(VK_MENU, 0, 0, 0)
+            user32.SetForegroundWindow(hwnd)
+            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_target_url(raw_url: str, query: str) -> str:
+    candidate = (raw_url or "").strip()
+    if candidate:
+        low = candidate.lower()
+        if low in PLATFORM_SHORTCUTS:
+            return PLATFORM_SHORTCUTS[low]
+        for key, mapped in PLATFORM_SHORTCUTS.items():
+            if key in low and not low.startswith("http"):
+                return mapped
+        parsed = urllib.parse.urlparse(candidate)
+        if parsed.scheme in ("http", "https"):
+            return candidate
+        if "." in candidate and " " not in candidate:
+            return "https://" + candidate
+        return "https://www.google.com/search?q=" + urllib.parse.quote_plus(candidate)
+
+    if query.strip():
+        return "https://www.google.com/search?q=" + urllib.parse.quote_plus(query.strip())
+    return "https://www.google.com"
+
+
+def _analyze_page_playwright(url: str, *, html_override: str | None = None, headless: bool = True) -> dict[str, Any]:
+    """
+    Uses Playwright with the installed Google Chrome binary (`channel='chrome'`) to inspect DOM,
+    headings, visible text, links, and interactive controls without bypassing CAPTCHAs.
+    """
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", headless=headless)
+        try:
+            page = browser.new_page()
+            if html_override is not None:
+                page.set_content(html_override)
+                final_url = url or "about:blank"
+            else:
+                page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                final_url = page.url
+
+            title = page.title()
+            body_text = (page.locator("body").inner_text(timeout=4000) or "")[:8000]
+            low_body = body_text.lower()
+            blocked_captcha = any(m in low_body for m in _CAPTCHA_MARKERS)
+
+            headings = page.eval_on_selector_all(
+                "h1, h2, h3",
+                "els => els.slice(0, 15).map(e => (e.innerText || '').trim()).filter(Boolean)",
+            )
+            links = page.eval_on_selector_all(
+                "a[href]",
+                "els => els.slice(0, 15).map(e => ({text: (e.innerText || '').trim(), href: e.href}))",
+            )
+            inputs = page.eval_on_selector_all(
+                "input, button, textarea, select",
+                "els => els.slice(0, 20).map(e => ({tag: e.tagName, type: e.type || '', name: e.name || '', id: e.id || '', text: (e.innerText || e.value || '').trim()}))",
+            )
+
+            return {
+                "ok": True,
+                "url": final_url,
+                "title": title,
+                "blocked_by_captcha_or_auth": blocked_captcha,
+                "headings": headings,
+                "links": links,
+                "controls": inputs,
+                "wrapped_text": PromptInjectionGuard.wrap_untrusted(final_url, body_text),
+            }
+        finally:
+            browser.close()
+
+
+def _web_search_playwright(query: str, max_results: int = 6) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query.strip())
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", headless=True)
+        try:
+            page = browser.new_page()
+            page.goto(search_url, wait_until="domcontentloaded", timeout=12000)
+            body_low = (page.locator("body").inner_text(timeout=3000) or "").lower()
+            if any(m in body_low for m in _CAPTCHA_MARKERS):
+                return {"ok": False, "blocked_by_captcha": True, "query": query, "results": []}
+
+            results = page.eval_on_selector_all(
+                ".result",
+                """els => els.slice(0, 10).map(e => {
+                    const a = e.querySelector('.result__a');
+                    const s = e.querySelector('.result__snippet');
+                    return {
+                        title: a ? (a.innerText || '').trim() : '',
+                        url: a ? a.href : '',
+                        snippet: s ? (s.innerText || '').trim() : ''
+                    };
+                }).filter(x => x.title && x.url)""",
+            )
+            return {"ok": True, "query": query, "count": len(results[:max_results]), "results": results[:max_results]}
+        finally:
+            browser.close()
+
+
+def _run_playwright_steps(
+    url: str,
+    steps: list[dict[str, Any]],
+    *,
+    html_override: str | None = None,
+    sandbox: PathSandbox | None = None,
+    headless: bool = True,
+) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", headless=headless)
+        try:
+            page = browser.new_page()
+            if html_override is not None:
+                page.set_content(html_override)
+            else:
+                page.goto(url, wait_until="domcontentloaded", timeout=12000)
+
+            executed: list[dict[str, Any]] = []
+            for st in steps[:10]:
+                act = str(st.get("action") or "").lower()
+                sel = str(st.get("selector") or "")
+                val = str(st.get("value") or "")
+                if act == "click":
+                    page.locator(sel).first.click(timeout=5000)
+                elif act == "fill":
+                    page.locator(sel).first.fill(val, timeout=5000)
+                elif act == "press":
+                    page.locator(sel).first.press(val or "Enter", timeout=5000)
+                elif act == "upload" and sandbox is not None:
+                    safe_up = sandbox.validate(val, require_exists=True)
+                    page.locator(sel).first.set_input_files(str(safe_up))
+                elif act == "wait":
+                    page.wait_for_timeout(min(3000, int(st.get("ms") or 400)))
+                else:
+                    raise ValueError(f"Acción Playwright no soportada: {act}")
+                executed.append({"action": act, "selector": sel})
+
+            return {
+                "ok": True,
+                "final_url": page.url,
+                "title": page.title(),
+                "body_preview": (page.locator("body").inner_text(timeout=3000) or "")[:1500],
+                "steps_executed": executed,
+            }
+        finally:
+            browser.close()
+
+
+def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandbox | None = None) -> None:
     def get_profiles(_args: dict[str, Any]) -> dict[str, Any]:
         profs = list_chrome_profiles()
         return {"count": len(profs), "profiles": profs}
@@ -40,22 +307,104 @@ def register_browser_tools(registry: InMemoryToolRegistry) -> None:
         return VerificationResult(verified=ok, strategy="chrome_local_state", evidence={"count": (out or {}).get("count", 0)})
 
     def open_browser_url(args: dict[str, Any]) -> dict[str, Any]:
-        url = str(args.get("url") or "").strip()
+        raw_url = str(args.get("url") or "").strip()
+        query = str(args.get("query") or "").strip()
         profile_dir = str(args.get("profile_directory") or "").strip()
-        parsed = urllib.parse.urlparse(url)
+        profile_hint = str(args.get("profile_hint") or "").strip()
+
+        resolved_label = profile_dir or "default"
+        if not profile_dir and profile_hint:
+            matched = resolve_chrome_profile(profile_hint)
+            if matched:
+                profile_dir, resolved_label = matched
+
+        target_url = _resolve_target_url(raw_url, query)
+        parsed = urllib.parse.urlparse(target_url)
         if parsed.scheme not in ("https", "http"):
             raise ValueError("Solo se permiten URLs http/https válidas.")
         if not CHROME_EXE.exists():
             raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+
         cmd = [str(CHROME_EXE)]
         if profile_dir:
             cmd.append(f"--profile-directory={profile_dir}")
-        cmd.append(url)
+        cmd.append(target_url)
         proc = subprocess.Popen(cmd, shell=False)
-        return {"opened": url, "profile": profile_dir or "default", "pid": proc.pid}
+        time.sleep(0.35)
+        focused = focus_chrome_foreground()
+        return {
+            "opened": target_url,
+            "profile_directory": profile_dir or "default",
+            "profile_label": resolved_label,
+            "pid": proc.pid,
+            "focused": focused,
+        }
+
+    def verify_browser_open(_args: dict[str, Any], out: Any) -> VerificationResult:
+        if not isinstance(out, dict):
+            return VerificationResult(verified=False, strategy="chrome_process_active")
+        pid = int(out.get("pid") or 0)
+        chrome_running = psutil.pid_exists(pid) or any(
+            "chrome" in (p.info.get("name") or "").lower() for p in psutil.process_iter(["name"])
+        )
+        return VerificationResult(
+            verified=bool(chrome_running),
+            strategy="chrome_process_active",
+            evidence={
+                "opened": out.get("opened"),
+                "profile_directory": out.get("profile_directory"),
+                "profile_label": out.get("profile_label"),
+                "chrome_running": chrome_running,
+            },
+        )
+
+    def analyze_web_handler(args: dict[str, Any]) -> dict[str, Any]:
+        return _analyze_page_playwright(
+            str(args.get("url") or "https://www.google.com"),
+            html_override=args.get("html_override"),
+            headless=bool(args.get("headless", True)),
+        )
+
+    def verify_web_page(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="playwright_dom_readback",
+            evidence={"url": (out or {}).get("url"), "title": (out or {}).get("title")},
+        )
+
+    def web_search_handler(args: dict[str, Any]) -> dict[str, Any]:
+        return _web_search_playwright(
+            str(args.get("query") or ""),
+            max_results=int(args.get("max_results") or 6),
+        )
+
+    def verify_web_search(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="playwright_search_results",
+            evidence={"count": (out or {}).get("count", 0)},
+        )
+
+    def pw_steps_handler(args: dict[str, Any]) -> dict[str, Any]:
+        return _run_playwright_steps(
+            str(args.get("url") or "about:blank"),
+            list(args.get("steps") or []),
+            html_override=args.get("html_override"),
+            sandbox=sandbox,
+            headless=bool(args.get("headless", True)),
+        )
+
+    def verify_pw_steps(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="playwright_post_action_dom",
+            evidence={"final_url": (out or {}).get("final_url"), "steps": len((out or {}).get("steps_executed", []))},
+        )
 
     def send_external_message(args: dict[str, Any]) -> dict[str, Any]:
-        # R2 gated external communication adapter (never invoked without approved recipient & payload)
         platform = str(args.get("platform") or "")
         recipient = str(args.get("recipient") or "")
         message = str(args.get("message") or "")
@@ -79,13 +428,51 @@ def register_browser_tools(registry: InMemoryToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="open_browser_url",
-            description="Abre una URL http/https en un perfil de Chrome especificado.",
+            description="Abre una URL, búsqueda o plataforma en un perfil de Chrome específico por directorio, correo o alias.",
             risk_level=RiskLevel.R1,
             side_effects=["browser_navigation"],
-            verification_strategy="none",
-            parameters_schema={"url": "string", "profile_directory": "string"},
+            verification_strategy="chrome_process_active",
+            parameters_schema={"url": "string", "query": "string", "profile_directory": "string", "profile_hint": "string"},
         ),
         open_browser_url,
+        verify_browser_open,
+    )
+    registry.register(
+        ToolSpec(
+            name="analyze_web_page",
+            description="Carga e interpreta el DOM real de una página web con Playwright + Chrome (título, encabezados, enlaces y formularios).",
+            risk_level=RiskLevel.R0,
+            verification_strategy="playwright_dom_readback",
+            parameters_schema={"url": "string"},
+        ),
+        analyze_web_handler,
+        verify_web_page,
+        untrusted_output=True,
+    )
+    registry.register(
+        ToolSpec(
+            name="web_search",
+            description="Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados verificables.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="playwright_search_results",
+            parameters_schema={"query": "string", "max_results": "integer"},
+        ),
+        web_search_handler,
+        verify_web_search,
+        untrusted_output=True,
+    )
+    registry.register(
+        ToolSpec(
+            name="playwright_multi_step",
+            description="Ejecuta interacciones web multipaso (clic, formularios, subidas autorizadas) en Playwright Chrome verificando DOM.",
+            risk_level=RiskLevel.R1,
+            side_effects=["browser_interaction"],
+            verification_strategy="playwright_post_action_dom",
+            parameters_schema={"url": "string", "steps": "array"},
+        ),
+        pw_steps_handler,
+        verify_pw_steps,
+        untrusted_output=True,
     )
     registry.register(
         ToolSpec(

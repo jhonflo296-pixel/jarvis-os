@@ -6,8 +6,8 @@
   "hardware_profile": "auto",
   "autostart_windows": false,
   "voice": {
-    "enabled": false,
-    "push_to_talk": true,
+    "enabled": true,
+    "push_to_talk": false,
     "wakeword_enabled": false,
     "save_raw_audio": false,
     "tts_rate": 0,
