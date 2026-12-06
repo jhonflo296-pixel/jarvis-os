@@ -228,6 +228,26 @@ class AdaptiveRLBody(BaseModel):
     prevention_rule: str = ""
 
 
+class PronunciationBody(BaseModel):
+    action: str = "list"
+    term: str = ""
+    spoken: str = ""
+
+
+class CognitionAuditBody(BaseModel):
+    candidate_text: str
+    evidence_texts: list[str] = []
+    known_facts: list[str] = []
+    source_timestamps: dict[str, str] | None = None
+
+
+class CognitionSimulateBody(BaseModel):
+    action_name: str
+    baseline_metrics: dict[str, float] = {}
+    risk_factors: list[dict[str, Any]] = []
+    trials: int = 200
+
+
 class ScientificExperimentBody(BaseModel):
     problem: str
     null_hypothesis: str = ""
@@ -815,5 +835,55 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/android/status", dependencies=[auth_dep])
     def android_status() -> dict[str, Any]:
         return runtime.perception.android_adapter.get_device_context()
+
+    @app.get("/v1/voice/telemetry", dependencies=[auth_dep])
+    def voice_telemetry() -> dict[str, Any]:
+        return runtime.voice.status()
+
+    @app.post("/v1/voice/pronunciation", dependencies=[auth_dep])
+    def voice_pronunciation(body: PronunciationBody) -> dict[str, Any]:
+        act = (body.action or "list").strip().lower()
+        if act == "set":
+            try:
+                entries = runtime.voice.pronunciation.set_entry(body.term, body.spoken)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"ok": True, "action": "set", "entries": entries}
+        if act == "remove":
+            removed = runtime.voice.pronunciation.remove_entry(body.term)
+            return {"ok": True, "action": "remove", "removed": removed, "entries": runtime.voice.pronunciation.list_entries()}
+        if act == "apply":
+            return {"ok": True, "action": "apply", "spoken_text": runtime.voice.pronunciation.apply(body.term)}
+        return {"ok": True, "action": "list", "entries": runtime.voice.pronunciation.list_entries()}
+
+    @app.post("/v1/cognition/audit", dependencies=[auth_dep])
+    def cognition_audit(body: CognitionAuditBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_cognition_audit",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="metacognitive_audit_response",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/cognition/simulate", dependencies=[auth_dep])
+    def cognition_simulate(body: CognitionSimulateBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_cognition_simulate",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="simulate_action_scenario",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
 
     return app

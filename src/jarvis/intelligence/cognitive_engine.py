@@ -1,0 +1,414 @@
+"""Cognitive Reasoning Engine: non-authorized anticipation, Monte Carlo simulation, creative alternatives, cross-domain transfer validation, and tool contract checks."""
+from __future__ import annotations
+
+import random
+from typing import Any
+
+from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.tools.registry import InMemoryToolRegistry
+
+_PYTHON_TYPES: dict[str, type | tuple[type, ...]] = {
+    "str": str,
+    "string": str,
+    "int": int,
+    "integer": int,
+    "float": (int, float),
+    "number": (int, float),
+    "bool": bool,
+    "boolean": bool,
+    "list": list,
+    "array": list,
+    "dict": dict,
+    "object": dict,
+}
+
+
+class CognitiveReasoningEngine:
+    """Provides explicit scenario simulation, creative option comparison, knowledge transfer validation, and safe anticipation."""
+
+    def anticipate_needs(self, context: dict[str, Any]) -> dict[str, Any]:
+        ctx = context or {}
+        app = str(ctx.get("active_app") or "").lower()
+        title = str(ctx.get("active_title") or "").lower()
+        goals = " ".join(str(g) for g in (ctx.get("recent_goals") or [])).lower()
+        cpu_pct = float(ctx.get("cpu_pct") or 0.0)
+        ram_pct = float(ctx.get("ram_pct") or 0.0)
+
+        proposals: list[dict[str, Any]] = []
+        if cpu_pct >= 85.0 or ram_pct >= 88.0:
+            proposals.append({
+                "id": "prop_resource_relief",
+                "title": "Revisar procesos de alto consumo y activar perfil de baja carga",
+                "reason": f"Carga elevada detectada (CPU {cpu_pct:.1f}%, RAM {ram_pct:.1f}%).",
+                "priority": "alta",
+                "recommended_tool": "get_hardware_telemetry",
+            })
+        if any(k in app or k in title for k in ("code", "pycharm", "terminal", "powershell", "git")):
+            proposals.append({
+                "id": "prop_dev_tests",
+                "title": "Ejecutar verificación rápida de linter/tests antes de confirmar cambios",
+                "reason": "Contexto activo de programación detectado.",
+                "priority": "media",
+                "recommended_tool": "run_tests_or_check",
+            })
+        if any(k in app or k in title for k in ("chrome", "edge", "firefox", "binance", "trading")):
+            proposals.append({
+                "id": "prop_browser_audit",
+                "title": "Contrastar fuentes de la pestaña activa y resumir riesgos en modo solo lectura",
+                "reason": "Navegación o análisis web activo.",
+                "priority": "media",
+                "recommended_tool": "critical_cross_check_sources",
+            })
+        if "meeting" in goals or "meet" in title or "zoom" in title:
+            proposals.append({
+                "id": "prop_meeting_notes",
+                "title": "Preparar minuta estructurada y pendientes de la reunión",
+                "reason": "Actividad de reunión detectada en contexto.",
+                "priority": "media",
+                "recommended_tool": "meeting_notes_prepare",
+            })
+        if not proposals:
+            proposals.append({
+                "id": "prop_daily_sync",
+                "title": "Sincronizar contexto visual y memoria reciente antes de la siguiente tarea",
+                "reason": "Sin alertas críticas; preparación preventiva estándar.",
+                "priority": "baja",
+                "recommended_tool": "perceive_world",
+            })
+
+        # Strictly enforce: anticipation NEVER equals authorization to execute.
+        for p in proposals:
+            p["kind"] = "proposal_only"
+            p["authorized"] = False
+            p["auto_execute"] = False
+            p["requires_explicit_approval"] = True
+
+        return {
+            "ok": True,
+            "proposal_count": len(proposals),
+            "proposals": proposals,
+            "policy_note": "Predicciones de solo propuesta: requieren confirmación explícita antes de ejecutarse.",
+        }
+
+    def simulate_scenario(
+        self,
+        action_name: str,
+        baseline_metrics: dict[str, float] | None = None,
+        risk_factors: list[dict[str, Any]] | None = None,
+        *,
+        trials: int = 200,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        base = {str(k): float(v) for k, v in (baseline_metrics or {"success_prob": 0.85, "cost": 10.0}).items()}
+        base_score = float(base.get("score", base.get("success_prob", 0.85) * 100.0))
+        factors = [r for r in (risk_factors or []) if isinstance(r, dict)]
+        n_trials = max(20, min(2000, int(trials)))
+        rng = random.Random(int(seed))
+
+        scores: list[float] = []
+        cost_deltas: list[float] = []
+        triggered_counts: dict[str, int] = {str(f.get("name") or f"risk_{i}"): 0 for i, f in enumerate(factors)}
+
+        for _ in range(n_trials):
+            sim_score = base_score + rng.gauss(0.0, 2.5)
+            sim_cost = 0.0
+            for i, f in enumerate(factors):
+                fname = str(f.get("name") or f"risk_{i}")
+                prob = max(0.0, min(1.0, float(f.get("probability", 0.15))))
+                impact_pct = float(f.get("impact_pct", -15.0))
+                cost_d = float(f.get("cost_delta", 0.0))
+                if rng.random() < prob:
+                    triggered_counts[fname] = triggered_counts.get(fname, 0) + 1
+                    sim_score += (base_score * impact_pct / 100.0)
+                    sim_cost += cost_d
+            scores.append(max(0.0, min(120.0, sim_score)))
+            cost_deltas.append(sim_cost)
+
+        scores.sort()
+        p10 = round(scores[int(0.10 * (n_trials - 1))], 2)
+        p50 = round(scores[int(0.50 * (n_trials - 1))], 2)
+        p90 = round(scores[int(0.90 * (n_trials - 1))], 2)
+        exp_score = round(sum(scores) / n_trials, 2)
+        exp_cost = round(sum(cost_deltas) / n_trials, 2)
+        spread = round(p90 - p10, 2)
+        risk_score = round(max(0.0, min(100.0, (100.0 - p10) * 0.65 + min(40.0, spread * 0.6))), 2)
+
+        if risk_score >= 60.0:
+            rec = "Riesgo alto: ejecutar en sandbox aislado con aprobación R2/R3 y plan de reversión."
+        elif risk_score >= 30.0:
+            rec = "Riesgo moderado: validar precondiciones y respaldar estado antes de ejecutar."
+        else:
+            rec = "Riesgo bajo: viable con verificación estándar posterior."
+
+        return {
+            "ok": True,
+            "action": action_name,
+            "trials": n_trials,
+            "baseline": base,
+            "expected_score": exp_score,
+            "p10_downside": p10,
+            "p50_median": p50,
+            "p90_upside": p90,
+            "expected_cost_delta": exp_cost,
+            "uncertainty_spread": spread,
+            "risk_score_0_100": risk_score,
+            "risk_triggers": {k: round(v / n_trials, 3) for k, v in triggered_counts.items()},
+            "recommendation": rec,
+        }
+
+    def generate_and_compare_alternatives(
+        self,
+        problem: str,
+        constraints: list[str] | None = None,
+        *,
+        domain: str = "general",
+    ) -> dict[str, Any]:
+        prob = (problem or "").strip()
+        if not prob:
+            return {"ok": False, "error": "Se requiere describir el problema."}
+        cons = [str(c).strip() for c in (constraints or []) if str(c).strip()]
+        strict_safety = any(w in " ".join(cons).lower() for w in ("segur", "sin riesgo", "produccion", "producción", "financ", "critico", "crítico"))
+
+        specs = [
+            {
+                "name": "conservadora",
+                "approach": f"Ejecución incremental reversible para '{prob[:80]}' con verificación paso a paso en sandbox.",
+                "feasibility": 0.92,
+                "utility": 0.74,
+                "cost_efficiency": 0.84,
+                "risk_control": 0.95,
+            },
+            {
+                "name": "balanceada",
+                "approach": f"Arquitectura modular híbrida con ejecución paralela segura, validación de contratos y respaldo local para '{prob[:80]}'.",
+                "feasibility": 0.86,
+                "utility": 0.89,
+                "cost_efficiency": 0.86,
+                "risk_control": 0.88,
+            },
+            {
+                "name": "innovadora",
+                "approach": f"Prototipo experimental autónomo con síntesis de herramienta dedicada y simulación previa para '{prob[:80]}'.",
+                "feasibility": 0.71 if strict_safety else 0.79,
+                "utility": 0.94,
+                "cost_efficiency": 0.72,
+                "risk_control": 0.64 if strict_safety else 0.75,
+            },
+        ]
+        options: list[dict[str, Any]] = []
+        for s in specs:
+            score = round(
+                s["feasibility"] * 0.28 + s["utility"] * 0.30 + s["cost_efficiency"] * 0.17 + s["risk_control"] * (0.35 if strict_safety else 0.25),
+                3,
+            )
+            options.append({**s, "domain": domain, "constraints_checked": cons, "overall_score": score})
+        options.sort(key=lambda o: o["overall_score"], reverse=True)
+        return {
+            "ok": True,
+            "problem": prob,
+            "domain": domain,
+            "alternatives": options,
+            "recommended": options[0]["name"],
+        }
+
+    def validate_knowledge_transfer(
+        self,
+        source_domain: str,
+        target_domain: str,
+        pattern: str,
+        target_constraints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        src = (source_domain or "").strip().lower()
+        tgt = (target_domain or "").strip().lower()
+        pat = (pattern or "").strip()
+        cons = [str(c).strip().lower() for c in (target_constraints or []) if str(c).strip()]
+
+        conflicts: list[str] = []
+        adaptations: list[str] = []
+        matched: list[str] = []
+
+        if "bucle" in pat.lower() or "cache" in pat.lower() or "caché" in pat.lower() or "retry" in pat.lower() or "reintent" in pat.lower() or "cola" in pat.lower():
+            matched.append("Patrón estructural portable (control de flujo/latencia/resiliencia).")
+
+        tgt_readonly = any(k in tgt or k in " ".join(cons) for k in ("solo_lectura", "read_only", "sin_escritura", "auditor"))
+        tgt_critical = any(k in tgt or k in " ".join(cons) for k in ("financ", "produccion", "producción", "seguridad", "medic", "legal"))
+        pat_mutating = any(k in pat.lower() for k in ("auto_ejecutar", "escritura_directa", "sin_aprobacion", "orden_real", "bypass"))
+
+        if tgt_readonly and pat_mutating:
+            conflicts.append("El patrón realiza mutaciones automáticas incompatibles con un dominio objetivo de solo lectura.")
+        if tgt_critical and any(k in pat.lower() for k in ("sin_aprobacion", "auto_deploy", "auto_ejecutar", "orden_real")):
+            conflicts.append("El patrón omite aprobación humana, inválido en dominio crítico o regulado.")
+        if src == tgt:
+            matched.append("Mismo dominio base; menor fricción de transferencia.")
+        elif not matched:
+            adaptations.append(f"Validar invariantes al adaptar de '{source_domain}' hacia '{target_domain}' con prueba piloto aislada.")
+
+        valid = len(conflicts) == 0 and bool(pat)
+        validity_score = 0.25 if conflicts else (0.86 if matched else 0.72)
+        return {
+            "ok": True,
+            "source_domain": source_domain,
+            "target_domain": target_domain,
+            "pattern": pat,
+            "transfer_valid": valid,
+            "validity_score": round(validity_score, 3),
+            "matched_principles": matched,
+            "constraint_conflicts": conflicts,
+            "adaptations_required": adaptations,
+        }
+
+    def validate_tool_contract(
+        self,
+        tool_name: str,
+        input_schema: dict[str, str],
+        output_schema: dict[str, str],
+        sample_input: dict[str, Any],
+        sample_output: dict[str, Any],
+        *,
+        requested_risk: str = "R2",
+    ) -> dict[str, Any]:
+        errors: list[str] = []
+
+        def _check(label: str, schema: dict[str, str], sample: dict[str, Any]) -> None:
+            if not isinstance(schema, dict) or not schema:
+                errors.append(f"{label}: se requiere esquema no vacío.")
+                return
+            for key, expected_t in schema.items():
+                if key not in sample:
+                    errors.append(f"{label}: falta campo requerido '{key}'.")
+                    continue
+                t_norm = str(expected_t).strip().lower()
+                py_t = _PYTHON_TYPES.get(t_norm)
+                if py_t is None:
+                    errors.append(f"{label}: tipo desconocido '{expected_t}' para '{key}'.")
+                    continue
+                val = sample[key]
+                # En Python bool es subclase de int; evitar falso positivo int==bool
+                if t_norm in ("int", "integer") and isinstance(val, bool):
+                    errors.append(f"{label}: '{key}' recibió bool cuando esperaba int.")
+                elif not isinstance(val, py_t):
+                    errors.append(f"{label}: '{key}' recibió {type(val).__name__} cuando esperaba {expected_t}.")
+
+        _check("input", input_schema, sample_input if isinstance(sample_input, dict) else {})
+        _check("output", output_schema, sample_output if isinstance(sample_output, dict) else {})
+
+        req_norm = str(requested_risk or "R2").strip().upper()
+        # Nunca permitir que una herramienta generada nueva baje de R2 automáticamente
+        effective_risk = "R3" if req_norm == "R3" else "R2"
+        return {
+            "ok": len(errors) == 0,
+            "tool_name": tool_name,
+            "contract_valid": len(errors) == 0,
+            "errors": errors,
+            "requested_risk_level": req_norm,
+            "effective_risk_level": effective_risk,
+            "requires_review": True,
+        }
+
+
+def register_cognitive_engine_tools(registry: InMemoryToolRegistry) -> CognitiveReasoningEngine:
+    engine = CognitiveReasoningEngine()
+
+    def anticipate_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.anticipate_needs(args)
+
+    def simulate_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.simulate_scenario(
+            action_name=str(args.get("action_name") or "accion_propuesta"),
+            baseline_metrics=args.get("baseline_metrics"),
+            risk_factors=args.get("risk_factors"),
+            trials=int(args.get("trials") or 200),
+            seed=int(args.get("seed") or 42),
+        )
+
+    def compare_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.generate_and_compare_alternatives(
+            problem=str(args.get("problem") or ""),
+            constraints=args.get("constraints"),
+            domain=str(args.get("domain") or "general"),
+        )
+
+    def transfer_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.validate_knowledge_transfer(
+            source_domain=str(args.get("source_domain") or ""),
+            target_domain=str(args.get("target_domain") or ""),
+            pattern=str(args.get("pattern") or ""),
+            target_constraints=args.get("target_constraints"),
+        )
+
+    def contract_tool(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.validate_tool_contract(
+            tool_name=str(args.get("tool_name") or "custom_tool"),
+            input_schema=dict(args.get("input_schema") or {}),
+            output_schema=dict(args.get("output_schema") or {}),
+            sample_input=dict(args.get("sample_input") or {}),
+            sample_output=dict(args.get("sample_output") or {}),
+            requested_risk=str(args.get("requested_risk") or "R2"),
+        )
+
+    def _ok_verifier(label: str):
+        def _v(_args: dict[str, Any], out: Any) -> VerificationResult:
+            ok = isinstance(out, dict) and bool(out.get("ok"))
+            return VerificationResult(
+                verified=ok,
+                strategy=label,
+                evidence={"ok": ok},
+            )
+        return _v
+
+    registry.register(
+        ToolSpec(
+            name="anticipate_next_actions",
+            description="Propone acciones útiles anticipadas según contexto actual, siempre marcadas sin autorización de ejecución automática.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="anticipation_proposals_only",
+            parameters_schema={"active_app": "string", "active_title": "string", "recent_goals": "list", "cpu_pct": "number", "ram_pct": "number"},
+        ),
+        anticipate_tool,
+        _ok_verifier("anticipation_proposals_only"),
+    )
+    registry.register(
+        ToolSpec(
+            name="simulate_action_scenario",
+            description="Ejecuta simulación Monte Carlo aislada para estimar consecuencias, p10/p50/p90, costo esperado, riesgo e incertidumbre.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="monte_carlo_scenario_simulation",
+            parameters_schema={"action_name": "string", "baseline_metrics": "object", "risk_factors": "list", "trials": "integer", "seed": "integer"},
+        ),
+        simulate_tool,
+        _ok_verifier("monte_carlo_scenario_simulation"),
+    )
+    registry.register(
+        ToolSpec(
+            name="compare_creative_alternatives",
+            description="Genera 3 soluciones alternativas (conservadora, balanceada e innovadora) y las compara objetivamente.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="creative_alternatives_ranked",
+            parameters_schema={"problem": "string", "constraints": "list", "domain": "string"},
+        ),
+        compare_tool,
+        _ok_verifier("creative_alternatives_ranked"),
+    )
+    registry.register(
+        ToolSpec(
+            name="validate_knowledge_transfer",
+            description="Evalúa si un patrón o habilidad de una disciplina es válido al transferirse a un dominio objetivo.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="cross_domain_transfer_validation",
+            parameters_schema={"source_domain": "string", "target_domain": "string", "pattern": "string", "target_constraints": "list"},
+        ),
+        transfer_tool,
+        _ok_verifier("cross_domain_transfer_validation"),
+    )
+    registry.register(
+        ToolSpec(
+            name="validate_tool_io_contract",
+            description="Valida contratos estrictos de entrada/salida para herramientas generadas e impone nivel mínimo R2.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="tool_io_contract_validation",
+            parameters_schema={"tool_name": "string", "input_schema": "object", "output_schema": "object", "sample_input": "object", "sample_output": "object", "requested_risk": "string"},
+        ),
+        contract_tool,
+        _ok_verifier("tool_io_contract_validation"),
+    )
+    return engine

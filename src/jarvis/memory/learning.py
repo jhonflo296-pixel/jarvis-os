@@ -243,6 +243,31 @@ class ContinuousLearningEngine:
                 out.append(f"[{item.get('category', 'general')}] {txt}")
         return out[:limit]
 
+    def record_experience(
+        self,
+        *,
+        topic: str,
+        summary: str,
+        outcome: str = "success",
+        lesson: str = "",
+        confidence: float = 0.9,
+        category: str = "procedimiento",
+    ) -> dict[str, Any]:
+        """Records an experiential outcome + reusable lesson in SQLite/RAG (explicitly distinct from model weight fine-tuning)."""
+        combined = f"[{outcome}] {summary}".strip()
+        if lesson.strip():
+            combined = f"{combined} | Lección: {lesson.strip()}"
+        return self.learn(topic, combined, category=category, source="experiential_memory", confidence=confidence)
+
+    def status(self) -> dict[str, Any]:
+        learned = [m for m in self.store.query_memory("", limit=200) if m.key.startswith("learn:")]
+        return {
+            "experiential_memory_not_weight_training": True,
+            "learned_records": len(learned),
+            "storage_backends": ["sqlite_wal", "hybrid_rag_fts5_markdown"],
+            "knowledge_dir": str(self.knowledge_dir),
+        }
+
     def capture_mission_lesson(self, task: TaskState) -> dict[str, Any] | None:
         """Automatically extracts useful procedural or error-avoidance lessons after a mission finishes."""
         tools_used = [

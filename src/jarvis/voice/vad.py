@@ -48,6 +48,58 @@ class AdaptiveVoiceGate:
         self._hp_x = 0.0
         self._hp_y = 0.0
         self._barge_streak = 0
+        self._echo_ref_rms = 0.0
+        self._echo_ref_ts = 0.0
+        self._non_vocal_rejected = 0
+        self._barge_in_count = 0
+
+    def feed_playback_reference(self, pcm16: bytes, *, now: float | None = None) -> None:
+        """Feeds recent loudspeaker playback audio so AEC/echo suppression scales with real output volume."""
+        if not pcm16:
+            return
+        ts = now if now is not None else time.monotonic()
+        ref_rms = rms_int16(pcm16)
+        if self._echo_ref_ts <= 0.0 or (ts - self._echo_ref_ts) >= 0.35 or ref_rms > self._echo_ref_rms:
+            # Fast attack on playback onset / louder speaker peaks; slower decay on tails
+            self._echo_ref_rms = ref_rms
+        else:
+            self._echo_ref_rms = (self._echo_ref_rms * 0.65) + (ref_rms * 0.35)
+        self._echo_ref_ts = ts
+
+    @staticmethod
+    def _signal_stats(raw_pcm16: bytes) -> tuple[float, float]:
+        """Returns `(crest_factor, zero_crossing_rate)` for impulsive non-vocal noise rejection."""
+        n = len(raw_pcm16) // 2
+        if n <= 1:
+            return 1.0, 0.0
+        samples = array.array("h")
+        samples.frombytes(raw_pcm16[: n * 2])
+        peak = 0
+        crossings = 0
+        prev = samples[0]
+        sq_sum = 0.0
+        for s in samples:
+            a = -s if s < 0 else s
+            if a > peak:
+                peak = a
+            sq_sum += s * s
+            if (prev < 0 <= s) or (prev >= 0 > s):
+                crossings += 1
+            prev = s
+        rms = math.sqrt(sq_sum / n)
+        crest = float(peak) / max(rms, 1.0)
+        zcr = float(crossings) / float(n - 1)
+        return crest, zcr
+
+    def telemetry(self) -> dict[str, float | int | bool]:
+        return {
+            "ambient_floor_rms": round(self.ambient_floor, 2),
+            "echo_ref_rms": round(self._echo_ref_rms, 2),
+            "non_vocal_rejected": self._non_vocal_rejected,
+            "barge_in_count": self._barge_in_count,
+            "is_speaking": self.is_speaking,
+            "muted": self.muted,
+        }
 
     def _apply_hp_agc(self, raw_pcm16: bytes, rms: float) -> bytes:
         gain = min(3.8, max(1.5, 5000.0 / max(rms, 1.0)))
@@ -79,7 +131,10 @@ class AdaptiveVoiceGate:
 
         # Self-voice echo suppression while TTS active or within acoustic tail
         if self.is_speaking or (ts - self.last_tts_ts) < self.tail_seconds:
-            if rms < self.barge_in_rms:
+            effective_barge_in = self.barge_in_rms
+            if self._echo_ref_ts > 0.0 and (ts - self._echo_ref_ts) < 0.35:
+                effective_barge_in = max(effective_barge_in, self._echo_ref_rms * 0.85)
+            if rms < effective_barge_in:
                 self._barge_streak = 0
                 return b"\x00" * len(raw_pcm16), False, False
             self._barge_streak += 1
@@ -87,12 +142,18 @@ class AdaptiveVoiceGate:
                 return b"\x00" * len(raw_pcm16), False, False
             # Sustained user barge-in detected -> stop TTS & clear echo tail immediately
             self._barge_streak = 0
+            self._barge_in_count += 1
             self.is_speaking = False
             self.last_tts_ts = 0.0
             self.last_user_ts = ts
             return self._apply_hp_agc(raw_pcm16, rms), True, True
 
         self._barge_streak = 0
+
+        crest, zcr = self._signal_stats(raw_pcm16)
+        if rms >= self.min_speech_rms and crest > 7.5 and zcr > 0.42 and rms < 1800.0:
+            self._non_vocal_rejected += 1
+            return b"\x00" * len(raw_pcm16), False, False
 
         if rms < self.ambient_floor * 1.35:
             self.ambient_floor = max(28.0, min(190.0, self.ambient_floor * 0.94 + rms * 0.06))

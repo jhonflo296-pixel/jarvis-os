@@ -6,8 +6,10 @@ from typing import Any
 from jarvis.intelligence.adaptive_learning import AdaptivePolicyLearner, register_adaptive_learning_tool
 from jarvis.intelligence.autonomous_learner import AutonomousWebLearner, register_autonomous_learner_tool
 from jarvis.intelligence.business_intel import register_business_intel_tool
+from jarvis.intelligence.cognitive_engine import CognitiveReasoningEngine, register_cognitive_engine_tools
 from jarvis.intelligence.cognitive_eval import register_cognitive_eval_tool
 from jarvis.intelligence.data_analytics import register_data_analytics_tool
+from jarvis.intelligence.metacognition import MetacognitiveVerifier, register_metacognition_tools
 from jarvis.intelligence.neuro_symbolic import register_neuro_symbolic_tool
 from jarvis.intelligence.quant_forecaster import register_quant_forecaster_tool
 from jarvis.intelligence.scientific_method import register_scientific_method_tool
@@ -109,14 +111,18 @@ def register_intelligence_suite(
         offline_only=offline_only,
     )
     evo_engine.load_persisted_modules()
+    register_metacognition_tools(registry, retriever=retriever, store=store)
+    register_cognitive_engine_tools(registry)
 
 
 __all__ = [
     "AdaptivePolicyLearner",
     "AutonomousEvolutionEngine",
     "AutonomousWebLearner",
+    "CognitiveReasoningEngine",
     "DeepWorldModelEngine",
     "MemoryLifecycleEngine",
+    "MetacognitiveVerifier",
     "SupervisedSelfImprovementEngine",
     "register_intelligence_suite",
 ]

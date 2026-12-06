@@ -1093,6 +1093,7 @@ class LiveVoiceBridge:
         self._greeted = False
         self._pending_user_speech_since: float | None = None
         self._last_user_audio_ts: float = 0.0
+        self._last_user_turn_end_ts: float = 0.0
         self._last_model_audio_ts: float = 0.0
         self._model_thinking: bool = False
         self._active_tool_calls = 0
@@ -1260,18 +1261,26 @@ class LiveVoiceBridge:
             return
         if self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until:
             return
+        voice = self.runtime.voice
+        if hasattr(voice, "spoken_context"):
+            voice.spoken_context.add_queued_bytes(len(data))
+        if hasattr(voice, "cognitive_state"):
+            voice.cognitive_state.update(speaking=True, interrupted=False)
+        if self._last_user_turn_end_ts > 0.0 and hasattr(voice, "latency_telemetry"):
+            voice.latency_telemetry.record("first_audio_ms", (time.monotonic() - self._last_user_turn_end_ts) * 1000.0)
+            self._last_user_turn_end_ts = 0.0
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.push_agent_pcm24k(data)
-            self.runtime.voice.gate.is_speaking = True
-            self.runtime.voice.gate.last_tts_ts = time.monotonic()
+            voice.gate.is_speaking = True
+            voice.gate.last_tts_ts = time.monotonic()
             return
         with self._buf_lock:
             self._audio_buf.extend(data)
             if len(self._audio_buf) >= self._prebuffer_bytes:
                 self._prebuffering = False
-                self.runtime.voice.gate.is_speaking = True
-                self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                voice.gate.is_speaking = True
+                voice.gate.last_tts_ts = time.monotonic()
 
     def flush_turn_audio(self) -> None:
         with self._buf_lock:
@@ -1288,6 +1297,8 @@ class LiveVoiceBridge:
                 self._audio_buf.clear()
                 self._prebuffering = True
             self.runtime.voice.gate.is_speaking = False
+            if hasattr(self.runtime.voice, "cognitive_state"):
+                self.runtime.voice.cognitive_state.update(speaking=False)
             return b"\x00" * num_bytes
 
         with self._buf_lock:
@@ -1297,6 +1308,10 @@ class LiveVoiceBridge:
                 del self._audio_buf[:take]
                 self.runtime.voice.gate.is_speaking = True
                 self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                if hasattr(self.runtime.voice.gate, "feed_playback_reference"):
+                    self.runtime.voice.gate.feed_playback_reference(chunk)
+                if hasattr(self.runtime.voice, "spoken_context"):
+                    self.runtime.voice.spoken_context.record_played_bytes(len(chunk))
                 if take < num_bytes:
                     self._prebuffering = True
                     return chunk + (b"\x00" * (num_bytes - take))
@@ -1304,9 +1319,12 @@ class LiveVoiceBridge:
 
             if (time.monotonic() - float(self.runtime.voice.gate.last_tts_ts or 0.0)) > 0.10:
                 self.runtime.voice.gate.is_speaking = False
+                if hasattr(self.runtime.voice, "cognitive_state"):
+                    self.runtime.voice.cognitive_state.update(speaking=False)
             return b"\x00" * num_bytes
 
-    def interrupt_audio(self, *, suppress_old_turn_s: float = 0.0) -> None:
+    def interrupt_audio(self, *, suppress_old_turn_s: float = 0.0) -> dict[str, Any]:
+        t0 = time.perf_counter()
         with self._buf_lock:
             self._audio_buf.clear()
             self._prebuffering = True
@@ -1317,11 +1335,31 @@ class LiveVoiceBridge:
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.flush_agent_audio()
+        spoken_ctx: dict[str, Any] = {}
+        if hasattr(self.runtime.voice, "spoken_context"):
+            spoken_ctx = self.runtime.voice.spoken_context.on_barge_in()
+        if hasattr(self.runtime.voice, "cognitive_state"):
+            # Una interrupción de audio no cancela por sí sola las herramientas activas.
+            self.runtime.voice.cognitive_state.update(speaking=False, interrupted=True)
+        cancel_ms = (time.perf_counter() - t0) * 1000.0
+        if hasattr(self.runtime.voice, "latency_telemetry"):
+            self.runtime.voice.latency_telemetry.record("barge_in_cancel_ms", cancel_ms)
+        return {"ok": True, "cancel_ms": round(cancel_ms, 3), "spoken_context": spoken_ctx}
 
     def speak_local_fallback(self, text: str) -> None:
-        clean = (text or "").strip()[:320]
-        if not clean or self.runtime.voice.gate.muted:
+        raw_clean = (text or "").strip()[:320]
+        if not raw_clean or self.runtime.voice.gate.muted:
             return
+        voice = self.runtime.voice
+        if hasattr(voice, "deduplicator"):
+            if voice.deduplicator.is_duplicate(raw_clean):
+                return
+            voice.deduplicator.record(raw_clean)
+        clean = voice.pronunciation.apply(raw_clean) if hasattr(voice, "pronunciation") else raw_clean
+        if hasattr(voice, "spoken_context"):
+            voice.spoken_context.register_utterance(clean)
+        if hasattr(voice, "cognitive_state"):
+            voice.cognitive_state.update(speaking=True, interrupted=False)
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.interact_and_learn(say_text=clean, chat_message=clean)
@@ -1352,6 +1390,8 @@ class LiveVoiceBridge:
             finally:
                 self.runtime.voice.gate.is_speaking = False
                 self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                if hasattr(self.runtime.voice, "cognitive_state"):
+                    self.runtime.voice.cognitive_state.update(speaking=False)
 
         threading.Thread(target=_speak, daemon=True).start()
 

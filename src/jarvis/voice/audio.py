@@ -3,11 +3,20 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 from jarvis.observability.metrics import MetricsRegistry
 from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
+from jarvis.voice.speech_engine import (
+    ConversationDeduplicator,
+    PronunciationDictionary,
+    SemanticTurnDetector,
+    SpokenContextTracker,
+    VoiceCognitiveState,
+    VoiceLatencyTelemetry,
+)
 from jarvis.voice.vad import AdaptiveVoiceGate
 
 try:
@@ -80,9 +89,44 @@ class EdgeTTSSynthesizer:
     def is_available(self) -> bool:
         return importlib.util.find_spec("edge_tts") is not None
 
-    def synthesize(self, text: str, language: str = "es", gender: str = "female") -> bytes:
+    def synthesize(
+        self,
+        text: str,
+        language: str = "es",
+        gender: str = "female",
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> bytes:
         if not self.is_available() or not text.strip():
             return b""
+
+        async def _run() -> bytes:
+            chunks: list[bytes] = []
+            async for chunk in self.stream_synthesize(
+                text,
+                language=language,
+                gender=gender,
+                rate=rate,
+                pitch=pitch,
+            ):
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        try:
+            return asyncio.run(_run())
+        except Exception:
+            return b""
+
+    async def stream_synthesize(
+        self,
+        text: str,
+        language: str = "es",
+        gender: str = "female",
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> AsyncIterator[bytes]:
+        if not self.is_available() or not text.strip():
+            return
         import edge_tts
 
         if language.startswith("es"):
@@ -90,18 +134,10 @@ class EdgeTTSSynthesizer:
         else:
             voice = "en-US-AriaNeural" if gender != "male" else "en-US-GuyNeural"
 
-        async def _run() -> bytes:
-            comm = edge_tts.Communicate(text, voice=voice)
-            chunks: list[bytes] = []
-            async for item in comm.stream():
-                if item.get("type") == "audio":
-                    chunks.append(item["data"])
-            return b"".join(chunks)
-
-        try:
-            return asyncio.run(_run())
-        except Exception:
-            return b""
+        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+        async for item in comm.stream():
+            if item.get("type") == "audio":
+                yield bytes(item["data"])
 
 
 class VoiceSubsystem:
@@ -116,6 +152,10 @@ class VoiceSubsystem:
         voice_name: str = "Kore",
         prefs_path: Path | None = None,
         voiceprint_path: Path | None = None,
+        pronunciation_path: Path | None = None,
+        speech_rate: str = "+0%",
+        speech_pitch: str = "+0Hz",
+        turn_sensitivity: str = "balanced",
         mood: str = "natural_expresiva",
     ) -> None:
         self.language = language
@@ -125,16 +165,31 @@ class VoiceSubsystem:
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.owner_voiceprint = OwnerVoiceBiometricProfile(prefs_path=voiceprint_path)
+        self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
+        self.speech_rate = str(speech_rate or "+0%")
+        self.speech_pitch = str(speech_pitch or "+0Hz")
         initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
+        loaded_sens = str(turn_sensitivity or "balanced")
         if self._prefs_path is not None and self._prefs_path.exists():
             try:
                 saved = json.loads(self._prefs_path.read_text(encoding="utf-8"))
                 saved_v = str((saved or {}).get("voice_name") or "").strip().lower()
                 if saved_v in _VOICE_CANONICAL_MAP:
                     initial_voice = _VOICE_CANONICAL_MAP[saved_v]
+                if (saved or {}).get("speech_rate"):
+                    self.speech_rate = str(saved["speech_rate"])
+                if (saved or {}).get("speech_pitch"):
+                    self.speech_pitch = str(saved["speech_pitch"])
+                if (saved or {}).get("turn_sensitivity"):
+                    loaded_sens = str(saved["turn_sensitivity"])
             except Exception:
                 pass
         self.voice_name = initial_voice
+        self.turn_detector = SemanticTurnDetector(sensitivity=loaded_sens)
+        self.spoken_context = SpokenContextTracker()
+        self.deduplicator = ConversationDeduplicator()
+        self.latency_telemetry = VoiceLatencyTelemetry()
+        self.cognitive_state = VoiceCognitiveState()
         self.gate = AdaptiveVoiceGate(
             base_floor=65.0,
             min_speech_rms=90.0,
@@ -150,6 +205,26 @@ class VoiceSubsystem:
     @property
     def voice_gender(self) -> str:
         return _VOICE_GENDER_MAP.get(self.voice_name.lower(), "female")
+
+    def _save_voice_prefs(self) -> None:
+        if self._prefs_path is not None:
+            try:
+                self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+                self._prefs_path.write_text(
+                    json.dumps(
+                        {
+                            "voice_name": self.voice_name,
+                            "speech_rate": self.speech_rate,
+                            "speech_pitch": self.speech_pitch,
+                            "turn_sensitivity": self.turn_detector.sensitivity,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
 
     def set_voice_name(self, name_or_hint: str) -> str:
         raw = (name_or_hint or "").strip().lower()
@@ -173,13 +248,21 @@ class VoiceSubsystem:
                 chosen = "Kore"
         if chosen:
             self.voice_name = chosen
-            if self._prefs_path is not None:
-                try:
-                    self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-                    self._prefs_path.write_text(json.dumps({"voice_name": self.voice_name}), encoding="utf-8")
-                except Exception:
-                    pass
+            self._save_voice_prefs()
         return self.voice_name
+
+    def set_prosody(self, rate: str | None = None, pitch: str | None = None) -> dict[str, str]:
+        if rate is not None and str(rate).strip():
+            self.speech_rate = str(rate).strip()
+        if pitch is not None and str(pitch).strip():
+            self.speech_pitch = str(pitch).strip()
+        self._save_voice_prefs()
+        return {"speech_rate": self.speech_rate, "speech_pitch": self.speech_pitch}
+
+    def set_turn_sensitivity(self, sensitivity: str) -> str:
+        chosen = self.turn_detector.set_sensitivity(sensitivity)
+        self._save_voice_prefs()
+        return chosen
 
     @staticmethod
     def _normalize_mood(mood: str) -> str:
@@ -217,8 +300,16 @@ class VoiceSubsystem:
             "listen_mode": self.listen_mode,
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
+            "speech_rate": self.speech_rate,
+            "speech_pitch": self.speech_pitch,
+            "turn_sensitivity": self.turn_detector.sensitivity,
             "mood": self.mood,
             "owner_voiceprint": self.owner_voiceprint.status(),
+            "pronunciation_count": len(self.pronunciation.list_entries()),
+            "cognitive_state": self.cognitive_state.snapshot(),
+            "spoken_context": self.spoken_context.snapshot(),
+            "latency_telemetry": self.latency_telemetry.summary(),
+            "vad_telemetry": self.gate.telemetry(),
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),
