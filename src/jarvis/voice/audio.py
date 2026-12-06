@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.observability.metrics import MetricsRegistry
+from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
 from jarvis.voice.vad import AdaptiveVoiceGate
 
 try:
@@ -114,6 +115,7 @@ class VoiceSubsystem:
         listen_mode: str = "continuous",
         voice_name: str = "Kore",
         prefs_path: Path | None = None,
+        voiceprint_path: Path | None = None,
         mood: str = "natural_expresiva",
     ) -> None:
         self.language = language
@@ -122,6 +124,7 @@ class VoiceSubsystem:
         self.push_to_talk_active = False
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
+        self.owner_voiceprint = OwnerVoiceBiometricProfile(prefs_path=voiceprint_path)
         initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
         if self._prefs_path is not None and self._prefs_path.exists():
             try:
@@ -215,6 +218,7 @@ class VoiceSubsystem:
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
             "mood": self.mood,
+            "owner_voiceprint": self.owner_voiceprint.status(),
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),

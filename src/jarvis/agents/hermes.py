@@ -229,6 +229,81 @@ class HermesCoreEngine:
     5. Bounded sub-agent delegation (`delegate_subtask`) via `SupervisorAgent`.
     """
 
+    _DEFAULT_PRACTICAL_SKILLS: tuple[dict[str, Any], ...] = (
+        {
+            "slug": "ejecucion-rapida-y-tareas",
+            "name": "Ejecucion Rapida y Tareas",
+            "category": "productividad",
+            "triggers": ["rapido", "tarea", "implementa", "haz"],
+            "description": "Ejecuta órdenes de voz y misiones en 1 paso con confirmación hablada inmediata y herramientas directas.",
+            "body": (
+                "1. Confirma en voz alta al instante ('¡Ya voy! Ya me encargo').\n"
+                "2. Lanza herramientas no bloqueantes en paralelo cuando sean independientes.\n"
+                "3. Resume el resultado concreto al terminar."
+            ),
+        },
+        {
+            "slug": "investigacion-web-autonoma-y-sintesis",
+            "name": "Investigacion Web Autonoma y Sintesis",
+            "category": "investigacion",
+            "triggers": ["investiga", "aprende", "internet", "navegador aparte"],
+            "description": "Investiga en el navegador aislado aparte (agent_research_browser) narrando avances sin abrir Chrome del usuario.",
+            "body": (
+                "1. Confirma en voz alta que investigas en el navegador aislado.\n"
+                "2. Usa `autonomous_web_self_learn` o `synthesize_scientific_research`.\n"
+                "3. Extrae principios clave, sanitiza entradas y guarda en GraphRAG."
+            ),
+        },
+        {
+            "slug": "desarrollo-y-depuracion-codigo",
+            "name": "Desarrollo y Depuracion Codigo",
+            "category": "codigo",
+            "triggers": ["codigo", "python", "bug", "pytest", "implementa"],
+            "description": "Flujo estándar para leer código acotado, aplicar parches verificados por diff y validar con ruff y pytest.",
+            "body": (
+                "1. Localiza símbolos relevantes antes de leer archivos.\n"
+                "2. Edita con `patch_file_diff` o `write_text_file` dentro del sandbox.\n"
+                "3. Verifica con `run_code_checks` antes de reportar éxito."
+            ),
+        },
+        {
+            "slug": "redaccion-ejecutiva-y-mensajeria",
+            "name": "Redaccion Ejecutiva y Mensajeria",
+            "category": "comunicacion",
+            "triggers": ["whatsapp", "mensaje", "audio", "nota de voz", "red social"],
+            "description": "Envía mensajes de texto o notas de voz en WhatsApp y redes en 1 sola llamada con guardia antidobles.",
+            "body": (
+                "1. Usa `send_whatsapp_voice_note` para notas de voz con emoción y `send_social_message` para texto.\n"
+                "2. Nunca llames dos veces para un mismo mensaje.\n"
+                "3. Si `platform='active'`, omite buscar el nombre del destinatario."
+            ),
+        },
+        {
+            "slug": "analisis-financiero-y-trading-cuantitativo",
+            "name": "Analisis Financiero y Trading Cuantitativo",
+            "category": "finanzas",
+            "triggers": ["trading", "btc", "mercado", "cvar", "kelly"],
+            "description": "Evalúa tickers, régimen de Hurst, CVaR 95/99% y gestión Half-Kelly con simulación en Paper Trading.",
+            "body": (
+                "1. Consulta precios OHLCV e indicadores reales (`analyze_trading_market` / `forecast_market_regime_and_risk`).\n"
+                "2. Calcula riesgo máximo por operación antes de decidir entrada, SL y TP.\n"
+                "3. Opera en Paper si lo piden y exige R2 para órdenes reales."
+            ),
+        },
+        {
+            "slug": "organizacion-productividad-y-proyectos",
+            "name": "Organizacion Productividad y Proyectos",
+            "category": "gestion",
+            "triggers": ["organiza", "carpeta", "ventana", "antigravity", "proyecto"],
+            "description": "Abre o enfoca aplicaciones nativas sin secuestrar chats, organiza carpetas y automatiza recordatorios.",
+            "body": (
+                "1. Usa `open_or_focus_app` para aplicaciones de escritorio (Antigravity, VS Code, Chrome).\n"
+                "2. Usa `organize_directory` para clasificar archivos por categoría.\n"
+                "3. Programa tareas recurrentes en `PersistentScheduler` si aplica."
+            ),
+        },
+    )
+
     def __init__(
         self,
         *,
@@ -238,6 +313,7 @@ class HermesCoreEngine:
         supervisor: SupervisorAgent,
         profile_path: Path,
         skills_dir: Path | None = None,
+        seed_defaults: bool = False,
     ) -> None:
         self.store = store
         self.ingestion = ingestion
@@ -246,27 +322,63 @@ class HermesCoreEngine:
         self.skills_dir = skills_dir or _resolve_skills_dir(ingestion.sandbox)
         self.profile = HermesUserProfile(profile_path, store)
         self._lock = threading.RLock()
+        self._skills_cache: list[dict[str, Any]] | None = None
+        if seed_defaults:
+            self._seed_default_practical_skills()
+            self.list_skills()
+
+    def _seed_default_practical_skills(self) -> int:
+        created = 0
+        with self._lock:
+            self.skills_dir.mkdir(parents=True, exist_ok=True)
+            for item in self._DEFAULT_PRACTICAL_SKILLS:
+                slug = str(item["slug"])
+                md_path = self.skills_dir / slug / "SKILL.md"
+                if md_path.exists():
+                    continue
+                md_path.parent.mkdir(parents=True, exist_ok=True)
+                content = render_skill_markdown(
+                    name=str(item["name"]),
+                    description=str(item["description"]),
+                    body=str(item["body"]),
+                    category=str(item["category"]),
+                    triggers=list(item.get("triggers") or []),
+                    version=1,
+                    usage_count=0,
+                )
+                md_path.write_bytes(content.encode("utf-8"))
+                created += 1
+            if created > 0:
+                self._skills_cache = None
+        return created
 
     def list_skills(self) -> list[dict[str, Any]]:
         """Returns lightweight metadata index for Progressive Disclosure (flat token budget)."""
-        if not self.skills_dir.exists():
-            return []
-        items: list[dict[str, Any]] = []
-        for md in sorted(self.skills_dir.glob("*/SKILL.md")):
-            try:
-                parsed = parse_skill_markdown(md.read_text(encoding="utf-8", errors="replace"), fallback_name=md.parent.name)
-                items.append({
-                    "name": parsed["name"] or md.parent.name,
-                    "description": parsed["description"],
-                    "category": parsed["category"],
-                    "triggers": parsed["triggers"],
-                    "version": parsed["version"],
-                    "usage_count": parsed["usage_count"],
-                    "path": str(md),
-                })
-            except Exception:
-                continue
-        return items
+        with self._lock:
+            if self._skills_cache is not None:
+                return [dict(it) for it in self._skills_cache]
+            if not self.skills_dir.exists():
+                self._skills_cache = []
+                return []
+            default_slugs = {str(d["slug"]) for d in self._DEFAULT_PRACTICAL_SKILLS}
+            items: list[dict[str, Any]] = []
+            for md in sorted(self.skills_dir.glob("*/SKILL.md")):
+                try:
+                    parsed = parse_skill_markdown(md.read_text(encoding="utf-8", errors="replace"), fallback_name=md.parent.name)
+                    items.append({
+                        "name": parsed["name"] or md.parent.name,
+                        "description": parsed["description"],
+                        "category": parsed["category"],
+                        "triggers": parsed["triggers"],
+                        "version": parsed["version"],
+                        "usage_count": parsed["usage_count"],
+                        "path": str(md),
+                    })
+                except Exception:
+                    continue
+            items.sort(key=lambda it: (Path(str(it["path"])).parent.name in default_slugs, str(it["name"]).lower()))
+            self._skills_cache = items
+            return [dict(it) for it in items]
 
     def progressive_disclosure_index(self, limit: int = 16) -> list[str]:
         """Compact 1-line index injected into system prompts so token cost stays flat."""
@@ -303,6 +415,7 @@ class HermesCoreEngine:
                 usage_count=parsed["usage_count"],
             )
             md_path.write_bytes(updated_md.encode("utf-8"))
+            self._skills_cache = None
         return {
             "ok": True,
             "name": parsed["name"] or slug,
@@ -343,6 +456,7 @@ class HermesCoreEngine:
                     except Exception:
                         pass
                 shutil.rmtree(skill_dir, ignore_errors=True)
+                self._skills_cache = None
             return {"ok": True, "action": "delete", "name": slug, "deleted": True}
 
         clean_desc = redact_secrets((description or "").strip())
@@ -389,6 +503,7 @@ class HermesCoreEngine:
                     usage_count=0,
                 )
             md_path.write_bytes(md_text.encode("utf-8"))
+            self._skills_cache = None
             rag_res = self.ingestion.ingest_file(md_path, acl="owner", project_id="hermes_skills")
 
         return {

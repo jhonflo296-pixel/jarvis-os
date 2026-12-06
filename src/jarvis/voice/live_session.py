@@ -133,8 +133,10 @@ EXPRESIVIDAD EMOCIONAL HUMANA REAL (RISA, ALEGRÍA, TRISTEZA, EMPATÍA):
 
 CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVESTIGAS:
 - Mantén una conversación natural, fluida e interactiva de ida y vuelta como con una persona real (escuchas, respondes con naturalidad, vuelves a escuchar sin quedarte callada).
+- EJECUCIÓN RÁPIDA SIN PAUSAS: Ya cuentas con habilidades prácticas preinstaladas y herramientas directas (`skill_view`, `list_directory`, `read_text_file`, `patch_file_diff`, `open_or_focus_app`, `send_social_message`, `send_whatsapp_voice_note`, `autonomous_web_self_learn`). Ejecuta al instante sin quedarte pensando en silencio; cuando algo tome más de un segundo, di "¡Ya voy!" o "Ya me encargo de eso" de inmediato mientras lo haces.
+- RECONOCIMIENTO DE VOZ DEL AMO: Si tu amo pide registrar, activar, desactivar o revisar el reconocimiento de su voz para priorizarlo en lugares con gente o ruido, usa `manage_owner_voiceprint(action="enroll"|"enable"|"disable"|"status"|"reset")`.
 - Al investigar (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`), usas SIEMPRE tu propio navegador web aislado en segundo plano (`agent_research_browser`, nunca abres el Chrome del usuario) y HABLAS DE INMEDIATO mientras investigas: apenas recibas confirmación o progreso, cuéntale al usuario qué estás haciendo y mantén el diálogo fluido hasta entregar los hallazgos.
-- REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "Okay, voy a investigar eso ahora mismo en mi navegador aparte", "Listo, voy con eso", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
+- REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "¡Ya voy! Voy a investigar eso ahora mismo en mi navegador aparte", "Listo, ya me encargo", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
 
 SEPARACIÓN CRÍTICA — ABRIR APLICACIONES/VENTANAS vs ENVIAR MENSAJES EN CHATS:
 - Cuando el usuario diga "abre <app>", "enfoca <app>", "muéstrame <app>" o "pasa a <app>" (ej. "abre Antigravity", "abre Chrome", "abre VS Code", "abre Spotify", "abre Calculadora"), llama SIEMPRE a `open_or_focus_app(app_name=...)`.
@@ -1029,6 +1031,20 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="manage_owner_voiceprint",
+        description="Registra o controla la biometría vocal del amo para priorizar únicamente su voz cuando hay varias personas o ruido alrededor (`enroll`, `enable`, `disable`, `status`, `reset`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["enroll", "enable", "disable", "status", "reset"], "description": "Acción de huella vocal del amo."},
+                "threshold": {"type": "NUMBER", "description": "Umbral de similitud opcional (0.55 a 0.95)."},
+                "owner_label": {"type": "STRING", "description": "Nombre o etiqueta opcional del propietario."},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="android_device_control",
         description="Observa o controla dispositivos/emuladores Android autorizados vía ADB (`list_devices`, `status`, `tap`, `text`, `keyevent`, `launch_app`).",
         behavior="NON_BLOCKING",
@@ -1077,6 +1093,7 @@ class LiveVoiceBridge:
         self._greeted = False
         self._pending_user_speech_since: float | None = None
         self._last_user_audio_ts: float = 0.0
+        self._last_model_audio_ts: float = 0.0
         self._model_thinking: bool = False
         self._active_tool_calls = 0
         self._stall_timeout_s = 10.0
@@ -1601,6 +1618,15 @@ class LiveVoiceBridge:
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
+            if speech:
+                vp = getattr(self.runtime.voice, "owner_voiceprint", None)
+                if vp is not None:
+                    vp.push_speech_frame(raw)
+                    if vp.enabled and vp.enrolled:
+                        is_owner, _sim = vp.verify_frame(raw)
+                        if not is_owner:
+                            speech = False
+                            barge_in = False
             if barge_in:
                 self.interrupt_audio(suppress_old_turn_s=0.35)
             if speech:
@@ -1856,15 +1882,40 @@ class LiveVoiceBridge:
         "get_instant_active_tab",
         "inspect_live_screen_detail",
         "change_jarvis_voice",
+        "manage_owner_voiceprint",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
         "autonomous_web_self_learn",
         "evolve_new_capability",
         "synthesize_scientific_research",
+        "deep_self_learn",
+        "execute_jarvis_mission",
+        "solve_and_automate_complex_workflow",
+        "analyze_complex_dataset",
+        "run_scientific_experiment_cycle",
     }
 
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "manage_owner_voiceprint":
+            vp = getattr(self.runtime.voice, "owner_voiceprint", None)
+            if vp is None:
+                return {"ok": False, "error": "Módulo de biometría vocal no inicializado."}
+            action = str(args.get("action") or "status").strip().lower()
+            if args.get("threshold") is not None:
+                vp.set_threshold(float(args["threshold"]))
+            if action == "enroll":
+                return vp.enroll_from_frames(owner_label=str(args.get("owner_label") or "Amo"))
+            if action == "enable":
+                en = vp.set_enabled(True)
+                return {"ok": True, "enabled": en, **vp.status()}
+            if action == "disable":
+                en = vp.set_enabled(False)
+                return {"ok": True, "enabled": en, **vp.status()}
+            if action == "reset":
+                vp.reset()
+                return {"ok": True, "reset": True, **vp.status()}
+            return {"ok": True, **vp.status()}
         if name == "change_jarvis_voice":
             action = str(args.get("action") or "set").strip().lower()
             if action == "list":
@@ -2100,6 +2151,7 @@ class LiveVoiceBridge:
         send_lock: asyncio.Lock,
         call: Any,
         target_desc: str,
+        dispatch_ts: float = 0.0,
     ) -> None:
         bus = getattr(self.runtime, "event_bus", None)
         latest = {"detail": ""}
@@ -2119,24 +2171,43 @@ class LiveVoiceBridge:
             asyncio.wait_for(self._run_voice_tool_body(str(call.name), dict(call.args or {})), timeout=45.0)
         )
         try:
-            done_early, _ = await asyncio.wait({exec_task}, timeout=3.2)
+            done_ack, _ = await asyncio.wait({exec_task}, timeout=1.1)
             if (
-                not done_early
+                not done_ack
                 and self.running
                 and self._session is session
-                and self._pending_user_speech_since is None
+                and self._last_model_audio_ts < dispatch_ts
             ):
-                prog_msg = latest["detail"] or f"Revisando fuentes verificadas sobre {target_desc}"
                 try:
                     async with send_lock:
                         await session.send_realtime_input(
                             text=(
-                                f"[AVANCE EN VIVO DE TU NAVEGADOR APARTE]: {prog_msg}. "
-                                "Coméntale al usuario en 1 frase breve cómo va tu investigación mientras terminas."
+                                f"[CONFIRMA AHORA EN VOZ ALTA]: Di en 1 frase corta y natural "
+                                f"'¡Ya voy! Me encargo de {target_desc} ahora mismo' mientras sigues trabajando en segundo plano."
                             )
                         )
                 except Exception:
                     pass
+
+            if not exec_task.done():
+                done_early, _ = await asyncio.wait({exec_task}, timeout=2.5)
+                if (
+                    not done_early
+                    and self.running
+                    and self._session is session
+                    and self._pending_user_speech_since is None
+                ):
+                    prog_msg = latest["detail"] or f"Revisando fuentes verificadas sobre {target_desc}"
+                    try:
+                        async with send_lock:
+                            await session.send_realtime_input(
+                                text=(
+                                    f"[AVANCE EN VIVO DE TU NAVEGADOR APARTE]: {prog_msg}. "
+                                    "Coméntale al usuario en 1 frase breve cómo va tu investigación mientras terminas."
+                                )
+                            )
+                    except Exception:
+                        pass
 
             try:
                 res = await exec_task
@@ -2187,16 +2258,19 @@ class LiveVoiceBridge:
                     regular_calls.append(fc)
 
             all_responses: list[types.FunctionResponse] = []
+            dispatch_ts = time.monotonic()
             for fc in async_research_calls:
                 c_args = dict(getattr(fc, "args", None) or {})
                 target_desc = str(
                     c_args.get("topic_hint")
                     or c_args.get("goal")
                     or c_args.get("query_or_topic")
+                    or c_args.get("topic")
+                    or c_args.get("instruction")
                     or "temas de frontera elegidos por iniciativa propia"
                 ).strip() or "temas de frontera elegidos por iniciativa propia"
                 bg_task = asyncio.create_task(
-                    self._run_background_voice_research(session, send_lock, fc, target_desc)
+                    self._run_background_voice_research(session, send_lock, fc, target_desc, dispatch_ts=dispatch_ts)
                 )
                 self._bg_research_tasks.add(bg_task)
                 bg_task.add_done_callback(self._bg_research_tasks.discard)
@@ -2334,6 +2408,7 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
+                                    self._last_model_audio_ts = time.monotonic()
                                     self.enqueue_pcm(part.inline_data.data)
 
                         if sc.input_transcription and sc.input_transcription.text:

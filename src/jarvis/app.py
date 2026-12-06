@@ -122,6 +122,7 @@ class JarvisRuntime:
             save_raw_audio=config.save_raw_audio,
             voice_name=gem_voice,
             prefs_path=self.data_dir / "voice_preferences.json",
+            voiceprint_path=self.data_dir / "owner_voiceprint.json",
         )
         self.live_voice: Any = None
 
@@ -227,6 +228,7 @@ class JarvisRuntime:
             retriever=self.rag_retriever,
             supervisor=self.supervisor,
             profile_path=self.data_dir / "user_profile.json",
+            seed_defaults=True,
         )
         self.world_model = DeepWorldModelEngine(
             data_dir=self.data_dir,
@@ -352,7 +354,7 @@ class JarvisRuntime:
 
         p_cfg = self.config.providers_raw.get("providers", {})
         gem_cfg = p_cfg.get("gemini", {})
-        live_model = gem_cfg.get("live_model", "gemini-3.8-live-extended-thinking")
+        live_model = gem_cfg.get("live_model", "gemini-3.8-live")
         thinking_level = gem_cfg.get("thinking_level", "low")
         self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
         self.live_voice.start()
