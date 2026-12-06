@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
+from pathlib import Path
 from typing import Any
 
 from jarvis.observability.metrics import MetricsRegistry
@@ -11,15 +14,19 @@ try:
 except Exception:
     sd = None
 
-try:
-    from faster_whisper import WhisperModel
-except Exception:
-    WhisperModel = None
+AVAILABLE_LIVE_VOICES: tuple[tuple[str, str, str], ...] = (
+    ("Kore", "Kore (Mujer · Clara)", "female"),
+    ("Aoede", "Aoede (Mujer · Cálida)", "female"),
+    ("Leda", "Leda (Mujer · Juvenil)", "female"),
+    ("Sulafat", "Sulafat (Mujer · Suave)", "female"),
+    ("Zephyr", "Zephyr (Mujer · Brillante)", "female"),
+    ("Despina", "Despina (Mujer · Fluida)", "female"),
+    ("Orus", "Orus (Hombre · Firme)", "male"),
+    ("Puck", "Puck (Hombre · Dinámico)", "male"),
+)
 
-try:
-    import edge_tts
-except Exception:
-    edge_tts = None
+_VOICE_GENDER_MAP: dict[str, str] = {vid.lower(): gender for vid, _lbl, gender in AVAILABLE_LIVE_VOICES}
+_VOICE_CANONICAL_MAP: dict[str, str] = {vid.lower(): vid for vid, _lbl, _g in AVAILABLE_LIVE_VOICES}
 
 
 def probe_audio_devices() -> dict[str, Any]:
@@ -49,12 +56,13 @@ class FasterWhisperRecognizer:
         self._model: Any = None
 
     def is_available(self) -> bool:
-        return WhisperModel is not None
+        return importlib.util.find_spec("faster_whisper") is not None
 
     def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000, language: str = "es") -> str:
         if not self.is_available() or not pcm_bytes:
             return ""
         import numpy as np
+        from faster_whisper import WhisperModel
 
         if self._model is None:
             self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
@@ -69,12 +77,17 @@ class EdgeTTSSynthesizer:
     name = "edge_tts"
 
     def is_available(self) -> bool:
-        return edge_tts is not None
+        return importlib.util.find_spec("edge_tts") is not None
 
-    def synthesize(self, text: str, language: str = "es") -> bytes:
+    def synthesize(self, text: str, language: str = "es", gender: str = "female") -> bytes:
         if not self.is_available() or not text.strip():
             return b""
-        voice = "es-MX-JorgeNeural" if language.startswith("es") else "en-US-GuyNeural"
+        import edge_tts
+
+        if language.startswith("es"):
+            voice = "es-MX-DaliaNeural" if gender != "male" else "es-MX-JorgeNeural"
+        else:
+            voice = "en-US-AriaNeural" if gender != "male" else "en-US-GuyNeural"
 
         async def _run() -> bytes:
             comm = edge_tts.Communicate(text, voice=voice)
@@ -93,20 +106,75 @@ class EdgeTTSSynthesizer:
 class VoiceSubsystem:
     """Coordinates audio device state, configurable listen modes (`continuous`, `wakeword`, `push_to_talk`), mute, and fallback."""
 
-    def __init__(self, *, language: str = "es", save_raw_audio: bool = False, listen_mode: str = "continuous") -> None:
+    def __init__(
+        self,
+        *,
+        language: str = "es",
+        save_raw_audio: bool = False,
+        listen_mode: str = "continuous",
+        voice_name: str = "Kore",
+        prefs_path: Path | None = None,
+    ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
+        self._prefs_path = Path(prefs_path) if prefs_path is not None else None
+        initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
+        if self._prefs_path is not None and self._prefs_path.exists():
+            try:
+                saved = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+                saved_v = str((saved or {}).get("voice_name") or "").strip().lower()
+                if saved_v in _VOICE_CANONICAL_MAP:
+                    initial_voice = _VOICE_CANONICAL_MAP[saved_v]
+            except Exception:
+                pass
+        self.voice_name = initial_voice
         self.gate = AdaptiveVoiceGate(
-            base_floor=110.0,
-            barge_in_rms=950.0,
-            tail_seconds=0.22,
+            base_floor=65.0,
+            min_speech_rms=90.0,
+            barge_in_rms=780.0,
+            tail_seconds=0.20,
             barge_in_frames_required=2,
+            hangover_seconds=0.30,
         )
         self.devices = probe_audio_devices()
         self.stt = FasterWhisperRecognizer()
         self.tts = EdgeTTSSynthesizer()
+
+    @property
+    def voice_gender(self) -> str:
+        return _VOICE_GENDER_MAP.get(self.voice_name.lower(), "female")
+
+    def set_voice_name(self, name_or_hint: str) -> str:
+        raw = (name_or_hint or "").strip().lower()
+        chosen = _VOICE_CANONICAL_MAP.get(raw)
+        if chosen is None:
+            if any(h in raw for h in ("calida", "cálida", "aoede")):
+                chosen = "Aoede"
+            elif any(h in raw for h in ("juvenil", "leda")):
+                chosen = "Leda"
+            elif any(h in raw for h in ("suave", "sulafat")):
+                chosen = "Sulafat"
+            elif any(h in raw for h in ("brillante", "zephyr")):
+                chosen = "Zephyr"
+            elif any(h in raw for h in ("fluida", "despina")):
+                chosen = "Despina"
+            elif any(h in raw for h in ("dinamico", "dinámico", "puck")):
+                chosen = "Puck"
+            elif any(h in raw for h in ("hombre", "masculin", "varon", "varón", "orus")):
+                chosen = "Orus"
+            elif any(h in raw for h in ("mujer", "femenin", "chica", "dama", "kore")):
+                chosen = "Kore"
+        if chosen:
+            self.voice_name = chosen
+            if self._prefs_path is not None:
+                try:
+                    self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._prefs_path.write_text(json.dumps({"voice_name": self.voice_name}), encoding="utf-8")
+                except Exception:
+                    pass
+        return self.voice_name
 
     def set_muted(self, muted: bool) -> None:
         self.gate.muted = muted
@@ -121,6 +189,8 @@ class VoiceSubsystem:
         return {
             "audio_hardware_available": self.devices.get("available", False),
             "listen_mode": self.listen_mode,
+            "voice_name": self.voice_name,
+            "voice_gender": self.voice_gender,
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),

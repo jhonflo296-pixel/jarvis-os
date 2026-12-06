@@ -5,6 +5,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -89,6 +90,60 @@ _CURIOSITY_FRONTIER: tuple[dict[str, str], ...] = (
             "acciones duplicadas tras desconexiones de red o reinicios abruptos."
         ),
     },
+    {
+        "topic": "Aprendizaje por refuerzo contextual UCB1 y muestreo de Thompson",
+        "domain": "ia_agentes",
+        "query": "contextual multi-armed bandit UCB1 Thompson sampling exploration",
+        "fallback_insight": (
+            "Equilibrar exploración y explotación mediante cotas de confianza superior (UCB1) o muestreo posterior "
+            "de Thompson acelera la convergencia hacia políticas óptimas bajo incertidumbre."
+        ),
+    },
+    {
+        "topic": "Ingeniería de voz full-duplex de baja latencia y VAD adaptativo",
+        "domain": "audio_voz",
+        "query": "full duplex voice assistant VAD barge-in low latency acoustic echo",
+        "fallback_insight": (
+            "Combinar detección de actividad vocal adaptativa con cola de retención (hangover) y supresión "
+            "de eco permite turnos naturales e interrupciones instantáneas sin cortar el habla."
+        ),
+    },
+    {
+        "topic": "Descubrimiento causal e inferencia contrafactual en grafos",
+        "domain": "ciencia",
+        "query": "causal discovery counterfactual structural causal models do-calculus",
+        "fallback_insight": (
+            "Distinguir correlación observacional de intervenciones estructurales permite predecir efectos "
+            "de segundo y tercer orden ante cambios de régimen o políticas."
+        ),
+    },
+    {
+        "topic": "Teoría de juegos, equilibrios de Nash y diseño de mecanismos",
+        "domain": "estrategia",
+        "query": "game theory Nash equilibrium mechanism design incentive compatibility",
+        "fallback_insight": (
+            "Analizar las mejores respuestas mutuas y la compatibilidad de incentivos revela estrategias "
+            "dominantes y previene equilibrios subóptimos en negociaciones y mercados."
+        ),
+    },
+    {
+        "topic": "Rendimiento asíncrono en Python, concurrencia sin bloqueos y profiling",
+        "domain": "programacion",
+        "query": "Python asyncio low latency concurrency event loop profiling",
+        "fallback_insight": (
+            "Aislar E/S bloqueante en hilos dedicados y evitar contención sobre locks compartidos mantiene "
+            "el bucle asyncio receptivo por debajo de pocos milisegundos."
+        ),
+    },
+    {
+        "topic": "Meta-aprendizaje activo y generación automática de currículo",
+        "domain": "aprendizaje_activo",
+        "query": "active meta learning curriculum generation epistemic uncertainty",
+        "fallback_insight": (
+            "Priorizar ejemplos donde la incertidumbre epistémica y el impacto práctico son máximos multiplica "
+            "la tasa de adquisición de conocimiento útil por iteración."
+        ),
+    },
 )
 
 
@@ -99,7 +154,7 @@ def _strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", clean).strip()
 
 
-def _sanitize_untrusted_excerpt(source_url: str, raw_text: str, max_chars: int = 420) -> tuple[str, list[str]]:
+def _sanitize_untrusted_excerpt(source_url: str, raw_text: str, max_chars: int = 650) -> tuple[str, list[str]]:
     alerts = PromptInjectionGuard.detect(raw_text)
     if not raw_text:
         return "", alerts
@@ -116,6 +171,52 @@ def _sanitize_untrusted_excerpt(source_url: str, raw_text: str, max_chars: int =
     if not joined and alerts:
         return "[Contenido descartado por marcador de inyección de instrucciones]", alerts
     return joined[:max_chars], alerts
+
+
+def _extract_key_principles(sources: list[dict[str, Any]], fallback_insight: str, max_items: int = 4) -> list[str]:
+    """Extracts crisp, non-overlapping key sentences from verified background sources."""
+    principles: list[str] = []
+    seen_token_sets: list[set[str]] = []
+
+    def _try_add(sentence: str) -> None:
+        if len(principles) >= max_items:
+            return
+        s = re.sub(r"\s+", " ", (sentence or "").strip())
+        if len(s) < 35 or len(s) > 240:
+            return
+        toks = {t for t in re.findall(r"[^\W_]{4,}", s.lower(), flags=re.UNICODE)}
+        if not toks:
+            return
+        for prev in seen_token_sets:
+            overlap = len(toks & prev) / float(max(1, min(len(toks), len(prev))))
+            if overlap >= 0.65:
+                return
+        seen_token_sets.append(toks)
+        principles.append(s)
+
+    for src in sources:
+        snip = str(src.get("snippet") or "")
+        for part in re.split(r"(?<=[.!?])\s+|\n+", snip):
+            _try_add(part)
+            if len(principles) >= max_items:
+                break
+        if len(principles) >= max_items:
+            break
+
+    if not principles and fallback_insight:
+        _try_add(fallback_insight)
+        if not principles:
+            principles.append(fallback_insight.strip()[:240])
+    return principles[:max_items]
+
+
+def _score_source_relevance(query: str, title: str, snippet: str) -> float:
+    """Scores a fetched background source by query term coverage and information density."""
+    q_tokens = {t for t in re.findall(r"[^\W_]{3,}", (query or "").lower(), flags=re.UNICODE)}
+    body_tokens = {t for t in re.findall(r"[^\W_]{3,}", f"{title} {snippet}".lower(), flags=re.UNICODE)}
+    overlap = (len(q_tokens & body_tokens) / float(len(q_tokens))) if q_tokens else 0.0
+    length_bonus = min(1.0, len((snippet or "").strip()) / 400.0)
+    return round(overlap * 0.7 + length_bonus * 0.3, 4)
 
 
 class AutonomousWebLearner:
@@ -136,6 +237,8 @@ class AutonomousWebLearner:
         world_model: Any = None,
         hermes: Any = None,
         adaptive_learner: Any = None,
+        event_bus: Any = None,
+        data_dir: Path | None = None,
         offline_only: bool = False,
         timeout_s: float = 8.0,
     ) -> None:
@@ -143,12 +246,78 @@ class AutonomousWebLearner:
         self.world_model = world_model
         self.hermes = hermes
         self.adaptive_learner = adaptive_learner
+        self.event_bus = event_bus
+        self.data_dir = Path(data_dir) if data_dir is not None else None
         self.offline_only = bool(offline_only)
         self._http = httpx.Client(
             timeout=timeout_s,
             follow_redirects=True,
-            headers={"User-Agent": "JARVIS-AutonomousLearner/5.1 (+local-owner-assistant)"},
+            headers={"User-Agent": "JARVIS-AutonomousLearner/5.4 (+local-owner-assistant)"},
         )
+
+    def _emit_progress(self, stage: str, detail: str) -> None:
+        if self.event_bus is None:
+            return
+        try:
+            self.event_bus.publish(
+                "agent.research_progress",
+                {"stage": stage, "detail": detail[:240]},
+            )
+        except Exception:
+            pass
+
+    def _fetch_via_isolated_agent_browser(self, query: str, *, max_sources: int = 2) -> list[dict[str, Any]]:
+        """Fetches search snippets via JARVIS's own isolated headless browser profile (`agent_research_browser`)."""
+        if self.offline_only or not (query or "").strip():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            from playwright.sync_api import sync_playwright
+
+            profile_dir = (self.data_dir or Path("data")) / "agent_research_browser"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(query)}"
+            with sync_playwright() as pw:
+                ctx = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_dir),
+                    channel="chrome",
+                    headless=True,
+                )
+                try:
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    page.goto(url, wait_until="domcontentloaded", timeout=6000)
+                    html_txt = page.content() or ""
+                finally:
+                    ctx.close()
+            low_h = html_txt.lower()
+            if any(m in low_h for m in _CAPTCHA_MARKERS):
+                return []
+            links = re.findall(
+                r'<a[^>]+class=["\'][^"\']*result__a[^"\']*["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                html_txt,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            snips = re.findall(
+                r'<a[^>]+class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</a>',
+                html_txt,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            for idx, (href, raw_t) in enumerate(links[:max_sources]):
+                raw_snip = _strip_html(snips[idx]) if idx < len(snips) else _strip_html(raw_t)
+                snip, alerts = _sanitize_untrusted_excerpt(href, raw_snip)
+                if not snip:
+                    continue
+                out.append({
+                    "source_type": "isolated_agent_browser",
+                    "title": redact_secrets(_strip_html(raw_t)[:160]),
+                    "url": href,
+                    "snippet": snip,
+                    "wrapped_preview": PromptInjectionGuard.wrap_untrusted(href, snip),
+                    "injection_alerts": alerts,
+                })
+        except Exception:
+            return []
+        return out
 
     def close(self) -> None:
         try:
@@ -230,6 +399,32 @@ class AutonomousWebLearner:
             except Exception:
                 pass
 
+        # 2.5 Recent user conversation interest detector
+        store = getattr(self.learning, "store", None) if self.learning is not None else None
+        if store is not None and len(chosen) < k and hasattr(store, "get_recent_conversation_turns"):
+            try:
+                turns = store.get_recent_conversation_turns(limit=12)
+                user_blob = " ".join(
+                    str(t.get("content") or "")
+                    for t in turns[-10:]
+                    if str(t.get("role") or "") == "user"
+                ).lower()
+                theme_map: tuple[tuple[tuple[str, ...], int], ...] = (
+                    (("trading", "mercado", "btc", "riesgo", "cvar"), 1),
+                    (("voz", "audio", "latencia", "micrófono", "microfono", "escuch"), 9),
+                    (("whatsapp", "automat", "ventana", "antigravity"), 2),
+                    (("python", "program", "agente", "código", "codigo", "async"), 12),
+                    (("ciencia", "investig", "causal", "experimento"), 10),
+                    (("seguridad", "prompt", "inyecci"), 3),
+                )
+                for keywords, idx_f in theme_map:
+                    if len(chosen) >= k:
+                        break
+                    if idx_f < len(_CURIOSITY_FRONTIER) and any(kw in user_blob for kw in keywords):
+                        _add_candidate(dict(_CURIOSITY_FRONTIER[idx_f]) | {"reason": "interes_conversacion_reciente"})
+            except Exception:
+                pass
+
         # 3. Rotating curiosity frontier catalog (never repeating already-mastered items if fresh ones exist)
         rot_idx = int(time.time() // 60) % len(_CURIOSITY_FRONTIER)
         ordered = list(_CURIOSITY_FRONTIER[rot_idx:]) + list(_CURIOSITY_FRONTIER[:rot_idx])
@@ -265,6 +460,7 @@ class AutonomousWebLearner:
             })
 
         # Source 1: Wikipedia ES OpenSearch + Summary REST API
+        wiki_es_hits = 0
         try:
             r = self._http.get(
                 "https://es.wikipedia.org/w/api.php",
@@ -281,9 +477,34 @@ class AutonomousWebLearner:
                         extract = ""
                         if sr.status_code == 200:
                             extract = str(sr.json().get("extract") or "")
+                        before_len = len(collected)
                         _append("wikipedia_es", str(t), str(u), extract)
+                        if len(collected) > before_len:
+                            wiki_es_hits += 1
         except Exception:
             pass
+
+        # Source 1b: Wikipedia EN fallback for deep technical/scientific coverage when Wikipedia ES < 2 hits
+        if wiki_es_hits < 2 and len(collected) < limit:
+            try:
+                r_en = self._http.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={"action": "opensearch", "search": query, "limit": 2, "format": "json"},
+                )
+                if r_en.status_code == 200:
+                    data_en = r_en.json()
+                    if isinstance(data_en, list) and len(data_en) >= 4:
+                        titles_en = data_en[1] or []
+                        urls_en = data_en[3] or []
+                        for t, u in zip(titles_en[:2], urls_en[:2]):
+                            sum_url_en = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(str(t))}"
+                            sr_en = self._http.get(sum_url_en)
+                            extract_en = ""
+                            if sr_en.status_code == 200:
+                                extract_en = str(sr_en.json().get("extract") or "")
+                            _append("wikipedia_en", str(t), str(u), extract_en)
+            except Exception:
+                pass
 
         # Source 2: DuckDuckGo Lite HTML (strict no-CAPTCHA bypass)
         if len(collected) < limit:
@@ -345,6 +566,19 @@ class AutonomousWebLearner:
             except Exception:
                 pass
 
+        # Source 5: Isolated headless agent browser fallback when HTTP APIs yielded < 2 sources
+        if len(collected) < 2 and len(collected) < limit:
+            for brow_src in self._fetch_via_isolated_agent_browser(query, max_sources=limit - len(collected)):
+                _append(
+                    str(brow_src.get("source_type") or "isolated_agent_browser"),
+                    str(brow_src.get("title") or ""),
+                    str(brow_src.get("url") or ""),
+                    str(brow_src.get("snippet") or ""),
+                )
+
+        for s in collected:
+            s["relevance_score"] = _score_source_relevance(query, str(s.get("title") or ""), str(s.get("snippet") or ""))
+        collected.sort(key=lambda s: float(s.get("relevance_score", 0.0)), reverse=True)
         return collected[:limit]
 
     def learn_autonomously(
@@ -357,10 +591,17 @@ class AutonomousWebLearner:
         source_overrides: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         selected = self.select_topics(topic_hint=topic_hint, max_topics=max_topics)
+        self._emit_progress(
+            "starting",
+            "Investigando en navegador aislado: " + ", ".join(x["topic"][:60] for x in selected),
+        )
         chosen_topics: list[dict[str, Any]] = []
         all_sources: list[dict[str, Any]] = []
         total_alerts = 0
         persisted_count = 0
+        total_principles = 0
+        total_edges = 0
+        rl_rewards_recorded = 0
         summary_parts: list[str] = []
 
         for item in selected:
@@ -390,16 +631,28 @@ class AutonomousWebLearner:
                 for src in raw_sources:
                     total_alerts += len(src.get("injection_alerts") or [])
 
+            top_src = f" — {raw_sources[0]['title'][:60]}" if raw_sources else ""
+            self._emit_progress(
+                "sources_found",
+                f"{len(raw_sources)} fuentes sobre {t_name[:70]}{top_src}",
+            )
+
+            key_principles = _extract_key_principles(raw_sources, item["fallback_insight"])
+            total_principles += len(key_principles)
+            principles_line = " • ".join(key_principles)
+
             if raw_sources:
-                key_points = [f"{s['title']}: {s['snippet'][:220]}" for s in raw_sources[:3]]
+                key_points = [f"{s['title']}: {s['snippet'][:240]}" for s in raw_sources[:3]]
                 distilled = (
                     f"Investigación autónoma en segundo plano sobre '{t_name}' ({len(raw_sources)} fuentes): "
                     + " | ".join(key_points)
+                    + (f" || Principios clave: {principles_line}" if principles_line else "")
                 )
             else:
                 distilled = (
                     f"Autoaprendizaje autónomo local sobre '{t_name}': {item['fallback_insight']} "
-                    f"(criterio={item['reason']})."
+                    + (f"Principios clave: {principles_line} " if principles_line else "")
+                    + f"(criterio={item['reason']})."
                 )
 
             mem_key = ""
@@ -411,7 +664,7 @@ class AutonomousWebLearner:
                         distilled,
                         category=domain,
                         source="autonomous_web_learning",
-                        confidence=0.88 if raw_sources else 0.78,
+                        confidence=0.90 if raw_sources else 0.78,
                         tags=[domain, "autonomo", item["reason"]],
                     )
                     if l_res.get("ok"):
@@ -425,6 +678,15 @@ class AutonomousWebLearner:
                     )
                     if wm_res.get("ok"):
                         graph_edges = int(wm_res.get("total_graph_edges") or 0)
+                        total_edges += graph_edges
+                if self.adaptive_learner is not None:
+                    try:
+                        strat = "autonomous_web_multisource" if raw_sources else "autonomous_local_synthesis"
+                        rw = 0.92 if len(raw_sources) >= 2 else (0.78 if raw_sources else 0.55)
+                        self.adaptive_learner.record_reward(domain=domain, strategy=strat, reward=rw)
+                        rl_rewards_recorded += 1
+                    except Exception:
+                        pass
 
             chosen_topics.append({
                 "topic": t_name,
@@ -433,10 +695,33 @@ class AutonomousWebLearner:
                 "sources_count": len(raw_sources),
                 "memory_key": mem_key,
                 "total_graph_edges": graph_edges,
+                "key_principles": key_principles,
                 "distilled_insight": distilled[:360],
             })
             all_sources.extend(raw_sources)
             summary_parts.append(f"{t_name} ({len(raw_sources)} fuentes): {distilled[:180]}")
+
+        chosen_names = {str(c.get("topic") or "").strip().lower() for c in chosen_topics}
+        seen_blob_after = self._recent_learned_blob()
+        next_recommended_topics: list[str] = []
+        for entry in _CURIOSITY_FRONTIER:
+            if len(next_recommended_topics) >= 2:
+                break
+            et = entry["topic"]
+            if et.lower() in chosen_names:
+                continue
+            kw = [w for w in re.findall(r"[a-z0-9]{5,}", et.lower()) if w not in ("sobre", "para", "entre")]
+            if kw and sum(1 for w in kw[:3] if w in seen_blob_after) >= min(2, len(kw)):
+                continue
+            next_recommended_topics.append(et)
+
+        learning_velocity_score = round(
+            min(
+                100.0,
+                persisted_count * 25.0 + len(all_sources) * 10.0 + total_principles * 6.0 + min(20.0, total_edges * 2.0),
+            ),
+            1,
+        )
 
         learned_summary_es = (
             "Elegí por iniciativa propia investigar sin abrir tu navegador: "
@@ -446,6 +731,7 @@ class AutonomousWebLearner:
             "ok": True,
             "autonomous_selection": not bool((topic_hint or "").strip()),
             "browser_opened": False,
+            "browser_engine": "isolated_headless_agent_browser",
             "offline_mode": bool(self.offline_only or not use_web),
             "chosen_topics": chosen_topics,
             "sources": [
@@ -454,6 +740,9 @@ class AutonomousWebLearner:
             ],
             "persisted_count": persisted_count,
             "injection_alerts": total_alerts,
+            "learning_velocity_score": learning_velocity_score,
+            "rl_rewards_recorded": rl_rewards_recorded,
+            "next_recommended_topics": next_recommended_topics,
             "learned_summary_es": learned_summary_es,
         }
 
@@ -465,6 +754,8 @@ def register_autonomous_learner_tool(
     world_model: Any = None,
     hermes: Any = None,
     adaptive_learner: Any = None,
+    event_bus: Any = None,
+    data_dir: Path | None = None,
     offline_only: bool = False,
 ) -> AutonomousWebLearner:
     learner = AutonomousWebLearner(
@@ -472,6 +763,8 @@ def register_autonomous_learner_tool(
         world_model=world_model,
         hermes=hermes,
         adaptive_learner=adaptive_learner,
+        event_bus=event_bus,
+        data_dir=data_dir,
         offline_only=offline_only,
     )
 

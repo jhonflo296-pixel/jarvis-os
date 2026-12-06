@@ -25,15 +25,19 @@ class AdaptiveVoiceGate:
     def __init__(
         self,
         *,
-        base_floor: float = 110.0,
+        base_floor: float = 65.0,
+        min_speech_rms: float = 95.0,
         barge_in_rms: float = 1350.0,
         tail_seconds: float = 0.25,
         barge_in_frames_required: int = 1,
+        hangover_seconds: float = 0.30,
     ) -> None:
         self.ambient_floor = base_floor
+        self.min_speech_rms = float(min_speech_rms)
         self.barge_in_rms = barge_in_rms
         self.tail_seconds = tail_seconds
         self.barge_in_frames_required = max(1, int(barge_in_frames_required))
+        self.hangover_seconds = max(0.0, float(hangover_seconds))
         self.is_speaking = False
         self.last_tts_ts = 0.0
         self.muted = False
@@ -91,11 +95,14 @@ class AdaptiveVoiceGate:
         self._barge_streak = 0
 
         if rms < self.ambient_floor * 1.35:
-            self.ambient_floor = max(45.0, min(260.0, self.ambient_floor * 0.94 + rms * 0.06))
+            self.ambient_floor = max(28.0, min(190.0, self.ambient_floor * 0.94 + rms * 0.06))
 
-        thresh = max(165.0, self.ambient_floor * 1.7)
-        if rms < thresh:
-            return b"\x00" * len(raw_pcm16), False, False
+        thresh = max(self.min_speech_rms, self.ambient_floor * 1.50)
+        if rms >= thresh:
+            self.last_user_ts = ts
+            return self._apply_hp_agc(raw_pcm16, rms), True, False
 
-        self.last_user_ts = ts
-        return self._apply_hp_agc(raw_pcm16, rms), True, False
+        if self.last_user_ts > 0.0 and (ts - self.last_user_ts) <= self.hangover_seconds:
+            return self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)), True, False
+
+        return b"\x00" * len(raw_pcm16), False, False

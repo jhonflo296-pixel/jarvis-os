@@ -44,6 +44,7 @@ def register_intelligence_suite(
     governor: Any = None,
     memory_lifecycle: MemoryLifecycleEngine | None = None,
     adaptive_learner: AdaptivePolicyLearner | None = None,
+    event_bus: Any = None,
     offline_only: bool = False,
 ) -> None:
     """Registers all 13 JARVIS v3.0 + v4.0 cognitive, quant, big-data, science, RL, BI, and evaluation tools."""
@@ -92,6 +93,8 @@ def register_intelligence_suite(
         world_model=world_model,
         hermes=hermes,
         adaptive_learner=adaptive_learner,
+        event_bus=event_bus,
+        data_dir=world_model.data_dir,
         offline_only=offline_only,
     )
     evo_engine = register_self_evolution_tools(

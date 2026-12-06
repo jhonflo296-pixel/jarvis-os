@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -381,13 +384,148 @@ def locate_element_on_screen(
         return {"ok": False, "found": False, "error": f"Error grounding visual: {type(exc).__name__}"}
 
 
+def synthesize_voice_note_file(
+    text: str,
+    output_dir: Path,
+    *,
+    voice: str = "es-MX-DaliaNeural",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Synthesizes Spanish speech into an .ogg/.mp3/.wav audio file ready for WhatsApp Web attachment."""
+    clean = (text or "").strip()
+    if not clean:
+        raise ValueError("El texto de la nota de voz no puede estar vacío.")
+    chosen_voice = (voice or "es-MX-DaliaNeural").strip()
+    dur_s = round(max(1.2, len(clean.split()) / 2.4), 1)
+    if dry_run:
+        return {
+            "ok": True,
+            "audio_path": str(output_dir / "dry_run_voice_note.ogg"),
+            "format": "ogg",
+            "voice": chosen_voice,
+            "duration_estimate_s": dur_s,
+            "engine": "dry_run",
+        }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(output_dir.glob("jarvis_note_*"), key=lambda p: p.stat().st_mtime)
+    if len(existing) > 20:
+        for old_f in existing[: len(existing) - 20]:
+            try:
+                old_f.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    stem = f"jarvis_note_{int(time.time() * 1000)}"
+    mp3_path = output_dir / f"{stem}.mp3"
+    ogg_path = output_dir / f"{stem}.ogg"
+    wav_path = output_dir / f"{stem}.wav"
+    cflags = 0x08000000 if os.name == "nt" else 0
+    ffmpeg_bin = shutil.which("ffmpeg")
+
+    # 1) Primary neural Spanish TTS via edge-tts
+    try:
+        import edge_tts
+
+        async def _save_edge() -> None:
+            comm = edge_tts.Communicate(clean, voice=chosen_voice)
+            await comm.save(str(mp3_path))
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_save_edge())
+        finally:
+            loop.close()
+
+        if mp3_path.exists() and mp3_path.stat().st_size > 200:
+            if ffmpeg_bin:
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-i", str(mp3_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=cflags,
+                )
+                if ogg_path.exists() and ogg_path.stat().st_size > 200:
+                    mp3_path.unlink(missing_ok=True)
+                    return {
+                        "ok": True,
+                        "audio_path": str(ogg_path),
+                        "format": "ogg",
+                        "voice": chosen_voice,
+                        "duration_estimate_s": dur_s,
+                        "engine": "edge_tts+opus",
+                    }
+            return {
+                "ok": True,
+                "audio_path": str(mp3_path),
+                "format": "mp3",
+                "voice": chosen_voice,
+                "duration_estimate_s": dur_s,
+                "engine": "edge_tts",
+            }
+    except Exception:
+        pass
+
+    # 2) Offline Windows SAPI fallback
+    if os.name == "nt":
+        try:
+            safe_txt = clean.replace("'", "''")[:1200]
+            safe_wav = str(wav_path).replace("'", "''")
+            ps = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {}; "
+                f"$s.SetOutputToWaveFile('{safe_wav}'); "
+                f"$s.Speak('{safe_txt}'); "
+                "$s.Dispose()"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                timeout=15,
+                creationflags=cflags,
+            )
+            if wav_path.exists() and wav_path.stat().st_size > 200:
+                if ffmpeg_bin:
+                    subprocess.run(
+                        [ffmpeg_bin, "-y", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
+                        capture_output=True,
+                        timeout=15,
+                        creationflags=cflags,
+                    )
+                    if ogg_path.exists() and ogg_path.stat().st_size > 200:
+                        wav_path.unlink(missing_ok=True)
+                        return {
+                            "ok": True,
+                            "audio_path": str(ogg_path),
+                            "format": "ogg",
+                            "voice": "windows_sapi",
+                            "duration_estimate_s": dur_s,
+                            "engine": "sapi+opus",
+                        }
+                return {
+                    "ok": True,
+                    "audio_path": str(wav_path),
+                    "format": "wav",
+                    "voice": "windows_sapi",
+                    "duration_estimate_s": dur_s,
+                    "engine": "sapi",
+                }
+        except Exception:
+            pass
+
+    return {"ok": False, "error": "No se pudo sintetizar audio TTS para la nota de voz."}
+
+
 def register_visual_agent_tools(
     registry: InMemoryToolRegistry,
     *,
     capture_service: ScreenCaptureService,
     secrets: SecretStore,
     event_bus: Any = None,
+    data_dir: Path | None = None,
 ) -> None:
+    voice_notes_dir = (Path(data_dir) / "voice_notes") if data_dir is not None else (Path("data") / "voice_notes")
     def _emit_cursor(state: str, *, x: int | None = None, y: int | None = None, label: str = "") -> None:
         if event_bus is None:
             return
@@ -1095,6 +1233,222 @@ def register_visual_agent_tools(
             },
         )
 
+    def send_whatsapp_voice_note(args: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        message = str(args.get("message") or args.get("text") or "").strip()
+        if not message:
+            raise ValueError("El mensaje de la nota de voz de WhatsApp no puede estar vacío.")
+        recipient = str(args.get("recipient") or "").strip()
+        voice_name = str(args.get("voice") or "es-MX-DaliaNeural").strip()
+        send_flag = bool(args.get("send", True))
+        profile_hint = str(args.get("profile_hint") or "").strip()
+        force_resend = bool(args.get("force_resend", False))
+        dry_run = bool(args.get("dry_run", False))
+        grounding_ov = args.get("grounding_override")
+
+        target_key = f"whatsapp_audio:{recipient.lower()}" if recipient else "whatsapp_audio"
+
+        if dry_run:
+            synth = synthesize_voice_note_file(message, voice_notes_dir, voice=voice_name, dry_run=True)
+            return {
+                "ok": True,
+                "mode": "whatsapp_voice_note_dry_run",
+                "platform": "whatsapp",
+                "recipient": recipient,
+                "audio_path": synth["audio_path"],
+                "format": synth["format"],
+                "voice": synth["voice"],
+                "duration_estimate_s": synth["duration_estimate_s"],
+                "sent": send_flag,
+                "dry_run": True,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        with _OUTBOUND_MSG_LOCK:
+            if not force_resend:
+                age_s = _check_outbound_duplicate(target_key, message)
+                if age_s is not None:
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "mode": "deduplicated_guard",
+                        "deduplicated": True,
+                        "sent": False,
+                        "already_sent_ago_s": round(age_s, 2),
+                        "platform": "whatsapp",
+                        "recipient": recipient,
+                        "note": "Nota de voz duplicada bloqueada automáticamente: ya se envió una equivalente hace unos segundos.",
+                    }
+
+            _emit_cursor("thinking", label="Sintetizando audio WhatsApp")
+            synth = synthesize_voice_note_file(message, voice_notes_dir, voice=voice_name, dry_run=False)
+            if not synth.get("ok"):
+                _emit_cursor("idle", label="")
+                return {"ok": False, "platform": "whatsapp", "error": synth.get("error", "Error sintetizando nota de voz.")}
+
+            cur_title = str(args.get("window_title_override") or get_foreground_window_title())
+            cur_low = cur_title.lower()
+            opened_chrome = False
+            if "whatsapp" not in cur_low:
+                if not CHROME_EXE.exists():
+                    raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+                profile_dir = ""
+                if profile_hint:
+                    matched = resolve_chrome_profile(profile_hint)
+                    if matched:
+                        profile_dir = matched[0]
+                cmd = [str(CHROME_EXE)]
+                if profile_dir:
+                    cmd.append(f"--profile-directory={profile_dir}")
+                cmd.append("https://web.whatsapp.com")
+                subprocess.Popen(cmd, shell=False)
+                opened_chrome = True
+                time.sleep(1.3)
+                focus_chrome_foreground()
+                time.sleep(0.4)
+
+            api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+            if recipient and recipient.lower() not in cur_low:
+                _emit_cursor("thinking", label=f"Abriendo chat '{recipient}' en WhatsApp")
+                cap_rec = capture_service.capture_screen(with_local_ocr=False)
+                if not cap_rec.get("ok"):
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "sent": False,
+                        "needs_user_chat_or_login": True,
+                        "audio_path": synth["audio_path"],
+                        "format": synth["format"],
+                        "platform": "whatsapp",
+                        "recipient": recipient,
+                        "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
+                    }
+                loc_rec = locate_element_on_screen(
+                    cap_rec.get("jpeg_bytes") or b"",
+                    int(cap_rec.get("width") or 1920),
+                    int(cap_rec.get("height") or 1080),
+                    f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en whatsapp",
+                    api_key=api_key,
+                    goal=f"Abrir conversación con {recipient} en WhatsApp Web",
+                    override_result=grounding_ov,
+                )
+                if not loc_rec.get("ok") or not loc_rec.get("found"):
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "sent": False,
+                        "needs_user_chat_or_login": True,
+                        "audio_path": synth["audio_path"],
+                        "format": synth["format"],
+                        "platform": "whatsapp",
+                        "recipient": recipient,
+                        "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
+                    }
+                perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
+                time.sleep(0.15)
+                lbl_low = str(loc_rec.get("element_label") or "").lower()
+                if any(w in lbl_low for w in ("busc", "search")):
+                    send_unicode_text(recipient)
+                    time.sleep(0.65)
+                    send_vk_combo("enter")
+                time.sleep(0.55)
+
+            _emit_cursor("thinking", label="Adjuntando audio en WhatsApp")
+            cap_att = capture_service.capture_screen(with_local_ocr=False)
+            if not cap_att.get("ok"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "sent": False,
+                    "needs_user_chat_or_login": True,
+                    "audio_path": synth["audio_path"],
+                    "format": synth["format"],
+                    "platform": "whatsapp",
+                    "recipient": recipient,
+                    "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
+                }
+            loc_att = locate_element_on_screen(
+                cap_att.get("jpeg_bytes") or b"",
+                int(cap_att.get("width") or 1920),
+                int(cap_att.get("height") or 1080),
+                "El botón '+' o icono de clip para adjuntar archivos/audio junto a la caja de mensaje en WhatsApp Web",
+                api_key=api_key,
+                goal="Abrir menú de adjuntar en WhatsApp Web",
+                override_result=grounding_ov,
+            )
+            if not loc_att.get("ok") or not loc_att.get("found"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "sent": False,
+                    "needs_user_chat_or_login": True,
+                    "audio_path": synth["audio_path"],
+                    "format": synth["format"],
+                    "platform": "whatsapp",
+                    "recipient": recipient,
+                    "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
+                }
+            perform_click_at(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
+            time.sleep(0.35)
+
+            cap_menu = capture_service.capture_screen(with_local_ocr=False)
+            loc_opt = locate_element_on_screen(
+                (cap_menu.get("jpeg_bytes") or b"") if cap_menu.get("ok") else b"",
+                int(cap_menu.get("width") or 1920),
+                int(cap_menu.get("height") or 1080),
+                "La opción 'Audio' o 'Documento' en el menú de adjuntar de WhatsApp Web",
+                api_key=api_key,
+                goal="Seleccionar Audio o Documento para subir nota de voz",
+                override_result=grounding_ov,
+            )
+            if not loc_opt.get("ok") or not loc_opt.get("found"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "sent": False,
+                    "needs_user_chat_or_login": True,
+                    "audio_path": synth["audio_path"],
+                    "format": synth["format"],
+                    "platform": "whatsapp",
+                    "recipient": recipient,
+                    "reason": "Selecciona Audio/Documento en WhatsApp Web para adjuntar el archivo generado.",
+                }
+            perform_click_at(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
+            time.sleep(0.65)
+            send_unicode_text(str(Path(synth["audio_path"]).resolve()))
+            time.sleep(0.1)
+            send_vk_combo("enter")
+            time.sleep(0.9)
+            if send_flag:
+                send_vk_combo("enter")
+                _record_outbound_send(target_key, message)
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "mode": "whatsapp_voice_note_attached",
+                "platform": "whatsapp",
+                "recipient": recipient,
+                "audio_path": synth["audio_path"],
+                "format": synth["format"],
+                "voice": synth["voice"],
+                "duration_estimate_s": synth["duration_estimate_s"],
+                "opened_chrome": opened_chrome,
+                "sent": send_flag,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def verify_whatsapp_voice_note(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="whatsapp_voice_note_executed",
+            evidence={
+                "mode": (out or {}).get("mode"),
+                "format": (out or {}).get("format"),
+                "sent": (out or {}).get("sent"),
+            },
+        )
+
     registry.register(
         ToolSpec(
             name="interact_with_screen",
@@ -1177,4 +1531,25 @@ def register_visual_agent_tools(
         ),
         send_social_message,
         verify_social_message,
+    )
+    registry.register(
+        ToolSpec(
+            name="send_whatsapp_voice_note",
+            description="Sintetiza un mensaje en audio/nota de voz en español (.ogg/.mp3/.wav) y lo adjunta/envía en WhatsApp Web usando el Chrome del usuario.",
+            risk_level=RiskLevel.R1,
+            side_effects=["voice_note_synthesis", "user_chrome_social_message"],
+            reversible=False,
+            verification_strategy="whatsapp_voice_note_executed",
+            parameters_schema={
+                "message": "string",
+                "recipient": "string",
+                "voice": "string",
+                "send": "boolean",
+                "profile_hint": "string",
+                "force_resend": "boolean",
+                "dry_run": "boolean",
+            },
+        ),
+        send_whatsapp_voice_note,
+        verify_whatsapp_voice_note,
     )

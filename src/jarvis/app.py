@@ -116,7 +116,13 @@ class JarvisRuntime:
             screen_enabled=self.persistent_permissions.is_resource_enabled("screen") and config.screen_capture_enabled,
             camera_enabled=config.camera_enabled,
         )
-        self.voice = VoiceSubsystem(language=config.language, save_raw_audio=config.save_raw_audio)
+        gem_voice = str(config.providers_raw.get("providers", {}).get("gemini", {}).get("voice_name") or "Kore")
+        self.voice = VoiceSubsystem(
+            language=config.language,
+            save_raw_audio=config.save_raw_audio,
+            voice_name=gem_voice,
+            prefs_path=self.data_dir / "voice_preferences.json",
+        )
         self.live_voice: Any = None
 
         # Register all typed tools
@@ -139,6 +145,7 @@ class JarvisRuntime:
             capture_service=self.capture,
             secrets=self.secrets,
             event_bus=self.event_bus,
+            data_dir=self.data_dir,
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
         self.meet_participant = MeetParticipantBridge(
@@ -289,6 +296,7 @@ class JarvisRuntime:
             governor=self.governor,
             memory_lifecycle=self.memory_lifecycle,
             adaptive_learner=self.adaptive_learner,
+            event_bus=self.event_bus,
             offline_only=config.offline_only,
         )
         self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
@@ -344,7 +352,7 @@ class JarvisRuntime:
 
         p_cfg = self.config.providers_raw.get("providers", {})
         gem_cfg = p_cfg.get("gemini", {})
-        live_model = gem_cfg.get("live_model", "gemini-3.8-live")
+        live_model = gem_cfg.get("live_model", "gemini-3.8-live-extended-thinking")
         thinking_level = gem_cfg.get("thinking_level", "low")
         self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
         self.live_voice.start()

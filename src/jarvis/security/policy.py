@@ -70,6 +70,8 @@ class DeterministicPolicyEngine:
         "control_perception_service": "screen",
         "autonomous_web_self_learn": "browser",
         "send_social_message": "keyboard_mouse",
+        "send_whatsapp_voice_note": "keyboard_mouse",
+        "open_or_focus_app": "keyboard_mouse",
         "evolve_new_capability": "files",
     }
 

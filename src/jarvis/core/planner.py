@@ -44,7 +44,8 @@ class CognitivePlanner:
         requires_tools = any(
             k in low
             for k in (
-                "abre ", "abrir ", "crea ", "crear ", "escribe ", "lee ", "borra ", "elimina ",
+                "abre ", "abrir ", "enfoca ", "crea ", "crear ", "escribe ", "lee ", "borra ", "elimina ",
+                "nota de voz", "mensaje de voz", "mensaje de audio", "audio ",
                 "hardware", "cpu", "ram", "disco", "proceso", "memoria", "busca ", "recuerda",
                 "proyecto", "compila", "pruebas", "pytest", "ventana", "pantalla", "recordatorio",
                 "avísame", "avisame", "programa", "chrome", "perfil", "analiza", "análisis",

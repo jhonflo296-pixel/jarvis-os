@@ -41,6 +41,7 @@ from jarvis.tools.trading import (
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
+from jarvis.voice.audio import AVAILABLE_LIVE_VOICES
 
 
 def _build_orb_icon() -> QIcon:
@@ -221,6 +222,16 @@ class JarvisMainWindow(QMainWindow):
         self.listen_combo.addItem("Push-to-Talk", "push_to_talk")
         self.listen_combo.currentIndexChanged.connect(self._on_listen_mode_changed)
         top_bar.addWidget(self.listen_combo)
+
+        self.voice_combo = QComboBox()
+        cur_voice = str(getattr(runtime.voice, "voice_name", "Kore") or "Kore")
+        for vid, vlabel, _vgender in AVAILABLE_LIVE_VOICES:
+            self.voice_combo.addItem(vlabel, vid)
+        vidx = self.voice_combo.findData(cur_voice)
+        if vidx >= 0:
+            self.voice_combo.setCurrentIndex(vidx)
+        self.voice_combo.currentIndexChanged.connect(self._on_voice_changed)
+        top_bar.addWidget(self.voice_combo)
 
         self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
         self.btn_mute.clicked.connect(self._toggle_mute)
@@ -640,6 +651,14 @@ class JarvisMainWindow(QMainWindow):
         lmode = str(self.listen_combo.currentData() or "continuous")
         self.runtime.voice.set_listen_mode(lmode)
         self.chat_log.append(f"<i>[Voz] Modo de escucha: {lmode}</i>")
+
+    def _on_voice_changed(self) -> None:
+        vid = str(self.voice_combo.currentData() or "Kore")
+        if self.runtime.live_voice is not None and hasattr(self.runtime.live_voice, "switch_voice"):
+            chosen = self.runtime.live_voice.switch_voice(vid)
+        else:
+            chosen = self.runtime.voice.set_voice_name(vid)
+        self.chat_log.append(f"<i>[Voz] Voz seleccionada: {chosen}</i>")
 
     def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
         self.runtime.persistent_permissions.set_resource_permission(resource, enabled)

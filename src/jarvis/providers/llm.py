@@ -136,7 +136,44 @@ class LocalHeuristicPlannerProvider:
         steps: list[dict[str, Any]] = []
 
         # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
-        if any(k in unquoted_low for k in ("en qué pestaña", "en que pestana", "qué pestaña", "que pestana")):
+        if any(
+            k in unquoted_low
+            for k in ("nota de voz", "mensaje de voz", "mensaje de audio", "audio por whatsapp", "audio en whatsapp", "audio a ")
+        ) and ("whatsapp" in unquoted_low or "voz" in unquoted_low or "audio" in unquoted_low):
+            m_txt = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            m_diciendo = re.search(r"\b(?:diciendo|mensaje|texto)\s*:?\s*(.+)$", goal_text, flags=re.IGNORECASE)
+            if m_txt:
+                msg_txt = m_txt.group(1)
+            elif m_diciendo:
+                msg_txt = m_diciendo.group(1).strip()
+            else:
+                msg_txt = re.sub(
+                    r".*?\b(nota de voz|mensaje de voz|mensaje de audio|audio)\b\s*(?:por whatsapp|en whatsapp|a\s+\S+)?\s*",
+                    "",
+                    goal_text,
+                    flags=re.IGNORECASE,
+                ).strip()
+            m_rec = re.search(
+                r"\ba\s+([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,32}?)(?=\s+(?:diciendo|por|en|el mensaje|['\"])|$)",
+                goal_text,
+                flags=re.IGNORECASE,
+            )
+            recipient = m_rec.group(1).strip() if m_rec else ""
+            if recipient.lower() in ("whatsapp", "audio", "voz"):
+                recipient = ""
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Sintetizar y enviar nota de voz por WhatsApp",
+                "tool_name": "send_whatsapp_voice_note",
+                "arguments": {
+                    "recipient": recipient,
+                    "message": msg_txt or "Hola",
+                    "send": True,
+                },
+                "expected_outcome": "Nota de voz sintetizada y enviada en WhatsApp Web",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("en qué pestaña", "en que pestana", "qué pestaña", "que pestana")):
             steps.append({
                 "step_id": f"{step_prefix}1",
                 "title": "Consultar al instante la pestaña o ventana activa",
@@ -1037,20 +1074,46 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Indicadores técnicos reales calculados",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ")):
-            app_name = "notepad.exe"
+        elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ", "enfoca ")):
+            app_name = ""
             for candidate in ("notepad", "bloc de notas", "calc", "calculadora", "chrome", "edge", "explorer", "explorador", "code", "comet"):
                 if candidate in unquoted_low:
                     app_name = candidate
                     break
-            steps.append({
-                "step_id": "s1",
-                "title": f"Abrir aplicación permitida ({app_name})",
-                "tool_name": "open_application",
-                "arguments": {"app": app_name},
-                "expected_outcome": "Proceso iniciado y verificado por PID real",
-                "idempotent": False,
-            })
+            if app_name:
+                steps.append({
+                    "step_id": f"{step_prefix}1",
+                    "title": f"Abrir aplicación permitida ({app_name})",
+                    "tool_name": "open_application",
+                    "arguments": {"app": app_name},
+                    "expected_outcome": "Proceso iniciado y verificado por PID real",
+                    "idempotent": False,
+                })
+            else:
+                m_app = re.search(
+                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+app\s+|la\s+aplicaci[oó]n\s+|el\s+programa\s+|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
+                    goal_text,
+                    flags=re.IGNORECASE,
+                )
+                target_app = (m_app.group(1).strip(" .,:;\"'") if m_app else "").strip()
+                if target_app:
+                    steps.append({
+                        "step_id": f"{step_prefix}1",
+                        "title": f"Abrir o enfocar aplicación ({target_app})",
+                        "tool_name": "open_or_focus_app",
+                        "arguments": {"app_name": target_app},
+                        "expected_outcome": "Ventana o aplicación abierta y enfocada en Windows",
+                        "idempotent": False,
+                    })
+                else:
+                    steps.append({
+                        "step_id": f"{step_prefix}1",
+                        "title": "Abrir aplicación permitida (notepad.exe)",
+                        "tool_name": "open_application",
+                        "arguments": {"app": "notepad.exe"},
+                        "expected_outcome": "Proceso iniciado y verificado por PID real",
+                        "idempotent": False,
+                    })
         elif any(k in unquoted_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe", "rag")):
             steps.append({
                 "step_id": f"{step_prefix}1",

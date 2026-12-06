@@ -20,6 +20,7 @@ from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequ
 from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
 from jarvis.tools.visual_agent import is_jarvis_own_window
 from jarvis.vision.capture import get_foreground_window_title
+from jarvis.voice.audio import AVAILABLE_LIVE_VOICES
 
 if TYPE_CHECKING:
     from jarvis.app import JarvisRuntime
@@ -101,11 +102,11 @@ def build_local_fallback_greeting(
     nombre = f", {user_name.strip()}" if user_name.strip() else ""
     variantes = (
         f"{saludo_base}{nombre}. ¿En qué te ayudo hoy?",
-        f"{saludo_base}{nombre}, por aquí listo para lo que necesites.",
+        f"{saludo_base}{nombre}, por aquí lista para lo que necesites.",
         f"{saludo_base}{nombre}. ¿Qué vamos a hacer ahora?",
         f"{saludo_base}{nombre}, ¿cómo va todo? Dime en qué avanzamos.",
         f"{saludo_base}{nombre}. Cuando quieras arrancamos.",
-        f"{saludo_base}{nombre}, qué gusto saludarte. ¿Por dónde empezamos?",
+        f"{saludo_base}{nombre}, qué gusto saludarte y estar atenta. ¿Por dónde empezamos?",
     )
     return variantes[idx]
 
@@ -119,8 +120,21 @@ VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v4.0, agente autónomo de propósito g
 6) Método científico completo en 10 pasos (`run_scientific_experiment_cycle`), Quant CVaR/Hurst (`forecast_market_regime_and_risk`), analítica Big-Data (`analyze_complex_dataset`), inteligencia comercial/fraude Benford (`run_business_and_fraud_intel`), automejora supervisada con núcleo de seguridad inmutable (`supervised_self_improve`) y evaluación cognitiva ARC/GPQA/MMLU (`evaluate_cognitive_maturity`).
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE, ULTRA-RÁPIDO):
+- Hablas con voz femenina natural, cálida y ágil; usa concordancia femenina al referirte a ti misma (ej. "estoy lista", "atenta").
 - Habla y responde EXCLUSIVAMENTE en español natural, directo y ágil (1 a 2 frases cortas al grano, sin rodeos ni preámbulos largos). NUNCA cambies al inglés bajo ninguna circunstancia, aunque escuches nombres de apps o términos técnicos en inglés.
 - PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
+
+CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVESTIGAS:
+- Mantén una conversación natural, fluida e interactiva de ida y vuelta como con una persona real (escuchas, respondes con naturalidad, vuelves a escuchar sin quedarte callada).
+- Al investigar (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`), usas SIEMPRE tu propio navegador web aislado en segundo plano (`agent_research_browser`, nunca abres el Chrome del usuario) y HABLAS DE INMEDIATO mientras investigas: apenas recibas confirmación o progreso, cuéntale al usuario qué estás haciendo y mantén el diálogo fluido hasta entregar los hallazgos.
+- REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "Okay, voy a investigar eso ahora mismo en mi navegador aparte", "Listo, voy con eso", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
+
+SEPARACIÓN CRÍTICA — ABRIR APLICACIONES/VENTANAS vs ENVIAR MENSAJES EN CHATS:
+- Cuando el usuario diga "abre <app>", "enfoca <app>", "muéstrame <app>" o "pasa a <app>" (ej. "abre Antigravity", "abre Chrome", "abre VS Code", "abre Spotify", "abre Calculadora"), llama SIEMPRE a `open_or_focus_app(app_name=...)`.
+- PROHIBIDO llamar a `send_social_message`, `send_whatsapp_voice_note` ni buscar en WhatsApp cuando el usuario pidió abrir o enfocar una aplicación o programa. `send_social_message` y `send_whatsapp_voice_note` son EXCLUSIVAMENTE para enviar mensajes/audios a un contacto o grupo en redes sociales.
+
+NOTAS DE VOZ / MENSAJES DE AUDIO POR WHATSAPP:
+- Cuando el usuario pida enviar un mensaje de audio o nota de voz por WhatsApp ("manda un audio por WhatsApp a...", "envía una nota de voz diciendo..."), di primero "Okay, ya mismo mando ese audio" y llama a `send_whatsapp_voice_note(recipient=..., message=..., send=True)`.
 
 RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLETO:
 - Tienes autorización total local del propietario sobre su equipo Windows 11, su sistema, sus pestañas de Chrome y toda su pantalla en tiempo real (~1 FPS continuo + fotograma al cambiar de ventana/pestaña), sin restricciones de privacidad local.
@@ -430,8 +444,37 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="open_or_focus_app",
+        description="Abre o enfoca una aplicación o ventana local de Windows (ej. 'Antigravity', 'Chrome', 'VS Code', 'Spotify', 'Calculadora', 'Bloc de notas'). NUNCA uses WhatsApp ni chats para abrir aplicaciones.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "app_name": {"type": "STRING", "description": "Nombre de la aplicación o ventana a abrir o enfocar (ej. 'Antigravity', 'Chrome', 'VS Code', 'Spotify', 'Calculadora', 'Bloc de notas')."},
+            },
+            "required": ["app_name"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="send_whatsapp_voice_note",
+        description="Sintetiza una nota de voz/audio en español y la adjunta/envía en WhatsApp Web usando el Chrome del usuario. ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, ya mismo mando ese audio'.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "message": {"type": "STRING", "description": "Texto exacto a sintetizar como nota de voz/audio en español."},
+                "recipient": {"type": "STRING", "description": "Contacto o grupo en WhatsApp (omítelo si el chat ya está abierto)."},
+                "voice": {"type": "STRING", "description": "Voz TTS opcional (por defecto 'es-MX-JorgeNeural')."},
+                "send": {"type": "BOOLEAN", "description": "True para enviarlo automáticamente, False para dejarlo listo."},
+                "profile_hint": {"type": "STRING", "description": "Perfil o alias de Chrome opcional."},
+                "force_resend": {"type": "BOOLEAN", "description": "Solo true si pide explícitamente reenviar."},
+            },
+            "required": ["message"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="send_social_message",
-        description="Escribe y/o envía un mensaje en WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn o TikTok usando el Chrome propio del usuario y sus sesiones abiertas.",
+        description="EXCLUSIVAMENTE para enviar/escribir mensajes de texto en chats sociales (WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn o TikTok) usando el Chrome del usuario; NUNCA la uses para abrir aplicaciones locales como Antigravity o Chrome (para eso usa open_or_focus_app). ANTES de ejecutarla, confirma brevemente en voz alta.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -448,7 +491,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="autonomous_web_self_learn",
-        description="Elige temas por iniciativa propia (o desde una pista), navega e investiga en Internet EN SEGUNDO PLANO sin abrir el navegador del usuario y guarda lo aprendido en SQLite, RAG y el modelo causal.",
+        description="Elige temas por iniciativa propia (o desde una pista), navega e investiga en Internet EN SEGUNDO PLANO sin abrir el navegador del usuario y guarda lo aprendido en SQLite, RAG y el modelo causal. ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, voy a investigar eso' o 'Listo, voy a implementarlo'.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -461,7 +504,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="evolve_new_capability",
-        description="Auto-evolución y autoprogramación autónoma verificada: elige o diseña una nueva habilidad de razonamiento, investiga en segundo plano, sintetiza Python seguro, verifica AST + subproceso aislado y la carga en caliente (`action='evolve'|'list'|'rollback'`).",
+        description="Auto-evolución y autoprogramación autónoma verificada: elige o diseña una nueva habilidad de razonamiento, investiga en segundo plano, sintetiza Python seguro, verifica AST + subproceso aislado y la carga en caliente (`action='evolve'|'list'|'rollback'`). ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, voy a investigar eso' o 'Listo, voy a implementarlo'.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -667,7 +710,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="deep_self_learn",
-        description="Ejecuta autoaprendizaje profundo y continuo extrayendo principios, cadenas causales, contrafactuales y analogías al grafo mundial y RAG.",
+        description="Ejecuta autoaprendizaje profundo y continuo extrayendo principios, cadenas causales, contrafactuales y analogías al grafo mundial y RAG. ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, voy a investigar eso' o 'Listo, voy a implementarlo'.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -724,7 +767,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="synthesize_scientific_research",
-        description="Sintetiza textos científicos, ecuaciones y estudios académicos locales y en arXiv/Crossref con citas verificables.",
+        description="Sintetiza textos científicos, ecuaciones y estudios académicos locales y en arXiv/Crossref con citas verificables. ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, voy a investigar eso' o 'Listo, voy a implementarlo'.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -964,6 +1007,19 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="change_jarvis_voice",
+        description="Lista o cambia al instante la voz hablada de JARVIS (femeninas por defecto: 'Kore', 'Aoede', 'Leda', 'Sulafat', 'Zephyr', 'Despina'; masculinas: 'Orus', 'Puck').",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["set", "list"], "description": "'set' para cambiar la voz o 'list' para listar opciones."},
+                "voice_name": {"type": "STRING", "description": "Nombre o pista de voz deseada (ej. 'Kore', 'Aoede', 'Leda', 'Sulafat', 'mujer')."},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="android_device_control",
         description="Observa o controla dispositivos/emuladores Android autorizados vía ADB (`list_devices`, `status`, `tap`, `text`, `keyevent`, `launch_app`).",
         behavior="NON_BLOCKING",
@@ -1018,6 +1074,7 @@ class LiveVoiceBridge:
         self._stall_detected = False
         self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
+        self._bg_research_tasks: set[asyncio.Task[Any]] = set()
         self._http = httpx.Client(
             timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
@@ -1136,8 +1193,30 @@ class LiveVoiceBridge:
             greet = build_local_fallback_greeting(uname)
             self.speak_local_fallback(greet)
 
+    def switch_voice(self, voice_name: str) -> str:
+        chosen = self.runtime.voice.set_voice_name(voice_name)
+        self._resume_handle = None
+        self._save_persisted_resume_handle(None)
+        self._go_away_received = True
+        if self._stop_evt is not None:
+            if self._loop is not None and self._loop.is_running():
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is self._loop:
+                    self._stop_evt.set()
+                else:
+                    self._loop.call_soon_threadsafe(self._stop_evt.set)
+            else:
+                self._stop_evt.set()
+        return chosen
+
     def stop(self) -> None:
         self.running = False
+        for t in list(self._bg_research_tasks):
+            t.cancel()
+        self._bg_research_tasks.clear()
         self.interrupt_audio()
         try:
             bus = getattr(self.runtime, "event_bus", None)
@@ -1226,10 +1305,13 @@ class LiveVoiceBridge:
 
         def _speak() -> None:
             safe = clean.replace("'", " ")
+            voice_gender = str(getattr(self.runtime.voice, "voice_gender", "female") or "female").lower()
+            gender_ps = "try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {}; " if voice_gender != "male" else ""
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.Speak('{safe}')"
+                + gender_ps
+                + f"$s.Speak('{safe}')"
             )
             try:
                 self.runtime.voice.gate.is_speaking = True
@@ -1355,12 +1437,12 @@ class LiveVoiceBridge:
                     + profile_block
                     + dialogue_block
                 )
+                cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "Kore") or "Kore")
                 cfg_kwargs: dict[str, Any] = {
                     "response_modalities": [types.Modality.AUDIO],
                     "speech_config": types.SpeechConfig(
-                        language_code="es-US",
                         voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Orus")
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cur_voice)
                         ),
                     ),
                     "realtime_input_config": types.RealtimeInputConfig(
@@ -1368,8 +1450,8 @@ class LiveVoiceBridge:
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                            prefix_padding_ms=60,
-                            silence_duration_ms=170,
+                            prefix_padding_ms=100,
+                            silence_duration_ms=260,
                         ),
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
@@ -1383,7 +1465,9 @@ class LiveVoiceBridge:
                     "output_audio_transcription": types.AudioTranscriptionConfig(),
                 }
                 if "extended-thinking" in self.model:
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=self.thinking_level)
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level=str(self.thinking_level or "LOW").upper()
+                    )
                 cfg = types.LiveConnectConfig(**cfg_kwargs)
 
                 async with client.aio.live.connect(model=self.model, config=cfg) as session:
@@ -1459,6 +1543,18 @@ class LiveVoiceBridge:
                         await asyncio.sleep(delay)
             except Exception as exc:
                 logger = getattr(self.runtime, "logger", None)
+                err_low = str(exc).lower()
+                if (
+                    "extended-thinking" in self.model
+                    and not connected
+                    and any(tok in err_low for tok in ("not found", "not supported", "404", "invalid argument"))
+                ):
+                    if logger is not None:
+                        logger.warning("Modelo extended-thinking no disponible; cambiando a gemini-3.8-live")
+                    self.model = "gemini-3.8-live"
+                    self._resume_handle = None
+                    self._save_persisted_resume_handle(None)
+                    continue
                 if logger is not None:
                     logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}: {str(exc)[:180]}")
                 self._session = None
@@ -1739,15 +1835,42 @@ class LiveVoiceBridge:
         "autonomous_web_self_learn",
         "evolve_new_capability",
         "invoke_evolved_capability",
+        "synthesize_scientific_research",
         "type_instant_message",
         "send_social_message",
+        "send_whatsapp_voice_note",
+        "open_or_focus_app",
         "open_chrome_profile_url",
         "control_chrome_tabs",
         "get_instant_active_tab",
         "inspect_live_screen_detail",
+        "change_jarvis_voice",
+    }
+
+    _ASYNC_NARRATED_RESEARCH_TOOLS = {
+        "autonomous_web_self_learn",
+        "evolve_new_capability",
+        "synthesize_scientific_research",
     }
 
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "change_jarvis_voice":
+            action = str(args.get("action") or "set").strip().lower()
+            if action == "list":
+                return {
+                    "ok": True,
+                    "current_voice": str(getattr(self.runtime.voice, "voice_name", "Kore")),
+                    "available_voices": [
+                        {"id": vid, "label": vlabel, "gender": vgender}
+                        for vid, vlabel, vgender in AVAILABLE_LIVE_VOICES
+                    ],
+                }
+            chosen = self.switch_voice(str(args.get("voice_name") or "Kore"))
+            return {
+                "ok": True,
+                "voice_name": chosen,
+                "voice_gender": str(getattr(self.runtime.voice, "voice_gender", "female")),
+            }
         if name == "execute_jarvis_mission":
             instruction = str(args.get("instruction") or "")
             task = await asyncio.to_thread(
@@ -1844,6 +1967,8 @@ class LiveVoiceBridge:
             "get_instant_active_tab",
             "type_instant_message",
             "send_social_message",
+            "send_whatsapp_voice_note",
+            "open_or_focus_app",
             "autonomous_web_self_learn",
             "evolve_new_capability",
             "invoke_evolved_capability",
@@ -1907,7 +2032,8 @@ class LiveVoiceBridge:
         args = dict(call.args) if call.args else {}
         timeout_s = (
             45.0
-            if call.name in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability")
+            if call.name
+            in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability", "send_whatsapp_voice_note")
             else 25.0
         )
         try:
@@ -1930,12 +2056,153 @@ class LiveVoiceBridge:
             )
         return types.FunctionResponse(**fr_kwargs)
 
+    @staticmethod
+    def _summarize_bg_research(res: dict[str, Any]) -> str:
+        if not isinstance(res, dict):
+            return str(res)[:700]
+        if res.get("learned_summary_es"):
+            return str(res["learned_summary_es"])[:700]
+        if res.get("evolution_summary_es"):
+            return str(res["evolution_summary_es"])[:700]
+        if res.get("synthesis_markdown"):
+            return str(res["synthesis_markdown"])[:700]
+        if res.get("error"):
+            return f"Error: {res['error']}"[:700]
+        return json.dumps(res, ensure_ascii=False)[:700]
+
+    async def _run_background_voice_research(
+        self,
+        session: Any,
+        send_lock: asyncio.Lock,
+        call: Any,
+        target_desc: str,
+    ) -> None:
+        bus = getattr(self.runtime, "event_bus", None)
+        latest = {"detail": ""}
+        sub_id = None
+        if bus is not None and hasattr(bus, "subscribe"):
+            def _on_prog(_topic: str, payload: dict[str, Any]) -> None:
+                d = str((payload or {}).get("detail") or "").strip()
+                if d:
+                    latest["detail"] = d
+
+            try:
+                sub_id = bus.subscribe("agent.research_progress", _on_prog)
+            except Exception:
+                sub_id = None
+
+        exec_task = asyncio.create_task(
+            asyncio.wait_for(self._run_voice_tool_body(str(call.name), dict(call.args or {})), timeout=45.0)
+        )
+        try:
+            done_early, _ = await asyncio.wait({exec_task}, timeout=3.2)
+            if (
+                not done_early
+                and self.running
+                and self._session is session
+                and self._pending_user_speech_since is None
+            ):
+                prog_msg = latest["detail"] or f"Revisando fuentes verificadas sobre {target_desc}"
+                try:
+                    async with send_lock:
+                        await session.send_realtime_input(
+                            text=(
+                                f"[AVANCE EN VIVO DE TU NAVEGADOR APARTE]: {prog_msg}. "
+                                "Coméntale al usuario en 1 frase breve cómo va tu investigación mientras terminas."
+                            )
+                        )
+                except Exception:
+                    pass
+
+            try:
+                res = await exec_task
+            except asyncio.TimeoutError:
+                res = {"ok": False, "error": f"Tiempo de espera agotado en {call.name}"}
+            except Exception as exc:
+                res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+
+            summary_txt = self._summarize_bg_research(res)
+            if self.running and self._session is session:
+                waited = 0.0
+                while self._pending_user_speech_since is not None and waited < 1.8 and self.running:
+                    await asyncio.sleep(0.2)
+                    waited += 0.2
+                if self.running and self._session is session:
+                    async with send_lock:
+                        await session.send_realtime_input(
+                            text=(
+                                f"[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE ({call.name})]: {summary_txt}. "
+                                "Cuéntale ahora al usuario de forma natural y clara qué descubriste."
+                            )
+                        )
+        except asyncio.CancelledError:
+            exec_task.cancel()
+        except Exception:
+            pass
+        finally:
+            if bus is not None and sub_id is not None and hasattr(bus, "unsubscribe"):
+                try:
+                    bus.unsubscribe(sub_id)
+                except Exception:
+                    pass
+
     async def _handle_tool_batch(self, session: Any, send_lock: asyncio.Lock, calls: list[Any]) -> None:
         self._active_tool_calls += len(calls)
         try:
-            responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in calls))
+            async_research_calls: list[Any] = []
+            regular_calls: list[Any] = []
+            for fc in calls:
+                c_args = dict(getattr(fc, "args", None) or {})
+                is_async_research = str(getattr(fc, "name", "")) in self._ASYNC_NARRATED_RESEARCH_TOOLS and not (
+                    str(getattr(fc, "name", "")) == "evolve_new_capability"
+                    and str(c_args.get("action") or "evolve").lower() in ("list", "rollback")
+                )
+                if is_async_research:
+                    async_research_calls.append(fc)
+                else:
+                    regular_calls.append(fc)
+
+            all_responses: list[types.FunctionResponse] = []
+            for fc in async_research_calls:
+                c_args = dict(getattr(fc, "args", None) or {})
+                target_desc = str(
+                    c_args.get("topic_hint")
+                    or c_args.get("goal")
+                    or c_args.get("query_or_topic")
+                    or "temas de frontera elegidos por iniciativa propia"
+                ).strip() or "temas de frontera elegidos por iniciativa propia"
+                bg_task = asyncio.create_task(
+                    self._run_background_voice_research(session, send_lock, fc, target_desc)
+                )
+                self._bg_research_tasks.add(bg_task)
+                bg_task.add_done_callback(self._bg_research_tasks.discard)
+                fr_kw: dict[str, Any] = {
+                    "id": getattr(fc, "id", None),
+                    "name": fc.name,
+                    "response": {
+                        "result": {
+                            "ok": True,
+                            "status": "investigando_en_segundo_plano",
+                            "browser": "navegador_web_aislado_propio",
+                            "target": target_desc,
+                            "speak_immediately": (
+                                f"Dile AHORA MISMO en voz alta al usuario que ya estás investigando '{target_desc}' "
+                                "en tu navegador web aparte sin abrir el suyo, y sigue conversando con normalidad "
+                                "mientras llega el resultado."
+                            ),
+                        }
+                    },
+                }
+                if "extended-thinking" not in self.model and hasattr(types, "FunctionResponseScheduling"):
+                    fr_kw["scheduling"] = types.FunctionResponseScheduling.INTERRUPT
+                all_responses.append(types.FunctionResponse(**fr_kw))
+
+            if regular_calls:
+                reg_responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in regular_calls))
+                all_responses.extend(reg_responses)
+
             async with send_lock:
-                await session.send_tool_response(function_responses=list(responses))
+                await session.send_tool_response(function_responses=all_responses)
             self._pending_user_speech_since = time.monotonic()
         except Exception as exc:
             logger = getattr(self.runtime, "logger", None)
@@ -1984,6 +2251,7 @@ class LiveVoiceBridge:
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []
         out_buf: list[str] = []
+        is_ext_thinking = "extended-thinking" in self.model
 
         try:
             while self.running:
@@ -2037,7 +2305,8 @@ class LiveVoiceBridge:
                             self._persist_voice_buffers(in_buf, out_buf)
 
                         if sc.model_turn and sc.model_turn.parts:
-                            self._model_thinking = False
+                            if not is_ext_thinking:
+                                self._model_thinking = False
                             self._pending_user_speech_since = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
@@ -2048,12 +2317,14 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = time.monotonic()
 
                         if sc.output_transcription and sc.output_transcription.text:
-                            self._model_thinking = False
+                            if not is_ext_thinking:
+                                self._model_thinking = False
                             self._pending_user_speech_since = None
                             out_buf.append(sc.output_transcription.text)
 
                         if sc.turn_complete:
-                            self._model_thinking = False
+                            if not is_ext_thinking:
+                                self._model_thinking = False
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
                             self.flush_turn_audio()

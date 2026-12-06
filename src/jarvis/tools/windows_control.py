@@ -3,9 +3,12 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
+import shutil
 import subprocess
 import time
 from ctypes import wintypes
+from pathlib import Path
 from typing import Any
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
@@ -204,6 +207,157 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
 
 enum_visible_windows = _enum_visible_windows
 
+_APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("antigravity",),
+    "vscode": ("visual studio code", "code"),
+    "vs code": ("visual studio code", "code"),
+    "code": ("visual studio code", "code"),
+    "chrome": ("google chrome", "chrome"),
+    "google chrome": ("google chrome", "chrome"),
+    "edge": ("microsoft edge", "msedge"),
+    "msedge": ("microsoft edge", "msedge"),
+    "bloc de notas": ("bloc de notas", "notepad"),
+    "notepad": ("notepad", "bloc de notas"),
+    "calculadora": ("calculadora", "calculator", "calc"),
+    "calc": ("calculadora", "calculator", "calc"),
+    "spotify": ("spotify",),
+    "discord": ("discord",),
+    "whatsapp": ("whatsapp",),
+    "telegram": ("telegram",),
+    "word": ("word", "winword"),
+    "excel": ("excel",),
+    "explorador": ("explorador", "file explorer", "explorer"),
+    "explorer": ("explorador", "file explorer", "explorer"),
+}
+
+_BROWSER_OR_CHAT_TOKENS = (
+    "chrome",
+    "edge",
+    "firefox",
+    "whatsapp",
+    "youtube",
+    "messenger",
+    "instagram",
+    "facebook",
+    "telegram",
+    "twitter",
+    "discord",
+)
+
+_BROWSER_TITLE_SUFFIXES = (" - google chrome", " - microsoft edge", " - mozilla firefox")
+
+
+def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Finds an existing desktop window matching app_name while strictly avoiding browser/WhatsApp hijacks."""
+    norm = re.sub(r"\s+", " ", (app_name or "").strip().lower())
+    if not norm:
+        return None
+    hints = list(_APP_WINDOW_ALIASES.get(norm, (norm,)))
+    if norm not in hints:
+        hints.insert(0, norm)
+    wants_browser_or_chat = any(tok in norm for tok in _BROWSER_OR_CHAT_TOKENS)
+
+    native_matches: list[dict[str, Any]] = []
+    browser_matches: list[dict[str, Any]] = []
+    for win in windows:
+        title = str(win.get("title") or "").strip()
+        tl = title.lower()
+        if not tl:
+            continue
+        if any(jm in tl for jm in ("jarvis v", "jarvis — orbe", "jarvis — indicador", "jarvis — cursor")):
+            continue
+        if not any(h in tl for h in hints):
+            continue
+        is_browser_tab = ("whatsapp" in tl) or any(tl.endswith(sfx) for sfx in _BROWSER_TITLE_SUFFIXES)
+        if not wants_browser_or_chat:
+            if is_browser_tab:
+                continue
+            native_matches.append(win)
+        else:
+            if is_browser_tab:
+                browser_matches.append(win)
+            else:
+                native_matches.append(win)
+
+    if native_matches:
+        return native_matches[0]
+    if wants_browser_or_chat and browser_matches:
+        return browser_matches[0]
+    return None
+
+
+def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | None:
+    """Resolves a local executable or Start Menu/Desktop .lnk shortcut for app_name without opening web chats."""
+    norm = re.sub(r"\s+", " ", (app_name or "").strip().lower())
+    if not norm:
+        return None
+    hints = list(_APP_WINDOW_ALIASES.get(norm, (norm,)))
+    if norm not in hints:
+        hints.insert(0, norm)
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("PROGRAMFILES", "")
+    prog_files_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+    known_exes: dict[str, tuple[str, ...]] = {
+        "antigravity": (
+            str(Path(local_app) / "Programs" / "Antigravity" / "Antigravity.exe"),
+            str(Path(prog_files) / "Antigravity" / "Antigravity.exe"),
+        ),
+        "chrome": (
+            str(Path(prog_files) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+            str(Path(prog_files_x86) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+        ),
+        "vscode": (
+            str(Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe"),
+            str(Path(prog_files) / "Microsoft VS Code" / "Code.exe"),
+        ),
+        "vs code": (
+            str(Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe"),
+        ),
+        "notepad": ("C:\\Windows\\System32\\notepad.exe",),
+        "bloc de notas": ("C:\\Windows\\System32\\notepad.exe",),
+        "calculadora": ("C:\\Windows\\System32\\calc.exe",),
+        "calc": ("C:\\Windows\\System32\\calc.exe",),
+        "edge": (
+            str(Path(prog_files_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+            str(Path(prog_files) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+        ),
+    }
+    for cand in known_exes.get(norm, ()):
+        if cand and Path(cand).is_file():
+            return ("exe", cand)
+
+    for h in hints:
+        exe_cand = shutil.which(h) or shutil.which(f"{h}.exe")
+        if exe_cand and Path(exe_cand).is_file():
+            return ("exe", exe_cand)
+
+    if local_app:
+        titled = norm.replace(" ", "")
+        for folder in (norm.title(), titled, norm):
+            p = Path(local_app) / "Programs" / folder / f"{folder}.exe"
+            if p.is_file():
+                return ("exe", str(p))
+
+    search_roots = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+    ]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                stem_low = lnk.stem.lower()
+                if "jarvis" in stem_low and "jarvis" not in norm:
+                    continue
+                if any(h in stem_low for h in hints):
+                    return ("lnk", str(lnk))
+        except Exception:
+            continue
+    return None
+
 
 def register_advanced_windows_tools(
     registry: InMemoryToolRegistry,
@@ -342,6 +496,63 @@ def register_advanced_windows_tools(
         ok = isinstance(out, dict) and bool(out.get("ok"))
         return VerificationResult(verified=ok, strategy="win32_hwnd_action", evidence={"window": (out or {}).get("window")})
 
+    def open_or_focus_app(args: dict[str, Any]) -> dict[str, Any]:
+        app_name = str(args.get("app_name") or args.get("app") or "").strip()
+        if not app_name:
+            raise ValueError("Debes indicar el nombre de la aplicación a abrir o enfocar.")
+        dry_run = bool(args.get("dry_run", False))
+        win_override = args.get("windows_override")
+        wins = list(win_override) if isinstance(win_override, list) else _enum_visible_windows()
+        match = _find_matching_desktop_window(app_name, wins)
+        if match is not None:
+            hwnd = int(match.get("hwnd") or 0)
+            if not dry_run and os.name == "nt" and hwnd:
+                user32 = ctypes.windll.user32
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.keybd_event(VK_MENU, 0, 0, 0)
+                user32.SetForegroundWindow(hwnd)
+                user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            return {
+                "ok": True,
+                "mode": "focused_existing_window",
+                "app": app_name,
+                "window": str(match.get("title") or app_name),
+                "hwnd": hwnd,
+                "dry_run": dry_run,
+            }
+
+        target = _resolve_installed_app_launch_target(app_name) if win_override is None else None
+        if target is not None:
+            kind, path = target
+            if not dry_run and os.name == "nt":
+                if kind == "lnk":
+                    os.startfile(path)
+                else:
+                    subprocess.Popen([path], shell=False)
+            return {
+                "ok": True,
+                "mode": "launched_application",
+                "app": app_name,
+                "target_kind": kind,
+                "executable": path,
+                "dry_run": dry_run,
+            }
+        return {
+            "ok": False,
+            "found": False,
+            "app": app_name,
+            "error": f"No se encontró ventana abierta ni aplicación instalada para '{app_name}'.",
+        }
+
+    def verify_open_or_focus_app(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="app_focused_or_launched",
+            evidence={"mode": (out or {}).get("mode"), "app": (out or {}).get("app"), "window": (out or {}).get("window")},
+        )
+
     def run_approved_shell(args: dict[str, Any]) -> dict[str, Any]:
         cmd_text = str(args.get("command") or "").strip()
         interp = str(args.get("interpreter") or "powershell").strip().lower()
@@ -456,6 +667,19 @@ def register_advanced_windows_tools(
         ),
         run_approved_shell,
         verify_shell,
+    )
+    registry.register(
+        ToolSpec(
+            name="open_or_focus_app",
+            description="Abre o enfoca cualquier aplicación o ventana local de Windows (ej. 'Antigravity', 'Chrome', 'VS Code', 'Spotify', 'Calculadora') sin confundirla con chats ni WhatsApp.",
+            risk_level=RiskLevel.R1,
+            side_effects=["window_focus_or_app_launch"],
+            reversible=True,
+            verification_strategy="app_focused_or_launched",
+            parameters_schema={"app_name": "string", "dry_run": "boolean"},
+        ),
+        open_or_focus_app,
+        verify_open_or_focus_app,
     )
     registry.register(
         ToolSpec(

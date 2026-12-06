@@ -95,9 +95,23 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
 
     # Jitter buffer holds until 2400 bytes (50 ms, or flush_turn_audio) and serves contiguous 1920-byte frames
     vs = VoiceSubsystem(language="es")
+    assert vs.voice_name == "Kore"
+    assert vs.voice_gender == "female"
     assert vs.gate.barge_in_frames_required == 2
-    assert vs.gate.barge_in_rms == 950.0
-    assert vs.gate.tail_seconds == 0.22
+    assert vs.gate.barge_in_rms == 780.0
+    assert vs.gate.tail_seconds == 0.20
+    assert vs.gate.hangover_seconds == 0.30
+
+    # Soft conversational speech (~113 RMS) triggers VAD cleanly and 300ms hangover holds trailing syllables
+    soft_voice = _tone_pcm16(160)
+    quiet_gap = _tone_pcm16(40)
+    _, s_soft, _ = vs.gate.process_frame(soft_voice, now=10.0)
+    assert s_soft is True
+    _, s_hang, _ = vs.gate.process_frame(quiet_gap, now=10.12)
+    assert s_hang is True
+    _, s_end, _ = vs.gate.process_frame(quiet_gap, now=10.45)
+    assert s_end is False
+
     bridge = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
     assert bridge._prebuffer_bytes == 2400
     assert bridge._stall_timeout_s == 10.0
@@ -511,6 +525,8 @@ def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path
         assert "JARVIS v4.0" in win.tray.toolTip()
         action_texts = [a.text() for a in win._tray_menu.actions()]
         assert "Configurar Permisos y Visión" in action_texts
+        assert hasattr(win, "voice_combo") and win.voice_combo.count() >= 6
+        assert win.voice_combo.currentData() == rt.voice.voice_name
         win._open_permissions_tab()
         assert win.tabs.currentWidget() is win._tab_perm
         win.tray.hide()
@@ -811,3 +827,281 @@ def test_send_social_message_deduplication_and_active_recipient_fast_path(
         assert len(typed_texts) == 2
     finally:
         reset_outbound_send_history()
+
+
+def test_open_or_focus_app_avoids_whatsapp_and_focuses_native_antigravity(tmp_path: Path) -> None:
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.providers.llm import LocalHeuristicPlannerProvider
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.windows_control import register_advanced_windows_tools
+
+    reg = InMemoryToolRegistry()
+    register_advanced_windows_tools(reg, workspace_root=tmp_path, event_bus=BoundedEventBus())
+    handler = reg.get("open_or_focus_app").handler
+
+    # Native desktop window chosen over any WhatsApp or Chrome window
+    res_focus = handler(
+        {
+            "app_name": "Antigravity",
+            "dry_run": True,
+            "windows_override": [
+                {"hwnd": 11, "title": "WhatsApp - Google Chrome"},
+                {"hwnd": 22, "title": "Antigravity - Workspace"},
+            ],
+        }
+    )
+    assert res_focus["ok"] is True
+    assert res_focus["mode"] == "focused_existing_window"
+    assert res_focus["hwnd"] == 22
+    assert res_focus["window"] == "Antigravity - Workspace"
+
+    # Even if a WhatsApp tab mentions Antigravity, never hijack it as the native desktop app
+    res_no_hijack = handler(
+        {
+            "app_name": "Antigravity",
+            "dry_run": True,
+            "windows_override": [
+                {"hwnd": 11, "title": "Antigravity - WhatsApp - Google Chrome"},
+                {"hwnd": 12, "title": "WhatsApp"},
+            ],
+        }
+    )
+    assert res_no_hijack["ok"] is False
+    assert res_no_hijack["found"] is False
+
+    planner = LocalHeuristicPlannerProvider()
+    plan_steps = planner.try_fast_plan("Abre Antigravity", reg)
+    assert plan_steps is not None and len(plan_steps) == 1
+    assert plan_steps[0]["tool_name"] == "open_or_focus_app"
+    assert plan_steps[0]["arguments"]["app_name"].lower() == "antigravity"
+
+
+def test_send_whatsapp_voice_note_dry_run_and_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.providers.llm import LocalHeuristicPlannerProvider
+    from jarvis.security.secrets import DPAPISecretStore
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.visual_agent import (
+        register_visual_agent_tools,
+        reset_outbound_send_history,
+        synthesize_voice_note_file,
+    )
+
+    reset_outbound_send_history()
+    reg = InMemoryToolRegistry()
+    cap = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
+    register_visual_agent_tools(
+        reg,
+        capture_service=cap,
+        secrets=DPAPISecretStore(tmp_path / "s.dpapi"),
+        event_bus=BoundedEventBus(),
+        data_dir=tmp_path,
+    )
+    handler = reg.get("send_whatsapp_voice_note").handler
+
+    try:
+        res_dry = handler(
+            {
+                "recipient": "Beto",
+                "message": "Hola Beto, ya voy en camino para la reunión.",
+                "send": True,
+                "dry_run": True,
+            }
+        )
+        assert res_dry["ok"] is True
+        assert res_dry["mode"] == "whatsapp_voice_note_dry_run"
+        assert res_dry["platform"] == "whatsapp"
+        assert res_dry["format"] == "ogg"
+        assert res_dry["sent"] is True
+        assert str(tmp_path) in res_dry["audio_path"]
+
+        synth_dry = synthesize_voice_note_file("Prueba rápida de audio.", tmp_path / "voice_notes", dry_run=True)
+        assert synth_dry["ok"] is True and synth_dry["format"] == "ogg"
+        assert synth_dry["voice"] == "es-MX-DaliaNeural"
+
+        # Non-dry-run with mocked UI calls verifies attachment flow + duplicate guard
+        dummy_audio = tmp_path / "voice_notes" / "mock_note.ogg"
+        dummy_audio.parent.mkdir(parents=True, exist_ok=True)
+        dummy_audio.write_bytes(b"OggS" + b"\x00" * 300)
+
+        monkeypatch.setattr(
+            "jarvis.tools.visual_agent.synthesize_voice_note_file",
+            lambda *_a, **_kw: {
+                "ok": True,
+                "audio_path": str(dummy_audio),
+                "format": "ogg",
+                "voice": "es-MX-DaliaNeural",
+                "duration_estimate_s": 2.0,
+                "engine": "mock",
+            },
+        )
+        monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_window_title", lambda: "WhatsApp - Google Chrome")
+        monkeypatch.setattr(cap, "capture_screen", lambda with_local_ocr=False: {"ok": True, "width": 1280, "height": 720, "jpeg_bytes": b"jpg"})
+        monkeypatch.setattr("jarvis.tools.visual_agent.perform_click_at", lambda x, y, **_kw: (x, y))
+        monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda _txt: 1)
+        monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda _k: True)
+        monkeypatch.setattr("jarvis.tools.visual_agent.time.sleep", lambda _s: None)
+
+        res_live = handler(
+            {
+                "message": "Hola Beto, audio enviado",
+                "send": True,
+                "grounding_override": {"found": True, "x_norm": 500, "y_norm": 500, "element_label": "clip"},
+            }
+        )
+        assert res_live["ok"] is True
+        assert res_live["mode"] == "whatsapp_voice_note_attached"
+        assert res_live["sent"] is True
+
+        res_dup = handler({"message": "Hola Beto, audio enviado", "send": True})
+        assert res_dup["ok"] is True
+        assert res_dup["deduplicated"] is True
+        assert res_dup["sent"] is False
+
+        planner = LocalHeuristicPlannerProvider()
+        plan_steps = planner.try_fast_plan("Envía una nota de voz por WhatsApp a Beto diciendo ya llego", reg)
+        assert plan_steps is not None and len(plan_steps) == 1
+        assert plan_steps[0]["tool_name"] == "send_whatsapp_voice_note"
+        assert plan_steps[0]["arguments"]["recipient"] == "Beto"
+        assert "ya llego" in plan_steps[0]["arguments"]["message"].lower()
+    finally:
+        reset_outbound_send_history()
+
+
+def test_autonomous_learner_v54_principles_rl_and_recommendations(tmp_path: Path) -> None:
+    from jarvis.intelligence.adaptive_learning import AdaptivePolicyLearner
+    from jarvis.intelligence.autonomous_learner import AutonomousWebLearner
+    from jarvis.intelligence.world_cognition import DeepWorldModelEngine
+    from jarvis.memory.ingestion import RagIngestionPipeline
+    from jarvis.memory.learning import ContinuousLearningEngine
+    from jarvis.memory.retrieval import HybridRagRetriever
+    from jarvis.memory.store import SQLiteMemoryStore
+    from jarvis.security.sandbox import PathSandbox
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = SQLiteMemoryStore(tmp_path / "jarvis.db")
+    store.append_conversation_turn(role="user", speaker="Tú", content="Quiero mejorar latencia de voz y micrófono", channel="voice")
+    sandbox = PathSandbox(allowed_roots=[tmp_path])
+    ing = RagIngestionPipeline(store, sandbox)
+    ret = HybridRagRetriever(store)
+    learning = ContinuousLearningEngine(store=store, ingestion=ing, retriever=ret)
+    world = DeepWorldModelEngine(data_dir=tmp_path, learning=learning)
+    adapt = AdaptivePolicyLearner(data_dir=tmp_path, learning=learning, world_model=world)
+
+    learner = AutonomousWebLearner(
+        learning=learning,
+        world_model=world,
+        adaptive_learner=adapt,
+        offline_only=False,
+    )
+    try:
+        topics = learner.select_topics(topic_hint="", max_topics=2)
+        assert any(t["reason"] == "interes_conversacion_reciente" for t in topics)
+
+        out = learner.learn_autonomously(
+            topic_hint="",
+            max_topics=1,
+            use_web=False,
+            source_overrides=[
+                {
+                    "title": "VAD Full-Duplex Avanzado",
+                    "url": "https://en.wikipedia.org/wiki/Voice_activity_detection",
+                    "snippet": (
+                        "Adaptive voice activity detection tracks ambient noise floor continuously during pauses. "
+                        "Adding a 300ms hangover window preserves soft word endings cleanly."
+                    ),
+                }
+            ],
+        )
+        assert out["ok"] is True
+        assert out["browser_opened"] is False
+        assert "sin abrir tu navegador" in out["learned_summary_es"]
+        assert len(out["chosen_topics"][0]["key_principles"]) >= 1
+        assert out["learning_velocity_score"] > 0.0
+        assert out["rl_rewards_recorded"] == 1
+        assert len(out["next_recommended_topics"]) >= 1
+    finally:
+        learner.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_live_voice_speaks_immediately_while_investigating_and_switches_female_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefs = tmp_path / "voice_preferences.json"
+    vs = VoiceSubsystem(language="es", prefs_path=prefs)
+    assert vs.voice_name == "Kore"
+    assert vs.voice_gender == "female"
+    assert vs.set_voice_name("Aoede") == "Aoede"
+    assert vs.voice_gender == "female"
+    assert vs.set_voice_name("mujer") == "Kore"
+    assert prefs.exists() and "Kore" in prefs.read_text(encoding="utf-8")
+
+    # Persistence reload check
+    vs2 = VoiceSubsystem(language="es", prefs_path=prefs)
+    assert vs2.voice_name == "Kore"
+
+    rt = _make_stub_runtime(tmp_path)
+    rt.voice = vs
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live-extended-thinking")  # type: ignore[arg-type]
+    bridge.running = True
+    try:
+        async def _slow_research(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+            await asyncio.sleep(0.35)
+            return {
+                "ok": True,
+                "browser_opened": False,
+                "browser_engine": "isolated_headless_agent_browser",
+                "learned_summary_es": "Investigado en navegador aparte sin abrir Chrome del usuario.",
+            }
+
+        monkeypatch.setattr(bridge, "_run_voice_tool_body", _slow_research)
+
+        tool_resps: list[Any] = []
+        realtime_texts: list[str] = []
+
+        class _FakeNarrationSession:
+            async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+                tool_resps.extend(function_responses)
+
+            async def send_realtime_input(self, **kwargs: Any) -> None:
+                if "text" in kwargs:
+                    realtime_texts.append(str(kwargs["text"]))
+
+        fake_sess = _FakeNarrationSession()
+        bridge._session = fake_sess
+        bridge._stop_evt = asyncio.Event()
+        bridge._resume_handle = "hdl_prev"
+
+        t0 = time.monotonic()
+        await bridge._handle_tool_batch(
+            fake_sess,
+            asyncio.Lock(),
+            [SimpleNamespace(id="r1", name="autonomous_web_self_learn", args={"topic_hint": "agentes IA"})],
+        )
+        elapsed_dispatch = time.monotonic() - t0
+        assert elapsed_dispatch < 0.25
+        assert len(tool_resps) == 1
+        immediate_payload = tool_resps[0].response["result"]
+        assert immediate_payload["status"] == "investigando_en_segundo_plano"
+        assert immediate_payload["browser"] == "navegador_web_aislado_propio"
+        assert "agentes IA" in immediate_payload["speak_immediately"]
+
+        # Wait for background task to deliver final spoken summary
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and not realtime_texts:
+            await asyncio.sleep(0.05)
+        assert any("[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE (autonomous_web_self_learn)]" in t for t in realtime_texts)
+
+        # switch_voice updates VoiceSubsystem, clears resume handle & signals reconnect event
+        chosen = bridge.switch_voice("Aoede")
+        assert chosen == "Aoede"
+        assert rt.voice.voice_name == "Aoede"
+        assert bridge._resume_handle is None
+        assert bridge._stop_evt.is_set()
+    finally:
+        bridge.stop()

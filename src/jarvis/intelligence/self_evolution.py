@@ -529,7 +529,81 @@ def self_test() -> bool:
     return res["ok"] is True and res["p50"] <= res["p80"] <= res["p95"]
 '''
 
+_TEMPLATE_CONTEXT_SALIENT_RANKER = '''from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+CAPABILITY_META = {
+    "name": "agent_context_salience_ranker",
+    "domain": "ia_agentes",
+    "description": "Prioriza y comprime fragmentos de contexto multi-fuente por relevancia léxica TF-IDF y presupuesto de tokens para agentes IA modernos.",
+}
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"[a-záéíóúñ0-9_]{3,}", (text or "").lower())
+
+
+def run(args: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = args or {}
+    query = str(data.get("query") or "agentes autonomos herramientas memoria voz latencia").strip()
+    chunks = list(data.get("chunks") or [
+        "La ejecución no bloqueante permite hablar con el usuario mientras herramientas de red investigan en segundo plano.",
+        "El menú clásico de archivos contiene opciones heredadas que no afectan la latencia vocal.",
+        "La selección de memoria GraphRAG combinada con puntuación TF-IDF reduce el ruido del contexto.",
+    ])
+    budget_chars = max(80, int(data.get("budget_chars") or 240))
+    q_terms = set(_tokens(query))
+    doc_freq: dict[str, int] = {}
+    tokenized = []
+    for ch in chunks:
+        toks = _tokens(str(ch))
+        tokenized.append(toks)
+        for t in set(toks):
+            doc_freq[t] = doc_freq.get(t, 0) + 1
+    n_docs = max(1, len(chunks))
+    scored = []
+    for idx, (ch, toks) in enumerate(zip(chunks, tokenized)):
+        score = 0.0
+        t_len = max(1, len(toks))
+        for qt in q_terms:
+            tf = toks.count(qt) / t_len
+            idf = math.log((n_docs + 1.0) / (1.0 + doc_freq.get(qt, 0))) + 1.0
+            score += tf * idf
+        scored.append({"index": idx, "score": round(score, 4), "text": str(ch)})
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    packed = []
+    used = 0
+    for item in scored:
+        txt = item["text"]
+        if used + len(txt) <= budget_chars or not packed:
+            packed.append(item)
+            used += len(txt)
+    return {
+        "ok": True,
+        "capability": "agent_context_salience_ranker",
+        "ranked_chunks": scored,
+        "packed_chunks": packed,
+        "used_chars": used,
+    }
+
+
+def self_test() -> bool:
+    res = run({})
+    ranked = res["ranked_chunks"]
+    return res["ok"] is True and len(ranked) == 3 and ranked[0]["score"] >= ranked[-1]["score"]
+'''
+
 _EVOLUTION_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "slug": "agent_context_salience_ranker",
+        "domain": "ia_agentes",
+        "research_topic": "Compresión de contexto multi-fuente y ranking TF-IDF para agentes autónomos",
+        "keywords": "agente ia skills modernas contexto tfidf compresion memoria rag voz latencia",
+        "code": _TEMPLATE_CONTEXT_SALIENT_RANKER,
+    },
     {
         "slug": "bayesian_decision_tree",
         "domain": "decision",
@@ -543,13 +617,6 @@ _EVOLUTION_CATALOG: tuple[dict[str, str], ...] = (
         "research_topic": "Teoría de juegos, equilibrio de Nash y estrategias dominantes",
         "keywords": "juego juegos nash estrategia negociacion competicion matriz",
         "code": _TEMPLATE_GAME_THEORY,
-    },
-    {
-        "slug": "socratic_dialectic_reasoner",
-        "domain": "razonamiento",
-        "research_topic": "Razonamiento socrático, dialéctica y detección de falacias lógicas",
-        "keywords": "razonamiento socratico dialectica falacia argumento logica pensamiento critico",
-        "code": _TEMPLATE_SOCRATIC,
     },
     {
         "slug": "causal_root_cause_5whys",
@@ -571,6 +638,13 @@ _EVOLUTION_CATALOG: tuple[dict[str, str], ...] = (
         "research_topic": "Estimación PERT y simulación Monte Carlo para planificación de proyectos",
         "keywords": "pert proyecto estimacion tiempo plazo planificacion incertidumbre",
         "code": _TEMPLATE_MONTE_CARLO_PERT,
+    },
+    {
+        "slug": "socratic_dialectic_reasoner",
+        "domain": "razonamiento",
+        "research_topic": "Razonamiento dialéctico crítico y detección automática de falacias lógicas",
+        "keywords": "socratico dialectica falacia argumento logica pensamiento critico",
+        "code": _TEMPLATE_SOCRATIC,
     },
 )
 
