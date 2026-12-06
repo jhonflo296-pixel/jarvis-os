@@ -82,6 +82,8 @@ class VoiceLatencyTelemetry:
         "first_audio_ms",
         "barge_in_cancel_ms",
         "tool_exec_ms",
+        "loop_lag_ms",
+        "chat_ui_dispatch_ms",
     )
 
     def __init__(self, *, maxlen: int = 200) -> None:
@@ -118,6 +120,95 @@ class VoiceLatencyTelemetry:
                     "first_audio_under_1000ms": (float(fa["p95"]) < 1000.0) if fa.get("count", 0) > 0 else None,
                     "barge_in_under_250ms": (float(bi["p95"]) < 250.0) if bi.get("count", 0) > 0 else None,
                 },
+            }
+
+
+class AsyncRuntimeProfiler:
+    """Tracks asyncio event-loop lag, non-blocking UI chat dispatch, and offloaded I/O counts."""
+
+    def __init__(
+        self,
+        *,
+        latency_telemetry: VoiceLatencyTelemetry | None = None,
+        maxlen: int = 200,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._latency_telemetry = latency_telemetry
+        cap = max(10, int(maxlen))
+        self._loop_lags: deque[float] = deque(maxlen=cap)
+        self._ui_dispatches: deque[float] = deque(maxlen=cap)
+        self._last_loop_lag_ms: float | None = None
+        self._last_ui_dispatch_ms: float | None = None
+        self._offloaded_total = 0
+        self._offloaded_errors = 0
+        self._offloaded_by_label: dict[str, int] = {}
+        self._last_offload_ms: float | None = None
+        self._active_async_tasks = 0
+        self._max_active_async_tasks = 0
+
+    def record_loop_lag(self, lag_ms: float) -> None:
+        val = max(0.0, float(lag_ms))
+        with self._lock:
+            self._loop_lags.append(val)
+            self._last_loop_lag_ms = round(val, 3)
+        if self._latency_telemetry is not None:
+            self._latency_telemetry.record("loop_lag_ms", val)
+
+    def record_ui_dispatch(self, dispatch_ms: float) -> None:
+        val = max(0.0, float(dispatch_ms))
+        with self._lock:
+            self._ui_dispatches.append(val)
+            self._last_ui_dispatch_ms = round(val, 3)
+        if self._latency_telemetry is not None:
+            self._latency_telemetry.record("chat_ui_dispatch_ms", val)
+
+    def record_offloaded_io(self, label: str, duration_ms: float = 0.0, *, ok: bool = True) -> None:
+        key = str(label or "io").strip() or "io"
+        dur = max(0.0, float(duration_ms))
+        with self._lock:
+            self._offloaded_total += 1
+            if not ok:
+                self._offloaded_errors += 1
+            self._offloaded_by_label[key] = self._offloaded_by_label.get(key, 0) + 1
+            self._last_offload_ms = round(dur, 3)
+
+    def set_active_async_tasks(self, count: int) -> None:
+        val = max(0, int(count))
+        with self._lock:
+            self._active_async_tasks = val
+            if val > self._max_active_async_tasks:
+                self._max_active_async_tasks = val
+
+    @staticmethod
+    def _dist_summary(samples: deque[float], last_val: float | None) -> dict[str, Any]:
+        vals = sorted(samples)
+        if not vals:
+            return {"count": 0, "last": None, "p50": None, "p95": None, "max": None}
+        return {
+            "count": len(vals),
+            "last": last_val,
+            "p50": _pct(vals, 0.50),
+            "p95": _pct(vals, 0.95),
+            "max": round(vals[-1], 3),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            lag_stats = self._dist_summary(self._loop_lags, self._last_loop_lag_ms)
+            ui_stats = self._dist_summary(self._ui_dispatches, self._last_ui_dispatch_ms)
+            lag_stats["under_50ms_p95"] = (float(lag_stats["p95"]) < 50.0) if lag_stats["count"] > 0 else None
+            ui_stats["non_blocking_under_25ms_p95"] = (float(ui_stats["p95"]) < 25.0) if ui_stats["count"] > 0 else None
+            return {
+                "loop_lag_ms": lag_stats,
+                "chat_ui_dispatch_ms": ui_stats,
+                "offloaded_io": {
+                    "total_count": self._offloaded_total,
+                    "error_count": self._offloaded_errors,
+                    "by_label": dict(self._offloaded_by_label),
+                    "last_duration_ms": self._last_offload_ms,
+                },
+                "active_async_tasks": self._active_async_tasks,
+                "max_active_async_tasks": self._max_active_async_tasks,
             }
 
 

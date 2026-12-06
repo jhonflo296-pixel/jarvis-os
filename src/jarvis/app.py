@@ -347,6 +347,7 @@ class JarvisRuntime:
             "specialists_count": len(self.supervisor.specialists),
             "providers": self.router.circuit_status(),
             "voice": self.voice.status(),
+            "async_performance": self.voice.async_profiler.snapshot(),
             "hardware": hw,
             "resource_governor": self.governor.snapshot(),
             "perception_health": self.perception.health_snapshot(),

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from jarvis.api.authentication import make_auth_dependency
@@ -271,6 +275,16 @@ class CognitionSimulateBody(BaseModel):
     trials: int = 200
 
 
+class CognitionMetaDecideBody(BaseModel):
+    topic_or_question: str
+    context_notes: list[str] = []
+    evidence_items: list[str] = []
+    statistical_metrics: dict[str, Any] | list[float] | None = None
+    options: list[str] = []
+    domain: str = "general"
+    risk_tolerance: str = "balanced"
+
+
 class CausalDoBody(BaseModel):
     mode: str = "do_intervention"
     intervention_node: str = ""
@@ -362,14 +376,47 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
         }
 
     @app.post("/v1/missions", dependencies=[auth_dep])
-    def submit_mission(body: MissionSubmit) -> dict[str, Any]:
+    async def submit_mission(body: MissionSubmit) -> dict[str, Any]:
         req = UserRequest(
             text=body.text,
             source=body.source,
             mode=body.mode or runtime.session.mode,
         )
-        task = runtime.orchestrator.run_mission(req)
+        task = await runtime.orchestrator.run_mission_async(req)
         return task.model_dump(mode="json")
+
+    @app.post("/v1/chat/stream", dependencies=[auth_dep])
+    async def stream_chat(body: MissionSubmit) -> StreamingResponse:
+        text = (body.text or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="El texto del mensaje no puede estar vacío.")
+        req = UserRequest(
+            text=text,
+            source=body.source or "chat_stream",
+            mode=body.mode or runtime.session.mode,
+        )
+
+        async def _sse_generator():
+            t0 = time.perf_counter()
+            yield f"data: {json.dumps({'event': 'accepted', 'text': text, 'mode': req.mode.value}, ensure_ascii=False)}\n\n"
+            try:
+                task = await runtime.orchestrator.run_mission_async(req)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                payload = {
+                    "event": "final",
+                    "task_id": task.task_id,
+                    "status": task.status.value,
+                    "response_text": task.response_text,
+                    "elapsed_ms": elapsed_ms,
+                    "verified_steps": sum(1 for e in task.evidence if e.get("verified")),
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                err_payload = {"event": "error", "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_sse_generator(), media_type="text/event-stream")
 
     @app.get("/v1/missions/{task_id}", dependencies=[auth_dep])
     def get_mission(task_id: str) -> dict[str, Any]:
@@ -1049,5 +1096,29 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             "inspection": insp,
             "snapshot": runtime.realtime_adapter.resilience.snapshot(),
         }
+
+    @app.get("/v1/system/async-metrics", dependencies=[auth_dep])
+    async def system_async_metrics() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "async_performance": runtime.voice.async_profiler.snapshot(),
+            "active_asyncio_tasks": len(asyncio.all_tasks()),
+        }
+
+    @app.post("/v1/cognition/meta-decide", dependencies=[auth_dep])
+    async def cognition_meta_decide(body: CognitionMetaDecideBody) -> dict[str, Any]:
+        res, _, _ = await asyncio.to_thread(
+            runtime.executor.execute_step,
+            task_id="api_cognition_meta_decide",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="reflective_meta_evaluate_and_decide",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
 
     return app

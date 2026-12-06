@@ -13,6 +13,7 @@ from jarvis.observability.metrics import MetricsRegistry
 from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
 from jarvis.voice.speech_engine import (
     ActiveCommandLedger,
+    AsyncRuntimeProfiler,
     ConversationDeduplicator,
     PronunciationDictionary,
     SemanticTurnDetector,
@@ -262,6 +263,7 @@ class VoiceSubsystem:
         self.spoken_context = SpokenContextTracker()
         self.deduplicator = ConversationDeduplicator()
         self.latency_telemetry = VoiceLatencyTelemetry()
+        self.async_profiler = AsyncRuntimeProfiler(latency_telemetry=self.latency_telemetry)
         self.cognitive_state = VoiceCognitiveState()
         self.output_coordinator = VoiceOutputCoordinator(
             primary_voice_name=self.voice_name,
@@ -426,6 +428,7 @@ class VoiceSubsystem:
             "cognitive_state": self.cognitive_state.snapshot(),
             "spoken_context": self.spoken_context.snapshot(),
             "latency_telemetry": self.latency_telemetry.summary(),
+            "async_performance": self.async_profiler.snapshot(),
             "vad_telemetry": self.gate.telemetry(),
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,

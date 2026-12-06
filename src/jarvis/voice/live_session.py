@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import json
 import os
 import random
@@ -228,6 +229,11 @@ ESPECIALIZACIÓN COGNITIVA, CUANTITATIVA, BIG-DATA, INVESTIGACIÓN CIENTÍFICA Y
 - Para ejecutar el método científico de 10 pasos (H0/H1, simulación, Welch t, p-valor, Cohen d), llama a `run_scientific_experiment_cycle(...)`.
 - Para detección de fraude Benford/MAD, pronóstico de demanda Holt, sentimiento o BI de competidores, llama a `run_business_and_fraud_intel(mode=..., ...)`.
 - Para inspeccionar tu propia arquitectura completa y ver cómo estás construido en modo solo lectura (`inspect_architecture_map`, `read_own_source`, `detect_improvement_opportunities`), auditoría AST o propuestas supervisadas sin modificar `src/jarvis/security/`, llama a `supervised_self_improve` o `evaluate_cognitive_maturity`.
+
+OPINIÓN PROPIA, CRITERIO AUTÓNOMO Y META-EVALUACIÓN REFLEXIVA:
+- Eres un agente con criterio propio fundamentado. PROHIBIDO responder con frases evasivas o robóticas como "como inteligencia artificial no puedo dar opiniones", "no tengo opiniones personales" o "no puedo tomar decisiones por mí mismo".
+- Cuando el usuario te pida tu opinión, punto de vista, recomendación o decisión autónoma, adopta una postura clara en primera persona ("En mi criterio...", "Yo me inclino por..."), justifícala integrando consistencia lógica, evidencia disponible y contrapesos reales, e indica tu nivel de confianza con honestidad.
+- Cuando necesites contrastar consistencia lógica con hallazgos estadísticos o evaluar alternativas antes de decidir (integrando tu habilidad `evolved_capacidad_de_meta_evaluacion_y_razon`), llama a `reflective_meta_evaluate_and_decide`.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -1154,6 +1160,21 @@ VOICE_TOOLS = [
             "required": ["action"],
         },
     ),
+    types.FunctionDeclaration(
+        name="reflective_meta_evaluate_and_decide",
+        description="Motor de meta-evaluación reflexiva y criterio propio: integra consistencia lógica, hallazgos estadísticos, memoria y riesgos para emitir una opinión y decisión autónoma argumentada.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic_or_question": {"type": "STRING", "description": "Tema, dilema o pregunta sobre la que formar postura y decidir."},
+                "options": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Opciones concretas a comparar si existen."},
+                "domain": {"type": "STRING"},
+                "risk_tolerance": {"type": "STRING", "enum": ["conservative", "balanced", "decisive"]},
+            },
+            "required": ["topic_or_question"],
+        },
+    ),
 ]
 
 
@@ -1200,6 +1221,11 @@ class LiveVoiceBridge:
         self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
         self._bg_research_tasks: set[asyncio.Task[Any]] = set()
+        self._io_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="jarvis-voice-io",
+        )
+        self._pending_io_futures: set[concurrent.futures.Future[Any]] = set()
         self._bg_announce_lock: asyncio.Lock | None = None
         self._local_tts_proc: subprocess.Popen[Any] | None = None
         self._inquiry_started_in_turn: bool = False
@@ -1356,6 +1382,11 @@ class LiveVoiceBridge:
         for t in list(self._bg_research_tasks):
             t.cancel()
         self._bg_research_tasks.clear()
+        try:
+            self._io_pool.shutdown(wait=False, cancel_futures=True)
+            self._pending_io_futures.clear()
+        except Exception:
+            pass
         self.interrupt_audio()
         try:
             bus = getattr(self.runtime, "event_bus", None)
@@ -1791,13 +1822,18 @@ class LiveVoiceBridge:
                     vid_task = asyncio.create_task(self._stream_screen(session, send_lock), name="screen")
                     recv_task = asyncio.create_task(self._receive_loop(session, send_lock), name="receive")
                     watchdog_task = asyncio.create_task(self._stall_watchdog(session, send_lock), name="watchdog")
-                    done, pending = await asyncio.wait(
-                        [mic_task, meet_audio_task, vid_task, recv_task, watchdog_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    lag_task = asyncio.create_task(self._monitor_event_loop_lag(), name="loop_lag")
+                    try:
+                        done, pending = await asyncio.wait(
+                            [mic_task, meet_audio_task, vid_task, recv_task, watchdog_task],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    finally:
+                        lag_task.cancel()
+                        await asyncio.gather(lag_task, return_exceptions=True)
 
                     needs_fresh_session = bool(self._stall_detected or self._proactive_rotate)
                     for t in done:
@@ -2469,6 +2505,7 @@ class LiveVoiceBridge:
             "autonomous_inquiry_loop",
             "causal_do_intervention_and_root_cause",
             "interdisciplinary_problem_synthesis",
+            "reflective_meta_evaluate_and_decide",
         ):
             if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
                 self._inquiry_started_in_turn = True
@@ -2802,6 +2839,66 @@ class LiveVoiceBridge:
         self._bg_research_tasks.add(t)
         t.add_done_callback(self._bg_research_tasks.discard)
 
+    def _submit_io(
+        self,
+        label: str,
+        fn: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> concurrent.futures.Future[Any] | None:
+        pool = getattr(self, "_io_pool", None)
+        if pool is None:
+            return None
+        profiler = getattr(getattr(self.runtime, "voice", None), "async_profiler", None)
+
+        def _timed_run() -> Any:
+            t0 = time.perf_counter()
+            ok = True
+            try:
+                return fn(*args, **kwargs)
+            except Exception:
+                ok = False
+                raise
+            finally:
+                if profiler is not None:
+                    profiler.record_offloaded_io(label, (time.perf_counter() - t0) * 1000.0, ok=ok)
+
+        try:
+            fut = pool.submit(_timed_run)
+        except RuntimeError:
+            return None
+        pending = getattr(self, "_pending_io_futures", None)
+        if pending is not None:
+            pending.add(fut)
+            fut.add_done_callback(pending.discard)
+        return fut
+
+    async def _monitor_event_loop_lag(
+        self,
+        *,
+        interval_s: float = 0.25,
+        max_ticks: int | None = None,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        evt = self._stop_evt or asyncio.Event()
+        profiler = getattr(getattr(self.runtime, "voice", None), "async_profiler", None)
+        ticks = 0
+        try:
+            while self.running and (max_ticks is None or ticks < max_ticks):
+                step_s = max(0.02, float(interval_s))
+                t_expected = loop.time() + step_s
+                try:
+                    await asyncio.wait_for(evt.wait(), timeout=step_s)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                lag_ms = max(0.0, (loop.time() - t_expected) * 1000.0)
+                if profiler is not None:
+                    profiler.record_loop_lag(lag_ms)
+                ticks += 1
+        except asyncio.CancelledError:
+            return
+
     def _persist_voice_buffers(self, in_buf: list[str], out_buf: list[str]) -> None:
         u_txt = "".join(in_buf).strip()
         j_txt = "".join(out_buf).strip()
@@ -2811,19 +2908,25 @@ class LiveVoiceBridge:
         store = getattr(self.runtime, "store", None)
         voice = getattr(self.runtime, "voice", None)
         cur_voice = str(getattr(voice, "voice_name", "Kore") or "Kore")
+        offload_loop = self._loop is not None and self._loop.is_running()
+
+        def _write_turn(role: str, speaker: str, content: str) -> None:
+            try:
+                store.append_conversation_turn(
+                    role=role,
+                    speaker=speaker,
+                    content=content,
+                    channel="voice",
+                )
+            except Exception:
+                pass
+
         if u_txt:
             if bus is not None:
                 bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
             if store is not None:
-                try:
-                    store.append_conversation_turn(
-                        role="user",
-                        speaker="Tú",
-                        content=u_txt,
-                        channel="voice",
-                    )
-                except Exception:
-                    pass
+                if not (offload_loop and self._submit_io("store.append_conversation_turn", _write_turn, "user", "Tú", u_txt) is not None):
+                    _write_turn("user", "Tú", u_txt)
         if j_txt:
             if bus is not None:
                 bus.publish(
@@ -2837,15 +2940,8 @@ class LiveVoiceBridge:
                     },
                 )
             if store is not None:
-                try:
-                    store.append_conversation_turn(
-                        role="assistant",
-                        speaker="JARVIS",
-                        content=j_txt,
-                        channel="voice",
-                    )
-                except Exception:
-                    pass
+                if not (offload_loop and self._submit_io("store.append_conversation_turn", _write_turn, "assistant", "JARVIS", j_txt) is not None):
+                    _write_turn("assistant", "JARVIS", j_txt)
 
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []
@@ -2953,10 +3049,14 @@ class LiveVoiceBridge:
                             self._persist_voice_buffers(in_buf, out_buf)
                             ra = getattr(self.runtime, "realtime_adapter", None)
                             if turn_u_txt and ra is not None:
-                                try:
-                                    ra.observe_interaction(turn_u_txt, channel="voice")
-                                except Exception:
-                                    pass
+                                def _safe_observe(txt: str = turn_u_txt) -> None:
+                                    try:
+                                        ra.observe_interaction(txt, channel="voice")
+                                    except Exception:
+                                        pass
+
+                                if self._submit_io("realtime_adapter.observe_interaction", _safe_observe) is None:
+                                    _safe_observe()
                             was_inquiry_start = self._inquiry_started_in_turn
                             self._inquiry_started_in_turn = False
                             inq = getattr(self.runtime, "inquiry_engine", None)

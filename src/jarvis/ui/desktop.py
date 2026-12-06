@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import concurrent.futures
+import html
 import math
 import os
 import queue
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -526,6 +529,12 @@ class JarvisMainWindow(QMainWindow):
             self.indicator.show()
         self.tray = self._setup_tray()
         self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._chat_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="jarvis-ui-chat",
+        )
+        self._chat_result_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._pending_chat_futures: set[concurrent.futures.Future[Any]] = set()
         self._voice_sub_id = runtime.event_bus.subscribe(
             "voice.transcript",
             lambda _t, p: self._voice_q.put({"kind": "transcript", **p}),
@@ -536,7 +545,7 @@ class JarvisMainWindow(QMainWindow):
         )
         self._voice_timer = QTimer(self)
         self._voice_timer.timeout.connect(self._poll_voice_events)
-        self._voice_timer.start(250)
+        self._voice_timer.start(80)
         self._refresh_telemetry()
         self._refresh_memory()
         self._refresh_permissions()
@@ -622,6 +631,22 @@ class JarvisMainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _drain_chat_results(self) -> bool:
+        handled = False
+        try:
+            while True:
+                item = self._chat_result_q.get_nowait()
+                if item.get("kind") == "task":
+                    self._apply_chat_task_result(item.get("task"))
+                elif item.get("kind") == "error":
+                    self.chat_log.append(
+                        f"<b style='color:#f87171'>JARVIS [ERROR]:</b> {html.escape(str(item.get('error') or ''))}"
+                    )
+                handled = True
+        except queue.Empty:
+            pass
+        return handled
+
     def _poll_voice_events(self) -> None:
         updated = False
         try:
@@ -642,11 +667,12 @@ class JarvisMainWindow(QMainWindow):
                         self.lbl_active_voice.setText(f"Voz activa: {v_lbl}")
                     else:
                         tag = "voz"
-                    self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {txt}")
+                    self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {html.escape(txt)}")
                     updated = True
         except queue.Empty:
             pass
-        if updated:
+        chat_handled = self._drain_chat_results()
+        if updated and not chat_handled:
             self._refresh_approvals()
             self._refresh_audit()
 
@@ -664,6 +690,11 @@ class JarvisMainWindow(QMainWindow):
         self._force_quit = True
         self.runtime.voice.set_muted(True)
         self._voice_timer.stop()
+        try:
+            self._chat_pool.shutdown(wait=False, cancel_futures=True)
+            self._pending_chat_futures.clear()
+        except Exception:
+            pass
         self.runtime.event_bus.unsubscribe(self._voice_sub_id)
         if hasattr(self, "_voice_out_sub_id"):
             self.runtime.event_bus.unsubscribe(self._voice_out_sub_id)
@@ -1082,20 +1113,66 @@ class JarvisMainWindow(QMainWindow):
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
         self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
 
-    def _send_prompt(self) -> None:
-        text = self.prompt_input.text().strip()
-        if not text:
+    def _apply_chat_task_result(self, task: Any) -> None:
+        if task is None:
             return
-        self.prompt_input.clear()
-        self.chat_log.append(f"<b style='color:#38bdf8'>Tú:</b> {text}")
-        req = UserRequest(text=text, source="gui", mode=self.runtime.session.mode)
-        task = self.runtime.orchestrator.run_mission(req)
-        self.chat_log.append(f"<b style='color:#fbbf24'>JARVIS [{task.status.value}]:</b> {task.response_text}")
+        resp_text = str(getattr(task, "response_text", "") or "")
+        status_val = task.status.value if hasattr(task.status, "value") else str(task.status)
+        self.chat_log.append(f"<b style='color:#fbbf24'>JARVIS [{status_val}]:</b> {html.escape(resp_text)}")
         if self.runtime.live_voice is not None and not self.runtime.voice.gate.muted:
-            self.runtime.live_voice.say_text(task.response_text)
+            self.runtime.live_voice.say_text(resp_text)
         self._render_task_evidence(task)
         self._refresh_approvals()
         self._refresh_audit()
+
+    def wait_for_pending_chat(self, timeout_s: float = 10.0) -> bool:
+        deadline = time.perf_counter() + max(0.05, float(timeout_s))
+        while True:
+            pending = [f for f in list(self._pending_chat_futures) if not f.done()]
+            if not pending:
+                self._drain_chat_results()
+                return True
+            if time.perf_counter() >= deadline:
+                self._drain_chat_results()
+                return False
+            concurrent.futures.wait(pending, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED)
+            self._drain_chat_results()
+
+    def _send_prompt(self, _checked: bool = False, *, async_mode: bool | None = None) -> None:
+        text = self.prompt_input.text().strip()
+        if not text:
+            return
+        t0 = time.perf_counter()
+        self.prompt_input.clear()
+        self.chat_log.append(f"<b style='color:#38bdf8'>Tú:</b> {html.escape(text)}")
+        req = UserRequest(text=text, source="gui", mode=self.runtime.session.mode)
+        use_async = (os.environ.get("QT_QPA_PLATFORM") != "offscreen") if async_mode is None else bool(async_mode)
+        profiler = getattr(self.runtime.voice, "async_profiler", None)
+
+        if not use_async:
+            task = self.runtime.orchestrator.run_mission(req)
+            self._apply_chat_task_result(task)
+            if profiler is not None:
+                profiler.record_ui_dispatch((time.perf_counter() - t0) * 1000.0)
+            return
+
+        fut = self._chat_pool.submit(self.runtime.orchestrator.run_mission, req)
+        self._pending_chat_futures.add(fut)
+        if profiler is not None:
+            profiler.set_active_async_tasks(len(self._pending_chat_futures))
+
+        def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
+            self._pending_chat_futures.discard(done_fut)
+            if profiler is not None:
+                profiler.set_active_async_tasks(len(self._pending_chat_futures))
+            try:
+                self._chat_result_q.put({"kind": "task", "task": done_fut.result()})
+            except Exception as exc:
+                self._chat_result_q.put({"kind": "error", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+        fut.add_done_callback(_on_done)
+        if profiler is not None:
+            profiler.record_ui_dispatch((time.perf_counter() - t0) * 1000.0)
 
     def _render_task_evidence(self, task: Any) -> None:
         lines = [f"Misión: {task.task_id} | Estado: {task.status.value}"]

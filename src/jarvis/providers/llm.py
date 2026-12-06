@@ -1129,6 +1129,38 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Fragmentos recuperados con citas y puntajes reales",
                 "idempotent": True,
             })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "meta-evalua",
+                "meta evalua",
+                "metaevalua",
+                "capacidad de meta",
+                "qué opinas",
+                "que opinas",
+                "tu opinión",
+                "tu opinion",
+                "opinión propia",
+                "opinion propia",
+                "criterio propio",
+                "dame tu criterio",
+                "toma una decisión",
+                "toma una decision",
+                "qué decidirías",
+                "que decidirias",
+                "qué harías tú",
+                "que harias tu",
+                "tu postura",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Evaluar consistencia lógica, evidencia y criterio propio",
+                "tool_name": "reflective_meta_evaluate_and_decide",
+                "arguments": {"topic_or_question": goal_text},
+                "expected_outcome": "Opinión razonada, decisión y contrapesos evaluados",
+                "idempotent": True,
+            })
 
         return steps
 
@@ -1142,7 +1174,8 @@ class LocalHeuristicPlannerProvider:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         m_goal = re.search(r"^OBJETIVO DEL USUARIO:\s*(.+)$", prompt, flags=re.MULTILINE)
-        goal_text = m_goal.group(1).strip() if m_goal else prompt.strip()
+        m_msg = re.search(r"^MENSAJE ACTUAL DEL USUARIO:\s*(.+)$", prompt, flags=re.MULTILINE)
+        goal_text = (m_msg.group(1).strip() if m_msg else (m_goal.group(1).strip() if m_goal else prompt.strip()))
         steps, _complete = self._plan_clauses(goal_text)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if json_schema is not None:
@@ -1156,10 +1189,29 @@ class LocalHeuristicPlannerProvider:
                 "tokens": 0,
             }
 
-        reply = (
-            "Modo local offline activo. Puedo diagnosticar tu hardware, operar archivos en el workspace, "
-            "buscar en tu memoria RAG, abrir aplicaciones autorizadas y gestionar recordatorios sin conexión externa."
+        low_goal = goal_text.lower()
+        asks_opinion_or_reason = any(
+            k in low_goal
+            for k in (
+                "?", "opina", "opinión", "opinion", "piensas", "crees", "decid", "recomiend",
+                "criterio", "postura", "conviene", "mejor", "evalúa", "evalua", "razona", "meta",
+            )
         )
+        if asks_opinion_or_reason:
+            from jarvis.intelligence.metacognition import ReflexiveMetaReasoner
+
+            m_notes = [line.strip("- ").strip() for line in prompt.splitlines() if line.strip().startswith("- ")][:4]
+            decision = ReflexiveMetaReasoner().evaluate_and_decide(
+                goal_text,
+                context_notes=m_notes or None,
+            )
+            reply = str(decision.get("opinion_statement_es") or "")
+        else:
+            reply = (
+                "Modo local offline activo. Puedo diagnosticar tu hardware, operar archivos en el workspace, "
+                "buscar en tu memoria RAG, evaluar decisiones con criterio propio y gestionar aplicaciones autorizadas."
+            )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "ok": True,
             "provider": self.name,

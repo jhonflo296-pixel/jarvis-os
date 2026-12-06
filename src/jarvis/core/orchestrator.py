@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import os
 import subprocess
@@ -27,6 +28,15 @@ def _format_mission_results(task: TaskState) -> str:
     for sr in task.step_results.values():
         out = sr.get("output") if isinstance(sr, dict) else None
         if not isinstance(out, dict):
+            continue
+        if "opinion_statement_es" in out and "chosen_position" in out:
+            lines.append(str(out["opinion_statement_es"]))
+            rationale = [str(r) for r in (out.get("rationale_points") or []) if str(r).strip()]
+            if rationale:
+                lines.append("Fundamento: " + " ".join(rationale[:2]))
+            lines.append(
+                f"Veredicto: {out.get('verdict')} (Confianza {int(round(float(out.get('confidence_0_1', 0.65)) * 100))}%)"
+            )
             continue
         if "own_decision" in out and "bull_case" in out and "bear_case" in out:
             bull = out["bull_case"]
@@ -521,9 +531,11 @@ class MissionOrchestrator:
                 conv_prompt,
                 sensitivity=req.sensitivity,
                 system=(
-                    "Eres JARVIS v3.0, asistente autónomo con razonamiento causal profundo, aprendizaje continuo y "
-                    "comprensión práctica y humana del contexto en español. Razona causas, consecuencias reales y sentido común "
-                    "usando el historial reciente si retoman un tema previo. No inventes acciones ni resultados de herramientas."
+                    "Eres JARVIS, agente autónomo con criterio propio, razonamiento causal profundo, meta-evaluación reflexiva "
+                    "y comprensión práctica y humana del contexto en español. Cuando te pidan opinión, consejo o decisión, "
+                    "toma una postura clara en primera persona respaldada por consistencia lógica, evidencia y contrapesos reales; "
+                    "PROHIBIDO responder 'como inteligencia artificial no puedo dar opiniones' ni evasivas equivalentes. "
+                    "No inventes ejecuciones ni resultados de herramientas."
                 ),
             )
             task.status = TaskStatus.SUCCEEDED
@@ -704,6 +716,21 @@ class MissionOrchestrator:
         self._schedule_post_mission(task)
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
         return task
+
+    async def run_mission_async(
+        self,
+        req: UserRequest,
+        *,
+        approval_id: str | None = None,
+        existing_task: TaskState | None = None,
+    ) -> TaskState:
+        """Runs `run_mission` on a bounded thread pool so asyncio callers stay responsive."""
+        return await asyncio.to_thread(
+            self.run_mission,
+            req,
+            approval_id=approval_id,
+            existing_task=existing_task,
+        )
 
     def resume_with_approval(self, task_id: str, approval_id: str) -> TaskState | None:
         task = self.session.tasks.get(task_id)
