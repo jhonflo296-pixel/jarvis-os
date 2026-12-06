@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from jarvis.core.contracts import OperatingMode, RiskLevel
 from jarvis.core.state import BoundedEventBus, ResourceLockManager
@@ -122,11 +123,120 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
         allowed_tools=frozenset({
             "synthesize_scientific_research",
             "deep_reason_world_model",
+            "neuro_symbolic_reason_and_verify",
             "search_rag_memory",
             "recall_learned_knowledge",
             "session_search",
         }),
         max_risk=RiskLevel.R1,
+    ),
+    "master_orchestrator": SpecialistSpec(
+        role="master_orchestrator",
+        description="Coordinación global de misiones paralelas y evaluación de madurez cognitiva.",
+        allowed_tools=frozenset({"execute_parallel_batch", "evaluate_cognitive_maturity", "solve_and_automate_complex_workflow"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "reasoning": SpecialistSpec(
+        role="reasoning",
+        description="Razonamiento lógico, causal, abstracto, matemático, bayesiano y detección de alucinaciones.",
+        allowed_tools=frozenset({"deep_reason_world_model", "neuro_symbolic_reason_and_verify", "evaluate_cognitive_maturity"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "planning": SpecialistSpec(
+        role="planning",
+        description="Descomposición estratégica de objetivos y diseño de pipelines DAG.",
+        allowed_tools=frozenset({"solve_and_automate_complex_workflow", "deep_reason_world_model", "manage_memory_lifecycle"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "voice": SpecialistSpec(
+        role="voice",
+        description="Gestión conversacional adaptativa por voz y presencia en Google Meet.",
+        allowed_tools=frozenset({"join_video_meeting", "control_video_meeting", "interact_with_meeting_participants", "type_instant_message"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "learning": SpecialistSpec(
+        role="learning",
+        description="Aprendizaje continuo, RL contextual, few-shot, aprendizaje de errores y skills Hermes.",
+        allowed_tools=frozenset({"learn_knowledge", "deep_self_learn", "adapt_from_feedback_and_rl", "skill_manage", "skill_view"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "finance": SpecialistSpec(
+        role="finance",
+        description="Finanzas corporativas, VAN/TIR, detección de fraude (Benford) y BI comercial.",
+        allowed_tools=frozenset({"evaluate_financial_scenario", "run_business_and_fraud_intel", "evaluate_investment_decision"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "automation": SpecialistSpec(
+        role="automation",
+        description="Automatización de escritorio, navegador, flujos multi-etapa y tareas programadas.",
+        allowed_tools=frozenset({"solve_and_automate_complex_workflow", "execute_parallel_batch", "playwright_multi_step", "keyboard_mouse_action"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "data": SpecialistSpec(
+        role="data",
+        description="Procesamiento vectorizado de grandes volúmenes de datos, outliers y regresión.",
+        allowed_tools=frozenset({"analyze_complex_dataset", "run_business_and_fraud_intel", "read_text_file"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "creative": SpecialistSpec(
+        role="creative",
+        description="Generación de propuestas originales, síntesis y redacción técnica.",
+        allowed_tools=frozenset({"write_text_file", "deep_reason_world_model", "user_profile_model"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "critic": SpecialistSpec(
+        role="critic",
+        description="Auditoría crítica de alucinaciones, contradicciones y sesgos experimentales.",
+        allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "evaluate_cognitive_maturity", "diagnose_system_errors"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "verification": SpecialistSpec(
+        role="verification",
+        description="Comprobación post-acción basada en evidencia y pruebas automatizadas.",
+        allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "run_code_checks", "get_instant_active_tab"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "debugging": SpecialistSpec(
+        role="debugging",
+        description="Diagnóstico de errores en código, eventos Windows y autoauditoría supervisada.",
+        allowed_tools=frozenset({"diagnose_system_errors", "run_code_checks", "supervised_self_improve", "read_text_file"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "communication": SpecialistSpec(
+        role="communication",
+        description="Interacción en chats, correos y reuniones con adaptación social y de tono.",
+        allowed_tools=frozenset({"type_instant_message", "join_video_meeting", "control_video_meeting", "interact_with_meeting_participants"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "resource": SpecialistSpec(
+        role="resource",
+        description="Gobernanza de CPU, RAM, batería, procesos y costos de APIs.",
+        allowed_tools=frozenset({"get_hardware_telemetry", "list_processes", "supervised_self_improve"}),
+        max_risk=RiskLevel.R0,
+    ),
+    "knowledge": SpecialistSpec(
+        role="knowledge",
+        description="Organización de grafos de conocimiento, GraphRAG, consolidación y corrección de recuerdos.",
+        allowed_tools=frozenset({"manage_memory_lifecycle", "search_rag_memory", "recall_learned_knowledge", "synthesize_scientific_research"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "simulation": SpecialistSpec(
+        role="simulation",
+        description="Simulación estocástica Monte Carlo, Block-Bootstrap CVaR y pronóstico de demanda.",
+        allowed_tools=frozenset({"simulate_future_scenarios", "forecast_market_regime_and_risk", "run_business_and_fraud_intel"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "scientific": SpecialistSpec(
+        role="scientific",
+        description="Método científico de 10 pasos: hipótesis, experimento controlado, Welch t/Cohen d y reproducibilidad.",
+        allowed_tools=frozenset({"run_scientific_experiment_cycle", "synthesize_scientific_research", "neuro_symbolic_reason_and_verify"}),
+        max_risk=RiskLevel.R1,
+    ),
+    "safety": SpecialistSpec(
+        role="safety",
+        description="Control estricto de riesgos, permisos, alucinaciones y núcleo inmutable de seguridad.",
+        allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "diagnose_system_errors", "list_processes"}),
+        max_risk=RiskLevel.R0,
     ),
 }
 
@@ -152,6 +262,17 @@ class SupervisorAgent:
         self.event_bus = event_bus
         self.specialists = specialists or dict(DEFAULT_SPECIALISTS)
         self.max_depth = max_depth
+
+    def list_roles(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": sp.role,
+                "description": sp.description,
+                "max_risk": sp.max_risk.value,
+                "allowed_tools": sorted(sp.allowed_tools),
+            }
+            for sp in self.specialists.values()
+        ]
 
     def delegate_action(
         self,

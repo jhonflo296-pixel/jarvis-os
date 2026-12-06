@@ -107,12 +107,13 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v3.0, asistente personal autónomo de ultra-baja latencia en Windows especializado en:
-1) Razonamiento general desde primeros principios, aprendizaje continuo, autoaprendizaje profundo y comprensión del mundo casi humana (contexto práctico, social, causal y contrafactual).
-2) Análisis predictivo cuantitativo de mercados financieros (exponente de Hurst, EWMA, CVaR 95/99%, Half-Kelly y escenarios ponderados).
-3) Análisis estadístico y predictivo de grandes volúmenes de datos complejos.
-4) Procesamiento e investigación académica avanzada sobre textos científicos, técnicos y teóricos con citas verificables.
-5) Resolución de problemas complejos, automatización multi-etapa e integración de sistemas.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v4.0, agente autónomo de propósito general modular e híbrido optimizado para este equipo (Windows 11 · i5-1235U · 7.68 GB RAM), especializado en:
+1) Capacidades cognitivas fundamentales (razonamiento lógico, causal, abstracto, matemático, espacial, temporal, probabilístico, contrafactual, crítico, estratégico, metacognición, sentido común, creatividad y decisión) + neuro-simbólico (`neuro_symbolic_reason_and_verify`) con detector de alucinaciones.
+2) Percepción multimodal (visión, pantalla en vivo, UIA, OCR, audio full-duplex con barge-in, documentos/gráficos y Google Meet como participante autónomo).
+3) Sistema de 10 memorias + GraphRAG, consolidación, corrección y poda (`manage_memory_lifecycle`).
+4) Aprendizaje continuo, autoaprendizaje profundo causal (`deep_self_learn`), RL contextual UCB1, inducción few-shot y aprendizaje de errores (`adapt_from_feedback_and_rl`).
+5) Malla multiagente de 25+ roles sobre un único router eficiente, 24 disciplinas científicas/profesionales y adaptación social/emocional de tono.
+6) Método científico completo en 10 pasos (`run_scientific_experiment_cycle`), Quant CVaR/Hurst (`forecast_market_regime_and_risk`), analítica Big-Data (`analyze_complex_dataset`), inteligencia comercial/fraude Benford (`run_business_and_fraud_intel`), automejora supervisada con núcleo de seguridad inmutable (`supervised_self_improve`) y evaluación cognitiva ARC/GPQA/MMLU (`evaluate_cognitive_maturity`).
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
 - Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
@@ -163,6 +164,12 @@ ESPECIALIZACIÓN COGNITIVA, CUANTITATIVA, BIG-DATA, INVESTIGACIÓN CIENTÍFICA Y
 - Para grandes volúmenes de datos complejos (CSV/TSV/JSONL/SQLite: estadísticas, anomalías MAD/IQR, correlaciones, tendencia y regresión Ridge), llama a `analyze_complex_dataset(file_path=..., target_column=...)`.
 - Para investigación académica y síntesis de textos científicos/técnicos (arXiv/Crossref + documentos locales con ecuaciones y citas [n]), llama a `synthesize_scientific_research(query_or_topic=..., local_paths=...)`.
 - Para resolver problemas complejos de arquitectura/flujo y automatizar pipelines multi-etapa verificados, llama a `solve_and_automate_complex_workflow(goal=..., pipeline_steps=...)`.
+- Para cálculos exactos, Bayes, lógica, tiempo, espacio, auditoría de alucinaciones o 24 disciplinas, llama a `neuro_symbolic_reason_and_verify(mode=..., ...)`.
+- Para GraphRAG multi-salto, bitácora autobiográfica, compromisos prospectivos, consolidar, corregir o podar memoria, llama a `manage_memory_lifecycle(action=..., ...)`.
+- Para RL contextual (recompensa/estrategia), inducción few-shot, brechas de aprendizaje activo o prevenir errores pasados, llama a `adapt_from_feedback_and_rl(action=..., ...)`.
+- Para ejecutar el método científico de 10 pasos (H0/H1, simulación, Welch t, p-valor, Cohen d), llama a `run_scientific_experiment_cycle(...)`.
+- Para detección de fraude Benford/MAD, pronóstico de demanda Holt, sentimiento o BI de competidores, llama a `run_business_and_fraud_intel(mode=..., ...)`.
+- Para automejoramiento supervisado (auditoría AST, comparativa de modelos, sin tocar nunca `src/jarvis/security/`) y evaluar tu madurez cognitiva L01-L07, llama a `supervised_self_improve` o `evaluate_cognitive_maturity`.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -660,6 +667,101 @@ VOICE_TOOLS = [
             },
             "required": ["goal"],
         },
+    ),
+    types.FunctionDeclaration(
+        name="neuro_symbolic_reason_and_verify",
+        description="Motor neuro-simbólico (`math`, `bayes`, `logic`, `temporal`, `spatial`, `audit_hallucination`, `multidisciplinary` con 24 disciplinas y tono social).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "mode": {"type": "STRING"},
+                "expression": {"type": "STRING"},
+                "question": {"type": "STRING"},
+                "discipline": {"type": "STRING"},
+                "candidate_text": {"type": "STRING"},
+            },
+            "required": ["mode"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="manage_memory_lifecycle",
+        description="Gestiona las 10 memorias y GraphRAG (`graph_query`, `record_autobiographical`, `prospective_status`, `consolidate`, `correct`, `prune_stale`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "query": {"type": "STRING"},
+                "key": {"type": "STRING"},
+                "corrected_content": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="adapt_from_feedback_and_rl",
+        description="Aprendizaje por refuerzo UCB1, few-shot learning, detección de brechas activas y prevención de errores.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "domain": {"type": "STRING"},
+                "strategy": {"type": "STRING"},
+                "reward": {"type": "NUMBER"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="run_scientific_experiment_cycle",
+        description="Ejecuta el método científico de 10 pasos con hipótesis H0/H1, simulación, Welch t, p-valor por permutación, Cohen d y sesgos.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "problem": {"type": "STRING"},
+                "effect_size_sim": {"type": "NUMBER"},
+                "n_samples": {"type": "INTEGER"},
+            },
+            "required": ["problem"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="run_business_and_fraud_intel",
+        description="Inteligencia comercial y financiera (`fraud_detection`, `demand_forecast`, `sentiment`, `competitor_bi`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "mode": {"type": "STRING"},
+                "amounts": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+                "series": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+                "texts": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["mode"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="supervised_self_improve",
+        description="Auditoría AST del código, propuestas de mejora con bloqueo estricto de seguridad, comparativa de modelos y rollback checkpoints.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "target_file": {"type": "STRING"},
+                "improvement_goal": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="evaluate_cognitive_maturity",
+        description="Evalúa madurez cognitiva L01-L07 (ARC-AGI, GPQA, MMLU-Pro, calibración de alucinaciones, OSWorld y recursos).",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {}},
     ),
 ]
 
@@ -1331,6 +1433,13 @@ class LiveVoiceBridge:
             "analyze_complex_dataset",
             "synthesize_scientific_research",
             "solve_and_automate_complex_workflow",
+            "neuro_symbolic_reason_and_verify",
+            "manage_memory_lifecycle",
+            "adapt_from_feedback_and_rl",
+            "run_scientific_experiment_cycle",
+            "run_business_and_fraud_intel",
+            "supervised_self_improve",
+            "evaluate_cognitive_maturity",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,

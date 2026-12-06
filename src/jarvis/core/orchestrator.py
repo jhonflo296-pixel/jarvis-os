@@ -168,6 +168,39 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Sistemas/Flujo: {bp.get('recommended_architecture')} | pasos ejecutados={out['pipeline_executed_count']} | job={out.get('scheduled_job_id')}"
             )
+        elif "evolution_level" in out and "benchmark_axes" in out:
+            lines.append(
+                f"Madurez Cognitiva: {out['evolution_level']} | Score={out.get('overall_score')}/100 ({out.get('tools_registered')} herramientas, {out.get('multiagent_roles')} roles)"
+            )
+        elif "security_kernel_immutable" in out and "action" in out:
+            lines.append(
+                f"Automejora Supervisada [{out['action']}]: ok={out.get('ok')} (núcleo seguridad inmutable={out['security_kernel_immutable']})"
+            )
+        elif "graph_rag" in out and "semantic_episodic_procedural_hits" in out:
+            gr = out["graph_rag"]
+            lines.append(
+                f"GraphRAG: {len(gr.get('causal_edges') or [])} aristas causales | {len(out['semantic_episodic_procedural_hits'])} memorias | {len(out.get('prospective_pending') or [])} compromisos"
+            )
+        elif "recommended_strategy" in out and "ucb_score" in out:
+            lines.append(
+                f"Estrategia RL UCB1 [{out.get('domain')}]: {out['recommended_strategy']} (score={out['ucb_score']})"
+            )
+        elif "steps_8_to_10_conclusions" in out and "steps_5_to_7_analysis" in out:
+            c10 = out["steps_8_to_10_conclusions"]
+            an = out["steps_5_to_7_analysis"]
+            lines.append(
+                f"Experimento Científico: {c10.get('9_decision')} (Cohen d={an.get('cohens_d')}, hash={c10.get('10_reproducibility_hash')})"
+            )
+        elif "fraud_risk_score" in out:
+            lines.append(
+                f"Auditoría Fraude Benford/MAD: riesgo={out['fraud_risk_score']}/100 ({out.get('risk_level')}) | outliers={out.get('outlier_count')}"
+            )
+        elif "sentiment_score" in out:
+            lines.append(f"Sentimiento: {out.get('regime')} (score={out['sentiment_score']})")
+        elif "forecasts" in out and "backtest_rmse" in out:
+            lines.append(f"Demanda Holt: nivel={out.get('current_level')} | RMSE={out['backtest_rmse']}")
+        elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
+            lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
@@ -196,6 +229,8 @@ class MissionOrchestrator:
         hermes: Any = None,
         store: Any = None,
         world_model: Any = None,
+        governor: Any = None,
+        adaptive_learner: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -208,6 +243,8 @@ class MissionOrchestrator:
         self.hermes = hermes
         self.store = store
         self.world_model = world_model
+        self.governor = governor
+        self.adaptive_learner = adaptive_learner
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
@@ -245,6 +282,19 @@ class MissionOrchestrator:
             if self.world_model is not None:
                 try:
                     self.world_model.auto_reflect_mission(snap)
+                except Exception:
+                    pass
+            if self.adaptive_learner is not None:
+                try:
+                    dom = "general"
+                    rw = 0.8 if snap.status == TaskStatus.SUCCEEDED else -0.5
+                    self.adaptive_learner.record_reward(domain=dom, strategy="dag_execution", reward=rw)
+                    if snap.status == TaskStatus.FAILED and snap.error is not None:
+                        self.adaptive_learner.record_error_lesson(
+                            error_signature=str(snap.error.code or snap.goal[:40]),
+                            root_cause=str(snap.error.message or "")[:140],
+                            prevention_rule=f"Verificar prerequisitos o usar degradación local ante '{snap.goal[:40]}'",
+                        )
                 except Exception:
                     pass
 
@@ -318,6 +368,34 @@ class MissionOrchestrator:
 
         self.event_bus.publish("system.stop", {"cancelled_tasks": cancelled_tasks, "killed_pids": killed_pids})
         return {"stopped": True, "cancelled_tasks": cancelled_tasks, "killed_pids": killed_pids}
+
+    def _try_robust_fallback(self, step: Any, res: Any, task: TaskState) -> tuple[Any, Any, Any] | None:
+        """Self-healing deterministic degradation on transient external/network failures (never bypasses security)."""
+        err_code = str(getattr(getattr(res, "error", None), "code", "") or "").upper()
+        if any(tok in err_code for tok in ("POLICY", "SANDBOX", "PERMISSION", "FORBIDDEN", "R2", "R3")):
+            return None
+        if step.tool_name == "synthesize_scientific_research" and bool(step.arguments.get("include_online", True)):
+            fb_args = dict(step.arguments)
+            fb_args["include_online"] = False
+            return self.executor.execute_step(
+                task_id=task.task_id,
+                step_id=f"{step.step_id}_fb",
+                correlation_id=task.correlation_id,
+                tool_name=step.tool_name,
+                arguments=fb_args,
+                mode=task.mode,
+            )
+        if step.tool_name in ("web_search", "analyze_web_page"):
+            q = str(step.arguments.get("query") or step.arguments.get("url") or task.goal).strip()
+            return self.executor.execute_step(
+                task_id=task.task_id,
+                step_id=f"{step.step_id}_fb",
+                correlation_id=task.correlation_id,
+                tool_name="search_rag_memory",
+                arguments={"query": q},
+                mode=task.mode,
+            )
+        return None
 
     def run_mission(
         self,
@@ -495,12 +573,31 @@ class MissionOrchestrator:
                 outcomes = [_exec_step_with_retry(wave[0], approval_id)]
                 approval_id = None  # single-use approval consumed
             else:
-                wave = runnable[:6]
+                max_wave = 6
+                if self.governor is not None:
+                    try:
+                        max_wave = max(1, min(6, int(self.governor.recommend_execution_tier()["max_concurrent_workers"])))
+                    except Exception:
+                        max_wave = 2
+                wave = runnable[:max_wave]
                 for s in wave:
                     s.status = TaskStatus.RUNNING
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(wave))) as pool:
-                    futs = [pool.submit(_exec_step_with_retry, s, None) for s in wave]
-                    outcomes = [f.result() for f in futs]
+                if max_wave == 1:
+                    outcomes = [_exec_step_with_retry(wave[0], None)]
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_wave, len(wave))) as pool:
+                        futs = [pool.submit(_exec_step_with_retry, s, None) for s in wave]
+                        outcomes = [f.result() for f in futs]
+
+            recovered_outcomes: list[tuple[Any, Any, Any]] = []
+            for s, outcome in zip(wave, outcomes):
+                res, ps, apr = outcome
+                if not res.ok and ps not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED):
+                    fb = self._try_robust_fallback(s, res, task)
+                    if fb is not None and fb[0].ok:
+                        res, ps, apr = fb
+                recovered_outcomes.append((res, ps, apr))
+            outcomes = recovered_outcomes
 
             for s, (res, _ps, _apr) in zip(wave, outcomes):
                 task.step_results[s.step_id] = res.model_dump(mode="json")

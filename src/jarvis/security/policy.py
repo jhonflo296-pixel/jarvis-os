@@ -58,6 +58,11 @@ class DeterministicPolicyEngine:
         "analyze_complex_dataset": "files",
         "synthesize_scientific_research": "files",
         "solve_and_automate_complex_workflow": "files",
+        "manage_memory_lifecycle": "files",
+        "adapt_from_feedback_and_rl": "files",
+        "run_scientific_experiment_cycle": "files",
+        "run_business_and_fraud_intel": "files",
+        "supervised_self_improve": "files",
         "control_chrome_tabs": "browser",
         "simulate_future_scenarios": "trading_paper",
     }
@@ -106,6 +111,11 @@ class DeterministicPolicyEngine:
         if spec.name == "run_approved_shell":
             cmd_low = str(request.arguments.get("command") or "").lower()
             if any(bad in cmd_low for bad in ("format ", "diskpart", "cipher /w", "shutdown /s", "rd /s /q c:\\", "rm -rf /")):
+                return RiskLevel.R3
+
+        if spec.name == "supervised_self_improve":
+            tgt_low = str(request.arguments.get("target_file") or "").replace("\\", "/").lower()
+            if "src/jarvis/security" in tgt_low or "configs/permissions" in tgt_low:
                 return RiskLevel.R3
 
         return risk

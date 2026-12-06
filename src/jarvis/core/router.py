@@ -33,6 +33,7 @@ class ModelRouter:
         allow_cloud_for_private: bool = False,
         failure_threshold: int = 3,
         cooldown_seconds: float = 30.0,
+        governor: Any = None,
     ) -> None:
         self.providers = providers
         self.priority = priority
@@ -40,6 +41,7 @@ class ModelRouter:
         self.allow_cloud_for_private = allow_cloud_for_private
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
+        self.governor = governor
         self._lock = threading.Lock()
         self._circuits: dict[str, CircuitState] = {name: CircuitState() for name in providers}
 
@@ -90,6 +92,8 @@ class ModelRouter:
                 continue
             if sensitivity == DataSensitivity.PRIVATE and prov.kind in ("cloud", "hybrid_cli") and not self.allow_cloud_for_private:
                 continue
+            if self.governor is not None and prov.kind in ("cloud", "hybrid_cli") and self.governor.is_budget_exceeded():
+                continue
             if self._is_circuit_open(name):
                 continue
             out.append(name)
@@ -119,6 +123,15 @@ class ModelRouter:
                 res = prov.generate(prompt, system=system, json_schema=json_schema)
                 if res.get("ok"):
                     self._record_success(name)
+                    if self.governor is not None:
+                        try:
+                            self.governor.record_api_usage(
+                                provider=name,
+                                input_chars=len(prompt) + len(system),
+                                output_chars=len(str(res.get("text") or "")),
+                            )
+                        except Exception:
+                            pass
                     return res
                 errors.append(f"{name}: {res.get('error', 'unknown')}")
                 self._record_failure(name)

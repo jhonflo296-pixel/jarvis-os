@@ -12,12 +12,18 @@ from jarvis.core.config import JarvisConfig, load_config
 from jarvis.core.contracts import WorldFact
 from jarvis.core.orchestrator import MissionOrchestrator
 from jarvis.core.planner import CognitivePlanner
+from jarvis.core.resource_governor import HardwareAndCostGovernor
 from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager, SessionState
 from jarvis.execution.batch import register_batch_tools
 from jarvis.execution.executor import SafeToolExecutor
 from jarvis.integrations.hub import IntegrationHub
-from jarvis.intelligence import DeepWorldModelEngine, register_intelligence_suite
+from jarvis.intelligence import (
+    AdaptivePolicyLearner,
+    DeepWorldModelEngine,
+    MemoryLifecycleEngine,
+    register_intelligence_suite,
+)
 from jarvis.memory.ingestion import RagIngestionPipeline
 from jarvis.memory.learning import ContinuousLearningEngine, register_learning_tools
 from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
@@ -178,6 +184,7 @@ class JarvisRuntime:
             "local_offline": LocalHeuristicPlannerProvider(),
         }
         cb_cfg = config.providers_raw.get("circuit_breaker", {})
+        self.governor = HardwareAndCostGovernor(data_dir=self.data_dir)
         self.router = ModelRouter(
             providers,
             priority=list(config.providers_raw.get("default_priority", ["gemini", "openai_compatible", "opencode", "local_offline"])),
@@ -185,6 +192,7 @@ class JarvisRuntime:
             allow_cloud_for_private=config.allow_cloud_for_private_data,
             failure_threshold=int(cb_cfg.get("failure_threshold", 3)),
             cooldown_seconds=float(cb_cfg.get("cooldown_seconds", 30.0)),
+            governor=self.governor,
         )
 
         self.planner = CognitivePlanner(self.router, self.registry)
@@ -242,16 +250,37 @@ class JarvisRuntime:
             quiet_hours=config.quiet_hours,
             rule_evaluator=self._eval_health_rule,
         )
+        self.memory_lifecycle = MemoryLifecycleEngine(
+            store=self.store,
+            retriever=self.rag_retriever,
+            world_model=self.world_model,
+            scheduler=self.scheduler,
+        )
+        self.adaptive_learner = AdaptivePolicyLearner(
+            data_dir=self.data_dir,
+            learning=self.learning,
+            world_model=self.world_model,
+        )
+        self.orchestrator.governor = self.governor
+        self.orchestrator.adaptive_learner = self.adaptive_learner
         register_intelligence_suite(
             self.registry,
             sandbox=self.sandbox,
             world_model=self.world_model,
+            repo_root=config.repo_root,
             paper_engine=self.paper_trading,
             learning=self.learning,
+            retriever=self.rag_retriever,
             router=self.router,
             executor=self.executor,
             scheduler=self.scheduler,
             hermes=self.hermes,
+            supervisor=self.supervisor,
+            store=self.store,
+            metrics=self.metrics,
+            governor=self.governor,
+            memory_lifecycle=self.memory_lifecycle,
+            adaptive_learner=self.adaptive_learner,
             offline_only=config.offline_only,
         )
         self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
@@ -281,9 +310,11 @@ class JarvisRuntime:
             "offline_only": self.config.offline_only,
             "sqlite_schema": self.store.schema_version,
             "tools_registered": len(self.registry.list_specs()),
+            "specialists_count": len(self.supervisor.specialists),
             "providers": self.router.circuit_status(),
             "voice": self.voice.status(),
             "hardware": hw,
+            "resource_governor": self.governor.snapshot(),
             "reconciled_tasks": self.reconcile_report,
         }
 

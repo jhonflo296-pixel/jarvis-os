@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v3.0 (Razonamiento Causal Profundo, Quant Predictivo, Big-Data, Investigación Científica y Sistemas Complejos)
+# PROGRESS — JARVIS v4.0 (Arquitectura Cognitiva General Híbrida, GraphRAG, RL, Multiagente, Ciencia, BI, Robustez y Automejora Supervisada)
 
-## Registro de Fases Completadas (F0 → F18)
+## Registro de Fases Completadas (F0 → F19)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -58,6 +58,12 @@
   - **Quant Predictivo Institucional (`intelligence/quant_forecaster.py`)**: `forecast_market_regime_and_risk` con exponente de Hurst (`R/S`), volatilidad EWMA ($\lambda=0.94$) + Parkinson, ensamble `AR(3)` + momentum + reversión, `2,500` simulaciones Block-Bootstrap con VaR/CVaR 95–99% y Half-Kelly.
   - **Analítica Big-Data, Investigación Científica y Solucionador de Sistemas (`intelligence/data_analytics.py`, `scientific_research.py`, `systems_solver.py`)**: `analyze_complex_dataset` (CSV/TSV/JSONL/SQLite con MAD+IQR, correlaciones y regresión Ridge), `synthesize_scientific_research` (LaTeX/TXT/MD/PDF + `arXiv` y `Crossref` con citas `[n]`), `solve_and_automate_complex_workflow` + especialistas `quant`, `data_science` y `research`, rutas `/v1/intelligence/*`, `/v1/trading/quant-forecast`, `/v1/data/analyze`, `/v1/research/synthesize`, `/v1/workflows/solve-automate` y botones en Desktop UI.
   - **Verificación v3.0**: `ruff check` (`0` errores), `scripts/test.ps1` (**`72/72` pruebas aprobadas**) y `--doctor` (**`59` herramientas registradas**, `sqlite_schema: 2`).
+
+- [x] **F19 — Arquitectura Cognitiva General Híbrida v4.0 (19 Secciones + Robustez / Tolerancia a Fallos)**:
+  - **Gobernador Hardware/Coste (`src/jarvis/core/resource_governor.py`) y Router (`src/jarvis/core/router.py`)**: perfiles híbridos Local+Cloud para Windows 11 · Intel i5-1235U · 7.68 GB RAM, tabla de ubicación de cargas, ledger diario de costo USD (`api_cost_ledger.json`) y fallback automático a `local_offline`.
+  - **Núcleo Neuro-Simbólico, GraphRAG, RL, Ciencia 10-Pasos, BI/Fraude, Automejora y Evaluación L01–L07**: implementados en `neuro_symbolic.py`, `graph_lifecycle.py`, `adaptive_learning.py`, `scientific_method.py`, `business_intel.py`, `self_improvement.py` (con bloqueo estricto `R3` sobre `src/jarvis/security/`) y `cognitive_eval.py` (nivel real **L06 — Jarvis Researcher**, sin afirmar AGI L07).
+  - **Malla Multiagente (`supervisor.py`), Tolerancia a Fallos (`orchestrator.py`), API (`routes.py`), Voz (`live_session.py`) y UI (`desktop.py`)**: `28` especialistas (`25` roles v4.0 + alias), limitación dinámica de oleadas paralelas, recuperación fallback ante fallos transitorios sin omitir políticas `R2`/`R3`, `9` endpoints FastAPI v4.0, `7` herramientas nuevas en Gemini Live (`66` herramientas totales) y botón de evaluación cognitiva en Tab 5.
+  - **Verificación v4.0**: `ruff check` (`0` errores), `scripts/test.ps1` (**`80/80` pruebas aprobadas**) y `--doctor` (**`66` herramientas registradas**, `specialists_count: 28`, `resource_governor` activo, `sqlite_schema: 2`).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

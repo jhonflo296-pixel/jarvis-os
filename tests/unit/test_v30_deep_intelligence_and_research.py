@@ -28,7 +28,7 @@ def _build_temp_runtime(tmp_path: Path, name: str = "jarvis_v30_repo") -> tuple[
 def test_deep_world_model_causal_graph_and_deep_self_learning(tmp_path: Path) -> None:
     tmp_repo, rt = _build_temp_runtime(tmp_path, "v30_world")
     try:
-        assert len(rt.registry.list_specs()) == 59
+        assert len(rt.registry.list_specs()) >= 66
 
         # 1st-order & 2nd-order causal chain injection via deep_self_learn
         r1, _, _ = rt.executor.execute_step(

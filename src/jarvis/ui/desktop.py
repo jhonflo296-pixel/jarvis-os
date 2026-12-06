@@ -279,9 +279,14 @@ class JarvisMainWindow(QMainWindow):
         self.aud_view = QTextEdit()
         self.aud_view.setReadOnly(True)
         aud_lay.addWidget(self.aud_view)
+        aud_btns = QHBoxLayout()
         b_aud_ref = QPushButton("Refrescar Auditoría")
         b_aud_ref.clicked.connect(self._refresh_audit)
-        aud_lay.addWidget(b_aud_ref)
+        b_cog_eval = QPushButton("Evaluar Nivel Cognitivo (v4.0)")
+        b_cog_eval.clicked.connect(self._run_cognitive_eval_from_ui)
+        aud_btns.addWidget(b_aud_ref)
+        aud_btns.addWidget(b_cog_eval)
+        aud_lay.addLayout(aud_btns)
         self.tabs.addTab(tab_aud, "Auditoría y Rutinas")
 
         # Tab 6: Persistent Permissions & Allowed Apps
@@ -798,6 +803,7 @@ class JarvisMainWindow(QMainWindow):
             f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
             f"Monitores detectados ({len(mons)}): {mons[:4]}",
             f"Perfiles Chrome descubiertos: {len(profs)}",
+            f"Malla Multiagente Activa: {len(self.runtime.supervisor.specialists)} roles especializados (router único de baja RAM)",
             f"Participante Meet Autónomo: perfil='{mp_st['profile_dir']}' | sesion_guardada={mp_st['has_saved_profile_state']} | en_llamada={mp_st['is_active_in_call']} | integrantes={mp_st['participants']}",
             "\nConectores e Integraciones Modulares:",
         ]
@@ -872,12 +878,16 @@ class JarvisMainWindow(QMainWindow):
     def _refresh_telemetry(self) -> None:
         hw = collect_real_hardware_telemetry()
         prov = self.runtime.router.circuit_status()
+        gov = self.runtime.governor.snapshot()
+        ha = gov["hardware_adaptation"]
+        led = gov["cost_ledger"]
         lines = [
             f"OS: {hw['os']} | CPU: {hw['cpu']['name']} ({hw['cpu']['usage_percent']}%)",
             f"RAM: {hw['ram']['available_gb']} GB libres / {hw['ram']['total_gb']} GB ({hw['ram']['used_percent']}%)",
             f"Disco C: {hw['disk_c']['free_gb']} GB libres / {hw['disk_c']['total_gb']} GB",
             f"GPUs: {hw['gpu']['adapters']} | CUDA VRAM disponible: {hw['gpu']['cuda_vram_available']}",
             f"Sensor Térmico: available={hw['temperatures']['available']} | Batería: {hw['battery']}",
+            f"Gobernador Hardware/Costos: tier={ha['recommended_tier']} | max_workers={ha['max_concurrent_workers']} | ahorro={ha['energy_saver_mode']} | gasto=${led['estimated_usd']}/${gov['daily_usd_limit']} USD",
             "\nProveedores de Modelos:",
         ]
         for k, v in prov.items():
@@ -1014,6 +1024,26 @@ class JarvisMainWindow(QMainWindow):
             for e in self.runtime.audit.list_recent(40)
         ]
         self.aud_view.setPlainText("\n".join(lines))
+
+    def _run_cognitive_eval_from_ui(self) -> None:
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_cog_eval",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="evaluate_cognitive_maturity",
+            arguments={},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if res.ok and out.get("ok"):
+            axes = "\n".join(f"  • {k}: {v}/100" for k, v in (out.get("benchmark_axes") or {}).items())
+            self.aud_view.setPlainText(
+                f"EVALUACIÓN COGNITIVA JARVIS v4.0\n"
+                f"Nivel: {out.get('evolution_level')} | Score Global: {out.get('overall_score')}/100\n"
+                f"Herramientas: {out.get('tools_registered')} | Roles Multiagente: {out.get('multiagent_roles')}\n\n"
+                f"Ejes Verificados:\n{axes}\n\n"
+                f"Brecha hacia L07 AGI: {out.get('gap_to_level_07_agi', '')}"
+            )
 
 
 def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:

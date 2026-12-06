@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+from jarvis.intelligence.adaptive_learning import AdaptivePolicyLearner, register_adaptive_learning_tool
+from jarvis.intelligence.business_intel import register_business_intel_tool
+from jarvis.intelligence.cognitive_eval import register_cognitive_eval_tool
 from jarvis.intelligence.data_analytics import register_data_analytics_tool
+from jarvis.intelligence.neuro_symbolic import register_neuro_symbolic_tool
 from jarvis.intelligence.quant_forecaster import register_quant_forecaster_tool
+from jarvis.intelligence.scientific_method import register_scientific_method_tool
 from jarvis.intelligence.scientific_research import register_scientific_research_tool
+from jarvis.intelligence.self_improvement import (
+    SupervisedSelfImprovementEngine,
+    register_self_improvement_tool,
+)
 from jarvis.intelligence.systems_solver import register_systems_solver_tool
 from jarvis.intelligence.world_cognition import DeepWorldModelEngine, register_world_cognition_tools
+from jarvis.memory.graph_lifecycle import MemoryLifecycleEngine, register_memory_lifecycle_tool
 from jarvis.security.sandbox import PathSandbox
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.trading import PaperTradingEngine
@@ -17,15 +28,23 @@ def register_intelligence_suite(
     *,
     sandbox: PathSandbox,
     world_model: DeepWorldModelEngine,
+    repo_root: Path | None = None,
     paper_engine: PaperTradingEngine | None = None,
     learning: Any = None,
+    retriever: Any = None,
     router: Any = None,
     executor: Any = None,
     scheduler: Any = None,
     hermes: Any = None,
+    supervisor: Any = None,
+    store: Any = None,
+    metrics: Any = None,
+    governor: Any = None,
+    memory_lifecycle: MemoryLifecycleEngine | None = None,
+    adaptive_learner: AdaptivePolicyLearner | None = None,
     offline_only: bool = False,
 ) -> None:
-    """Registers all 6 JARVIS v3.0 cognitive, quantitative, big-data, scientific, and systems tools."""
+    """Registers all 13 JARVIS v3.0 + v4.0 cognitive, quant, big-data, science, RL, BI, and evaluation tools."""
     register_world_cognition_tools(registry, engine=world_model)
     register_quant_forecaster_tool(registry, paper_engine=paper_engine)
     register_data_analytics_tool(registry, sandbox=sandbox)
@@ -43,6 +62,34 @@ def register_intelligence_suite(
         scheduler=scheduler,
         hermes=hermes,
     )
+    register_neuro_symbolic_tool(registry, rag_retriever=retriever)
+    register_scientific_method_tool(registry, sandbox=sandbox, learning=learning, retriever=retriever)
+    register_business_intel_tool(registry, sandbox=sandbox)
+    if memory_lifecycle is not None:
+        register_memory_lifecycle_tool(registry, engine=memory_lifecycle)
+    if adaptive_learner is not None:
+        register_adaptive_learning_tool(registry, engine=adaptive_learner)
+    si_engine = SupervisedSelfImprovementEngine(
+        repo_root=repo_root or Path.cwd(),
+        router=router,
+        metrics=metrics,
+        governor=governor,
+    )
+    register_self_improvement_tool(registry, engine=si_engine)
+    register_cognitive_eval_tool(
+        registry,
+        supervisor=supervisor,
+        sandbox=sandbox,
+        store=store,
+        governor=governor,
+        world_model=world_model,
+    )
 
 
-__all__ = ["DeepWorldModelEngine", "register_intelligence_suite"]
+__all__ = [
+    "AdaptivePolicyLearner",
+    "DeepWorldModelEngine",
+    "MemoryLifecycleEngine",
+    "SupervisedSelfImprovementEngine",
+    "register_intelligence_suite",
+]

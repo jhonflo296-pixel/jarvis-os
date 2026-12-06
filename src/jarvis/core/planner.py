@@ -77,6 +77,12 @@ class CognitivePlanner:
                 "investigación académica", "investigacion academica", "texto científico", "texto cientifico",
                 "sintetiza estudios", "arxiv", "bibliografía", "bibliografia",
                 "resuelve y automatiza", "automatiza el flujo", "integra el flujo", "problema complejo",
+                "bayes", "teorema de bayes", "lógica", "logica", "alucinación", "alucinacion", "ecuación", "ecuacion",
+                "integral", "graphrag", "consolida memoria", "corrige memoria", "autobiográf",
+                "recompensa", "few-shot", "fraude", "benford", "demanda", "sentimiento", "competidor",
+                "experimento científico", "experimento cientifico", "hipótesis", "hipotesis",
+                "audita tu código", "audita tu codigo", "automejora", "nivel cognitivo", "benchmark cognitivo",
+                "arc-agi", "gpqa", "gobernador de recursos", "costo de api",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

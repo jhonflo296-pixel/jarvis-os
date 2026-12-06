@@ -163,6 +163,85 @@ class WorkflowAutomateBody(BaseModel):
     crystallize_skill: bool = True
 
 
+class NeuroSymbolicBody(BaseModel):
+    mode: str = "math"
+    expression: str = ""
+    variables: dict[str, float] = {}
+    quadratic: list[float] | None = None
+    integrate_bounds: list[float] | None = None
+    var_name: str = "x"
+    prior_h: float = 0.5
+    likelihood_e_given_h: float = 0.8
+    likelihood_e_given_not_h: float = 0.2
+    premises: list[str] = []
+    facts: dict[str, bool] = {}
+    conclusion: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    point_a: list[float] = []
+    point_b: list[float] = []
+    candidate_text: str = ""
+    evidence_texts: list[str] = []
+    discipline: str = ""
+    question: str = ""
+
+
+class MemoryLifecycleBody(BaseModel):
+    action: str = "graph_query"
+    query: str = ""
+    limit: int = 8
+    key: str = ""
+    corrected_content: str = ""
+    reason: str = ""
+    event_summary: str = ""
+    outcome: str = "succeeded"
+    min_confidence: float = 0.25
+
+
+class AdaptiveRLBody(BaseModel):
+    action: str = "recommend_strategy"
+    domain: str = "general"
+    strategy: str = "default"
+    reward: float = 0.5
+    candidates: list[str] | None = None
+    examples: list[dict[str, Any]] = []
+    rule_name: str = "few_shot_rule"
+    query_input: Any = None
+    error_signature: str = ""
+    root_cause: str = ""
+    prevention_rule: str = ""
+
+
+class ScientificExperimentBody(BaseModel):
+    problem: str
+    null_hypothesis: str = ""
+    alt_hypothesis: str = ""
+    control_values: list[float] | None = None
+    treatment_values: list[float] | None = None
+    n_samples: int = 80
+    effect_size_sim: float = 0.6
+    seed: int = 42
+    alpha: float = 0.05
+    export_report_path: str = ""
+
+
+class BusinessIntelBody(BaseModel):
+    mode: str = "fraud_detection"
+    amounts: list[float] = []
+    file_path: str = ""
+    amount_column: str = "amount"
+    series: list[float] = []
+    horizon_periods: int = 6
+    texts: list[str] = []
+    competitors: list[dict[str, Any]] = []
+
+
+class SelfImproveBody(BaseModel):
+    action: str = "audit_codebase"
+    target_file: str = ""
+    improvement_goal: str = ""
+
+
 class MeetingControlBody(BaseModel):
     action: str = "status"
     chat_message: str = ""
@@ -540,5 +619,115 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
         if not res.ok or not out.get("ok"):
             raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
         return out
+
+    @app.post("/v1/intelligence/neuro-symbolic", dependencies=[auth_dep])
+    def intelligence_neuro_symbolic(body: NeuroSymbolicBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_neuro_symbolic",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="neuro_symbolic_reason_and_verify",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/memory/lifecycle", dependencies=[auth_dep])
+    def memory_lifecycle(body: MemoryLifecycleBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_mem_lifecycle",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="manage_memory_lifecycle",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/learning/adapt-rl", dependencies=[auth_dep])
+    def learning_adapt_rl(body: AdaptiveRLBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_adapt_rl",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="adapt_from_feedback_and_rl",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/science/experiment", dependencies=[auth_dep])
+    def science_experiment(body: ScientificExperimentBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_sci_exp",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="run_scientific_experiment_cycle",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/business/intel", dependencies=[auth_dep])
+    def business_intel(body: BusinessIntelBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_bi_intel",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="run_business_and_fraud_intel",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/system/self-improve", dependencies=[auth_dep])
+    def system_self_improve(body: SelfImproveBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_self_improve",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="supervised_self_improve",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/system/cognitive-maturity", dependencies=[auth_dep])
+    def system_cognitive_maturity() -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_cog_eval",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="evaluate_cognitive_maturity",
+            arguments={},
+            mode=OperatingMode.OPERATOR,
+        )
+        return res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+
+    @app.get("/v1/system/governor", dependencies=[auth_dep])
+    def system_governor() -> dict[str, Any]:
+        return runtime.governor.snapshot()
+
+    @app.get("/v1/agents/roles", dependencies=[auth_dep])
+    def agents_roles() -> dict[str, Any]:
+        return {"count": len(runtime.supervisor.specialists), "roles": runtime.supervisor.list_roles()}
 
     return app

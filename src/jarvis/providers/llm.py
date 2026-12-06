@@ -260,7 +260,17 @@ class LocalHeuristicPlannerProvider:
             })
         elif any(k in unquoted_low for k in ("delega a", "delega al", "subagente")):
             role, tool_name, tool_args = "memory", "session_search", {"query": goal_text}
-            if "quant" in unquoted_low or "cvar" in unquoted_low or "hurst" in unquoted_low:
+            if "critic" in unquoted_low or "alucinac" in unquoted_low:
+                role, tool_name, tool_args = "critic", "neuro_symbolic_reason_and_verify", {"mode": "audit_hallucination", "candidate_text": goal_text}
+            elif "cientif" in unquoted_low or "experimento" in unquoted_low or "scientific" in unquoted_low:
+                role, tool_name, tool_args = "scientific", "run_scientific_experiment_cycle", {"problem": goal_text}
+            elif "financ" in unquoted_low or "fraude" in unquoted_low:
+                role, tool_name, tool_args = "finance", "evaluate_financial_scenario", {"capital_usd": 10000.0}
+            elif "conocim" in unquoted_low or "graphrag" in unquoted_low or "knowledge" in unquoted_low:
+                role, tool_name, tool_args = "knowledge", "manage_memory_lifecycle", {"action": "graph_query", "query": goal_text}
+            elif "aprend" in unquoted_low or "learning" in unquoted_low:
+                role, tool_name, tool_args = "learning", "adapt_from_feedback_and_rl", {"action": "recommend_strategy", "domain": "general"}
+            elif "quant" in unquoted_low or "cvar" in unquoted_low or "hurst" in unquoted_low:
                 role, tool_name, tool_args = "quant", "forecast_market_regime_and_risk", {"symbol": "BTC"}
             elif "datos" in unquoted_low or "data_science" in unquoted_low:
                 role, tool_name, tool_args = "data_science", "list_directory", {"path": "."}
@@ -280,6 +290,83 @@ class LocalHeuristicPlannerProvider:
                 "tool_name": "delegate_subagent_task",
                 "arguments": {"role": role, "tool_name": tool_name, "arguments": tool_args},
                 "expected_outcome": "Subtarea ejecutada dentro del perímetro del especialista",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "evalua tu nivel cognitivo",
+                "evalúa tu nivel cognitivo",
+                "benchmark cognitivo",
+                "nivel de inteligencia",
+                "madurez cognitiva",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Evaluar madurez cognitiva multi-eje (ARC/GPQA/MMLU/Safety)",
+                "tool_name": "evaluate_cognitive_maturity",
+                "arguments": {},
+                "expected_outcome": "Puntuación por benchmark y nivel L01-L07 medidos",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("audita tu código", "audita tu codigo", "automejora supervisada", "compara modelos")):
+            si_act = "compare_models" if "compara modelos" in unquoted_low else "audit_codebase"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Automejora supervisada ({si_act})",
+                "tool_name": "supervised_self_improve",
+                "arguments": {"action": si_act},
+                "expected_outcome": "Auditoría AST o comparativa sin tocar núcleo de seguridad",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("graphrag", "consolida memoria", "corrige memoria", "poda memoria", "memoria prospectiva")):
+            m_act = "consolidate" if "consolida" in unquoted_low else ("prune_stale" if "poda" in unquoted_low else ("prospective_status" if "prospectiva" in unquoted_low else "graph_query"))
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Gestionar ciclo avanzado de memoria ({m_act})",
+                "tool_name": "manage_memory_lifecycle",
+                "arguments": {"action": m_act, "query": goal_text},
+                "expected_outcome": "Memoria GraphRAG / ciclo vital ejecutado",
+                "idempotent": m_act in ("graph_query", "prospective_status"),
+            })
+        elif any(k in unquoted_low for k in ("experimento científico", "experimento cientifico", "prueba hipótesis", "prueba hipotesis")):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Ejecutar método científico reproducible (10 pasos)",
+                "tool_name": "run_scientific_experiment_cycle",
+                "arguments": {"problem": goal_text},
+                "expected_outcome": "Hipótesis H0/H1 contrastada con t-Welch, p-valor y Cohen d",
+                "idempotent": False,
+            })
+        elif any(k in unquoted_low for k in ("teorema de bayes", "bayesiano", "audita alucinaciones", "verifica alucinaciones")):
+            ns_mode = "audit_hallucination" if "alucinac" in unquoted_low else "bayes"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Motor neuro-simbólico ({ns_mode})",
+                "tool_name": "neuro_symbolic_reason_and_verify",
+                "arguments": {"mode": ns_mode, "candidate_text": goal_text, "question": goal_text},
+                "expected_outcome": "Cálculo exacto bayesiano o auditoría de grounding",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("mejor estrategia rl", "detecta brechas activas", "que necesitas aprender")):
+            rl_act = "detect_knowledge_gaps" if ("brechas" in unquoted_low or "necesitas aprender" in unquoted_low) else "recommend_strategy"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Aprendizaje adaptativo UCB1 ({rl_act})",
+                "tool_name": "adapt_from_feedback_and_rl",
+                "arguments": {"action": rl_act, "domain": "general"},
+                "expected_outcome": "Recomendación RL o preguntas de aprendizaje activo",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("analiza sentimiento", "detecta fraude benford")):
+            bi_mode = "sentiment" if "sentimiento" in unquoted_low else "fraud_detection"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Inteligencia comercial/fraude ({bi_mode})",
+                "tool_name": "run_business_and_fraud_intel",
+                "arguments": {"mode": bi_mode, "texts": [goal_text] if bi_mode == "sentiment" else []},
+                "expected_outcome": "Métrica comercial o de riesgo calculada",
                 "idempotent": True,
             })
         elif any(
