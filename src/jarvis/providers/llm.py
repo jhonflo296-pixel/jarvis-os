@@ -53,7 +53,10 @@ class LocalHeuristicPlannerProvider:
         return True
 
     _COMPOUND_CONNECTOR_RE = re.compile(
-        r"\s+(?:y\s+adem[aá]s|y\s+tambi[eé]n|al\s+mismo\s+tiempo|en\s+paralelo|y\s+luego|luego|y\s+despu[eé]s|despu[eé]s)\s+|\s*;\s*",
+        r"\s+(?:y\s+adem[aá]s|y\s+tambi[eé]n|al\s+mismo\s+tiempo|en\s+paralelo|y\s+luego|luego|y\s+despu[eé]s|despu[eé]s)\s+"
+        r"|\s*;\s*"
+        r"|,\s*(?=(?:abre|abrir|entra\s+a|ve\s+a|inicia|ejecuta|enfoca)\b)"
+        r"|\s+y\s+(?=(?:abre|abrir|entra\s+a|ve\s+a|inicia|ejecuta|enfoca)\b)",
         flags=re.IGNORECASE,
     )
     _SEQUENTIAL_RE = re.compile(r"^\s*(?:y\s+)?(?:luego|despu[eé]s)\s*$", flags=re.IGNORECASE)
@@ -61,6 +64,130 @@ class LocalHeuristicPlannerProvider:
         "aprende", "capta", "captura", "recuerda siempre", "guarda esta regla",
         "ten en cuenta", "crea una skill", "crea skill", "mejora la skill", "parcha la skill",
     )
+    _WEB_SITE_PATTERNS: tuple[tuple[str, str], ...] = (
+        ("tradingview", "https://www.tradingview.com/chart/"),
+        ("binance", "https://www.binance.com"),
+        ("facebook", "https://www.facebook.com"),
+        ("youtube", "https://www.youtube.com"),
+        ("instagram", "https://www.instagram.com/direct/inbox/"),
+        ("whatsapp", "https://web.whatsapp.com"),
+        ("messenger", "https://www.messenger.com"),
+        ("gmail", "https://mail.google.com"),
+        ("chatgpt", "https://chatgpt.com"),
+        ("github", "https://github.com"),
+        ("twitter", "https://x.com/messages"),
+        ("x.com", "https://x.com/messages"),
+        ("discord", "https://discord.com/channels/@me"),
+        ("linkedin", "https://www.linkedin.com/messaging/"),
+        ("tiktok", "https://www.tiktok.com/messages"),
+        ("reddit", "https://www.reddit.com/chat"),
+        ("netflix", "https://www.netflix.com"),
+        ("spotify", "https://open.spotify.com"),
+        ("twitch", "https://www.twitch.tv"),
+        ("amazon", "https://www.amazon.com"),
+        ("canva", "https://www.canva.com"),
+        ("notion", "https://www.notion.so"),
+        ("drive", "https://drive.google.com"),
+        ("maps", "https://maps.google.com"),
+        ("google finance", "https://www.google.com/finance/"),
+        ("yahoo finance", "https://finance.yahoo.com/"),
+        ("investing", "https://www.investing.com/"),
+        ("google.com", "https://www.google.com"),
+    )
+
+    @classmethod
+    def _extract_web_targets(cls, text: str) -> list[str]:
+        clean = (text or "").strip()
+        low = clean.lower()
+        matches: list[tuple[int, str]] = []
+        seen_urls: set[str] = set()
+
+        for m in re.finditer(r"https?://[^\s'\",;]+", clean, flags=re.IGNORECASE):
+            url = m.group(0).rstrip(").;")
+            if url.lower() not in seen_urls:
+                seen_urls.add(url.lower())
+                matches.append((m.start(), url))
+
+        for m in re.finditer(r"\bwww\.[a-z0-9\-]+(?:\.[a-z]{2,})+(?:/[^\s'\",;]*)?", low):
+            url = f"https://{m.group(0)}"
+            if url not in seen_urls:
+                seen_urls.add(url)
+                matches.append((m.start(), url))
+
+        for kw, url in cls._WEB_SITE_PATTERNS:
+            for m in re.finditer(rf"\b{re.escape(kw)}\b", low):
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    matches.append((m.start(), url))
+                break
+
+        if not seen_urls and any(t in low for t in ("acciones", "bolsa")):
+            matches.append((0, "https://www.tradingview.com/chart/"))
+
+        matches.sort(key=lambda item: item[0])
+        return [u for _pos, u in matches]
+
+    @staticmethod
+    def _extract_chrome_profile_hint(text: str) -> str:
+        low = (text or "").lower()
+        email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", text or "")
+        if email_m:
+            return email_m.group(0)
+        if "chanchito" in low:
+            return "chanchito"
+        if "cerdito" in low:
+            return "cerdito"
+        if any(k in low for k in ("predeterminado", "principal", "default")):
+            return "Default"
+        return ""
+
+    @staticmethod
+    def _merge_browser_cascade(all_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Merges bare Chrome+profile opener steps directly into requested website opener steps."""
+        bare_ids: set[str] = set()
+        bare_deps: dict[str, list[str]] = {}
+        has_specific_site = False
+        shared_profile = ""
+
+        for st in all_steps:
+            if st.get("tool_name") != "open_browser_url":
+                continue
+            args = st.get("arguments") or {}
+            prof = str(args.get("profile_hint") or "").strip()
+            if prof and not shared_profile:
+                shared_profile = prof
+            url = str(args.get("url") or "").strip().lower()
+            if url in ("", "https://www.google.com", "https://www.google.com/"):
+                sid = str(st.get("step_id") or "")
+                bare_ids.add(sid)
+                bare_deps[sid] = list(st.get("depends_on") or [])
+            else:
+                has_specific_site = True
+
+        if not (has_specific_site and bare_ids):
+            return all_steps
+
+        merged: list[dict[str, Any]] = []
+        for st in all_steps:
+            sid = str(st.get("step_id") or "")
+            if sid in bare_ids:
+                continue
+            sc = dict(st)
+            if sc.get("tool_name") == "open_browser_url":
+                args_copy = dict(sc.get("arguments") or {})
+                if shared_profile and not str(args_copy.get("profile_hint") or "").strip():
+                    args_copy["profile_hint"] = shared_profile
+                    sc["title"] = f"Abrir Chrome ({shared_profile}) en {args_copy.get('url')}"
+                sc["arguments"] = args_copy
+            deps_out: list[str] = []
+            for dep in sc.get("depends_on") or []:
+                if dep in bare_ids:
+                    deps_out.extend(d for d in bare_deps.get(dep, []) if d not in bare_ids)
+                else:
+                    deps_out.append(dep)
+            sc["depends_on"] = list(dict.fromkeys(deps_out))
+            merged.append(sc)
+        return merged
 
     def _split_compound_clauses(self, goal_text: str) -> list[tuple[str, bool]]:
         """Splits multi-clause commands outside quotes into `(clause, depends_on_prev)` pairs."""
@@ -117,7 +244,8 @@ class LocalHeuristicPlannerProvider:
                 remapped.append(sc)
             all_steps.extend(remapped)
             last_step_ids = [s["step_id"] for s in remapped]
-        return all_steps, complete and len(all_steps) > 0
+        merged = self._merge_browser_cascade(all_steps)
+        return merged, complete and len(merged) > 0
 
     def try_fast_plan(self, goal_text: str, registry: Any) -> list[dict[str, Any]] | None:
         """Returns deterministic DAG steps in <1 ms when all clauses resolve cleanly against registered tools."""
@@ -1043,23 +1171,24 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Veredicto, puntuación -100..100, entrada, SL y TP",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")):
-            email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
-            prof_hint = email_m.group(0) if email_m else ("chanchito" if "chanchito" in unquoted_low else "")
-            if any(t in unquoted_low for t in ("trading", "acciones", "bolsa", "tradingview")):
-                target_url = "https://www.tradingview.com/chart/"
-            elif "binance" in unquoted_low:
-                target_url = "https://www.binance.com"
-            else:
-                target_url = "https://www.google.com"
-            steps.append({
-                "step_id": "s1",
-                "title": f"Abrir Chrome ({prof_hint or 'perfil actual'}) en {target_url}",
-                "tool_name": "open_browser_url",
-                "arguments": {"url": target_url, "profile_hint": prof_hint},
-                "expected_outcome": "Ventana de Chrome abierta en perfil y URL solicitados",
-                "idempotent": False,
-            })
+        elif (
+            any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com"))
+            or (
+                any(v in unquoted_low for v in ("abre ", "abrir ", "entra ", "ve a "))
+                and bool(self._extract_web_targets(goal_text))
+            )
+        ):
+            prof_hint = self._extract_chrome_profile_hint(goal_text)
+            web_targets = self._extract_web_targets(goal_text) or ["https://www.google.com"]
+            for target_url in web_targets:
+                steps.append({
+                    "step_id": f"{step_prefix}{len(steps) + 1}",
+                    "title": f"Abrir Chrome ({prof_hint or 'perfil actual'}) en {target_url}",
+                    "tool_name": "open_browser_url",
+                    "arguments": {"url": target_url, "profile_hint": prof_hint},
+                    "expected_outcome": "Ventana de Chrome abierta en perfil y URL solicitados",
+                    "idempotent": False,
+                })
         elif any(k in unquoted_low for k in ("analiza ", "cotización", "precio de", "btc", "eth", "rsi", "macd")):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
@@ -1222,7 +1351,31 @@ class LocalHeuristicPlannerProvider:
         }
 
 
-class GeminiProvider:
+class _LazyHttpClientMixin:
+    """Delays creating `httpx.Client` (and loading Windows SSL roots) until first HTTP call."""
+
+    _http_client: httpx.Client | None = None
+    _http_timeout: float = 12.0
+
+    @property
+    def _http(self) -> httpx.Client:
+        if self._http_client is None:
+            self._http_client = httpx.Client(
+                timeout=self._http_timeout,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+        return self._http_client
+
+    def close(self) -> None:
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
+
+
+class GeminiProvider(_LazyHttpClientMixin):
     """Google Gemini API provider using the Interactions API (`v1/interactions`)."""
 
     name = "gemini"
@@ -1240,16 +1393,8 @@ class GeminiProvider:
         self.model = model
         self.api_base = api_base.rstrip("/")
         self._metrics = metrics
-        self._http = httpx.Client(
-            timeout=12.0,
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-        )
-
-    def close(self) -> None:
-        try:
-            self._http.close()
-        except Exception:
-            pass
+        self._http_client = None
+        self._http_timeout = 12.0
 
     def is_available(self) -> bool:
         return bool(self._secrets.get_secret("GEMINI_API_KEY"))
@@ -1316,7 +1461,7 @@ class GeminiProvider:
             return {"ok": False, "error": f"Error de conexión Gemini: {type(exc).__name__}"}
 
 
-class OpenAICompatibleProvider:
+class OpenAICompatibleProvider(_LazyHttpClientMixin):
     """Adapter for local OpenAI-compatible servers (Ollama/LM Studio/llama.cpp) or OpenAI API."""
 
     name = "openai_compatible"
@@ -1332,16 +1477,8 @@ class OpenAICompatibleProvider:
         self._secrets = secrets
         self.api_base = api_base.rstrip("/")
         self.model = model
-        self._http = httpx.Client(
-            timeout=12.0,
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-        )
-
-    def close(self) -> None:
-        try:
-            self._http.close()
-        except Exception:
-            pass
+        self._http_client = None
+        self._http_timeout = 12.0
 
     def is_available(self) -> bool:
         if "127.0.0.1" in self.api_base or "localhost" in self.api_base:
@@ -1408,7 +1545,7 @@ class OpenAICompatibleProvider:
             return {"ok": False, "error": f"Error OpenAI-compatible: {type(exc).__name__}"}
 
 
-class AnthropicProvider:
+class AnthropicProvider(_LazyHttpClientMixin):
     """Configurable Anthropic Messages API adapter (explicit degradation if key missing)."""
 
     name = "anthropic"
@@ -1417,16 +1554,8 @@ class AnthropicProvider:
     def __init__(self, *, secrets: SecretStore, model: str = "claude-haiku-4-5") -> None:
         self._secrets = secrets
         self.model = model
-        self._http = httpx.Client(
-            timeout=12.0,
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-        )
-
-    def close(self) -> None:
-        try:
-            self._http.close()
-        except Exception:
-            pass
+        self._http_client = None
+        self._http_timeout = 12.0
 
     def is_available(self) -> bool:
         return bool(self._secrets.get_secret("ANTHROPIC_API_KEY"))

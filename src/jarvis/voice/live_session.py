@@ -1210,10 +1210,12 @@ REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
 - SALUDOS DE INICIO: En la primera apertura del periodo saluda según la hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); si te reabren en la misma franja del mismo día usa solo "Hola" o "Hola de nuevo" sin repetir el saludo horario.
 
-USO RÁPIDO DE HERRAMIENTAS:
-- Para abrir apps/carpetas ("abre Chrome/Descargas"), archivos, hardware, código o análisis generales usa `execute_jarvis_mission(instruction=...)` o `run_jarvis_tool(tool_name=..., arguments={...})`.
+USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
+- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos, hardware, código o análisis generales usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con toda la orden completa.
+- EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. PROHIBIDO decir "estoy abriendo Google", "ya abrí Chrome, ahora voy a abrir Facebook" ni relatos intermedios.
+- CONFIRMACIÓN ÚNICA AL FINAL: recién cuando la herramienta termine y regrese con el resultado completo, di UNA sola frase ultra breve ("Listo", "Ya está", "Listo, ya abrí Facebook").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
-- Si algo tarda más de 1 segundo, avisa en 1 frase corta ("¡Ya voy!", "Listo, ya me encargo") antes/durante la llamada.
+- Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa en 1 frase corta ("¡Ya voy!") si tarda más de 1 s.
 - Para ver detalles de pantalla usa `inspect_live_screen_detail`; para escribir en el chat activo usa `type_instant_message`; para herramientas avanzadas (trading `analyze_trading_market`/`forecast_market_regime_and_risk`, memoria `learn_knowledge`/`recall_learned_knowledge`/`session_search`, meta-evaluación `reflective_meta_evaluate_and_decide`, autoevolución `evolve_new_capability`, Chrome `open_chrome_profile_url`/`control_chrome_tabs`, Meet `join_video_meeting`, investigación `autonomous_web_self_learn`/`autonomous_inquiry_loop`) llama a `run_jarvis_tool` con el nombre exacto. Nunca inventes resultados ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
@@ -1348,12 +1350,18 @@ class LiveVoiceBridge:
         self._inquiry_started_in_turn: bool = False
         self._reconnecting_until: float = 0.0
         self._last_active_voice_label: str = ""
-        self._http = httpx.Client(
-            timeout=8.0,
-            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
-        )
+        self._http_client: httpx.Client | None = None
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
+
+    @property
+    def _http(self) -> httpx.Client:
+        if self._http_client is None:
+            self._http_client = httpx.Client(
+                timeout=8.0,
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            )
+        return self._http_client
 
     def _resume_handle_path(self) -> Path | None:
         data_dir = getattr(self.runtime, "data_dir", None)
@@ -1568,10 +1576,12 @@ class LiveVoiceBridge:
                 bus.unsubscribe(self._meet_sub_id)
         except Exception:
             pass
-        try:
-            self._http.close()
-        except Exception:
-            pass
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
 
     def enqueue_pcm(self, data: bytes) -> None:
         if not data or self.runtime.voice.gate.muted:
@@ -2438,7 +2448,6 @@ class LiveVoiceBridge:
         "evolve_new_capability",
         "synthesize_scientific_research",
         "deep_self_learn",
-        "execute_jarvis_mission",
         "solve_and_automate_complex_workflow",
         "analyze_complex_dataset",
         "run_scientific_experiment_cycle",

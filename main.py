@@ -28,9 +28,6 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(_GUI_LOG_FILE, "a", encoding="utf-8", buffering=1)
 
-from jarvis.app import build_runtime  # noqa: E402
-from jarvis.core.contracts import UserRequest  # noqa: E402
-
 STARTUP_LNK = (
     Path(os.environ.get("APPDATA", ""))
     / "Microsoft"
@@ -208,7 +205,7 @@ def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
 
 
 def _prewarm_voice_imports() -> None:
-    """Overlaps heavy Live API & audio imports with SQLite/Qt initialization so voice connects early."""
+    """Overlaps heavy Live API & audio imports with runtime/Qt initialization so voice connects early."""
     try:
         import google.genai  # noqa: F401
         import sounddevice  # noqa: F401
@@ -239,6 +236,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
+
+    from jarvis.app import build_runtime  # noqa: E402
+    from jarvis.core.contracts import UserRequest  # noqa: E402
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     try:

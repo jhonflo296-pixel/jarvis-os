@@ -49,12 +49,25 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "jitsi": "https://meet.jit.si",
     "webex": "https://web.webex.com",
     "whereby": "https://whereby.com",
+    "chatgpt": "https://chatgpt.com",
+    "github": "https://github.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+    "twitch": "https://www.twitch.tv",
+    "amazon": "https://www.amazon.com",
+    "canva": "https://www.canva.com",
+    "notion": "https://www.notion.so",
+    "drive": "https://drive.google.com",
+    "maps": "https://maps.google.com",
 }
 
 DEFAULT_PROFILE_ALIASES: dict[str, str] = {
     "chanchito": "Profile 1",
     "cerdito": "Profile 1",
     "tu chrome": "Default",
+    "predeterminado": "Default",
+    "principal": "Default",
+    "default": "Default",
 }
 
 _CAPTCHA_MARKERS = ("captcha", "recaptcha", "turnstile", "verify you are human", "hcaptcha")
@@ -347,7 +360,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             cmd.append(f"--profile-directory={profile_dir}")
         cmd.append(target_url)
         proc = subprocess.Popen(cmd, shell=False)
-        time.sleep(0.35)
+        time.sleep(0.15)
         focused = focus_chrome_foreground()
         return {
             "opened": target_url,
