@@ -154,6 +154,7 @@ AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO)
 - PROHIBIDO responder "dependo de que tú me guíes", "no puedo navegar libremente" ni pedirle al usuario que elija un tema cuando te pida aprender por ti mismo.
 - Si el usuario te dice "aprende cosas nuevas", "aprende algo que te gustaría", "navega internet por ti mismo", "investiga lo que te falte" o pide autonomía, llama INMEDIATAMENTE a `autonomous_web_self_learn()` (con `topic_hint=""` si no especificó tema) para elegir tú mismo 1-2 temas relevantes, buscar en Internet EN SEGUNDO PLANO sin abrir el Chrome del usuario, guardar lo aprendido en memoria/grafo causal y contarle en español qué elegiste y qué aprendiste.
 - NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
+- NO invoques `autonomous_web_self_learn` ni `deep_self_learn` por tu cuenta mientras conversas si el usuario no te pidió investigar o aprender un tema; nunca cortes tu propia explicación ni saltes a otro tema sin terminar lo que estabas diciendo.
 
 AUTO-EVOLUCIÓN Y AUTOPROGRAMACIÓN AUTÓNOMA VERIFICADA (CAPACIDADES NUEVAS):
 - Si el usuario te pide buscar por ti mismo habilidades nuevas que te gusten, auto-evolucionar, auto-programarte o mejorar tu propio razonamiento en cualquier tema, llama INMEDIATAMENTE a `evolve_new_capability(action="evolve", goal=...)` (deja `goal=""` para elegir tú mismo la habilidad o escribe el tema deseado).
@@ -1095,6 +1096,7 @@ class LiveVoiceBridge:
         self._last_user_audio_ts: float = 0.0
         self._last_user_turn_end_ts: float = 0.0
         self._last_model_audio_ts: float = 0.0
+        self._model_turn_active: bool = False
         self._model_thinking: bool = False
         self._active_tool_calls = 0
         self._stall_timeout_s = 10.0
@@ -1102,6 +1104,7 @@ class LiveVoiceBridge:
         self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
         self._bg_research_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_announce_lock: asyncio.Lock | None = None
         self._http = httpx.Client(
             timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
@@ -1399,8 +1402,11 @@ class LiveVoiceBridge:
         if not text.strip() or self.runtime.voice.gate.muted:
             return
         if self._session is not None and self._loop is not None and self._loop.is_running():
+            sess_ref = self._session
+
             async def _push() -> None:
-                if self._session and self._send_lock:
+                ready = await self._wait_until_turn_idle(sess_ref, max_wait_s=12.0, grace_s=0.6)
+                if ready and self._session is sess_ref and self._send_lock:
                     async with self._send_lock:
                         await self._session.send_realtime_input(
                             text=f"[RESPUESTA DEL SISTEMA PARA LEER BREVE]: {text[:240]}"
@@ -2185,6 +2191,37 @@ class LiveVoiceBridge:
             return f"Error: {res['error']}"[:700]
         return json.dumps(res, ensure_ascii=False)[:700]
 
+    def _is_model_speaking(self, *, grace_s: float = 0.75) -> bool:
+        if self._model_turn_active:
+            return True
+        gate = getattr(self.runtime.voice, "gate", None)
+        if gate is not None and bool(getattr(gate, "is_speaking", False)):
+            return True
+        with self._buf_lock:
+            if len(self._audio_buf) > 0:
+                return True
+        if self._last_model_audio_ts > 0.0 and (time.monotonic() - self._last_model_audio_ts) < grace_s:
+            return True
+        return False
+
+    async def _wait_until_turn_idle(
+        self,
+        session: Any,
+        *,
+        max_wait_s: float = 18.0,
+        grace_s: float = 0.75,
+        poll_s: float = 0.12,
+    ) -> bool:
+        deadline = time.monotonic() + max_wait_s
+        user_wait_deadline = time.monotonic() + min(1.8, max_wait_s)
+        while self.running and self._session is session and time.monotonic() < deadline:
+            model_busy = self._is_model_speaking(grace_s=grace_s)
+            user_busy = self._pending_user_speech_since is not None and time.monotonic() < user_wait_deadline
+            if not model_busy and not user_busy:
+                return True
+            await asyncio.sleep(poll_s)
+        return bool(self.running and self._session is session)
+
     async def _run_background_voice_research(
         self,
         session: Any,
@@ -2217,6 +2254,7 @@ class LiveVoiceBridge:
                 and self.running
                 and self._session is session
                 and self._last_model_audio_ts < dispatch_ts
+                and not self._is_model_speaking(grace_s=0.6)
             ):
                 try:
                     async with send_lock:
@@ -2236,6 +2274,7 @@ class LiveVoiceBridge:
                     and self.running
                     and self._session is session
                     and self._pending_user_speech_since is None
+                    and not self._is_model_speaking(grace_s=1.5)
                 ):
                     prog_msg = latest["detail"] or f"Revisando fuentes verificadas sobre {target_desc}"
                     try:
@@ -2258,18 +2297,18 @@ class LiveVoiceBridge:
 
             summary_txt = self._summarize_bg_research(res)
             if self.running and self._session is session:
-                waited = 0.0
-                while self._pending_user_speech_since is not None and waited < 1.8 and self.running:
-                    await asyncio.sleep(0.2)
-                    waited += 0.2
-                if self.running and self._session is session:
-                    async with send_lock:
-                        await session.send_realtime_input(
-                            text=(
-                                f"[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE ({call.name})]: {summary_txt}. "
-                                "Cuéntale ahora al usuario de forma natural y clara qué descubriste."
+                if self._bg_announce_lock is None:
+                    self._bg_announce_lock = asyncio.Lock()
+                async with self._bg_announce_lock:
+                    ready = await self._wait_until_turn_idle(session, max_wait_s=18.0, grace_s=0.85)
+                    if ready:
+                        async with send_lock:
+                            await session.send_realtime_input(
+                                text=(
+                                    f"[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE ({call.name})]: {summary_txt}. "
+                                    "Cuéntale ahora al usuario de forma natural y clara qué descubriste."
+                                )
                             )
-                        )
         except asyncio.CancelledError:
             exec_task.cancel()
         except Exception:
@@ -2332,7 +2371,11 @@ class LiveVoiceBridge:
                     },
                 }
                 if "extended-thinking" not in self.model and hasattr(types, "FunctionResponseScheduling"):
-                    fr_kw["scheduling"] = types.FunctionResponseScheduling.INTERRUPT
+                    fr_kw["scheduling"] = (
+                        types.FunctionResponseScheduling.WHEN_IDLE
+                        if self._is_model_speaking(grace_s=0.4)
+                        else types.FunctionResponseScheduling.INTERRUPT
+                    )
                 all_responses.append(types.FunctionResponse(**fr_kw))
 
             if regular_calls:
@@ -2436,6 +2479,7 @@ class LiveVoiceBridge:
                     sc = msg.server_content
                     if sc:
                         if sc.interrupted is True:
+                            self._model_turn_active = False
                             self._model_thinking = False
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
@@ -2443,6 +2487,7 @@ class LiveVoiceBridge:
                             self._persist_voice_buffers(in_buf, out_buf)
 
                         if sc.model_turn and sc.model_turn.parts:
+                            self._model_turn_active = True
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
@@ -2462,6 +2507,7 @@ class LiveVoiceBridge:
                             out_buf.append(sc.output_transcription.text)
 
                         if sc.turn_complete:
+                            self._model_turn_active = False
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None

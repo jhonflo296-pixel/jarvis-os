@@ -1291,3 +1291,53 @@ async def test_background_research_anti_silence_ack_and_hermes_default_skills(
         assert len(idx) >= 6
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_background_research_waits_until_model_finishes_speaking_no_self_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge.running = True
+    try:
+        async def _fast_research(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+            await asyncio.sleep(0.15)
+            return {"ok": True, "learned_summary_es": "Resumen completado tras terminar el habla."}
+
+        monkeypatch.setattr(bridge, "_run_voice_tool_body", _fast_research)
+        sent_texts: list[str] = []
+
+        class _FakeNoInterruptSess:
+            async def send_realtime_input(self, **kwargs: Any) -> None:
+                if "text" in kwargs:
+                    sent_texts.append(str(kwargs["text"]))
+
+        fake_sess = _FakeNoInterruptSess()
+        bridge._session = fake_sess
+        dispatch_ts = time.monotonic()
+        bridge._model_turn_active = True
+        rt.voice.gate.is_speaking = True
+        bridge._last_model_audio_ts = dispatch_ts
+
+        task = asyncio.create_task(
+            bridge._run_background_voice_research(
+                fake_sess,
+                asyncio.Lock(),
+                SimpleNamespace(id="r_no_cut", name="autonomous_web_self_learn", args={"topic_hint": "física"}),
+                "física",
+                dispatch_ts=dispatch_ts,
+            )
+        )
+        await asyncio.sleep(0.45)
+        # While JARVIS is still speaking, no completion/progress text may interrupt her own turn
+        assert sent_texts == []
+
+        # Once JARVIS finishes speaking, background summary is delivered cleanly
+        bridge._model_turn_active = False
+        rt.voice.gate.is_speaking = False
+        bridge._last_model_audio_ts = 0.0
+        await asyncio.wait_for(task, timeout=2.5)
+        assert any("[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE" in t for t in sent_texts)
+    finally:
+        bridge.stop()
