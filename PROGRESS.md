@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v4.0 (Arquitectura Cognitiva General Híbrida, GraphRAG, RL, Multiagente, Ciencia, BI, Robustez y Automejora Supervisada)
+# PROGRESS — JARVIS v5.0 (Percepción Continua, Control del Entorno Digital, Cognición Híbrida, GraphRAG, RL y Multiagente)
 
-## Registro de Fases Completadas (F0 → F19)
+## Registro de Fases Completadas (F0 → F20)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -64,6 +64,11 @@
   - **Núcleo Neuro-Simbólico, GraphRAG, RL, Ciencia 10-Pasos, BI/Fraude, Automejora y Evaluación L01–L07**: implementados en `neuro_symbolic.py`, `graph_lifecycle.py`, `adaptive_learning.py`, `scientific_method.py`, `business_intel.py`, `self_improvement.py` (con bloqueo estricto `R3` sobre `src/jarvis/security/`) y `cognitive_eval.py` (nivel real **L06 — Jarvis Researcher**, sin afirmar AGI L07).
   - **Malla Multiagente (`supervisor.py`), Tolerancia a Fallos (`orchestrator.py`), API (`routes.py`), Voz (`live_session.py`) y UI (`desktop.py`)**: `28` especialistas (`25` roles v4.0 + alias), limitación dinámica de oleadas paralelas, recuperación fallback ante fallos transitorios sin omitir políticas `R2`/`R3`, `9` endpoints FastAPI v4.0, `7` herramientas nuevas en Gemini Live (`66` herramientas totales) y botón de evaluación cognitiva en Tab 5.
   - **Verificación v4.0**: `ruff check` (`0` errores), `scripts/test.ps1` (**`80/80` pruebas aprobadas**) y `--doctor` (**`66` herramientas registradas**, `specialists_count: 28`, `resource_governor` activo, `sqlite_schema: 2`).
+
+- [x] **F20 — Percepción Continua y Control del Entorno Digital v5.0 (15 Secciones + Criterios A–L)**:
+  - **Auditoría, Respaldo y Reversión**: etiqueta Git `backup-pre-perception-v5` antes de cambios; corregidos `ScreenCaptureService(excluded_titles=[])`, pérdida de pestañas rápidas en `_stream_screen`, mutex `Local\JARVIS_v4_SingleInstance` en `main.py` y menú/visibilidad en barra de tareas y bandeja (`^`).
+  - **Paquete `src/jarvis/perception/`**: implementados `ContextStore`, `WindowTracker` (`SetWinEventHook` + reconciliación + modos pantalla completa/barra), `ContinuousVisionService` (`mss_gdi` + detección `dxcam`/`winsdk`), `BrowserAdapter` (Chrome/Edge + defensa inyección), `SystemTelemetryService` (`98` apps vía `winreg` + discos/red/GPU/RAM), `AndroidAdapter` (ADB con `R2` en instalación), `DesktopController` (`human_idle_ms` y `manage_clipboard`), `HealthMonitor` y `PerceptionSupervisor` (recuperación tras suspensión).
+  - **Integración Completa y Benchmark**: `6` herramientas nuevas (`72` totales), fast-paths en `planner.py`/`llm.py`, `6` endpoints `/v1/perception/*` + `/v1/system/inventory` + `/v1/android/status`, botón de pausa en UI (`8` pestañas), `benchmark_perception.py` y pruebas `test_v50_continuous_perception.py` (**`89/89`** pruebas aprobadas, `0` errores `ruff`).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

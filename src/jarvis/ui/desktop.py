@@ -177,6 +177,10 @@ class JarvisMainWindow(QMainWindow):
         self.btn_screen.clicked.connect(self._toggle_screen)
         top_bar.addWidget(self.btn_screen)
 
+        self.btn_perc_pause = QPushButton("▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA")
+        self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
+        top_bar.addWidget(self.btn_perc_pause)
+
         self.btn_compact = QPushButton("⚛ MODO ORBE")
         self.btn_compact.clicked.connect(self.switch_to_compact)
         top_bar.addWidget(self.btn_compact)
@@ -828,10 +832,14 @@ class JarvisMainWindow(QMainWindow):
         mons = self.runtime.capture.list_monitors()
         profs = list_chrome_profiles()
         mp_st = self.runtime.meet_participant.status()
+        perc_health = self.runtime.perception.health_snapshot()
+        perc_summary = self.runtime.perception.context_store.compact_voice_summary()
         conns = self.runtime.integrations.list_status()
         tools = self.runtime.registry.list_specs()
         lines = [
             f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
+            f"Percepción Continua v5.0: running={perc_health['running']} | paused={perc_health['paused']} | recuperaciones={perc_health['suspend_recoveries']} | backend={perc_health['vision_backends']['active_backend']}",
+            perc_summary,
             f"Monitores detectados ({len(mons)}): {mons[:4]}",
             f"Perfiles Chrome descubiertos: {len(profs)}",
             f"Malla Multiagente Activa: {len(self.runtime.supervisor.specialists)} roles especializados (router único de baja RAM)",
@@ -854,9 +862,19 @@ class JarvisMainWindow(QMainWindow):
         self.runtime.capture.screen_enabled = not self.runtime.capture.screen_enabled
         self.btn_screen.setText("👁 PANTALLA ON" if self.runtime.capture.screen_enabled else "👁 PANTALLA OFF")
 
+    def _toggle_perception_pause(self) -> None:
+        if self.runtime.perception.context_store.paused:
+            self.runtime.perception.resume()
+            self.btn_perc_pause.setText("▶ PERCEPCIÓN ACTIVA")
+        else:
+            self.runtime.perception.pause()
+            self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
+
     def _trigger_stop(self) -> None:
         if self.runtime.live_voice is not None:
             self.runtime.live_voice.interrupt_audio()
+        self.runtime.perception.emergency_stop()
+        self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
         self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
 
@@ -1089,6 +1107,7 @@ def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
     app.setWindowIcon(_build_orb_icon())
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         app.setQuitOnLastWindowClosed(False)
+        runtime.perception.start_background()
         runtime.start_live_voice()
     win = JarvisMainWindow(runtime)
     if compact:

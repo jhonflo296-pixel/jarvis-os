@@ -830,6 +830,84 @@ VOICE_TOOLS = [
             "required": ["command"],
         },
     ),
+    types.FunctionDeclaration(
+        name="get_digital_context",
+        description="Consulta el almacén vivo del entorno digital: ventana activa, abiertas, pestaña de navegador, pantalla fresca (OCR opcional), hardware y limitaciones reales.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "refresh_vision": {"type": "BOOLEAN"},
+                "with_ocr": {"type": "BOOLEAN"},
+                "include_tabs": {"type": "BOOLEAN"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="get_full_system_inventory",
+        description="Inventario completo del sistema Windows: OS, CPU, GPU/VRAM, RAM, discos, pantallas, adaptadores de red, procesos y software instalado.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "include_software": {"type": "BOOLEAN"},
+                "refresh_static": {"type": "BOOLEAN"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="control_perception_service",
+        description="Pausa, reanuda, detiene por emergencia o consulta salud del servicio continuo de percepción (`pause`, `resume`, `emergency_stop`, `health`, `clear_history`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"action": {"type": "STRING"}, "announce": {"type": "BOOLEAN"}},
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="inspect_browser_context",
+        description="Inspecciona Chrome/Edge (`status`, `list_profiles`, `open_profile`) sin extraer cookies ni contraseñas.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "browser": {"type": "STRING"},
+                "profile_hint": {"type": "STRING"},
+                "url": {"type": "STRING"},
+                "include_tab_strip": {"type": "BOOLEAN"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="manage_clipboard",
+        description="Lee o escribe el portapapeles de Windows (`read`, `write`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"action": {"type": "STRING", "enum": ["read", "write"]}, "text": {"type": "STRING"}},
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="android_device_control",
+        description="Observa o controla dispositivos/emuladores Android autorizados vía ADB (`list_devices`, `status`, `tap`, `text`, `keyevent`, `launch_app`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "serial": {"type": "STRING"},
+                "x": {"type": "INTEGER"},
+                "y": {"type": "INTEGER"},
+                "text": {"type": "STRING"},
+                "keyevent": {"type": "STRING"},
+                "package_or_apk": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
 ]
 
 
@@ -1168,9 +1246,17 @@ class LiveVoiceBridge:
                     if wm_items
                     else ""
                 )
+                perc = getattr(self.runtime, "perception", None)
+                perc_summary = perc.context_store.compact_voice_summary() if perc is not None else ""
+                perc_block = (
+                    "\nCONTEXTO DIGITAL ACTUAL (PERCEPCIÓN EN VIVO):\n" + perc_summary
+                    if perc_summary
+                    else ""
+                )
                 sys_txt = (
                     VOICE_SYSTEM_INSTRUCTION
                     + (f"\nNombre del usuario: {uname}." if uname else "")
+                    + perc_block
                     + learned_block
                     + wm_block
                     + skills_block
@@ -1393,21 +1479,23 @@ class LiveVoiceBridge:
 
         # Contexto e imagen inicial inmediata al abrir sesión
         try:
-            init_title = get_foreground_window_title()
-            if init_title and not self.runtime.capture.is_window_excluded(init_title):
-                self.runtime.capture.last_window_title = init_title
-                async with send_lock:
-                    await session.send_client_content(
-                        turns=types.Content(
-                            role="user",
-                            parts=[types.Part(text=f"[CONTEXTO INICIAL DE PANTALLA]: El usuario está viendo '{init_title}'.")],
-                        ),
-                        turn_complete=False,
-                    )
-                last_sent_title = init_title
-                last_title_sent_ts = time.monotonic()
-            await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
-            last_periodic_ts = time.monotonic()
+            perc_init = getattr(self.runtime, "perception", None)
+            if perc_init is None or not perc_init.context_store.paused:
+                init_title = get_foreground_window_title()
+                if init_title and not self.runtime.capture.is_window_excluded(init_title):
+                    self.runtime.capture.last_window_title = init_title
+                    async with send_lock:
+                        await session.send_client_content(
+                            turns=types.Content(
+                                role="user",
+                                parts=[types.Part(text=f"[CONTEXTO INICIAL DE PANTALLA]: El usuario está viendo '{init_title}'.")],
+                            ),
+                            turn_complete=False,
+                        )
+                    last_sent_title = init_title
+                    last_title_sent_ts = time.monotonic()
+                await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+                last_periodic_ts = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1415,6 +1503,10 @@ class LiveVoiceBridge:
 
         while self.running:
             await asyncio.sleep(0.12)
+            perc_cur = getattr(self.runtime, "perception", None)
+            if perc_cur is not None and perc_cur.context_store.paused:
+                await asyncio.sleep(0.35)
+                continue
             now = time.monotonic()
             cur_title = get_foreground_window_title()
             if cur_title and cur_title != last_sent_title and not self.runtime.capture.is_window_excluded(cur_title):
@@ -1656,6 +1748,12 @@ class LiveVoiceBridge:
             "list_directory",
             "read_text_file",
             "run_approved_shell",
+            "get_digital_context",
+            "get_full_system_inventory",
+            "control_perception_service",
+            "inspect_browser_context",
+            "manage_clipboard",
+            "android_device_control",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,

@@ -730,4 +730,32 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     def agents_roles() -> dict[str, Any]:
         return {"count": len(runtime.supervisor.specialists), "roles": runtime.supervisor.list_roles()}
 
+    @app.get("/v1/perception/context", dependencies=[auth_dep])
+    def perception_context(refresh_vision: bool = False, with_ocr: bool = False, include_tabs: bool = False) -> dict[str, Any]:
+        return runtime.perception.get_live_context(
+            refresh_vision=refresh_vision,
+            with_ocr=with_ocr,
+            include_tabs=include_tabs,
+        )
+
+    @app.get("/v1/perception/health", dependencies=[auth_dep])
+    def perception_health() -> dict[str, Any]:
+        return runtime.perception.health_snapshot()
+
+    @app.post("/v1/perception/pause", dependencies=[auth_dep])
+    def perception_pause() -> dict[str, Any]:
+        return runtime.perception.pause()
+
+    @app.post("/v1/perception/resume", dependencies=[auth_dep])
+    def perception_resume() -> dict[str, Any]:
+        return runtime.perception.resume()
+
+    @app.get("/v1/system/inventory", dependencies=[auth_dep])
+    def system_inventory(include_software: bool = True) -> dict[str, Any]:
+        return runtime.perception.telemetry_service.collect_full_inventory(include_software=include_software)
+
+    @app.get("/v1/android/status", dependencies=[auth_dep])
+    def android_status() -> dict[str, Any]:
+        return runtime.perception.android_adapter.get_device_context()
+
     return app

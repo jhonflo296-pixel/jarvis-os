@@ -1,8 +1,9 @@
-# JARVIS v4.0 — Arquitectura Cognitiva General Híbrida, GraphRAG, RL, Multiagente y Tolerancia a Fallos (Windows)
+# JARVIS v5.0 — Percepción Continua, Control del Entorno Digital y Arquitectura Cognitiva Híbrida (Windows)
 
 Asistente agéntico autónomo, verificable y modular para Windows 11/10 con arquitectura hexagonal, motor de seguridad determinista (`R0–R3`), administrador persistente de permisos, visión continua + rastreo instantáneo de pestañas (`120 ms`) + cursor propio holográfico (`JarvisAgentCursorWidget`), automatización Chrome + Playwright, análisis técnico + predicción Monte Carlo + Paper Trading, memoria multicapa SQLite WAL + RAG híbrido (`FTS5` + NumPy), aprendizaje continuo, núcleo auto-mejorable estilo Hermes Agent (`SKILL.md` + perfil evolutivo + recall cross-session + delegación acotada), **Fast-Path reflexivo compuesto + ejecución DAG paralela por oleadas (`execute_parallel_batch`)**, voz en vivo de baja latencia (`gemini-3.8-live`) y Centro de Mando PySide6 de 8 pestañas.
 
-## Capacidades Principales (v4.0 — `66` Herramientas Verificadas)
+## Capacidades Principales (v5.0 — `72` Herramientas Verificadas)
+- **Percepción Continua y Entorno Digital (`src/jarvis/perception/`, [ARCHITECTURE_PERCEPTION.md](file:///C:/Users/HP/.gemini/antigravity/scratch/jarvis-os/ARCHITECTURE_PERCEPTION.md))**: Servicio desacoplado en segundo plano con `WindowTracker` (`SetWinEventHook` + reconciliación Win32), `ContinuousVisionService` (captura adaptativa multi-monitor DPI-aware con marcas `timestamp`/`age_seconds`/`is_stale` y OCR bajo demanda), `BrowserAdapter` (Chrome/Edge + defensa `<untrusted_data>`), `SystemTelemetryService` (inventario completo OS/CPU/GPU/discos/red/software instalado), `AndroidAdapter` (ADB autorizado con confirmación `R2` para APK/compras), `DesktopController` (`human_idle_ms` y `manage_clipboard`), `ContextStore` y recuperación automática tras suspensión.
 - **Visión de Pantalla en Tiempo Real (`mss` + `Windows.Media.Ocr` + UIA)**: Captura multi-monitor, detección de cambios entre fotogramas, lectura OCR local sin envío innecesario de datos y flujo en vivo hacia Gemini Live cuando el usuario lo autoriza, manteniendo bloqueadas únicamente ventanas sensibles del sistema o gestores de contraseñas.
 - **Control Avanzado de Windows y Archivos**: Teclado y ratón vía Win32 `SendInput`, gestión de ventanas (`listar`, `enfocar`, `minimizar`, `maximizar`, `restaurar`), búsqueda recursiva y organización automática de directorios por tipo, comandos PowerShell/CMD autorizados (`R2` con bloqueo `R3` de comandos destructivos) y diagnóstico de errores críticos del Visor de Eventos.
 - **Google Chrome Inteligente + Playwright**: Detección automática de perfiles Chrome con coincidencia por alias (`"chanchito"` -> `Profile 1`) y correo aproximado, apertura directa de plataformas, búsqueda web (`web_search`), lectura DOM verificada (`analyze_web_page`) y flujos multipaso (`playwright_multi_step`) con detección de CAPTCHAs sin evadir autenticación.
@@ -24,9 +25,10 @@ Asistente agéntico autónomo, verificable y modular para Windows 11/10 con arqu
   ```powershell
   python main.py
   ```
-- **Modo Orbe 3D Compacto con Bandeja del Sistema** (también vía `Iniciar_JARVIS.bat` o `jarvis_daemon.py`):
+- **Modo Orbe 3D Compacto con Bandeja del Sistema** (también vía `Iniciar_JARVIS.bat` o `jarvis_daemon.py`, usa `--restart` para reemplazar una instancia previa):
   ```powershell
   python main.py --compact
+  python main.py --compact --restart
   ```
 - **Modo CLI Interactivo / Misión Única / Offline**:
   ```powershell
@@ -34,9 +36,10 @@ Asistente agéntico autónomo, verificable y modular para Windows 11/10 con arqu
   python main.py --prompt "Consulta estado del hardware"
   python main.py --offline --prompt "Organiza mis archivos"
   ```
-- **Autodiagnóstico (`--doctor`) y Pruebas Completas (`scripts\test.ps1`)**:
+- **Autodiagnóstico (`--doctor`), Benchmark de Percepción y Pruebas (`scripts\test.ps1`)**:
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
+  python scripts\benchmark_perception.py
   powershell -ExecutionPolicy Bypass -File scripts\test.ps1
   ```
 

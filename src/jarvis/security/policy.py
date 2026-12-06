@@ -65,6 +65,9 @@ class DeterministicPolicyEngine:
         "supervised_self_improve": "files",
         "control_chrome_tabs": "browser",
         "simulate_future_scenarios": "trading_paper",
+        "android_device_control": "android",
+        "manage_clipboard": "keyboard_mouse",
+        "control_perception_service": "screen",
     }
 
     def __init__(
@@ -117,6 +120,11 @@ class DeterministicPolicyEngine:
             tgt_low = str(request.arguments.get("target_file") or "").replace("\\", "/").lower()
             if "src/jarvis/security" in tgt_low or "configs/permissions" in tgt_low:
                 return RiskLevel.R3
+
+        if spec.name == "android_device_control":
+            act_low = str(request.arguments.get("action") or "").strip().lower()
+            if act_low in ("install", "install_apk", "purchase", "install_app"):
+                return RiskLevel.R2
 
         return risk
 

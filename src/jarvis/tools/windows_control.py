@@ -15,6 +15,10 @@ CREATE_NO_WINDOW = 0x08000000
 SW_MINIMIZE = 6
 SW_MAXIMIZE = 3
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 VK_MENU = 0x12
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
@@ -275,6 +279,14 @@ def register_advanced_windows_tools(
 
         hwnd = int(match["hwnd"])
         user32 = ctypes.windll.user32
+        before_rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(before_rect))
+        before_state = {
+            "minimized": bool(user32.IsIconic(hwnd)),
+            "maximized": bool(user32.IsZoomed(hwnd)),
+            "rect": [before_rect.left, before_rect.top, before_rect.right - before_rect.left, before_rect.bottom - before_rect.top],
+        }
+
         if action == "focus":
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
@@ -287,10 +299,42 @@ def register_advanced_windows_tools(
             user32.ShowWindow(hwnd, SW_MAXIMIZE)
         elif action == "restore":
             user32.ShowWindow(hwnd, SW_RESTORE)
+        elif action == "move":
+            x = int(args.get("x") or before_rect.left)
+            y = int(args.get("y") or before_rect.top)
+            if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
+        elif action == "resize":
+            w = max(200, int(args.get("width") or (before_rect.right - before_rect.left)))
+            h = max(150, int(args.get("height") or (before_rect.bottom - before_rect.top)))
+            if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)
+        elif action == "close":
+            tl = match["title"].lower()
+            if any(p in tl for p in ("program manager", "windows input experience")):
+                return {"ok": False, "error": f"Ventana crítica del sistema protegida contra cierre: '{match['title']}'."}
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         else:
             raise ValueError(f"Acción de ventana desconocida: {action}")
 
-        return {"ok": True, "found": True, "action": action, "window": match["title"], "hwnd": hwnd}
+        after_rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(after_rect))
+        after_state = {
+            "minimized": bool(user32.IsIconic(hwnd)),
+            "maximized": bool(user32.IsZoomed(hwnd)),
+            "rect": [after_rect.left, after_rect.top, after_rect.right - after_rect.left, after_rect.bottom - after_rect.top],
+        }
+        return {
+            "ok": True,
+            "found": True,
+            "action": action,
+            "window": match["title"],
+            "hwnd": hwnd,
+            "before_state": before_state,
+            "after_state": after_state,
+        }
 
     def verify_window(_args: dict[str, Any], out: Any) -> VerificationResult:
         if isinstance(out, dict) and "windows" in out:
@@ -391,12 +435,12 @@ def register_advanced_windows_tools(
     registry.register(
         ToolSpec(
             name="manage_window",
-            description="Lista, enfoca, minimiza, maximiza o restaura ventanas de Windows por título.",
+            description="Lista, enfoca, minimiza, maximiza, restaura, mueve, redimensiona o cierra ventanas de Windows por título verificando estado previo y posterior.",
             risk_level=RiskLevel.R1,
             side_effects=["window_focus"],
             reversible=True,
             verification_strategy="win32_hwnd_action",
-            parameters_schema={"action": "string", "window_hint": "string"},
+            parameters_schema={"action": "string", "window_hint": "string", "x": "integer", "y": "integer", "width": "integer", "height": "integer"},
         ),
         manage_window,
         verify_window,

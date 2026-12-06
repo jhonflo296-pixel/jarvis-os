@@ -40,6 +40,7 @@ class PersistentPermissionManager:
                 "shell_commands": False,
                 "browser": True,
                 "trading_paper": True,
+                "android": True,
             },
             "allowed_applications": list(default_apps or ["notepad.exe", "calc.exe", "explorer.exe", "chrome.exe", "msedge.exe", "code"]),
             "allow_all_applications": False,

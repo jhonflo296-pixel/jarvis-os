@@ -30,6 +30,7 @@ from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
 from jarvis.memory.store import SQLiteMemoryStore
 from jarvis.observability.logging import configure_logging
 from jarvis.observability.metrics import MetricsRegistry
+from jarvis.perception import PerceptionSupervisor, register_perception_tools
 from jarvis.providers.llm import (
     AnthropicProvider,
     GeminiProvider,
@@ -157,6 +158,13 @@ class JarvisRuntime:
         register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
         register_learning_tools(self.registry, engine=self.learning)
         register_vision_tools(self.registry, capture_service=self.capture)
+        self.perception = PerceptionSupervisor(
+            capture_service=self.capture,
+            event_bus=self.event_bus,
+            cancel_token=self.cancel_token,
+            logger=self.logger,
+        )
+        register_perception_tools(self.registry, supervisor=self.perception)
         register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
         register_trading_tools(self.registry, paper_engine=self.paper_trading)
 
@@ -315,10 +323,13 @@ class JarvisRuntime:
             "voice": self.voice.status(),
             "hardware": hw,
             "resource_governor": self.governor.snapshot(),
+            "perception_health": self.perception.health_snapshot(),
             "reconciled_tasks": self.reconcile_report,
         }
 
     def start_live_voice(self) -> bool:
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            self.perception.start_background()
         if (
             not self.config.voice_enabled
             or self.config.offline_only
@@ -345,6 +356,10 @@ class JarvisRuntime:
                 self.live_voice.stop()
             except Exception:
                 pass
+        try:
+            self.perception.stop()
+        except Exception:
+            pass
         try:
             self.meet_participant.close()
         except Exception:

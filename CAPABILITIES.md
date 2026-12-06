@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v4.0)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v5.0)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`66`)
+## 1. Catálogo Verificado de Herramientas Registradas (`72`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -11,9 +11,11 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `analyze_market_ticker` | `R0` | `real_market_ohlcv_indicators` | Obtiene precios OHLCV reales (Yahoo Finance) e indicadores técnicos (`EMA 9/21/50`, `SMA 200`, `RSI`, `MACD`, `Bollinger`, `ATR`, soportes/resistencias). |
 | `analyze_screen_and_uia` | `R0` | `uia_or_capture_ocr` | Captura monitor real (`mss`), ejecuta OCR local (`Windows.Media.Ocr`), detecta cambios entre fotogramas y extrae controles UIA. |
 | `analyze_web_page` | `R0` | `playwright_dom_readback` | Carga e interpreta DOM real con Playwright + Google Chrome (`channel="chrome"`), detecta marcadores CAPTCHA/auth y aísla texto en `<untrusted_data>`. |
+| `android_device_control` | `R1` | `android_adb_checked` | Observa e interactúa con dispositivos/emuladores Android autorizados vía ADB (`list_devices`, `status`, `tap`, `text`, `keyevent`, `launch_app`; `install_apk`/compras escalan a `R2`). |
 | `backtest_strategy` | `R0` | `deterministic_backtest` | Ejecuta backtesting histórico de estrategia `EMA 9/21 + RSI` con comisiones, drawdown máximo, win-rate y profit factor. |
 | `calculate_trading_risk` | `R0` | `deterministic_risk_math` | Calcula tamaño exacto de posición, riesgo monetario, ratio R:R y tasa de acierto de equilibrio. |
 | `control_chrome_tabs` | `R1` | `chrome_tab_action` | Cambia, abre, cierra, refresca o selecciona visualmente una pestaña específica de Google Chrome usando atajos Win32 o grounding visual. |
+| `control_perception_service` | `R1` | `perception_control_verified` | Pausa, reanuda, ejecuta parada de emergencia, limpia historial de corto plazo o consulta estado de salud del servicio continuo de percepción. |
 | `control_video_meeting` | `R1` | `meeting_control` | Controla videollamadas activas (Meet, Zoom, Teams, Jitsi, Webex, Whereby, Discord): silenciar/activar micro (`toggle_mic`), cámara (`toggle_cam`), mano (`raise_hand`), subtítulos (`toggle_captions`), chat (`send_chat`), colgar (`leave`) y diagnóstico (`status`). |
 | `deep_reason_world_model` | `R0` | `multi_order_causal_reasoning` | Razonamiento general profundo desde primeros principios con cadenas causales (1º/2º/3º orden), comprensión práctica y humana del contexto, síntesis dialéctica tesis/antítesis y escenarios contrafactuales. |
 | `deep_self_learn` | `R1` | `causal_world_model_persisted` | Autoaprendizaje profundo y continuo: extrae principios, relaciones causales y analogías al grafo mundial causal (`data/world_model_graph.json`), RAG híbrido y skills Hermes. |
@@ -27,9 +29,12 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `forecast_market_regime_and_risk` | `R1` | `institutional_quant_cvar_forecast` | Pronóstico cuantitativo predictivo institucional: exponente de Hurst, volatilidad EWMA/Parkinson, ensamble AR(3)+Momentum+Reversión, 2500 trayectorias Block-Bootstrap con colas pesadas, VaR/CVaR 95–99% y tamaño óptimo Half-Kelly. |
 | `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
 | `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
+| `get_digital_context` | `R0` | `context_store_verified` | Consulta el almacén vivo del entorno digital (`direct_observations`, `inferences`, `unknown_or_unavailable`): ventana activa, abiertas, navegador, pantalla fresca, hardware y eventos recientes. |
+| `get_full_system_inventory` | `R0` | `system_inventory_verified` | Recopila inventario real de Windows, CPU, GPU/VRAM, RAM, discos, pantallas, adaptadores de red, procesos y software instalado (`winreg`). |
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
 | `get_instant_active_tab` | `R0` | `instant_window_tab_read` | Lectura instantánea local (<1 ms vía Win32 `GetForegroundWindow`) del navegador, pestaña y ventana activa sin espera de red. |
 | `inspect_window_uia` | `R0` | `uia_controls_found` | Obtiene controles semánticos reales mediante Windows UI Automation. |
+| `inspect_browser_context` | `R0` | `browser_adapter_verified` | Lista perfiles Chrome/Edge sin cookies ni contraseñas, inspecciona pestañas y ventanas activas protegiendo contra prompt injection (`<untrusted_data>`). |
 | `interact_with_meeting_participants` | `R1` | `meet_participant_interaction` | Consulta e interactúa por voz/chat con los integrantes presentes en Google Meet y guarda nombres y experiencia social en memoria continua (`ContinuousLearningEngine` + `conversation_turns`). |
 | `interact_with_screen` | `R1` | `visual_action_post_check` | Ubica controles en pantalla con Gemini Vision grounding (`0..1000`), desliza el cursor holográfico propio de JARVIS (`JarvisAgentCursorWidget`) y ejecuta clic/teclado verificados. |
 | `join_video_meeting` | `R1` | `meeting_join` | Por defecto (`as_participant=True`) une a JARVIS desde su sesión aislada Chrome (`data/agent_meet_profile`) como participante autónomo con micrófono/cámara virtuales WebRTC y respeto estricto de login/CAPTCHA; también soporta navegador en pantalla multiplataforma (`meet`, `zoom`, `teams`, `jitsi`, `webex`, `whereby`, `discord`). |
@@ -38,7 +43,8 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `list_directory` | `R0` | `dir_exists` | Lista archivos y subdirectorios dentro de una raíz autorizada por el sandbox. |
 | `list_processes` | `R0` | `process_count` | Lista procesos activos ordenados por consumo real de RAM. |
 | `manage_memory_lifecycle` | `R1` | `memory_lifecycle_updated` | Opera el ciclo de vida de memoria de 10 capas y GraphRAG: consultas relacionales, memoria autobiográfica/prospectiva, corrección auditada, consolidación y poda de hechos obsoletos. |
-| `manage_window` | `R1` | `win32_hwnd_action` | Lista, enfoca, minimiza, maximiza o restaura ventanas de Windows por título. |
+| `manage_clipboard` | `R1` | `win32_clipboard_verified` | Lee o escribe el portapapeles de Windows mediante `win32clipboard` redactando secretos en auditoría. |
+| `manage_window` | `R1` | `win32_hwnd_action` | Lista, enfoca, minimiza, maximiza, restaura, mueve, redimensiona o cierra (`WM_CLOSE`) ventanas de Windows verificando estado previo y posterior. |
 | `open_application` | `R1` | `psutil_pid_or_process_table` | Abre una aplicación permitida dinámicamente (`PersistentPermissionManager`) con `shell=False` y confirma su PID. |
 | `neuro_symbolic_reason_and_verify` | `R0` | `neuro_symbolic_verified` | Ejecuta razonamiento neuro-simbólico verificable (AST matemático sin `eval`, inferencia Bayesiana, lógica proposicional, orden temporal, geometría 2D/3D, calibración de alucinaciones, marcos de 24 disciplinas y tono social adaptativo). |
 | `open_browser_url` | `R1` | `chrome_process_active` | Abre URL, búsqueda o plataforma en perfil exacto de Chrome (directorio, correo o alias visual como `"chanchito"` -> `Profile 1`). |
@@ -73,7 +79,8 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `web_search` | `R0` | `playwright_search_results` | Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados estructurados. |
 | `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
 
-## 2. Subsistema Cognitivo General Híbrido (v4.0), Voz, Visión, Persistencia (`SCHEMA_V2`) y Participante Autónomo en Meet
+## 2. Subsistema de Percepción Continua v5.0, Cognición Híbrida (v4.0), Voz, Visión, Persistencia (`SCHEMA_V2`) y Meet
+- **Percepción Continua y Control del Entorno Digital (`src/jarvis/perception/`)**: `PerceptionSupervisor` coordina `WindowTracker` (`SetWinEventHook` + reconciliación Win32/UIA + detección de barra de tareas y pantalla completa), `ContinuousVisionService` (captura adaptativa multi-monitor DPI-aware con marcas `timestamp`/`age_seconds`/`is_stale`, OCR bajo demanda y exclusión DRM), `BrowserAdapter` (perfiles Chrome/Edge sin cookies/contraseñas + protección `<untrusted_data>`), `SystemTelemetryService` (inventario Windows + `winreg` software + métricas `psutil` cada `1.5 s`), `AndroidAdapter` (ADB bajo demanda con `R2` en instalaciones), `DesktopController` (`human_idle_ms` y `manage_clipboard`) y `ContextStore` + `HealthMonitor` (recuperación tras suspensión, pausa/reanudación en barra superior, parada de emergencia y endpoints `/v1/perception/*`, `/v1/system/inventory`, `/v1/android/status`). Ver [ARCHITECTURE_PERCEPTION.md](file:///C:/Users/HP/.gemini/antigravity/scratch/jarvis-os/ARCHITECTURE_PERCEPTION.md).
 - **Arquitectura Cognitiva General Híbrida (`L06 — Jarvis Researcher`, `resource_governor.py`)**: integra `HardwareAndCostGovernor` adaptado a Windows 11 · Intel Core i5-1235U · 7.68 GB RAM (con ledger de costos `api_cost_ledger.json`, degradación automática a `local_offline` si se supera el límite diario o los datos son `PRIVATE`, y limitación dinámica de concurrencia en misiones paralelas).
 - **Motor Neuro-Simbólico, 24 Disciplinas y Robustez (`neuro_symbolic.py`, `orchestrator.py`)**: combina verificación simbólica (AST matemático, Bayes, lógica, orden temporal, geometría y calibración de alucinaciones), tono social adaptativo, tolerancia a fallos con recuperación controlada (`_try_robust_fallback` sin omitir nunca barreras `R2`/`R3`) y retroalimentación continua UCB1 RL (`adaptive_learning.py`).
 - **Memoria de 10 Capas + GraphRAG, Ciencia, BI y Automejora Supervisada (`graph_lifecycle.py`, `scientific_method.py`, `business_intel.py`, `self_improvement.py`, `cognitive_eval.py`)**: cubre los `25` roles de la malla multiagente (`28` especificadores en `SupervisorAgent`), método científico de 10 pasos con hash SHA-256, detección de fraude (Benford + MAD), evaluación cuantitativa `L01–L07` en 8 ejes y endpoints HTTP v4.0 (`/v1/intelligence/neuro-symbolic`, `/v1/memory/lifecycle`, `/v1/learning/adapt-rl`, `/v1/science/experiment`, `/v1/business/intel`, `/v1/system/self-improve`, `/v1/system/cognitive-maturity`, `/v1/system/governor`, `/v1/agents/roles`).

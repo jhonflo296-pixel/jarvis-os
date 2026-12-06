@@ -740,6 +740,60 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": True,
                 "resource_key": target,
             })
+        elif any(k in unquoted_low for k in ("inventario del sistema", "software instalado", "programas instalados", "adaptadores de red", "discos y hardware")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Recopilar inventario completo del sistema y hardware",
+                "tool_name": "get_full_system_inventory",
+                "arguments": {"include_software": True},
+                "expected_outcome": "Inventario real de Windows, CPU, GPU, RAM, discos, red y software",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("dónde estoy", "donde estoy", "qué acabo de abrir", "que acabo de abrir", "qué tengo en la pantalla", "que tengo en la pantalla", "contexto digital", "entorno digital")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Consultar contexto digital vivo y pantalla reciente",
+                "tool_name": "get_digital_context",
+                "arguments": {"refresh_vision": True, "include_tabs": True},
+                "expected_outcome": "Ventana activa, pestaña, pantalla fresca y telemetría",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("pausar observación", "pausar observacion", "pausar percepción", "pausar percepcion", "pausa la percepción")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Pausar servicio de percepción continua",
+                "tool_name": "control_perception_service",
+                "arguments": {"action": "pause"},
+                "expected_outcome": "Percepción continua pausada de inmediato",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("reanudar observación", "reanudar observacion", "reanudar percepción", "reanudar percepcion", "reanuda la percepción")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Reanudar servicio de percepción continua",
+                "tool_name": "control_perception_service",
+                "arguments": {"action": "resume"},
+                "expected_outcome": "Percepción continua reanudada",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("dispositivo android", "emulador android", "estado android", "adb")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Inspeccionar dispositivos o emuladores Android vía ADB",
+                "tool_name": "android_device_control",
+                "arguments": {"action": "status"},
+                "expected_outcome": "Lista de dispositivos ADB y app activa",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("lee portapapeles", "leer portapapeles", "qué hay en el portapapeles", "que hay en el portapapeles")):
+            steps.append({
+                "step_id": "s1",
+                "title": "Leer portapapeles actual de Windows",
+                "tool_name": "manage_clipboard",
+                "arguments": {"action": "read"},
+                "expected_outcome": "Contenido actual del portapapeles",
+                "idempotent": True,
+            })
         elif any(k in unquoted_low for k in ("hardware", "cpu", "ram", "disco", "estado del sistema", "espacio")):
             steps.append({
                 "step_id": "s1",

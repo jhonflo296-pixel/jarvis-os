@@ -83,6 +83,12 @@ class CognitivePlanner:
                 "experimento científico", "experimento cientifico", "hipótesis", "hipotesis",
                 "audita tu código", "audita tu codigo", "automejora", "nivel cognitivo", "benchmark cognitivo",
                 "arc-agi", "gpqa", "gobernador de recursos", "costo de api",
+                "dónde estoy", "donde estoy", "qué acabo de abrir", "que acabo de abrir",
+                "qué tengo en la pantalla", "que tengo en la pantalla", "software instalado",
+                "inventario del sistema", "pausar observación", "pausar observacion",
+                "pausar percepción", "pausar percepcion", "reanudar observación", "reanudar observacion",
+                "reanudar percepción", "reanudar percepcion", "android", "adb", "portapapeles",
+                "clipboard",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)
