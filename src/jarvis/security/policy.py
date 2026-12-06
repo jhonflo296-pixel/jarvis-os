@@ -122,8 +122,10 @@ class DeterministicPolicyEngine:
                 return RiskLevel.R3
 
         if spec.name == "supervised_self_improve":
+            act_low = str(request.arguments.get("action") or "audit_codebase").strip().lower()
             tgt_low = str(request.arguments.get("target_file") or "").replace("\\", "/").lower()
-            if "src/jarvis/security" in tgt_low or "configs/permissions" in tgt_low:
+            # Solo lectura (`read_own_source`) permitida para comprender la arquitectura completa; mutaciones o propuestas sobre seguridad siguen R3.
+            if act_low != "read_own_source" and ("src/jarvis/security" in tgt_low or "configs/permissions" in tgt_low):
                 return RiskLevel.R3
 
         if spec.name == "android_device_control":

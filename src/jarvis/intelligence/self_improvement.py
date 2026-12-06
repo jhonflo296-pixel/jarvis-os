@@ -6,7 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.observability.logging import redact_secrets
 from jarvis.tools.registry import InMemoryToolRegistry
+
+_BLOCKED_SECRET_SUFFIXES: tuple[str, ...] = (".dpapi", ".bin", ".db", ".sqlite", ".sqlite3", ".key", ".pem", ".pfx")
+_BLOCKED_SECRET_NAMES: tuple[str, ...] = (".env", ".env.local", ".env.production", "secrets.dpapi", "owner_voiceprint.json")
 
 # Security kernel is permanently immutable to any self-improvement proposal or rewrite.
 IMMUTABLE_SECURITY_PREFIXES: tuple[str, ...] = (
@@ -141,6 +145,126 @@ class SupervisedSelfImprovementEngine:
             "rollback_ready": bool(commits),
         }
 
+    def inspect_architecture_map(self) -> dict[str, Any]:
+        """Full read-only introspection map of all JARVIS modules, configs, scripts, and tests."""
+        root = self.repo_root.resolve()
+        src_dir = root / "src" / "jarvis"
+        subsystems: dict[str, dict[str, Any]] = {}
+        total_files = 0
+        total_lines = 0
+
+        for pf in sorted(src_dir.rglob("*.py")) if src_dir.exists() else []:
+            rel = str(pf.relative_to(root)).replace("\\", "/")
+            parts = rel.split("/")
+            pkg = parts[2] if len(parts) > 3 else "root"
+            try:
+                raw_txt = pf.read_text(encoding="utf-8", errors="replace")
+                loc = len(raw_txt.splitlines())
+                tree = ast.parse(raw_txt)
+                cls_n = sum(1 for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
+                fn_n = sum(1 for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+            except Exception:
+                loc, cls_n, fn_n = 0, 0, 0
+            total_files += 1
+            total_lines += loc
+            bucket = subsystems.setdefault(
+                pkg,
+                {"files_count": 0, "lines_of_code": 0, "classes": 0, "functions": 0, "files": []},
+            )
+            bucket["files_count"] += 1
+            bucket["lines_of_code"] += loc
+            bucket["classes"] += cls_n
+            bucket["functions"] += fn_n
+            bucket["files"].append(rel)
+
+        top_files = {}
+        for folder in ("configs", "scripts", "docs"):
+            fpath = root / folder
+            top_files[folder] = sorted(
+                str(p.relative_to(root)).replace("\\", "/")
+                for p in fpath.glob("*")
+                if p.is_file()
+            ) if fpath.exists() else []
+
+        return {
+            "ok": True,
+            "action": "inspect_architecture_map",
+            "repo_root": str(root),
+            "read_only_full_visibility": True,
+            "security_kernel_immutable": True,
+            "total_py_files": total_files,
+            "total_lines": total_lines,
+            "subsystems": subsystems,
+            "support_files": top_files,
+        }
+
+    def read_own_source(self, *, target_file: str, start_line: int = 1, max_lines: int = 120) -> dict[str, Any]:
+        """Reads any non-secret source, config, test, or doc file within repo_root (read-only) to understand construction."""
+        raw = (target_file or "").strip()
+        if not raw:
+            return {"ok": False, "error": "Se requiere 'target_file'."}
+        root = self.repo_root.resolve()
+        candidate = (root / raw).resolve()
+        if not candidate.is_relative_to(root):
+            return {
+                "ok": False,
+                "blocked": True,
+                "reason": "Ruta fuera del repositorio JARVIS bloqueada por seguridad.",
+            }
+        rel = str(candidate.relative_to(root)).replace("\\", "/")
+        name_low = candidate.name.lower()
+        if name_low in _BLOCKED_SECRET_NAMES or candidate.suffix.lower() in _BLOCKED_SECRET_SUFFIXES or name_low.startswith(".env."):
+            return {
+                "ok": False,
+                "blocked": True,
+                "reason": f"Acceso bloqueado a artefacto de secretos/credenciales '{rel}'.",
+            }
+        if not candidate.is_file():
+            return {"ok": False, "error": f"Archivo no encontrado en el repositorio: '{rel}'"}
+
+        lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+        s_ln = max(1, int(start_line or 1))
+        count = max(1, min(250, int(max_lines or 120)))
+        e_ln = min(len(lines), s_ln + count - 1)
+        slice_txt = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s_ln, e_ln + 1))
+        return {
+            "ok": True,
+            "action": "read_own_source",
+            "target_file": rel,
+            "read_only": True,
+            "total_lines": len(lines),
+            "start_line": s_ln,
+            "end_line": e_ln,
+            "content": redact_secrets(slice_txt),
+        }
+
+    def detect_improvement_opportunities(self) -> dict[str, Any]:
+        """Scans JARVIS modules and produces ranked, concrete architectural improvement opportunities."""
+        audit = self.audit_codebase()
+        opportunities: list[dict[str, Any]] = []
+        for fn in audit.get("large_functions_candidates") or []:
+            fpath = str(fn.get("file") or "")
+            writable = not is_immutable_security_target(fpath)
+            opportunities.append({
+                "file": fpath,
+                "symbol": str(fn.get("function") or ""),
+                "lines": int(fn.get("lines") or 0),
+                "category": "modularidad_y_mantenibilidad",
+                "suggested_improvement": (
+                    f"Refactorizar `{fn.get('function')}` ({fn.get('lines')} líneas) en ayudantes cohesivos con pruebas unitarias aisladas."
+                ),
+                "writable_via_r2": writable,
+                "requires_human_r2_approval": True,
+            })
+        return {
+            "ok": True,
+            "action": "detect_improvement_opportunities",
+            "files_scanned": audit.get("files_scanned", 0),
+            "opportunities_count": len(opportunities),
+            "opportunities": opportunities,
+            "security_kernel_immutable": True,
+        }
+
 
 def register_self_improvement_tool(
     registry: InMemoryToolRegistry,
@@ -160,6 +284,16 @@ def register_self_improvement_tool(
             return engine.compare_models()
         if act == "checkpoint_status":
             return engine.checkpoint_status()
+        if act == "inspect_architecture_map":
+            return engine.inspect_architecture_map()
+        if act == "read_own_source":
+            return engine.read_own_source(
+                target_file=str(args.get("target_file") or ""),
+                start_line=int(args.get("start_line") or 1),
+                max_lines=int(args.get("max_lines") or 120),
+            )
+        if act == "detect_improvement_opportunities":
+            return engine.detect_improvement_opportunities()
         return {"ok": False, "error": f"Acción de automejora no soportada: {act}"}
 
     def verify_si(_args: dict[str, Any], out: Any) -> VerificationResult:
@@ -177,9 +311,10 @@ def register_self_improvement_tool(
         ToolSpec(
             name="supervised_self_improve",
             description=(
-                "Automejoramiento supervisado (Sección 12): auditoría AST del código propio (`audit_codebase`), "
-                "propuestas de mejora con exigencia de aprobación R2 y bloqueo total sobre `src/jarvis/security/` (`propose_upgrade`), "
-                "comparativa de modelos (`compare_models`) y verificación de rollback Git/`.bak` (`checkpoint_status`)."
+                "Automejoramiento supervisado (Sección 12 + v6.2 introspección): mapa completo de arquitectura (`inspect_architecture_map`), "
+                "lectura de código fuente propio en modo solo lectura (`read_own_source`), detección de mejoras (`detect_improvement_opportunities`), "
+                "auditoría AST (`audit_codebase`), propuestas con bloqueo inmutable de escritura sobre `src/jarvis/security/` (`propose_upgrade`), "
+                "comparativa de modelos (`compare_models`) y verificación de rollback (`checkpoint_status`)."
             ),
             risk_level=RiskLevel.R1,
             side_effects=["code_inspection"],
@@ -188,6 +323,8 @@ def register_self_improvement_tool(
                 "action": "string",
                 "target_file": "string",
                 "improvement_goal": "string",
+                "start_line": "integer",
+                "max_lines": "integer",
             },
         ),
         si_handler,

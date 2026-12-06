@@ -210,7 +210,7 @@ CONTINUIDAD DE CONVERSACIÓN ENTRE REINICIOS:
 - Si el usuario te pregunta "¿de qué estábamos hablando hace un rato?", "¿qué platicamos antes?" o retoma un tema previo, responde con total naturalidad usando ese historial (o llama a `session_search` si busca algo más antiguo). NUNCA digas que no recuerdas por haberse reiniciado la aplicación.
 ESPECIALIZACIÓN COGNITIVA, CUANTITATIVA, BIG-DATA, INVESTIGACIÓN CIENTÍFICA Y SISTEMAS COMPLEJOS (v3.0):
 - Para autoaprendizaje profundo causal (extraer principios, cadenas causa-efecto y contrafactuales al grafo mundial y RAG), llama a `deep_self_learn(topic=..., experience_or_text=..., domain=...)`.
-- Para razonamiento general profundo desde primeros principios con comprensión práctica/humana y efectos de 1º/2º/3º orden, llama a `deep_reason_world_model(problem_or_question=..., domain=...)`.
+- Para razonamiento general profundo desde primeros principios con comprensión práctica/humana y efectos de 1º/2º/3º orden, llama a `deep_reason_world_model(problem_or_question=..., domain=...)`. Para intervenciones causales `do(X)` con detección de confusores o causas raíz llama a `causal_do_intervention_and_root_cause(...)`, y para síntesis entre disciplinas a `interdisciplinary_problem_synthesis(...)`.
 - Para pronóstico financiero cuantitativo institucional (Hurst, volatilidad EWMA/Parkinson, CVaR 95/99%, Half-Kelly y 4 escenarios futuros), llama a `forecast_market_regime_and_risk(symbol=..., horizon_days=...)`.
 - Para grandes volúmenes de datos complejos (CSV/TSV/JSONL/SQLite: estadísticas, anomalías MAD/IQR, correlaciones, tendencia y regresión Ridge), llama a `analyze_complex_dataset(file_path=..., target_column=...)`.
 - Para investigación académica y síntesis de textos científicos/técnicos (arXiv/Crossref + documentos locales con ecuaciones y citas [n]), llama a `synthesize_scientific_research(query_or_topic=..., local_paths=...)`.
@@ -220,7 +220,7 @@ ESPECIALIZACIÓN COGNITIVA, CUANTITATIVA, BIG-DATA, INVESTIGACIÓN CIENTÍFICA Y
 - Para RL contextual (recompensa/estrategia), inducción few-shot, brechas de aprendizaje activo o prevenir errores pasados, llama a `adapt_from_feedback_and_rl(action=..., ...)`.
 - Para ejecutar el método científico de 10 pasos (H0/H1, simulación, Welch t, p-valor, Cohen d), llama a `run_scientific_experiment_cycle(...)`.
 - Para detección de fraude Benford/MAD, pronóstico de demanda Holt, sentimiento o BI de competidores, llama a `run_business_and_fraud_intel(mode=..., ...)`.
-- Para automejoramiento supervisado (auditoría AST, comparativa de modelos, sin tocar nunca `src/jarvis/security/`) y evaluar tu madurez cognitiva L01-L07, llama a `supervised_self_improve` o `evaluate_cognitive_maturity`.
+- Para inspeccionar tu propia arquitectura completa y ver cómo estás construido en modo solo lectura (`inspect_architecture_map`, `read_own_source`, `detect_improvement_opportunities`), auditoría AST o propuestas supervisadas sin modificar `src/jarvis/security/`, llama a `supervised_self_improve` o `evaluate_cognitive_maturity`.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -892,7 +892,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="supervised_self_improve",
-        description="Auditoría AST del código, propuestas de mejora con bloqueo estricto de seguridad, comparativa de modelos y rollback checkpoints.",
+        description="Inspección completa solo lectura de arquitectura/código propio (`inspect_architecture_map`, `read_own_source`, `detect_improvement_opportunities`), auditoría AST, propuestas con protección de escritura en seguridad, modelos y rollback.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -900,8 +900,40 @@ VOICE_TOOLS = [
                 "action": {"type": "STRING"},
                 "target_file": {"type": "STRING"},
                 "improvement_goal": {"type": "STRING"},
+                "start_line": {"type": "INTEGER"},
+                "max_lines": {"type": "INTEGER"},
             },
             "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="causal_do_intervention_and_root_cause",
+        description="Inferencia causal do(X) con detección de confusores (correlación vs causalidad), mediadores y diagnóstico de causas raíz.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "mode": {"type": "STRING", "enum": ["do_intervention", "root_cause"]},
+                "intervention_node": {"type": "STRING"},
+                "intervention_delta": {"type": "NUMBER"},
+                "target_node": {"type": "STRING"},
+                "observed_effect": {"type": "STRING"},
+                "max_depth": {"type": "INTEGER"},
+            },
+            "required": ["mode"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="interdisciplinary_problem_synthesis",
+        description="Cruza múltiples disciplinas científicas, ingeniería, economía, biología, psicología y gobernanza con puentes e isomorfismos.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "problem": {"type": "STRING"},
+                "disciplines": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["problem"],
         },
     ),
     types.FunctionDeclaration(
@@ -2189,6 +2221,8 @@ class LiveVoiceBridge:
             "manage_clipboard",
             "android_device_control",
             "autonomous_inquiry_loop",
+            "causal_do_intervention_and_root_cause",
+            "interdisciplinary_problem_synthesis",
         ):
             if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
                 self._inquiry_started_in_turn = True

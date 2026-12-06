@@ -248,6 +248,21 @@ class CognitionSimulateBody(BaseModel):
     trials: int = 200
 
 
+class CausalDoBody(BaseModel):
+    mode: str = "do_intervention"
+    intervention_node: str = ""
+    intervention_delta: float = 1.0
+    target_node: str = ""
+    observed_effect: str = ""
+    custom_edges: list[dict[str, Any]] | None = None
+    max_depth: int = 5
+
+
+class InterdisciplinaryBody(BaseModel):
+    problem: str
+    disciplines: list[str] | None = None
+
+
 class InquiryLoopBody(BaseModel):
     action: str = "status"
     mode: str = "voice_dialogue"
@@ -816,6 +831,48 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             correlation_id="api",
             tool_name="supervised_self_improve",
             arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/system/architecture", dependencies=[auth_dep])
+    def system_architecture() -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_architecture_map",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="supervised_self_improve",
+            arguments={"action": "inspect_architecture_map"},
+            mode=OperatingMode.OPERATOR,
+        )
+        return res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+
+    @app.post("/v1/intelligence/causal-do", dependencies=[auth_dep])
+    def intelligence_causal_do(body: CausalDoBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_causal_do",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="causal_do_intervention_and_root_cause",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/intelligence/interdisciplinary", dependencies=[auth_dep])
+    def intelligence_interdisciplinary(body: InterdisciplinaryBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_interdisciplinary",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="interdisciplinary_problem_synthesis",
+            arguments=body.model_dump(exclude_none=True),
             mode=OperatingMode.OPERATOR,
         )
         out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}

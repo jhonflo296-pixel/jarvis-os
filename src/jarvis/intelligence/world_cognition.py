@@ -127,6 +127,66 @@ def _derive_cross_domain_analogy(domain: str, topic: str) -> str:
     )
 
 
+_DISCIPLINARY_LENSES: dict[str, dict[str, Any]] = {
+    "ingenieria_sistemas": {
+        "title": "Ingeniería de Sistemas y Fiabilidad",
+        "keywords": ("latencia", "sistema", "arquitectura", "codigo", "código", "api", "hilo", "cola", "red", "error"),
+        "model": "Colas acotadas, desacoplamiento plano de control vs ejecución, circuit breakers y backpressure.",
+        "question": "¿Dónde se acopla un recurso lento con el camino crítico o falta aislamiento ante fallos?",
+        "metric": "p95_latency_ms y tasa de errores recuperables",
+    },
+    "ciencia_causal": {
+        "title": "Ciencia Causal (Do-Calculus y Contrafactuales)",
+        "keywords": ("causa", "efecto", "correlacion", "correlación", "confusor", "intervencion", "intervención", "por que", "por qué"),
+        "model": "Grafos acíclicos dirigidos (DAG), cirugía do(X), control de confusores y separación directa/mediada.",
+        "question": "¿El patrón observado responde a una intervención real sobre X o a un confusor oculto Z?",
+        "metric": "efecto causal promedio neto tras bloquear backdoor paths",
+    },
+    "economia_incentivos": {
+        "title": "Economía e Incentivos",
+        "keywords": ("costo", "precio", "mercado", "incentivo", "inversion", "inversión", "trading", "riesgo", "roi"),
+        "model": "Costo de oportunidad, utilidad marginal decreciente, asimetría de información e incentivos dinámicos.",
+        "question": "¿Qué comportamiento indeseado inducen los incentivos o qué costo oculto aparece al escalar?",
+        "metric": "costo esperado por unidad de valor y drawdown bajo estrés",
+    },
+    "psicologia_cognitiva": {
+        "title": "Psicología Cognitiva e Interacción Humana",
+        "keywords": ("usuario", "voz", "conversacion", "conversación", "atencion", "atención", "sesgo", "habla", "confianza"),
+        "model": "Carga cognitiva, sesgo de confirmación, calibración de confianza y turnos conversacionales fluidos.",
+        "question": "¿Qué ambigüedad, fricción atencional o sesgo humano puede distorsionar la interpretación?",
+        "metric": "claridad percibida, tasa de correcciones e interrupciones limpias",
+    },
+    "biologia_sistemas": {
+        "title": "Biología de Sistemas y Adaptación",
+        "keywords": ("adapt", "evoluc", "bio", "homeostasis", "bucle", "retroaliment", "resiliencia", "salud"),
+        "model": "Homeostasis por retroalimentación negativa, redundancia funcional y selección adaptativa sin pérdida de estabilidad.",
+        "question": "¿Cómo se autorregula el sistema frente a perturbaciones sin entrar en oscilaciones?",
+        "metric": "tiempo de recuperación a equilibrio y margen de homeostasis",
+    },
+    "ciencia_datos": {
+        "title": "Ciencia de Datos e Inferencia Estadística",
+        "keywords": ("dato", "datos", "modelo", "bayes", "muestra", "estadistic", "experimento", "metrica", "métrica"),
+        "model": "Inferencia bayesiana, separación señal/ruido, validación fuera de muestra y tamaño del efecto.",
+        "question": "¿Cuánta evidencia independiente respalda la hipótesis frente al azar o sobreajuste?",
+        "metric": "intervalo de confianza 95% y poder estadístico",
+    },
+    "estrategia_negocios": {
+        "title": "Estrategia Operativa y Gestión",
+        "keywords": ("proyecto", "producto", "equipo", "estrategia", "prioridad", "plan", "competencia"),
+        "model": "Teoría de restricciones (cuello de botella único), opcionalidad reversible y secuenciación de hitos.",
+        "question": "¿Cuál es la única restricción crítica cuya mejora desbloquea al resto del flujo?",
+        "metric": "throughput del cuello de botella y reversibilidad de decisiones",
+    },
+    "etica_gobernanza": {
+        "title": "Ética, Privacidad y Gobernanza",
+        "keywords": ("seguridad", "permiso", "privacidad", "secreto", "etico", "ético", "auditoria", "auditoría"),
+        "model": "Mínimo privilegio configurable, trazabilidad sin exposición de secretos y consentimiento explícito en riesgos altos.",
+        "question": "¿Qué impacto irreversible o fuga de datos ocurriría si falla el caso límite?",
+        "metric": "trazabilidad auditable y cumplimiento R0–R3",
+    },
+}
+
+
 class DeepWorldModelEngine:
     """
     JARVIS v3.0 Cognitive Core:
@@ -507,6 +567,333 @@ class DeepWorldModelEngine:
         except Exception:
             return None
 
+    @staticmethod
+    def _build_directed_maps(edges: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+        labels: dict[str, str] = {}
+        outgoing: dict[str, list[dict[str, Any]]] = {}
+        incoming: dict[str, list[dict[str, Any]]] = {}
+        for raw in edges:
+            if not isinstance(raw, dict):
+                continue
+            c_disp = str(raw.get("cause") or "").strip()
+            e_disp = str(raw.get("effect") or "").strip()
+            if not c_disp or not e_disp:
+                continue
+            ck = _strip_accents(c_disp).lower()
+            ek = _strip_accents(e_disp).lower()
+            labels.setdefault(ck, c_disp)
+            labels.setdefault(ek, e_disp)
+            pol = -1.0 if str(raw.get("polarity") or "positive").lower() == "negative" else 1.0
+            conf = max(0.1, min(1.0, float(raw.get("confidence", 0.78))))
+            strength = max(0.1, min(2.0, float(raw.get("strength", 1.0))))
+            norm_edge = {
+                "cause_key": ck,
+                "effect_key": ek,
+                "cause": c_disp,
+                "effect": e_disp,
+                "sign": pol,
+                "confidence": conf,
+                "strength": strength,
+                "mechanism": str(raw.get("mechanism") or "relación causal"),
+                "domain": str(raw.get("domain") or "general"),
+            }
+            outgoing.setdefault(ck, []).append(norm_edge)
+            incoming.setdefault(ek, []).append(norm_edge)
+        return labels, outgoing, incoming
+
+    @staticmethod
+    def _collect_ancestors(start_key: str, incoming: dict[str, list[dict[str, Any]]], max_depth: int = 6) -> set[str]:
+        visited: set[str] = set()
+        frontier: list[tuple[str, int]] = [(start_key, 0)]
+        while frontier:
+            node, d = frontier.pop(0)
+            if d >= max_depth:
+                continue
+            for edge in incoming.get(node, []):
+                par = str(edge["cause_key"])
+                if par not in visited and par != start_key:
+                    visited.add(par)
+                    frontier.append((par, d + 1))
+        return visited
+
+    def simulate_causal_intervention(
+        self,
+        *,
+        intervention_node: str,
+        intervention_delta: float = 1.0,
+        target_node: str = "",
+        custom_edges: list[dict[str, Any]] | None = None,
+        max_depth: int = 5,
+    ) -> dict[str, Any]:
+        """Pearl `do(X = delta)` graph surgery: strips backdoor parents of X, identifies confounders, and propagates direct + mediated effects."""
+        x_disp = (intervention_node or "").strip()
+        if not x_disp:
+            return {"ok": False, "error": "Se requiere 'intervention_node'."}
+        x_key = _strip_accents(x_disp).lower()
+        t_disp = (target_node or "").strip()
+        t_key = _strip_accents(t_disp).lower() if t_disp else ""
+        delta = float(intervention_delta)
+        depth_lim = max(1, min(8, int(max_depth)))
+
+        with self._lock:
+            stored_edges = list(self._ensure_graph().get("causal_edges") or [])
+        combined_edges = list(custom_edges or []) + stored_edges
+        labels, outgoing, incoming = self._build_directed_maps(combined_edges)
+        labels.setdefault(x_key, x_disp)
+        if t_key:
+            labels.setdefault(t_key, t_disp)
+
+        # 1. Backdoor confounder detection BEFORE `do(X)` cuts incoming edges into X
+        anc_x = self._collect_ancestors(x_key, incoming, max_depth=depth_lim)
+        confounders: list[dict[str, Any]] = []
+        warnings: list[str] = []
+
+        # 2. Graph surgery `do(X)`: propagate strictly forward along outgoing(X) ignoring incoming(X)
+        agg_effects: dict[str, dict[str, Any]] = {}
+        feedback_loops: list[dict[str, Any]] = []
+        target_paths: list[dict[str, Any]] = []
+
+        def _dfs(cur: str, cur_weight: float, hop: int, path: list[str]) -> None:
+            if hop >= depth_lim:
+                return
+            for edge in outgoing.get(cur, []):
+                nxt = str(edge["effect_key"])
+                step_w = cur_weight * float(edge["sign"]) * float(edge["confidence"]) * float(edge["strength"]) * (0.85 ** hop)
+                if nxt in path:
+                    feedback_loops.append({
+                        "cycle": [labels.get(k, k) for k in path] + [labels.get(nxt, nxt)],
+                        "net_polarity": "reinforcing" if step_w > 0 else "balancing",
+                    })
+                    continue
+                new_path = path + [nxt]
+                bucket = agg_effects.setdefault(
+                    nxt,
+                    {
+                        "node": labels.get(nxt, nxt),
+                        "total_effect": 0.0,
+                        "direct_effect": 0.0,
+                        "indirect_effect": 0.0,
+                        "path_count": 0,
+                        "sample_paths": [],
+                    },
+                )
+                bucket["total_effect"] += step_w
+                if hop == 0:
+                    bucket["direct_effect"] += step_w
+                else:
+                    bucket["indirect_effect"] += step_w
+                bucket["path_count"] += 1
+                if len(bucket["sample_paths"]) < 4:
+                    bucket["sample_paths"].append([labels.get(k, k) for k in new_path])
+                if t_key and nxt == t_key:
+                    target_paths.append({
+                        "path": [labels.get(k, k) for k in new_path],
+                        "hops": hop + 1,
+                        "effect": round(step_w, 4),
+                    })
+                _dfs(nxt, step_w, hop + 1, new_path)
+
+        _dfs(x_key, delta, 0, [x_key])
+
+        candidate_targets = [t_key] if t_key else list(agg_effects.keys())[:5]
+        seen_conf: set[str] = set()
+        for yk in candidate_targets:
+            anc_y = self._collect_ancestors(yk, incoming, max_depth=depth_lim)
+            shared = sorted(anc_x & anc_y)
+            for zk in shared:
+                if zk in seen_conf:
+                    continue
+                seen_conf.add(zk)
+                z_lbl = labels.get(zk, zk)
+                y_lbl = labels.get(yk, yk)
+                confounders.append({"confounder": z_lbl, "affects_intervention": labels.get(x_key, x_disp), "affects_target": y_lbl})
+                warnings.append(
+                    f"Confusor detectado: '{z_lbl}' influye tanto en '{labels.get(x_key, x_disp)}' como en '{y_lbl}'. "
+                    "Correlación observacional != efecto causal puro; bloqueado mediante cirugía do()."
+                )
+
+        downstream_sorted = sorted(
+            (
+                {
+                    "node": v["node"],
+                    "total_effect": round(v["total_effect"], 4),
+                    "direct_effect": round(v["direct_effect"], 4),
+                    "indirect_effect": round(v["indirect_effect"], 4),
+                    "direction": "increase" if v["total_effect"] >= 0 else "decrease",
+                    "path_count": v["path_count"],
+                    "sample_paths": v["sample_paths"],
+                }
+                for v in agg_effects.values()
+            ),
+            key=lambda item: abs(float(item["total_effect"])),
+            reverse=True,
+        )
+
+        target_analysis: dict[str, Any] | None = None
+        if t_key:
+            tb = agg_effects.get(t_key)
+            tot = round(tb["total_effect"], 4) if tb else 0.0
+            dir_eff = round(tb["direct_effect"], 4) if tb else 0.0
+            ind_eff = round(tb["indirect_effect"], 4) if tb else 0.0
+            dir_txt = "aumentaría" if tot > 0 else ("disminuiría" if tot < 0 else "no cambiaría directamente")
+            target_analysis = {
+                "target_node": labels.get(t_key, t_disp),
+                "total_causal_effect": tot,
+                "direct_effect": dir_eff,
+                "indirect_mediated_effect": ind_eff,
+                "paths": target_paths,
+                "counterfactual_statement": (
+                    f"Bajo intervención do({labels.get(x_key, x_disp)}={delta:+.2f}), "
+                    f"'{labels.get(t_key, t_disp)}' {dir_txt} en magnitud estimada {tot:+.3f} "
+                    f"(directo={dir_eff:+.3f}, mediado={ind_eff:+.3f})."
+                ),
+            }
+
+        return {
+            "ok": True,
+            "mode": "do_intervention",
+            "intervention": {"node": labels.get(x_key, x_disp), "delta": delta},
+            "backdoor_parents_severed": [labels.get(str(e["cause_key"]), str(e["cause"])) for e in incoming.get(x_key, [])],
+            "confounders": confounders,
+            "correlation_vs_causation_warnings": warnings,
+            "feedback_loops": feedback_loops[:8],
+            "downstream_effects": downstream_sorted[:12],
+            "target_analysis": target_analysis,
+        }
+
+    def diagnose_root_causes(
+        self,
+        *,
+        observed_effect: str,
+        custom_edges: list[dict[str, Any]] | None = None,
+        max_depth: int = 4,
+    ) -> dict[str, Any]:
+        """Traverses directed causal ancestors backward to rank actionable upstream root causes."""
+        y_disp = (observed_effect or "").strip()
+        if not y_disp:
+            return {"ok": False, "error": "Se requiere 'observed_effect'."}
+        y_key = _strip_accents(y_disp).lower()
+        depth_lim = max(1, min(8, int(max_depth)))
+
+        with self._lock:
+            stored_edges = list(self._ensure_graph().get("causal_edges") or [])
+        labels, _outgoing, incoming = self._build_directed_maps(list(custom_edges or []) + stored_edges)
+        labels.setdefault(y_key, y_disp)
+
+        scores: dict[str, dict[str, Any]] = {}
+
+        def _back(cur: str, weight: float, hop: int, path: list[str]) -> None:
+            if hop >= depth_lim:
+                return
+            for edge in incoming.get(cur, []):
+                par = str(edge["cause_key"])
+                if par in path:
+                    continue
+                contrib = weight * float(edge["confidence"]) * float(edge["strength"]) * (0.85 ** hop)
+                new_path = [par] + path
+                b = scores.setdefault(
+                    par,
+                    {
+                        "root_cause": labels.get(par, par),
+                        "attribution_score": 0.0,
+                        "min_hops": hop + 1,
+                        "max_hops": hop + 1,
+                        "is_primary_root": len(incoming.get(par, [])) == 0,
+                        "sample_chain": [],
+                    },
+                )
+                b["attribution_score"] += abs(contrib)
+                b["min_hops"] = min(b["min_hops"], hop + 1)
+                b["max_hops"] = max(b["max_hops"], hop + 1)
+                if not b["sample_chain"]:
+                    b["sample_chain"] = [labels.get(k, k) for k in new_path]
+                _back(par, abs(contrib), hop + 1, new_path)
+
+        _back(y_key, 1.0, 0, [y_key])
+        ranked = sorted(
+            (
+                {**v, "attribution_score": round(float(v["attribution_score"]), 4)}
+                for v in scores.values()
+            ),
+            key=lambda item: (float(item["attribution_score"]), bool(item["is_primary_root"])),
+            reverse=True,
+        )
+        return {
+            "ok": True,
+            "mode": "root_cause",
+            "observed_effect": labels.get(y_key, y_disp),
+            "root_causes_count": len(ranked),
+            "root_causes": ranked[:10],
+        }
+
+    def interdisciplinary_synthesis(
+        self,
+        *,
+        problem: str,
+        disciplines: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Analyzes a problem across multiple scientific, engineering, economic, biological, cognitive, and governance lenses."""
+        prob = (problem or "").strip()
+        if not prob:
+            return {"ok": False, "error": "Se requiere describir 'problem'."}
+        low = _strip_accents(prob).lower()
+
+        selected_keys: list[str] = []
+        if disciplines:
+            for d in disciplines:
+                dn = _strip_accents(str(d)).lower().replace(" ", "_")
+                match = next((k for k in _DISCIPLINARY_LENSES if dn in k or k in dn), None)
+                if match and match not in selected_keys:
+                    selected_keys.append(match)
+        if not selected_keys:
+            scored: list[tuple[int, str]] = []
+            for k, spec in _DISCIPLINARY_LENSES.items():
+                hits = sum(1 for kw in spec["keywords"] if _strip_accents(kw) in low)
+                scored.append((hits, k))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            selected_keys = [k for _s, k in scored[:4]]
+            for mandatory in ("ingenieria_sistemas", "ciencia_causal", "etica_gobernanza"):
+                if mandatory not in selected_keys and len(selected_keys) < 5:
+                    selected_keys.append(mandatory)
+
+        perspectives: list[dict[str, str]] = []
+        for k in selected_keys:
+            spec = _DISCIPLINARY_LENSES[k]
+            perspectives.append({
+                "discipline_id": k,
+                "discipline": spec["title"],
+                "mental_model": spec["model"],
+                "diagnostic_question": spec["question"],
+                "target_metric": spec["metric"],
+                "applied_insight": f"Desde {spec['title']} sobre '{prob[:75]}': aplicar {spec['model']}",
+            })
+
+        bridges: list[str] = []
+        if "ingenieria_sistemas" in selected_keys and "biologia_sistemas" in selected_keys:
+            bridges.append("Isomorfismo Ingeniería <-> Biología: backpressure + homeostasis evitan cascadas de saturación.")
+        if "ciencia_causal" in selected_keys and "economia_incentivos" in selected_keys:
+            bridges.append("Puente Causalidad <-> Economía: validar incentivos mediante intervención do(X) evita confundir correlación con retorno real.")
+        if "psicologia_cognitiva" in selected_keys and "etica_gobernanza" in selected_keys:
+            bridges.append("Puente Cognición <-> Gobernanza: calibrar confianza visible reduce sesgo de automatización en decisiones R2/R3.")
+        if not bridges and len(perspectives) >= 2:
+            bridges.append(f"Integración estructural entre {perspectives[0]['discipline']} y {perspectives[1]['discipline']}.")
+
+        return {
+            "ok": True,
+            "problem": prob,
+            "disciplines_applied_count": len(perspectives),
+            "perspectives": perspectives,
+            "cross_disciplinary_bridges": bridges,
+            "integrated_tradeoffs": [
+                "Mayor velocidad de ejecución vs. profundidad de verificación causal y márgenes de seguridad.",
+                "Autonomía local continua vs. control explícito del propietario en mutaciones sensibles.",
+            ],
+            "integrated_action_plan": (
+                f"Plan integrado en {len(perspectives)} disciplinas para '{prob[:80]}': "
+                "1) Aislar causa raíz sin confusores, 2) Ejecutar piloto medible reversible, 3) Monitorear métricas multi-dominio y retroalimentar."
+            ),
+        }
+
 
 def register_world_cognition_tools(registry: InMemoryToolRegistry, *, engine: DeepWorldModelEngine) -> None:
     def deep_self_learn_handler(args: dict[str, Any]) -> dict[str, Any]:
@@ -570,6 +957,44 @@ def register_world_cognition_tools(registry: InMemoryToolRegistry, *, engine: De
         deep_self_learn_handler,
         verify_deep_learn,
     )
+    def causal_do_handler(args: dict[str, Any]) -> dict[str, Any]:
+        mode = str(args.get("mode") or "do_intervention").strip().lower()
+        if mode == "root_cause":
+            return engine.diagnose_root_causes(
+                observed_effect=str(args.get("observed_effect") or args.get("target_node") or ""),
+                custom_edges=args.get("custom_edges"),
+                max_depth=int(args.get("max_depth") or 4),
+            )
+        return engine.simulate_causal_intervention(
+            intervention_node=str(args.get("intervention_node") or ""),
+            intervention_delta=float(args.get("intervention_delta") if args.get("intervention_delta") is not None else 1.0),
+            target_node=str(args.get("target_node") or ""),
+            custom_edges=args.get("custom_edges"),
+            max_depth=int(args.get("max_depth") or 5),
+        )
+
+    def verify_causal_do(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="pearl_do_calculus_causal_inference",
+            evidence={"mode": (out or {}).get("mode") if isinstance(out, dict) else ""},
+        )
+
+    def inter_handler(args: dict[str, Any]) -> dict[str, Any]:
+        return engine.interdisciplinary_synthesis(
+            problem=str(args.get("problem") or ""),
+            disciplines=args.get("disciplines"),
+        )
+
+    def verify_inter(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and int(out.get("disciplines_applied_count", 0)) >= 1
+        return VerificationResult(
+            verified=ok,
+            strategy="interdisciplinary_multi_lens_synthesis",
+            evidence={"disciplines_applied_count": (out or {}).get("disciplines_applied_count", 0) if isinstance(out, dict) else 0},
+        )
+
     registry.register(
         ToolSpec(
             name="deep_reason_world_model",
@@ -588,4 +1013,37 @@ def register_world_cognition_tools(registry: InMemoryToolRegistry, *, engine: De
         ),
         deep_reason_handler,
         verify_deep_reason,
+    )
+    registry.register(
+        ToolSpec(
+            name="causal_do_intervention_and_root_cause",
+            description=(
+                "Inferencia causal estructural con cirugía do(X), detección de variables confusoras (correlación vs causalidad), "
+                "mediadores directos/indirectos, ciclos de retroalimentación y diagnóstico hacia atrás de causas raíz."
+            ),
+            risk_level=RiskLevel.R0,
+            verification_strategy="pearl_do_calculus_causal_inference",
+            parameters_schema={
+                "mode": "string",
+                "intervention_node": "string",
+                "intervention_delta": "number",
+                "target_node": "string",
+                "observed_effect": "string",
+                "custom_edges": "list",
+                "max_depth": "integer",
+            },
+        ),
+        causal_do_handler,
+        verify_causal_do,
+    )
+    registry.register(
+        ToolSpec(
+            name="interdisciplinary_problem_synthesis",
+            description="Cruza hasta 8 disciplinas (ingeniería de sistemas, ciencia causal, economía, psicología, biología, datos, estrategia y gobernanza) detectando puentes e isomorfismos.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="interdisciplinary_multi_lens_synthesis",
+            parameters_schema={"problem": "string", "disciplines": "list"},
+        ),
+        inter_handler,
+        verify_inter,
     )

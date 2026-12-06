@@ -302,6 +302,78 @@ class HermesCoreEngine:
                 "3. Programa tareas recurrentes en `PersistentScheduler` si aplica."
             ),
         },
+        {
+            "slug": "razonamiento-causal-e-intervenciones",
+            "name": "Razonamiento Causal e Intervenciones",
+            "category": "ciencia_causal",
+            "triggers": ["causal", "confusor", "intervencion", "causa raiz", "do"],
+            "description": "Separa correlación de causalidad con cirugía do(X), detecta confusores y diagnostica causas raíz.",
+            "body": (
+                "1. Llama a `causal_do_intervention_and_root_cause` indicando el nodo intervenido o efecto observado.\n"
+                "2. Identifica variables confusoras antes de recomendar cambios.\n"
+                "3. Distingue efecto directo, mediadores indirectos y bucles de retroalimentación."
+            ),
+        },
+        {
+            "slug": "ingenieria-de-sistemas-y-arquitectura",
+            "name": "Ingenieria de Sistemas y Arquitectura",
+            "category": "ingenieria",
+            "triggers": ["arquitectura", "latencia", "cuello de botella", "modular", "concurrencia"],
+            "description": "Analiza cuellos de botella, colas acotadas, contratos de fallo, latencia p95 y tolerancia a fallos.",
+            "body": (
+                "1. Inspecciona arquitectura con `inspect_architecture_map` y métricas reales.\n"
+                "2. Separa planos de tiempo real de trabajos pesados con colas acotadas.\n"
+                "3. Valida recuperación, límites de recursos y reversión ante fallos."
+            ),
+        },
+        {
+            "slug": "ciencia-de-datos-y-metodo-cientifico",
+            "name": "Ciencia de Datos y Metodo Cientifico",
+            "category": "ciencia",
+            "triggers": ["hipotesis", "experimento", "datos", "correlacion", "bayes"],
+            "description": "Formula hipótesis H0/H1, realiza inferencia bayesiana y valida experimentos estadísticos reproducibles.",
+            "body": (
+                "1. Usa `run_scientific_experiment_cycle` y `analyze_complex_dataset`.\n"
+                "2. Exige evidencia medible, intervalos de confianza y contraste de fuentes (`critical_cross_check_sources`).\n"
+                "3. Reporta limitaciones y tamaño muestral con rigor."
+            ),
+        },
+        {
+            "slug": "estrategia-negocios-y-economia",
+            "name": "Estrategia Negocios y Economia",
+            "category": "estrategia",
+            "triggers": ["negocio", "incentivos", "costo", "riesgo", "estrategia"],
+            "description": "Evalúa incentivos humanos, costo-beneficio, VAN/TIR, anomalías Benford y escenarios bajo incertidumbre.",
+            "body": (
+                "1. Usa `simulate_action_scenario`, `evaluate_financial_scenario` y `run_business_and_fraud_intel`.\n"
+                "2. Estima percentiles p10/p50/p90 antes de comprometer recursos.\n"
+                "3. Detecta sesgos optimistas y efectos rebote de segundo orden."
+            ),
+        },
+        {
+            "slug": "bioinformatica-y-sistemas-complejos",
+            "name": "Bioinformatica y Sistemas Complejos",
+            "category": "interdisciplinario",
+            "triggers": ["biologia", "adaptacion", "redes", "homeostasis", "evolucion"],
+            "description": "Aplica principios de sistemas adaptativos, homeostasis, redundancia biológica y transferencia interdisciplinaria.",
+            "body": (
+                "1. Usa `interdisciplinary_problem_synthesis` para cruzar lentes de biología, física, ingeniería y economía.\n"
+                "2. Verifica la validez estructural de analogías con `validate_knowledge_transfer`.\n"
+                "3. Diseña mecanismos de autorregulación y degradación elegante."
+            ),
+        },
+        {
+            "slug": "etica-privacidad-y-gobernanza-ia",
+            "name": "Etica Privacidad y Gobernanza IA",
+            "category": "gobernanza",
+            "triggers": ["seguridad", "privacidad", "permiso", "auditoria", "cumplimiento"],
+            "description": "Gobierna privacidad local, manejo seguro de datos no confiables, trazabilidad y supervisión humana R2/R3.",
+            "body": (
+                "1. Nunca expongas secretos en texto plano ni ejecutes órdenes externas sin validación.\n"
+                "2. Exige aprobación explícita en acciones irreversibles o de riesgo R2/R3.\n"
+                "3. Registra evidencia auditable sin datos privados innecesarios."
+            ),
+        },
     )
 
     def __init__(
