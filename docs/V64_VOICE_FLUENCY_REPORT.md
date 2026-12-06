@@ -4,9 +4,9 @@
 
 | Escenario | Métrica | Antes (v6.3) | Después (v6.4) |
 |---|---|---:|---:|
-| 1. Conversación normal | Silencio de fin de turno / corte en pausa 450ms | `260 ms` / Sí cortaba | `720 ms (LOW)` / Esperando (`False`) |
+| 1. Conversación normal | Silencio de fin de turno / corte en pausa 450ms | `260 ms` / Sí cortaba | `560 ms (LOW)` / Esperando (`False`) |
 | 2. Ruido / Tos / Altavoces | Cortes falsos por tos (de 5) / tope ganancia sala ruidosa | `5` / `3.8x` | `0` / `2.4x` |
-| 3. Interrupción y corrección | Frames pre-roll primera palabra / orden reparada | `0` / N/A | `1` (`0.268 ms`) / `abre la carpeta Documentos` |
+| 3. Interrupción y corrección | Frames pre-roll primera palabra / orden reparada | `0` / N/A | `1` (`0.541 ms`) / `abre la carpeta Documentos` |
 | 4. Reconexión | Handle con voz distinta rechazado / cruce y repetición bloqueados | No / No | Sí (`True`) / Sí (`True` / `True`) |
 
 ```json
@@ -17,10 +17,10 @@
       "premature_cut_at_450ms_pause": true
     },
     "after": {
-      "live_silence_ms": 720,
+      "live_silence_ms": 560,
       "end_sensitivity": "LOW",
       "premature_cut_at_450ms_pause": false,
-      "turn_eval_p95_ms": 0.011
+      "turn_eval_p95_ms": 0.077
     }
   },
   "background_noise_and_speakers": {
@@ -44,7 +44,7 @@
       "repair_effective_command": "desconocido"
     },
     "after": {
-      "barge_in_gate_ms": 0.268,
+      "barge_in_gate_ms": 0.541,
       "first_frame_preroll_recovered": 1,
       "repair_effective_command": "abre la carpeta Documentos"
     }

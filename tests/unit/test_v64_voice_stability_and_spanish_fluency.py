@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import json
 import math
 import os
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from jarvis.api.routes import create_api_app
@@ -196,7 +199,7 @@ def test_vad_cough_rejection_echo_suppression_and_first_word_preroll(tmp_path: P
         # Verify AdaptiveVoiceGate default live_vad_parameters for balanced pauses
         vad_cfg = SemanticTurnDetector(sensitivity="balanced").live_vad_parameters()
         assert vad_cfg["end_sensitivity"] == "LOW"
-        assert vad_cfg["silence_duration_ms"] >= 700
+        assert vad_cfg["silence_duration_ms"] >= 520
     finally:
         bridge.stop()
         rt.shutdown()
@@ -296,6 +299,75 @@ def test_acceptance_descargas_interrupted_by_espera_mejor_documentos(tmp_path: P
             isinstance(sr.get("output"), dict) and sr["output"].get("app") == "Documentos"
             for sr in task_b.step_results.values()
         )
+    finally:
+        bridge.stop()
+        rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_all_day_watchdog_recovers_jammed_turn_and_proactive_idle_rotation(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path, "v641_allday")
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
+    bridge.running = True
+    try:
+        # 1. Watchdog detects jammed turn via _first_unanswered_speech_ts even if _last_user_audio_ts keeps refreshing ("Hola...")
+        bridge._stall_timeout_s = 10.0
+        bridge._hard_stall_timeout_s = 0.12
+        bridge._first_unanswered_speech_ts = time.monotonic() - 0.10
+        bridge._pending_user_speech_since = time.monotonic()
+        bridge._last_user_audio_ts = time.monotonic()
+        bridge._stop_evt = asyncio.Event()
+
+        async def _keep_talking() -> None:
+            for _ in range(4):
+                await asyncio.sleep(0.03)
+                bridge._last_user_audio_ts = time.monotonic()
+                bridge._pending_user_speech_since = time.monotonic()
+
+        await asyncio.wait_for(
+            asyncio.gather(bridge._stall_watchdog(None, asyncio.Lock()), _keep_talking()),
+            timeout=1.5,
+        )
+        assert bridge._stall_detected is True
+
+        # 2. Disconnecting with unanswered user input clears resume handle so next startup does NOT inherit jammed session
+        bridge._save_persisted_resume_handle("jammed_hdl_xyz")
+        bridge._resume_handle = "jammed_hdl_xyz"
+        assert (rt.data_dir / "live_session_handle.json").exists()
+
+        class _UnansweredSess:
+            async def receive(self):
+                yield SimpleNamespace(
+                    interaction_status=None,
+                    session_resumption_update=None,
+                    go_away=None,
+                    tool_call=None,
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=None,
+                        input_transcription=SimpleNamespace(text="Hola Jarvis, ¿me escuchas?"),
+                        output_transcription=None,
+                        turn_complete=False,
+                    ),
+                )
+                bridge.running = False
+
+        await bridge._receive_loop(_UnansweredSess(), asyncio.Lock())
+        assert bridge._resume_handle is None
+        assert not (rt.data_dir / "live_session_handle.json").exists()
+
+        # 3. Seamless all-day idle rotation triggers _proactive_rotate without disturbing voice_name
+        bridge.running = True
+        bridge._stall_detected = False
+        bridge._proactive_rotate = False
+        bridge._proactive_refresh_after_s = 0.05
+        bridge._session_connected_at = time.monotonic() - 10.0
+        bridge._last_user_audio_ts = time.monotonic() - 10.0
+        bridge._first_unanswered_speech_ts = None
+        bridge._pending_user_speech_since = None
+        bridge._stop_evt = asyncio.Event()
+        await asyncio.wait_for(bridge._stall_watchdog(None, asyncio.Lock()), timeout=1.5)
+        assert bridge._proactive_rotate is True
     finally:
         bridge.stop()
         rt.shutdown()

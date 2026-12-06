@@ -1191,7 +1191,12 @@ class LiveVoiceBridge:
         self._model_thinking: bool = False
         self._active_tool_calls = 0
         self._stall_timeout_s = 10.0
+        self._hard_stall_timeout_s = 16.0
         self._stall_detected = False
+        self._first_unanswered_speech_ts: float | None = None
+        self._session_connected_at: float = 0.0
+        self._proactive_refresh_after_s: float = 1200.0
+        self._proactive_rotate: bool = False
         self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
         self._bg_research_tasks: set[asyncio.Task[Any]] = set()
@@ -1753,14 +1758,17 @@ class LiveVoiceBridge:
                 async with client.aio.live.connect(model=self.model, config=cfg) as session:
                     connected = True
                     connected_at = time.monotonic()
+                    self._session_connected_at = connected_at
                     send_lock = asyncio.Lock()
                     self._session = session
                     self._send_lock = send_lock
                     self._pending_user_speech_since = None
+                    self._first_unanswered_speech_ts = None
                     self._last_user_audio_ts = 0.0
                     self._model_thinking = False
                     self._active_tool_calls = 0
                     self._stall_detected = False
+                    self._proactive_rotate = False
                     self._stop_evt = asyncio.Event()
                     logger = getattr(self.runtime, "logger", None)
                     if logger is not None:
@@ -1791,7 +1799,7 @@ class LiveVoiceBridge:
                         p.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
 
-                    needs_fresh_session = bool(self._stall_detected)
+                    needs_fresh_session = bool(self._stall_detected or self._proactive_rotate)
                     for t in done:
                         if t.cancelled():
                             continue
@@ -1815,11 +1823,14 @@ class LiveVoiceBridge:
                 elif self._go_away_received or (time.monotonic() - connected_at) >= 10.0:
                     consecutive_failures = 0
                 if self.running:
-                    if self._go_away_received:
+                    if self._proactive_rotate:
+                        self._reconnecting_until = time.monotonic() + 1.0
+                        await asyncio.sleep(0.15)
+                    elif self._go_away_received:
                         self._reconnecting_until = time.monotonic() + 1.5
                         await asyncio.sleep(0.25)
                     else:
-                        delay = min(15.0, 1.0 * (2 ** min(consecutive_failures, 4)))
+                        delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
                         self._reconnecting_until = time.monotonic() + min(2.5, delay + 0.5)
                         consecutive_failures += 1
                         await asyncio.sleep(delay)
@@ -1844,7 +1855,7 @@ class LiveVoiceBridge:
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
                 if self.running:
-                    delay = min(15.0, 1.0 * (2 ** min(consecutive_failures, 4)))
+                    delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
                     consecutive_failures += 1
                     await asyncio.sleep(delay)
 
@@ -1996,10 +2007,10 @@ class LiveVoiceBridge:
                 )
 
     async def _stall_watchdog(self, _session: Any, _send_lock: asyncio.Lock) -> None:
-        """Detects prolonged silent model stalls after user speech (no open tool calls) and triggers clean reconnect."""
+        """Detects silent stalls, stuck unanswered turns, and performs seamless idle rotation for all-day availability."""
         evt = self._stop_evt or asyncio.Event()
         while self.running:
-            step_wait = min(1.0, max(0.05, self._stall_timeout_s / 4.0))
+            step_wait = min(1.0, max(0.05, min(self._stall_timeout_s, self._hard_stall_timeout_s) / 4.0))
             try:
                 await asyncio.wait_for(evt.wait(), timeout=step_wait)
                 return
@@ -2007,18 +2018,54 @@ class LiveVoiceBridge:
                 pass
             if not self.running:
                 return
+            now = time.monotonic()
             since = self._pending_user_speech_since
-            if since is not None and self._active_tool_calls == 0 and not self._model_thinking:
-                last_activity = max(since, self._last_user_audio_ts)
-                elapsed = time.monotonic() - last_activity
-                if elapsed >= self._stall_timeout_s:
+            first_unans = self._first_unanswered_speech_ts
+            if self._active_tool_calls == 0 and not self._model_thinking:
+                if (
+                    first_unans is not None
+                    and not self._model_turn_active
+                    and (now - first_unans) >= self._hard_stall_timeout_s
+                ):
                     logger = getattr(self.runtime, "logger", None)
                     if logger is not None:
                         logger.warning(
-                            f"Watchdog detectó silencio prolongado sin respuesta ({elapsed:.1f} s); reciclando sesión Live."
+                            f"Watchdog detectó turno atascado sin respuesta ({now - first_unans:.1f} s); reciclando sesión limpia."
                         )
+                    self._first_unanswered_speech_ts = None
                     self._pending_user_speech_since = None
                     self._stall_detected = True
+                    return
+                if since is not None:
+                    last_activity = max(since, self._last_user_audio_ts)
+                    elapsed = now - last_activity
+                    if elapsed >= self._stall_timeout_s:
+                        logger = getattr(self.runtime, "logger", None)
+                        if logger is not None:
+                            logger.warning(
+                                f"Watchdog detectó silencio prolongado sin respuesta ({elapsed:.1f} s); reciclando sesión Live."
+                            )
+                        self._first_unanswered_speech_ts = None
+                        self._pending_user_speech_since = None
+                        self._stall_detected = True
+                        return
+
+            if (
+                self._proactive_refresh_after_s > 0.0
+                and self._session_connected_at > 0.0
+                and (now - self._session_connected_at) >= self._proactive_refresh_after_s
+                and self._active_tool_calls == 0
+                and not self._model_thinking
+                and not self._model_turn_active
+                and self._pending_user_speech_since is None
+                and self._first_unanswered_speech_ts is None
+            ):
+                last_io = max(self._last_user_audio_ts, self._last_model_audio_ts, self._session_connected_at)
+                if (now - last_io) >= 6.0 or self._last_user_audio_ts == 0.0:
+                    logger = getattr(self.runtime, "logger", None)
+                    if logger is not None:
+                        logger.info("Rotación silenciosa preventiva de sesión Live para operación continua sin límites")
+                    self._proactive_rotate = True
                     return
 
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
@@ -2853,6 +2900,7 @@ class LiveVoiceBridge:
                             self._model_turn_active = False
                             self._model_thinking = False
                             self._pending_user_speech_since = None
+                            self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
@@ -2864,6 +2912,7 @@ class LiveVoiceBridge:
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
+                            self._first_unanswered_speech_ts = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
                                     if not suppressing:
@@ -2872,12 +2921,16 @@ class LiveVoiceBridge:
 
                         if sc.input_transcription and sc.input_transcription.text:
                             in_buf.append(sc.input_transcription.text)
-                            self._pending_user_speech_since = time.monotonic()
+                            now_in = time.monotonic()
+                            self._pending_user_speech_since = now_in
+                            if self._first_unanswered_speech_ts is None:
+                                self._first_unanswered_speech_ts = now_in
 
                         if sc.output_transcription and sc.output_transcription.text:
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
+                            self._first_unanswered_speech_ts = None
                             out_buf.append(sc.output_transcription.text)
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             dedup = getattr(self.runtime.voice, "deduplicator", None)
@@ -2890,6 +2943,7 @@ class LiveVoiceBridge:
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
+                            self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
@@ -2920,6 +2974,7 @@ class LiveVoiceBridge:
                     if msg.tool_call and msg.tool_call.function_calls:
                         self._model_thinking = False
                         self._pending_user_speech_since = None
+                        self._first_unanswered_speech_ts = None
                         asyncio.create_task(
                             self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
                         )
@@ -2927,4 +2982,7 @@ class LiveVoiceBridge:
                 if not got_message:
                     break
         finally:
+            if "".join(in_buf).strip() and not "".join(out_buf).strip():
+                self._resume_handle = None
+                self._save_persisted_resume_handle(None)
             self._persist_voice_buffers(in_buf, out_buf)
