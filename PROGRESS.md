@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v5.0 (Percepción Continua, Control del Entorno Digital, Cognición Híbrida, GraphRAG, RL y Multiagente)
+# PROGRESS — JARVIS v5.1 (Percepción Continua, Autoaprendizaje Web Autónomo, Mensajería Social Directa, Modo Orbe y Cierre Total)
 
-## Registro de Fases Completadas (F0 → F20)
+## Registro de Fases Completadas (F0 → F21)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -69,6 +69,11 @@
   - **Auditoría, Respaldo y Reversión**: etiqueta Git `backup-pre-perception-v5` antes de cambios; corregidos `ScreenCaptureService(excluded_titles=[])`, pérdida de pestañas rápidas en `_stream_screen`, mutex `Local\JARVIS_v4_SingleInstance` en `main.py` y menú/visibilidad en barra de tareas y bandeja (`^`).
   - **Paquete `src/jarvis/perception/`**: implementados `ContextStore`, `WindowTracker` (`SetWinEventHook` + reconciliación + modos pantalla completa/barra), `ContinuousVisionService` (`mss_gdi` + detección `dxcam`/`winsdk`), `BrowserAdapter` (Chrome/Edge + defensa inyección), `SystemTelemetryService` (`98` apps vía `winreg` + discos/red/GPU/RAM), `AndroidAdapter` (ADB con `R2` en instalación), `DesktopController` (`human_idle_ms` y `manage_clipboard`), `HealthMonitor` y `PerceptionSupervisor` (recuperación tras suspensión).
   - **Integración Completa y Benchmark**: `6` herramientas nuevas (`72` totales), fast-paths en `planner.py`/`llm.py`, `6` endpoints `/v1/perception/*` + `/v1/system/inventory` + `/v1/android/status`, botón de pausa en UI (`8` pestañas), `benchmark_perception.py` y pruebas `test_v50_continuous_perception.py` (**`89/89`** pruebas aprobadas, `0` errores `ruff`).
+- [x] **F21 — Corrección de Silencios en Voz, Autoaprendizaje Web Autónomo, Mensajería en Redes Sociales y Modo Orbe/Cierre Total (v5.1)**:
+  - **Voz Live Sin Bloqueos (`voice/live_session.py`)**: Eliminado `send_client_content(..., turn_complete=False)` en `_stream_screen` (solo `send_realtime_input(video=...)`), añadido `FunctionResponseScheduling.INTERRUPT`/`WHEN_IDLE`, *watchdog* anti-silencio (`9 s`) con timeout por herramienta y limpieza de `_resume_handle` ante errores `1011`/`1008`.
+  - **Autoaprendizaje Autónomo en Segundo Plano (`intelligence/autonomous_learner.py`, `api/routes.py`)**: Implementado `autonomous_web_self_learn` con selección autónoma de temas, consultas HTTP en segundo plano (Wikipedia ES, DuckDuckGo Lite, arXiv, Crossref) sin abrir el Chrome del usuario, filtrado `PromptInjectionGuard.detect`, persistencia SQLite/RAG/`DeepWorldModelEngine` y ruta `POST /v1/intelligence/autonomous-learn`.
+  - **Mensajería Social Directa (`tools/browser.py`, `tools/visual_agent.py`, `planner.py`, `llm.py`)**: Implementado `send_social_message` (`74` herramientas totales) para WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn y TikTok usando el Chrome propio del usuario y sus sesiones abiertas.
+  - **Modo Solo Orbe + Cierre Completo (`ui/desktop.py`)**: `switch_to_compact()` usa `self.hide()` evitando pestaña en barra de tareas; menú contextual en clic derecho sobre el Orbe; botón explícito `⏻ CERRAR JARVIS` y cierre real en `X` mediante `close_cleanly()` idempotente sin procesos en segundo plano (`91/91` pruebas aprobadas, `0` errores `ruff`, `--doctor` con `74` herramientas).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

@@ -85,6 +85,11 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(f"Archivos organizados: {out['moved_count']} en {out.get('directory')}")
         elif "tab_name" in out and "raw_title" in out:
             lines.append(f"Pestaña activa: {out['tab_name'] or 'ninguna'} ({out.get('app') or ''})")
+        elif "chosen_topics" in out and "learned_summary_es" in out:
+            lines.append(str(out["learned_summary_es"])[:280])
+        elif "platform" in out and "sent" in out and "typed_chars" in out:
+            act_lbl = "enviado" if out.get("sent") else "escrito"
+            lines.append(f"Mensaje {act_lbl} en {out.get('platform')} ({out.get('typed_chars')} caracteres, modo {out.get('mode')}).")
         elif "typed_chars" in out and "mode" in out:
             lines.append(f"Texto escrito al instante ({out['typed_chars']} caracteres, modo {out['mode']}).")
         elif "memory_key" in out and "learned_preview" in out:

@@ -467,9 +467,8 @@ async def test_stream_screen_delivers_rapid_chrome_tab_switches_and_1fps_without
 
     try:
         await bridge._stream_screen(_FakeStreamSession(), asyncio.Lock())
-        joined = "\n".join(client_msgs)
-        assert "Tab 1 - Google Chrome" in joined
-        assert "Tab 3 - Google Chrome" in joined
+        assert client_msgs == []
+        assert rt.capture.last_window_title == "Tab 3 - Google Chrome"
         assert len(video_frames) >= 2
     finally:
         bridge.stop()
@@ -528,3 +527,107 @@ def test_get_instant_active_tab_prefers_open_chrome_when_foreground_is_jarvis(
     assert res["foreground_was_jarvis"] is True
     assert res["tab_name"] == "TradingView"
     assert res["app"] == "Google Chrome"
+
+
+@pytest.mark.asyncio
+async def test_voice_scheduling_timeout_watchdog_and_1011_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    executed_steps: list[str] = []
+
+    def _exec_step(**kw: Any):
+        tname = kw.get("tool_name")
+        executed_steps.append(str(tname))
+        if tname == "slow_hang":
+            time.sleep(0.4)
+        return SimpleNamespace(ok=True, output={"ok": True, "tool": tname}, error=None), "succeeded", None
+
+    rt.executor = SimpleNamespace(execute_step=_exec_step)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge.running = True
+    try:
+        fr_learn = await bridge._execute_single_voice_call(
+            SimpleNamespace(id="c1", name="learn_knowledge", args={"topic": "t", "knowledge": "k"})
+        )
+        assert fr_learn.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert "learn_knowledge" in executed_steps
+
+        fr_auto = await bridge._execute_single_voice_call(
+            SimpleNamespace(id="c2", name="autonomous_web_self_learn", args={"use_web": False})
+        )
+        assert fr_auto.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert "autonomous_web_self_learn" in executed_steps
+
+        fr_soc = await bridge._execute_single_voice_call(
+            SimpleNamespace(id="c3", name="send_social_message", args={"platform": "whatsapp", "message": "Hola"})
+        )
+        assert fr_soc.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert "send_social_message" in executed_steps
+
+        # Watchdog fires cleanly when user speech goes unanswered past _stall_timeout_s
+        bridge._stall_timeout_s = 0.08
+        bridge._stop_evt = asyncio.Event()
+        bridge._active_tool_calls = 0
+        bridge._pending_user_speech_since = time.monotonic() - 0.2
+        await asyncio.wait_for(bridge._stall_watchdog(None, asyncio.Lock()), timeout=1.0)
+        assert bridge._pending_user_speech_since is None
+
+        # 1011 Internal error clears stale resume handle and reconnects cleanly
+        seen_handles: list[str | None] = []
+        bridge._resume_handle = "hdl_stale_1011"
+        bridge._save_persisted_resume_handle("hdl_stale_1011")
+
+        async def _idle_loop(*_a: Any, **_kw: Any) -> None:
+            await asyncio.Event().wait()
+
+        async def _fast_sleep(_sec: float) -> None:
+            return None
+
+        monkeypatch.setattr(bridge, "_stream_mic", _idle_loop)
+        monkeypatch.setattr(bridge, "_stream_meet_audio", _idle_loop)
+        monkeypatch.setattr(bridge, "_stream_screen", _idle_loop)
+        monkeypatch.setattr(live_mod.asyncio, "sleep", _fast_sleep)
+
+        attempt = {"n": 0}
+
+        class _Sess1011:
+            async def send_realtime_input(self, **_kw: Any) -> None:
+                return None
+
+            async def receive(self):
+                if False:
+                    yield None
+                raise RuntimeError("APIError: 1011 None. Internal error encountered.")
+
+        class _SessOK:
+            async def send_realtime_input(self, **_kw: Any) -> None:
+                return None
+
+            async def receive(self):
+                bridge.running = False
+                if False:
+                    yield None
+
+        class _Ctx:
+            def __init__(self, cfg: Any) -> None:
+                seen_handles.append(getattr(cfg.session_resumption, "handle", None))
+                attempt["n"] += 1
+                self._i = attempt["n"]
+
+            async def __aenter__(self):
+                return _Sess1011() if self._i == 1 else _SessOK()
+
+            async def __aexit__(self, *_a: Any) -> bool:
+                return False
+
+        monkeypatch.setattr(
+            live_mod.genai,
+            "Client",
+            lambda **_kw: SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=lambda model, config: _Ctx(config)))),
+        )
+        await asyncio.wait_for(bridge._live_forever(), timeout=2.0)
+        assert seen_handles == ["hdl_stale_1011", None]
+        assert bridge._resume_handle is None
+    finally:
+        bridge.stop()

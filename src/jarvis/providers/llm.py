@@ -145,18 +145,54 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Nombre exacto de la pestaña y aplicación en foco",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("whatsapp", "messenger", "facebook")) and any(w in unquoted_low for w in ("escribe", "escribir", "manda", "envía", "envia", "dile", "pon ")):
+        elif any(
+            k in unquoted_low
+            for k in (
+                "whatsapp",
+                "messenger",
+                "facebook",
+                "instagram",
+                "telegram",
+                "twitter",
+                "discord",
+                "linkedin",
+                "tiktok",
+                "red social",
+                "redes sociales",
+            )
+        ) and any(w in unquoted_low for w in ("escribe", "escribir", "manda", "envía", "envia", "dile", "pon ")):
+            plat = "active"
+            for cand in ("whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter", "discord", "linkedin", "tiktok"):
+                if cand in unquoted_low:
+                    plat = cand
+                    break
             m_txt = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
-            msg_txt = m_txt.group(1) if m_txt else re.sub(r".*?\b(escribe|dile|manda|envía|envia|pon)\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
+            m_diciendo = re.search(r"\b(?:diciendo|mensaje|texto)\s*:?\s*(.+)$", goal_text, flags=re.IGNORECASE)
+            if m_txt:
+                msg_txt = m_txt.group(1)
+            elif m_diciendo:
+                msg_txt = m_diciendo.group(1).strip()
+            else:
+                msg_txt = re.sub(r".*?\b(escribe|dile|manda|envía|envia|pon)\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
+            m_rec = re.search(
+                r"\ba\s+([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,32}?)(?=\s+(?:diciendo|por|en|el mensaje|['\"])|$)",
+                goal_text,
+                flags=re.IGNORECASE,
+            )
+            recipient = m_rec.group(1).strip() if m_rec else ""
+            if recipient.lower() in ("whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter", "discord", "linkedin", "tiktok"):
+                recipient = ""
             steps.append({
-                "step_id": "s1",
-                "title": "Escribir mensaje instantáneo en el chat activo",
-                "tool_name": "type_instant_message",
+                "step_id": f"{step_prefix}1",
+                "title": f"Escribir/enviar mensaje en {plat} usando Chrome propio",
+                "tool_name": "send_social_message",
                 "arguments": {
-                    "text": msg_txt or "Hola",
-                    "press_enter": any(w in unquoted_low for w in ("envía", "envia", "manda")),
+                    "platform": plat,
+                    "recipient": recipient,
+                    "message": msg_txt or "Hola",
+                    "send": any(w in unquoted_low for w in ("envía", "envia", "manda")),
                 },
-                "expected_outcome": "Mensaje escrito mediante SendInput directo",
+                "expected_outcome": "Mensaje escrito/enviado en la red social solicitada",
                 "idempotent": False,
             })
         elif any(k in unquoted_low for k in ("crea una skill", "crea skill", "mejora la skill", "parcha la skill", "actualiza la skill")):
@@ -479,6 +515,35 @@ class LocalHeuristicPlannerProvider:
                 "tool_name": "solve_and_automate_complex_workflow",
                 "arguments": {"goal": goal_text, "crystallize_skill": True},
                 "expected_outcome": "Arquitectura, mitigación de fallos y flujo automatizado",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "aprende cosas nuevas",
+                "aprende nuevas cosas",
+                "aprende algo que te gust",
+                "aprende por tu cuenta",
+                "aprende por ti mismo",
+                "aprende lo que quieras",
+                "navega internet por ti mismo",
+                "navega en internet y aprende",
+                "investiga por tu cuenta",
+                "autoaprendizaje autónomo",
+                "autoaprendizaje autonomo",
+            )
+        ):
+            m_sobre = re.search(r"\bsobre\s+([^\.,;!?]{3,70})", goal_text, flags=re.IGNORECASE)
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Autoaprendizaje autónomo en segundo plano en Internet",
+                "tool_name": "autonomous_web_self_learn",
+                "arguments": {
+                    "topic_hint": m_sobre.group(1).strip() if m_sobre else "",
+                    "max_topics": 2,
+                    "use_web": True,
+                },
+                "expected_outcome": "Temas elegidos con autonomía, investigados sin abrir Chrome y guardados en memoria",
                 "idempotent": False,
             })
         elif any(k in unquoted_low for k in ("aprende ", "aprende:", "aprende esto", "capta ", "captura esto", "guarda esta regla", "ten en cuenta que", "recuerda siempre")):

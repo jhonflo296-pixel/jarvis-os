@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.intelligence.adaptive_learning import AdaptivePolicyLearner, register_adaptive_learning_tool
+from jarvis.intelligence.autonomous_learner import AutonomousWebLearner, register_autonomous_learner_tool
 from jarvis.intelligence.business_intel import register_business_intel_tool
 from jarvis.intelligence.cognitive_eval import register_cognitive_eval_tool
 from jarvis.intelligence.data_analytics import register_data_analytics_tool
@@ -84,10 +85,19 @@ def register_intelligence_suite(
         governor=governor,
         world_model=world_model,
     )
+    register_autonomous_learner_tool(
+        registry,
+        learning=learning,
+        world_model=world_model,
+        hermes=hermes,
+        adaptive_learner=adaptive_learner,
+        offline_only=offline_only,
+    )
 
 
 __all__ = [
     "AdaptivePolicyLearner",
+    "AutonomousWebLearner",
     "DeepWorldModelEngine",
     "MemoryLifecycleEngine",
     "SupervisedSelfImprovementEngine",

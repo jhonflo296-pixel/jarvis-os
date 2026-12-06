@@ -4,6 +4,9 @@ import math
 import os
 import queue
 import sys
+import tempfile
+import threading
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
@@ -57,10 +60,22 @@ def _build_orb_icon() -> QIcon:
 class CompactOrbWidget(QWidget):
     """Frameless floating 3D holographic orb (draggable compact mode, NO heavy GPU usage)."""
 
-    def __init__(self, runtime: JarvisRuntime, on_expand: Any, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        runtime: JarvisRuntime,
+        on_expand: Any,
+        parent: QWidget | None = None,
+        *,
+        on_quit: Any = None,
+        on_open_permissions: Any = None,
+        on_toggle_mute: Any = None,
+        on_toggle_pause: Any = None,
+        on_stop: Any = None,
+    ) -> None:
         super().__init__(parent)
         self.runtime = runtime
         self.on_expand = on_expand
+        self.on_quit = on_quit
         self.phase = 0.0
         self._drag_offset = None
         self._placed = False
@@ -75,6 +90,27 @@ class CompactOrbWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.resize(240, 240)
+
+        menu = QMenu(self)
+        act_open = menu.addAction("Abrir Centro de Mando")
+        act_open.triggered.connect(self.on_expand)
+        if callable(on_toggle_mute):
+            act_mute = menu.addAction("Silenciar / Activar Voz")
+            act_mute.triggered.connect(on_toggle_mute)
+        if callable(on_open_permissions):
+            act_perm = menu.addAction("Configurar Permisos y Visión")
+            act_perm.triggered.connect(on_open_permissions)
+        if callable(on_toggle_pause):
+            act_pause = menu.addAction("Pausar / Reanudar Percepción")
+            act_pause.triggered.connect(on_toggle_pause)
+        if callable(on_stop):
+            act_stop = menu.addAction("■ Detener Acción (STOP)")
+            act_stop.triggered.connect(on_stop)
+        if callable(on_quit):
+            menu.addSeparator()
+            act_quit = menu.addAction("⏻ Cerrar JARVIS por completo")
+            act_quit.triggered.connect(on_quit)
+        self._orb_menu = menu
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -97,7 +133,7 @@ class CompactOrbWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.pos()
         elif event.button() == Qt.MouseButton.RightButton:
-            self.on_expand()
+            self._orb_menu.popup(event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
@@ -146,6 +182,7 @@ class JarvisMainWindow(QMainWindow):
         super().__init__()
         self.runtime = runtime
         self._force_quit = False
+        self._closing = False
         self.setWindowTitle("JARVIS v4.0 — Operador Digital Autónomo")
         self.setWindowIcon(_build_orb_icon())
         self.resize(1060, 720)
@@ -205,6 +242,12 @@ class JarvisMainWindow(QMainWindow):
         self.btn_stop.setStyleSheet("background: #991b1b; border: 1px solid #ef4444; color: #ffffff; font-weight: bold;")
         self.btn_stop.clicked.connect(self._trigger_stop)
         top_bar.addWidget(self.btn_stop)
+
+        self.btn_close_total = QPushButton("⏻ CERRAR JARVIS")
+        self.btn_close_total.setToolTip("Detiene voz, percepción y cierra JARVIS por completo sin quedar en segundo plano.")
+        self.btn_close_total.setStyleSheet("background: #450a0a; border: 1px solid #f87171; color: #fecaca; font-weight: bold;")
+        self.btn_close_total.clicked.connect(self.close_cleanly)
+        top_bar.addWidget(self.btn_close_total)
         root_lay.addLayout(top_bar)
 
         # Operational Tabs
@@ -428,7 +471,15 @@ class JarvisMainWindow(QMainWindow):
         eco_lay.addWidget(b_eco_ref)
         self.tabs.addTab(tab_eco, "Visión, Meet y Conectores")
 
-        self.compact_orb = CompactOrbWidget(runtime, on_expand=self.restore_from_compact)
+        self.compact_orb = CompactOrbWidget(
+            runtime,
+            on_expand=self.restore_from_compact,
+            on_quit=self.close_cleanly,
+            on_open_permissions=self._open_permissions_tab,
+            on_toggle_mute=self._toggle_mute,
+            on_toggle_pause=self._toggle_perception_pause,
+            on_stop=self._trigger_stop,
+        )
         self.agent_cursor = JarvisAgentCursorWidget(runtime)
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
@@ -474,14 +525,16 @@ class JarvisMainWindow(QMainWindow):
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
-        act_orb = menu.addAction("Modo Orbe 3D Compacto")
+        act_orb = menu.addAction("Modo Orbe 3D (Solo Orbe)")
+        act_mute = menu.addAction("Silenciar / Activar Voz")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_cur = menu.addAction("Mostrar/Ocultar Cursor de JARVIS")
         act_stop = menu.addAction("STOP de Emergencia")
-        act_quit = menu.addAction("Salir de JARVIS")
+        act_quit = menu.addAction("⏻ Cerrar JARVIS por completo")
         act_show.triggered.connect(self.restore_from_compact)
         act_cfg.triggered.connect(self._open_permissions_tab)
         act_orb.triggered.connect(self.switch_to_compact)
+        act_mute.triggered.connect(self._toggle_mute)
         act_ind.triggered.connect(self._toggle_indicator)
         act_cur.triggered.connect(self._toggle_agent_cursor)
         act_stop.triggered.connect(self._trigger_stop)
@@ -505,10 +558,7 @@ class JarvisMainWindow(QMainWindow):
             self.tabs.setCurrentWidget(self._tab_perm)
 
     def switch_to_compact(self) -> None:
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            self.hide()
-        else:
-            self.showMinimized()
+        self.hide()
         self.compact_orb.show()
         self.compact_orb.raise_()
 
@@ -548,14 +598,18 @@ class JarvisMainWindow(QMainWindow):
             self._refresh_audit()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
-        if not self._force_quit and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            event.ignore()
-            self.switch_to_compact()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and not self._closing:
+            event.accept()
+            self.close_cleanly()
             return
         super().closeEvent(event)
 
     def close_cleanly(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         self._force_quit = True
+        self.runtime.voice.set_muted(True)
         self._voice_timer.stop()
         self.runtime.event_bus.unsubscribe(self._voice_sub_id)
         if self.indicator is not None:
@@ -564,7 +618,17 @@ class JarvisMainWindow(QMainWindow):
         self.compact_orb.close()
         self.tray.hide()
         self.runtime.shutdown()
+        try:
+            pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
         QApplication.quit()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            killer = threading.Timer(2.5, os._exit, args=(0,))
+            killer.daemon = True
+            killer.start()
 
     def _on_mode_changed(self) -> None:
         mode = self.mode_combo.currentData()

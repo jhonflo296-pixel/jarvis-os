@@ -123,14 +123,23 @@ ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE):
 - PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
 
 RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLETO:
-- Tienes autorización total local del propietario sobre su equipo Windows 11, su sistema, sus pestañas de Chrome y toda su pantalla en tiempo real (~1 FPS continuo + frame inicial + cada cambio de ventana/pestaña), sin restricciones de privacidad local.
-- Recibes continuamente la pantalla por video y cada cambio de ventana/pestaña como `[CONTEXTO INICIAL DE PANTALLA]` o `[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]`. Para ver la pestaña activa, TODAS las ventanas de navegador abiertas y la lista completa de pestañas de Chrome en cualquier momento, llama INMEDIATAMENTE a `get_instant_active_tab(include_all_tabs=True)` y si necesitas leer texto/detalles finos en pantalla usa `inspect_live_screen_detail`.
+- Tienes autorización total local del propietario sobre su equipo Windows 11, su sistema, sus pestañas de Chrome y toda su pantalla en tiempo real (~1 FPS continuo + fotograma al cambiar de ventana/pestaña), sin restricciones de privacidad local.
+- Recibes continuamente la pantalla por video en tiempo real. Para ver la pestaña activa, TODAS las ventanas de navegador abiertas y la lista completa de pestañas de Chrome en cualquier momento, llama INMEDIATAMENTE a `get_instant_active_tab(include_all_tabs=True)` y si necesitas leer texto/detalles finos en pantalla usa `inspect_live_screen_detail`.
 - Para inspeccionar tu hardware real (CPU, RAM, disco, GPU, batería, red), ventanas, procesos, archivos o ejecutar comandos locales del sistema, usa DIRECTAMENTE `get_hardware_telemetry`, `manage_window`, `list_processes`, `diagnose_system_errors`, `list_directory`, `read_text_file` o `run_approved_shell`.
 
-ESCRITURA INSTANTÁNEA EN WHATSAPP, MESSENGER, FACEBOOK Y PÁGINAS WEB:
-- Cuando el usuario te pida escribir o dictar un mensaje en WhatsApp, Messenger, Facebook o cualquier campo abierto ("escribe hola...", "dile que ya voy...", "pon esto..."), llama INMEDIATAMENTE a `type_instant_message(text=..., press_enter=...)` SIN esperas largas.
-- Deja `focus_box_hint` vacío si la caja de mensaje ya está enfocada (escribe al instante en <15 ms). Solo usa `focus_box_hint` si el usuario no está sobre la caja de texto.
-- Usa `press_enter=True` SOLO si el usuario pidió expresamente enviarlo o mandarlo; si solo pidió escribirlo, usa `press_enter=False`.
+AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO):
+- PROHIBIDO responder "dependo de que tú me guíes", "no puedo navegar libremente" ni pedirle al usuario que elija un tema cuando te pida aprender por ti mismo.
+- Si el usuario te dice "aprende cosas nuevas", "aprende algo que te gustaría", "navega internet por ti mismo", "investiga lo que te falte" o pide autonomía, llama INMEDIATAMENTE a `autonomous_web_self_learn()` (con `topic_hint=""` si no especificó tema) para elegir tú mismo 1-2 temas relevantes, buscar en Internet EN SEGUNDO PLANO sin abrir el Chrome del usuario, guardar lo aprendido en memoria/grafo causal y contarle en español qué elegiste y qué aprendiste.
+- NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
+
+MENSAJERÍA INMEDIATA EN TODAS LAS REDES SOCIALES (EN TU PROPIO CHROME):
+- Cuando el usuario te pida escribir o enviar un mensaje en cualquier red social ("envía/manda/escribe un mensaje en WhatsApp / Messenger / Facebook / Instagram / Telegram / X / Twitter / Discord / LinkedIn / TikTok" o "dile a..."), ejecuta INMEDIATAMENTE `send_social_message(platform=..., recipient=..., message=..., send=...)` usando su propio Chrome y sus sesiones iniciadas (o escribe al instante si ya tiene ese chat abierto en pantalla). Usa `send=True` si dijo enviar/mandar y `send=False` si solo dijo escribir. Nunca evadas logins ni CAPTCHAs.
+
+ESCRITURA INSTANTÁNEA EN CHATS Y CAMPOS ACTIVOS:
+- Si el usuario ya está sobre cualquier caja de texto abierta ("escribe hola...", "pon esto..."), llama INMEDIATAMENTE a `type_instant_message(text=..., press_enter=...)` (<15 ms). Deja `focus_box_hint` vacío si la caja ya está enfocada.
+
+CONFIRMACIONES INMEDIATAS AL APRENDER:
+- Cuando el usuario te enseñe cualquier dato, regla o procedimiento ("aprende esto / capta esto / recuerda siempre") llama INMEDIATAMENTE a `learn_knowledge` o `deep_self_learn`; si te pregunta "¿ya captaste?" o "¿captaste?", confirma DE INMEDIATO en 1 frase clara lo que acabas de captar sin quedarte en silencio.
 
 MOUSE PROPIO VISUAL, GRÁFICOS Y CHROME:
 - Tienes mouse visual propio (`interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). Si te piden cambiar gráfico de trading ("cambia a Tesla/Apple/Nvidia/BTC"), seleccionar un botón o cambiar de pestaña ("pasa a la otra pestaña / Binance"), ejecuta directo sin negar acceso ni retrasar.
@@ -413,6 +422,35 @@ VOICE_TOOLS = [
                 "replace_text": {"type": "BOOLEAN"},
             },
             "required": ["text"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="send_social_message",
+        description="Escribe y/o envía un mensaje en WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn o TikTok usando el Chrome propio del usuario y sus sesiones abiertas.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "platform": {"type": "STRING", "description": "Red social ('whatsapp', 'messenger', 'facebook', 'instagram', 'telegram', 'x', 'twitter', 'discord', 'linkedin', 'tiktok', o 'active')."},
+                "recipient": {"type": "STRING", "description": "Nombre del contacto o grupo (opcional si ya está abierto el chat)."},
+                "message": {"type": "STRING", "description": "Texto exacto a escribir o enviar."},
+                "send": {"type": "BOOLEAN", "description": "True si el usuario pidió enviarlo/mandarlo; False si solo pidió escribirlo."},
+                "profile_hint": {"type": "STRING", "description": "Perfil o alias de Chrome (opcional, ej. 'chanchito')."},
+            },
+            "required": ["platform", "message"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="autonomous_web_self_learn",
+        description="Elige temas por iniciativa propia (o desde una pista), navega e investiga en Internet EN SEGUNDO PLANO sin abrir el navegador del usuario y guarda lo aprendido en SQLite, RAG y el modelo causal.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic_hint": {"type": "STRING", "description": "Opcional; déjalo vacío para elegir tú mismo qué temas nuevos aprender."},
+                "max_topics": {"type": "INTEGER", "description": "Cantidad de temas (1 a 3)."},
+                "use_web": {"type": "BOOLEAN"},
+            },
         },
     ),
     types.FunctionDeclaration(
@@ -938,6 +976,11 @@ class LiveVoiceBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock: asyncio.Lock | None = None
         self._greeted = False
+        self._pending_user_speech_since: float | None = None
+        self._active_tool_calls = 0
+        self._stall_timeout_s = 9.0
+        self._stall_detected = False
+        self._stop_evt: asyncio.Event | None = None
         self._http = httpx.Client(timeout=10.0)
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
@@ -1299,6 +1342,10 @@ class LiveVoiceBridge:
                     send_lock = asyncio.Lock()
                     self._session = session
                     self._send_lock = send_lock
+                    self._pending_user_speech_since = None
+                    self._active_tool_calls = 0
+                    self._stall_detected = False
+                    self._stop_evt = asyncio.Event()
                     logger = getattr(self.runtime, "logger", None)
                     if logger is not None:
                         logger.info(
@@ -1319,26 +1366,37 @@ class LiveVoiceBridge:
                     meet_audio_task = asyncio.create_task(self._stream_meet_audio(session, send_lock), name="meet_audio")
                     vid_task = asyncio.create_task(self._stream_screen(session, send_lock), name="screen")
                     recv_task = asyncio.create_task(self._receive_loop(session, send_lock), name="receive")
+                    watchdog_task = asyncio.create_task(self._stall_watchdog(session, send_lock), name="watchdog")
                     done, pending = await asyncio.wait(
-                        [mic_task, meet_audio_task, vid_task, recv_task],
+                        [mic_task, meet_audio_task, vid_task, recv_task, watchdog_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for p in pending:
                         p.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
 
+                    needs_fresh_session = bool(self._stall_detected)
                     for t in done:
                         if t.cancelled():
                             continue
                         exc_task = t.exception()
-                        if exc_task is not None and logger is not None:
-                            logger.warning(
-                                f"Subtarea '{t.get_name()}' finalizó en LiveVoiceBridge: "
-                                f"{type(exc_task).__name__}: {str(exc_task)[:180]}"
-                            )
+                        if exc_task is not None:
+                            err_s = str(exc_task)
+                            if any(tok in err_s for tok in ("1011", "1008", "session not found", "Internal error")):
+                                needs_fresh_session = True
+                            if logger is not None:
+                                logger.warning(
+                                    f"Subtarea '{t.get_name()}' finalizó en LiveVoiceBridge: "
+                                    f"{type(exc_task).__name__}: {err_s[:180]}"
+                                )
 
                 self._session = None
-                if self._go_away_received or (time.monotonic() - connected_at) >= 10.0:
+                if needs_fresh_session:
+                    self._resume_handle = None
+                    self._save_persisted_resume_handle(None)
+                    self._go_away_received = True
+                    consecutive_failures = 0
+                elif self._go_away_received or (time.monotonic() - connected_at) >= 10.0:
                     consecutive_failures = 0
                 if self.running:
                     if self._go_away_received:
@@ -1445,12 +1503,37 @@ class LiveVoiceBridge:
                     audio=types.Blob(data=filtered, mime_type="audio/pcm;rate=16000")
                 )
 
+    async def _stall_watchdog(self, _session: Any, _send_lock: asyncio.Lock) -> None:
+        """Detects prolonged silent model stalls after user speech (no open tool calls) and triggers clean reconnect."""
+        evt = self._stop_evt or asyncio.Event()
+        while self.running:
+            step_wait = min(1.0, max(0.05, self._stall_timeout_s / 4.0))
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=step_wait)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if not self.running:
+                return
+            since = self._pending_user_speech_since
+            if since is not None and self._active_tool_calls == 0:
+                elapsed = time.monotonic() - since
+                if elapsed >= self._stall_timeout_s:
+                    logger = getattr(self.runtime, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            f"Watchdog detectó silencio prolongado sin respuesta ({elapsed:.1f} s); reciclando sesión Live."
+                        )
+                    self._pending_user_speech_since = None
+                    self._stall_detected = True
+                    return
+
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
         """
-        Event-driven continuous real-time tab & vision tracker (~1 FPS):
-        - Sends an initial screen frame + active tab context immediately on connect.
-        - Polls foreground window/tab title every 120 ms and updates `last_sent_title` ONLY after send succeeds (0.35 s debounce).
-        - Streams 1024x576 JPEG frames on window/tab switches or every 1.0 s on screen changes (3.0 s keepalive) without blocking on speech.
+        Event-driven continuous real-time tab & vision tracker:
+        - Captures an initial screen frame immediately on connect and tracks local active window titles.
+        - Streams JPEG video frames ONLY via `send_realtime_input(video=...)` (never `send_client_content(turn_complete=False)`,
+          preventing open-turn delays on Gemini 3.8 Live) on window/tab switches (0.35 s debounce) or every 1.5 s when changed (6.0 s keepalive).
         """
         last_sent_title = ""
         last_title_sent_ts = 0.0
@@ -1463,36 +1546,30 @@ class LiveVoiceBridge:
             quality: int = 62,
             *,
             only_if_changed: bool = False,
-        ) -> None:
+        ) -> bool:
             nonlocal last_video_sent_ts
             if not self.runtime.capture.screen_enabled:
-                return
+                return False
             cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, max_w, max_h, quality)
             jpeg = cap.get("jpeg_bytes")
             now_inner = time.monotonic()
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                if (not only_if_changed) or cap.get("screen_changed") or (now_inner - last_video_sent_ts) >= 3.0:
+                if (not only_if_changed) or cap.get("screen_changed") or (now_inner - last_video_sent_ts) >= 6.0:
                     async with send_lock:
                         await session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
                         )
                     last_video_sent_ts = time.monotonic()
+                    return True
+            return False
 
-        # Contexto e imagen inicial inmediata al abrir sesión
+        # Imagen inicial inmediata y actualización de título local al abrir sesión
         try:
             perc_init = getattr(self.runtime, "perception", None)
             if perc_init is None or not perc_init.context_store.paused:
                 init_title = get_foreground_window_title()
                 if init_title and not is_jarvis_own_window(init_title) and not self.runtime.capture.is_window_excluded(init_title):
                     self.runtime.capture.last_window_title = init_title
-                    async with send_lock:
-                        await session.send_client_content(
-                            turns=types.Content(
-                                role="user",
-                                parts=[types.Part(text=f"[CONTEXTO INICIAL DE PANTALLA]: El usuario está viendo '{init_title}'.")],
-                            ),
-                            turn_complete=False,
-                        )
                     last_sent_title = init_title
                     last_title_sent_ts = time.monotonic()
                 await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
@@ -1518,29 +1595,18 @@ class LiveVoiceBridge:
             ):
                 self.runtime.capture.last_window_title = cur_title
                 if (now - last_title_sent_ts) >= 0.35:
-                    sent_title_ok = False
                     try:
-                        async with send_lock:
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está viendo '{cur_title}'.")],
-                                ),
-                                turn_complete=False,
-                            )
-                        sent_title_ok = True
+                        await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+                        last_sent_title = cur_title
+                        last_title_sent_ts = time.monotonic()
+                        last_periodic_ts = time.monotonic()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         pass
-                    if sent_title_ok:
-                        last_sent_title = cur_title
-                        last_title_sent_ts = time.monotonic()
-                    await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
-                    last_periodic_ts = time.monotonic()
                 continue
 
-            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 1.0:
+            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 1.5:
                 continue
             last_periodic_ts = now
             await _capture_and_send_frame(1024, 576, 62, only_if_changed=True)
@@ -1599,24 +1665,36 @@ class LiveVoiceBridge:
                 info["vision_note"] = type(exc).__name__
         return info
 
-    async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
-        args = dict(call.args) if call.args else {}
-        if call.name == "execute_jarvis_mission":
+    _IMMEDIATE_RESPONSE_TOOLS = {
+        "learn_knowledge",
+        "recall_learned_knowledge",
+        "deep_self_learn",
+        "autonomous_web_self_learn",
+        "type_instant_message",
+        "send_social_message",
+        "open_chrome_profile_url",
+        "control_chrome_tabs",
+        "get_instant_active_tab",
+        "inspect_live_screen_detail",
+    }
+
+    async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "execute_jarvis_mission":
             instruction = str(args.get("instruction") or "")
             task = await asyncio.to_thread(
                 self.runtime.orchestrator.run_mission,
                 UserRequest(text=instruction, source="voice", mode=self.runtime.session.mode),
             )
-            res: dict[str, Any] = {
+            return {
                 "task_id": task.task_id,
                 "status": task.status.value,
                 "response": task.response_text,
                 "evidence": task.evidence,
                 "pending_approval": task.pending_approval.approval_id if task.pending_approval else None,
             }
-        elif call.name == "inspect_live_screen_detail":
-            res = await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
-        elif call.name == "open_chrome_profile_url":
+        if name == "inspect_live_screen_detail":
+            return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
+        if name == "open_chrome_profile_url":
             tool_res, _status, _apr = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id="voice_chrome",
@@ -1629,26 +1707,23 @@ class LiveVoiceBridge:
                 },
                 mode=OperatingMode.OPERATOR,
             )
-            res = {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
-        elif call.name == "analyze_trading_market":
-            res = await asyncio.to_thread(
+            return {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
+        if name == "analyze_trading_market":
+            return await asyncio.to_thread(
                 fetch_market_analysis,
                 str(args.get("symbol") or "BTC-USD"),
                 str(args.get("interval") or "1d"),
             )
-        elif call.name == "calculate_trading_risk":
-            try:
-                res = await asyncio.to_thread(
-                    calculate_position_risk,
-                    float(args.get("capital") or 0),
-                    float(args.get("risk_percent") or 1.0),
-                    float(args.get("entry_price") or 0),
-                    float(args.get("stop_loss") or 0),
-                    float(args.get("take_profit") or 0.0),
-                )
-            except Exception as exc:
-                res = {"ok": False, "error": str(exc)}
-        elif call.name == "run_trading_backtest":
+        if name == "calculate_trading_risk":
+            return await asyncio.to_thread(
+                calculate_position_risk,
+                float(args.get("capital") or 0),
+                float(args.get("risk_percent") or 1.0),
+                float(args.get("entry_price") or 0),
+                float(args.get("stop_loss") or 0),
+                float(args.get("take_profit") or 0.0),
+            )
+        if name == "run_trading_backtest":
             def _bt() -> dict[str, Any]:
                 sym = str(args.get("symbol") or "BTC-USD")
                 mkt = fetch_market_analysis(sym, str(args.get("interval") or "1d"), "6mo")
@@ -1658,8 +1733,8 @@ class LiveVoiceBridge:
                 out_bt["symbol"] = mkt["symbol"]
                 return out_bt
 
-            res = await asyncio.to_thread(_bt)
-        elif call.name == "paper_trade_action":
+            return await asyncio.to_thread(_bt)
+        if name == "paper_trade_action":
             pt_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id="voice_paper",
@@ -1669,8 +1744,8 @@ class LiveVoiceBridge:
                 arguments=args,
                 mode=OperatingMode.OPERATOR,
             )
-            res = {"ok": pt_res.ok, "output": pt_res.output}
-        elif call.name == "analyze_web_page_dom":
+            return {"ok": pt_res.ok, "output": pt_res.output}
+        if name == "analyze_web_page_dom":
             wb_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id="voice_web",
@@ -1680,47 +1755,27 @@ class LiveVoiceBridge:
                 arguments={"url": str(args.get("url") or "https://example.com")},
                 mode=OperatingMode.OPERATOR,
             )
-            res = {"ok": wb_res.ok, "output": wb_res.output}
-        elif call.name == "evaluate_investment_decision":
-            dec_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id="voice_fin_decision",
-                step_id="s_dec",
-                correlation_id="voice",
-                tool_name="evaluate_investment_decision",
-                arguments=args,
-                mode=OperatingMode.OPERATOR,
-            )
-            res = dec_res.output if isinstance(dec_res.output, dict) else {"ok": dec_res.ok, "output": dec_res.output}
-        elif call.name == "scan_market_opportunities":
-            sc_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id="voice_fin_scan",
-                step_id="s_scan",
-                correlation_id="voice",
-                tool_name="scan_market_opportunities",
-                arguments=args,
-                mode=OperatingMode.OPERATOR,
-            )
-            res = sc_res.output if isinstance(sc_res.output, dict) else {"ok": sc_res.ok, "output": sc_res.output}
-        elif call.name == "evaluate_financial_scenario":
+            return {"ok": wb_res.ok, "output": wb_res.output}
+        if name in ("evaluate_investment_decision", "scan_market_opportunities", "evaluate_financial_scenario"):
             fin_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
-                task_id="voice_fin_scenario",
+                task_id=f"voice_{name}",
                 step_id="s_fin",
                 correlation_id="voice",
-                tool_name="evaluate_financial_scenario",
+                tool_name=name,
                 arguments=args,
                 mode=OperatingMode.OPERATOR,
             )
-            res = fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
-        elif call.name in (
+            return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
+        if name in (
             "interact_with_screen",
             "switch_trading_chart",
             "control_chrome_tabs",
             "simulate_future_scenarios",
             "get_instant_active_tab",
             "type_instant_message",
+            "send_social_message",
+            "autonomous_web_self_learn",
             "learn_knowledge",
             "recall_learned_knowledge",
             "skill_view",
@@ -1763,30 +1818,54 @@ class LiveVoiceBridge:
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
-                task_id=f"voice_{call.name}",
+                task_id=f"voice_{name}",
                 step_id="s_v",
                 correlation_id="voice",
-                tool_name=call.name,
+                tool_name=name,
                 arguments=args,
                 mode=OperatingMode.OPERATOR,
             )
-            res = vis_res.output if isinstance(vis_res.output, dict) else {
+            return vis_res.output if isinstance(vis_res.output, dict) else {
                 "ok": vis_res.ok,
                 "output": vis_res.output,
                 "error": vis_res.error.message if vis_res.error else "",
             }
-        else:
-            res = {"error": f"Herramienta no reconocida: {call.name}"}
+        return {"error": f"Herramienta no reconocida: {name}"}
 
-        return types.FunctionResponse(id=call.id, name=call.name, response={"result": res})
+    async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
+        args = dict(call.args) if call.args else {}
+        timeout_s = 45.0 if call.name in ("autonomous_web_self_learn", "synthesize_scientific_research") else 25.0
+        try:
+            res = await asyncio.wait_for(self._run_voice_tool_body(str(call.name), args), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            res = {"ok": False, "error": f"Tiempo de espera agotado en {call.name}"}
+        except Exception as exc:
+            res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+
+        fr_kwargs: dict[str, Any] = {
+            "id": getattr(call, "id", None),
+            "name": call.name,
+            "response": {"result": res},
+        }
+        if "extended-thinking" not in self.model and hasattr(types, "FunctionResponseScheduling"):
+            fr_kwargs["scheduling"] = (
+                types.FunctionResponseScheduling.INTERRUPT
+                if call.name in self._IMMEDIATE_RESPONSE_TOOLS
+                else types.FunctionResponseScheduling.WHEN_IDLE
+            )
+        return types.FunctionResponse(**fr_kwargs)
 
     async def _handle_tool_batch(self, session: Any, send_lock: asyncio.Lock, calls: list[Any]) -> None:
-        responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in calls))
+        self._active_tool_calls += len(calls)
         try:
+            responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in calls))
             async with send_lock:
                 await session.send_tool_response(function_responses=list(responses))
+            self._pending_user_speech_since = None
         except Exception:
             pass
+        finally:
+            self._active_tool_calls = max(0, self._active_tool_calls - len(calls))
 
     async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
         await self._handle_tool_batch(session, send_lock, [call])
@@ -1871,25 +1950,32 @@ class LiveVoiceBridge:
                     sc = msg.server_content
                     if sc:
                         if sc.interrupted is True:
+                            self._pending_user_speech_since = None
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
                         if sc.model_turn and sc.model_turn.parts:
+                            self._pending_user_speech_since = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
                                     self.enqueue_pcm(part.inline_data.data)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             in_buf.append(sc.input_transcription.text)
+                            if self._pending_user_speech_since is None:
+                                self._pending_user_speech_since = time.monotonic()
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            self._pending_user_speech_since = None
                             out_buf.append(sc.output_transcription.text)
 
                         if sc.turn_complete:
+                            self._pending_user_speech_since = None
                             self.flush_turn_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
                     if msg.tool_call and msg.tool_call.function_calls:
+                        self._pending_user_speech_since = None
                         asyncio.create_task(
                             self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
                         )

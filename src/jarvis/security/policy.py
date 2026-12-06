@@ -68,6 +68,8 @@ class DeterministicPolicyEngine:
         "android_device_control": "android",
         "manage_clipboard": "keyboard_mouse",
         "control_perception_service": "screen",
+        "autonomous_web_self_learn": "browser",
+        "send_social_message": "keyboard_mouse",
     }
 
     def __init__(

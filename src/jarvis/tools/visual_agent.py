@@ -14,7 +14,7 @@ import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.interfaces import SecretStore
-from jarvis.tools.browser import focus_chrome_foreground
+from jarvis.tools.browser import CHROME_EXE, focus_chrome_foreground, resolve_chrome_profile
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.windows_control import perform_click_at, send_unicode_text, send_vk_combo
 from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
@@ -44,6 +44,34 @@ def parse_active_window_tab(raw_title: str) -> dict[str, str]:
 def is_jarvis_own_window(title: str) -> bool:
     low = (title or "").strip().lower()
     return any(m in low for m in ("jarvis v", "jarvis — orbe", "jarvis — indicador", "jarvis — cursor"))
+
+
+SOCIAL_PLATFORM_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "whatsapp": ("whatsapp", "https://web.whatsapp.com", ("whatsapp",)),
+    "messenger": ("messenger", "https://www.messenger.com", ("messenger",)),
+    "facebook": ("facebook", "https://www.facebook.com", ("facebook",)),
+    "instagram": ("instagram", "https://www.instagram.com/direct/inbox/", ("instagram",)),
+    "telegram": ("telegram", "https://web.telegram.org", ("telegram",)),
+    "x": ("x", "https://x.com/messages", ("x", "twitter")),
+    "twitter": ("x", "https://x.com/messages", ("x", "twitter")),
+    "discord": ("discord", "https://discord.com/channels/@me", ("discord",)),
+    "linkedin": ("linkedin", "https://www.linkedin.com/messaging/", ("linkedin",)),
+    "tiktok": ("tiktok", "https://www.tiktok.com/messages", ("tiktok",)),
+    "threads": ("threads", "https://www.threads.net", ("threads",)),
+    "reddit": ("reddit", "https://www.reddit.com/chat", ("reddit",)),
+    "gmail": ("gmail", "https://mail.google.com", ("gmail", "correo")),
+    "active": ("active", "", ()),
+}
+
+
+def resolve_social_platform(raw: str) -> tuple[str, str, tuple[str, ...]]:
+    clean = (raw or "active").strip().lower()
+    if clean in SOCIAL_PLATFORM_SPECS:
+        return SOCIAL_PLATFORM_SPECS[clean]
+    for key, spec in SOCIAL_PLATFORM_SPECS.items():
+        if key != "active" and key in clean:
+            return spec
+    return ("active", "", ())
 
 
 def list_open_browser_windows() -> list[dict[str, str]]:
@@ -728,6 +756,199 @@ def register_visual_agent_tools(
             },
         )
 
+    def send_social_message(args: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        message = str(args.get("message") or args.get("text") or "").strip()
+        if not message:
+            raise ValueError("El mensaje a enviar en la red social no puede estar vacío.")
+        raw_platform = str(args.get("platform") or "active")
+        norm_plat, target_url, markers = resolve_social_platform(raw_platform)
+        recipient = str(args.get("recipient") or "").strip()
+        send_flag = bool(args.get("send", True))
+        profile_hint = str(args.get("profile_hint") or "").strip()
+        dry_run = bool(args.get("dry_run", False))
+        grounding_ov = args.get("grounding_override")
+
+        cur_title = str(args.get("window_title_override") or (get_foreground_window_title() if not dry_run else capture_service.last_window_title))
+        cur_low = cur_title.lower()
+        already_in_platform = (norm_plat == "active") or (bool(markers) and any(m in cur_low for m in markers))
+
+        # Fast path: chat ya abierto en pantalla y sin necesidad de cambiar de destinatario
+        if already_in_platform and not recipient:
+            _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
+            if not dry_run:
+                send_unicode_text(message)
+                if send_flag:
+                    time.sleep(0.04)
+                    send_vk_combo("enter")
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "mode": "instant_active_social",
+                "platform": norm_plat,
+                "opened_chrome": False,
+                "sent": send_flag,
+                "typed_chars": len(message),
+                "window_title": cur_title,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "dry_run": dry_run,
+            }
+
+        profile_dir = ""
+        resolved_label = "default"
+        if profile_hint:
+            matched = resolve_chrome_profile(profile_hint)
+            if matched:
+                profile_dir, resolved_label = matched
+
+        if dry_run:
+            return {
+                "ok": True,
+                "mode": "user_chrome_social_dry_run",
+                "platform": norm_plat,
+                "url": target_url,
+                "recipient": recipient,
+                "profile_directory": profile_dir or "default",
+                "profile_label": resolved_label,
+                "opened_chrome": bool(target_url and not already_in_platform),
+                "sent": send_flag,
+                "typed_chars": len(message),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "dry_run": True,
+            }
+
+        opened_chrome = False
+        if not already_in_platform:
+            if not target_url:
+                return {"ok": False, "reason": "No se especificó plataforma social ni ventana activa."}
+            if not CHROME_EXE.exists():
+                raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+            cmd = [str(CHROME_EXE)]
+            if profile_dir:
+                cmd.append(f"--profile-directory={profile_dir}")
+            cmd.append(target_url)
+            subprocess.Popen(cmd, shell=False)
+            opened_chrome = True
+            time.sleep(1.2)
+            focus_chrome_foreground()
+            time.sleep(0.35)
+
+        api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+        if recipient:
+            _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
+            cap_rec = capture_service.capture_screen(with_local_ocr=False)
+            if not cap_rec.get("ok"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "opened_chrome": opened_chrome,
+                    "sent": False,
+                    "needs_user_chat_or_login": True,
+                    "platform": norm_plat,
+                    "url": target_url,
+                    "recipient": recipient,
+                    "message_ready": message,
+                    "reason": cap_rec.get("reason", "Pantalla no disponible para localizar chat."),
+                }
+            loc_rec = locate_element_on_screen(
+                cap_rec.get("jpeg_bytes") or b"",
+                int(cap_rec.get("width") or 1920),
+                int(cap_rec.get("height") or 1080),
+                f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en {norm_plat}",
+                api_key=api_key,
+                goal=f"Abrir conversación con {recipient} en {norm_plat}",
+                override_result=grounding_ov,
+            )
+            if not loc_rec.get("ok") or not loc_rec.get("found"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "opened_chrome": opened_chrome,
+                    "sent": False,
+                    "needs_user_chat_or_login": True,
+                    "platform": norm_plat,
+                    "url": target_url,
+                    "recipient": recipient,
+                    "message_ready": message,
+                }
+            perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
+            time.sleep(0.15)
+            lbl_low = str(loc_rec.get("element_label") or "").lower()
+            if any(w in lbl_low for w in ("busc", "search", "input", "campo", "barra")):
+                send_unicode_text(recipient)
+                time.sleep(0.65)
+                send_vk_combo("enter")
+            time.sleep(0.55)
+
+        _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
+        cap_msg = capture_service.capture_screen(with_local_ocr=False)
+        if not cap_msg.get("ok"):
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "opened_chrome": opened_chrome,
+                "sent": False,
+                "needs_user_chat_or_login": True,
+                "platform": norm_plat,
+                "url": target_url,
+                "message_ready": message,
+            }
+        loc_msg = locate_element_on_screen(
+            cap_msg.get("jpeg_bytes") or b"",
+            int(cap_msg.get("width") or 1920),
+            int(cap_msg.get("height") or 1080),
+            f"La caja de texto inferior para escribir mensaje o comentario en {norm_plat}",
+            api_key=api_key,
+            goal=f"Escribir mensaje en {norm_plat}",
+            override_result=grounding_ov,
+        )
+        if not loc_msg.get("ok") or not loc_msg.get("found"):
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "opened_chrome": opened_chrome,
+                "sent": False,
+                "needs_user_chat_or_login": True,
+                "platform": norm_plat,
+                "url": target_url,
+                "recipient": recipient,
+                "message_ready": message,
+            }
+
+        px, py = int(loc_msg["px"]), int(loc_msg["py"])
+        perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
+        time.sleep(0.1)
+        send_unicode_text(message)
+        if send_flag:
+            time.sleep(0.05)
+            send_vk_combo("enter")
+        _emit_cursor("idle", x=px, y=py, label="")
+        return {
+            "ok": True,
+            "mode": "user_chrome_social_grounded",
+            "platform": norm_plat,
+            "url": target_url,
+            "recipient": recipient,
+            "opened_chrome": opened_chrome,
+            "sent": send_flag,
+            "target_xy": [px, py],
+            "typed_chars": len(message),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def verify_social_message(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="social_message_executed",
+            evidence={
+                "platform": (out or {}).get("platform"),
+                "sent": (out or {}).get("sent"),
+                "opened_chrome": (out or {}).get("opened_chrome"),
+                "mode": (out or {}).get("mode"),
+            },
+        )
+
     registry.register(
         ToolSpec(
             name="interact_with_screen",
@@ -790,4 +1011,23 @@ def register_visual_agent_tools(
         ),
         type_instant_message,
         verify_instant_message,
+    )
+    registry.register(
+        ToolSpec(
+            name="send_social_message",
+            description="Escribe y envía mensajes en WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn, TikTok o la app abierta usando el Chrome propio del usuario y sus sesiones.",
+            risk_level=RiskLevel.R1,
+            side_effects=["user_chrome_social_message"],
+            reversible=False,
+            verification_strategy="social_message_executed",
+            parameters_schema={
+                "platform": "string",
+                "recipient": "string",
+                "message": "string",
+                "send": "boolean",
+                "profile_hint": "string",
+            },
+        ),
+        send_social_message,
+        verify_social_message,
     )
