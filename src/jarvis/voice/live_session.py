@@ -1323,6 +1323,12 @@ class LiveVoiceBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock: asyncio.Lock | None = None
         self._greeted = False
+        self._greeting_pending_since: float | None = None
+        self._greeting_spoken: bool = False
+        self._greeting_stall_timeout_s: float = 5.5
+        self._greeting_retry_needed: bool = False
+        self._greeting_retry_count: int = 0
+        self._greeting_context: tuple[bool, str, int] | None = None
         self._pending_user_speech_since: float | None = None
         self._last_user_audio_ts: float = 0.0
         self._last_user_turn_end_ts: float = 0.0
@@ -1331,7 +1337,7 @@ class LiveVoiceBridge:
         self._model_thinking: bool = False
         self._active_tool_calls = 0
         self._stall_timeout_s = 10.0
-        self._hard_stall_timeout_s = 16.0
+        self._hard_stall_timeout_s = 12.0
         self._stall_detected = False
         self._first_unanswered_speech_ts: float | None = None
         self._session_connected_at: float = 0.0
@@ -1375,7 +1381,7 @@ class LiveVoiceBridge:
         except Exception:
             return None
 
-    def _load_persisted_resume_handle(self, max_age_seconds: float = 6900.0) -> str | None:
+    def _load_persisted_resume_handle(self, max_age_seconds: float = 480.0) -> str | None:
         path = self._resume_handle_path()
         if path is None or not path.exists():
             return None
@@ -1844,6 +1850,7 @@ class LiveVoiceBridge:
             outdata[:] = self.pull_playback_frame(frames * 2)
 
         pref_latency: str = "low"
+        logged_speaker_err = False
         while self.running:
             try:
                 with sd.RawOutputStream(
@@ -1854,10 +1861,18 @@ class LiveVoiceBridge:
                     latency=pref_latency,
                     callback=out_cb,
                 ):
+                    logged_speaker_err = False
                     while self.running:
                         time.sleep(0.10)
-            except Exception:
+            except Exception as exc:
                 self.runtime.voice.gate.is_speaking = False
+                if not logged_speaker_err:
+                    logged_speaker_err = True
+                    logger = getattr(self.runtime, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            f"Altavoz local reintentando (latency={pref_latency}): {type(exc).__name__}: {str(exc)[:140]}"
+                        )
                 if pref_latency == "low":
                     pref_latency = "high"
                 time.sleep(0.25)
@@ -1982,6 +1997,7 @@ class LiveVoiceBridge:
                     send_lock = asyncio.Lock()
                     self._session = session
                     self._send_lock = send_lock
+                    self._greeting_pending_since = None
                     self._pending_user_speech_since = None
                     self._first_unanswered_speech_ts = None
                     self._last_user_audio_ts = 0.0
@@ -1997,9 +2013,20 @@ class LiveVoiceBridge:
                             extra={"extra_data": {"resumed": resumed_from_handle}},
                         )
 
-                    if not self._greeted:
+                    should_send_greeting = (not self._greeted) or (
+                        self._greeting_retry_needed
+                        and not self._greeting_spoken
+                        and not resumed_from_handle
+                        and self._greeting_retry_count < 2
+                    )
+                    if should_send_greeting:
                         self._greeted = True
-                        repeat_same_period, _band, _hour = self._consume_startup_greeting_repeat_flag()
+                        self._greeting_retry_needed = False
+                        if self._greeting_context is None:
+                            self._greeting_context = self._consume_startup_greeting_repeat_flag()
+                        repeat_same_period, _band, _hour = self._greeting_context
+                        self._greeting_retry_count += 1
+                        self._greeting_pending_since = time.monotonic()
                         async with send_lock:
                             await session.send_realtime_input(
                                 text=build_natural_startup_greeting_prompt(
@@ -2079,13 +2106,21 @@ class LiveVoiceBridge:
                 if logger is not None:
                     logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}: {str(exc)[:180]}")
                 self._session = None
+                stale_resume_error = (
+                    not connected
+                    and resumed_from_handle
+                    and any(tok in err_low for tok in ("1008", "session not found", "expired"))
+                )
                 if not connected:
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
                 if self.running:
-                    delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
-                    consecutive_failures += 1
-                    await asyncio.sleep(delay)
+                    if stale_resume_error:
+                        await asyncio.sleep(0.05)
+                    else:
+                        delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
+                        consecutive_failures += 1
+                        await asyncio.sleep(delay)
 
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
         loop = asyncio.get_running_loop()
@@ -2120,11 +2155,16 @@ class LiveVoiceBridge:
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
-            if barge_in:
+            if barge_in and (
+                self._greeting_pending_since is None
+                or (time.monotonic() - self._greeting_pending_since) >= 0.45
+            ):
                 self.interrupt_audio(suppress_old_turn_s=1.40)
                 ledger = getattr(self.runtime.voice, "command_ledger", None)
                 if ledger is not None:
                     ledger.mark_interrupted_on_barge_in()
+            else:
+                barge_in = False
             if speech:
                 now_sp = time.monotonic()
                 self._last_user_audio_ts = now_sp
@@ -2224,7 +2264,18 @@ class LiveVoiceBridge:
         """Detects silent stalls, stuck unanswered turns, and performs seamless idle rotation for all-day availability."""
         evt = self._stop_evt or asyncio.Event()
         while self.running:
-            step_wait = min(1.0, max(0.05, min(self._stall_timeout_s, self._hard_stall_timeout_s) / 4.0))
+            step_wait = min(
+                1.0,
+                max(
+                    0.05,
+                    min(
+                        self._stall_timeout_s,
+                        self._hard_stall_timeout_s,
+                        self._greeting_stall_timeout_s,
+                    )
+                    / 4.0,
+                ),
+            )
             try:
                 await asyncio.wait_for(evt.wait(), timeout=step_wait)
                 return
@@ -2233,6 +2284,24 @@ class LiveVoiceBridge:
             if not self.running:
                 return
             now = time.monotonic()
+            greet_since = self._greeting_pending_since
+            if (
+                greet_since is not None
+                and not self._greeting_spoken
+                and not self._model_turn_active
+                and self._active_tool_calls == 0
+                and not self._model_thinking
+                and (now - greet_since) >= self._greeting_stall_timeout_s
+            ):
+                logger = getattr(self.runtime, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        f"Watchdog detectó saludo inicial sin audio ({now - greet_since:.1f} s); reciclando sesión limpia."
+                    )
+                self._greeting_pending_since = None
+                self._greeting_retry_needed = True
+                self._stall_detected = True
+                return
             since = self._pending_user_speech_since
             first_unans = self._first_unanswered_speech_ts
             if self._active_tool_calls == 0 and not self._model_thinking:
@@ -2320,7 +2389,16 @@ class LiveVoiceBridge:
             return False
 
         # Imagen inicial inmediata y actualización de título local al abrir sesión
+        # (espera brevemente al primer audio del saludo para no competir con el turno inicial)
         try:
+            wait_deadline = time.monotonic() + 1.8
+            while (
+                self.running
+                and self._greeting_pending_since is not None
+                and not self._greeting_spoken
+                and time.monotonic() < wait_deadline
+            ):
+                await asyncio.sleep(0.08)
             perc_init = getattr(self.runtime, "perception", None)
             if perc_init is None or not perc_init.context_store.paused:
                 init_title = get_foreground_window_title()
@@ -3202,6 +3280,8 @@ class LiveVoiceBridge:
                                 if part.inline_data and part.inline_data.data:
                                     if not suppressing:
                                         self._last_model_audio_ts = time.monotonic()
+                                    self._greeting_spoken = True
+                                    self._greeting_pending_since = None
                                     self.enqueue_pcm(part.inline_data.data)
 
                         if sc.input_transcription and sc.input_transcription.text:
@@ -3214,6 +3294,8 @@ class LiveVoiceBridge:
                         if sc.output_transcription and sc.output_transcription.text:
                             if not is_ext_thinking:
                                 self._model_thinking = False
+                            self._greeting_spoken = True
+                            self._greeting_pending_since = None
                             self._pending_user_speech_since = None
                             self._first_unanswered_speech_ts = None
                             out_buf.append(sc.output_transcription.text)
