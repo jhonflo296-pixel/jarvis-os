@@ -100,7 +100,7 @@ class VoiceSubsystem:
         self.push_to_talk_active = False
         self.gate = AdaptiveVoiceGate(
             base_floor=110.0,
-            barge_in_rms=2600.0,
+            barge_in_rms=950.0,
             tail_seconds=0.22,
             barge_in_frames_required=2,
         )

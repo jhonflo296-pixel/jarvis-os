@@ -1012,6 +1012,7 @@ class LiveVoiceBridge:
         self._active_tool_calls = 0
         self._stall_timeout_s = 6.5
         self._stall_detected = False
+        self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
         self._http = httpx.Client(
             timeout=8.0,
@@ -1148,6 +1149,8 @@ class LiveVoiceBridge:
     def enqueue_pcm(self, data: bytes) -> None:
         if not data or self.runtime.voice.gate.muted:
             return
+        if self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until:
+            return
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.push_agent_pcm24k(data)
@@ -1194,11 +1197,14 @@ class LiveVoiceBridge:
                 self.runtime.voice.gate.is_speaking = False
             return b"\x00" * num_bytes
 
-    def interrupt_audio(self) -> None:
+    def interrupt_audio(self, *, suppress_old_turn_s: float = 0.0) -> None:
         with self._buf_lock:
             self._audio_buf.clear()
             self._prebuffering = True
         self.runtime.voice.gate.is_speaking = False
+        self.runtime.voice.gate.last_tts_ts = 0.0
+        if suppress_old_turn_s > 0.0:
+            self._suppress_playback_until = time.monotonic() + float(suppress_old_turn_s)
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.flush_agent_audio()
@@ -1354,12 +1360,13 @@ class LiveVoiceBridge:
                         ),
                     ),
                     "realtime_input_config": types.RealtimeInputConfig(
+                        activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                             prefix_padding_ms=60,
                             silence_duration_ms=170,
-                        )
+                        ),
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
@@ -1482,7 +1489,7 @@ class LiveVoiceBridge:
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
             if barge_in:
-                self.interrupt_audio()
+                self.interrupt_audio(suppress_old_turn_s=0.85)
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk)
 
@@ -1537,7 +1544,7 @@ class LiveVoiceBridge:
                 continue
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(chunk)
             if barge_in:
-                self.interrupt_audio()
+                self.interrupt_audio(suppress_old_turn_s=0.85)
             if not speech:
                 continue
             async with send_lock:
@@ -2003,6 +2010,7 @@ class LiveVoiceBridge:
                     if sc:
                         if sc.interrupted is True:
                             self._pending_user_speech_since = None
+                            self._suppress_playback_until = 0.0
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
@@ -2023,6 +2031,7 @@ class LiveVoiceBridge:
 
                         if sc.turn_complete:
                             self._pending_user_speech_since = None
+                            self._suppress_playback_until = 0.0
                             self.flush_turn_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 

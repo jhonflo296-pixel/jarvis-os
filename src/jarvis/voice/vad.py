@@ -45,6 +45,20 @@ class AdaptiveVoiceGate:
         self._hp_y = 0.0
         self._barge_streak = 0
 
+    def _apply_hp_agc(self, raw_pcm16: bytes, rms: float) -> bytes:
+        gain = min(3.8, max(1.5, 5000.0 / max(rms, 1.0)))
+        samples = array.array("h")
+        samples.frombytes(raw_pcm16)
+        px, py = self._hp_x, self._hp_y
+        for i in range(len(samples)):
+            x = float(samples[i])
+            y = x - px + 0.935 * py
+            px, py = x, y
+            v = int(y * gain)
+            samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        self._hp_x, self._hp_y = px, py
+        return samples.tobytes()
+
     def process_frame(self, raw_pcm16: bytes, *, now: float | None = None) -> tuple[bytes, bool, bool]:
         """
         Returns `(filtered_pcm, speech_detected, barge_in_triggered)`.
@@ -67,11 +81,12 @@ class AdaptiveVoiceGate:
             self._barge_streak += 1
             if self._barge_streak < self.barge_in_frames_required:
                 return b"\x00" * len(raw_pcm16), False, False
-            # Sustained user barge-in detected -> stop TTS immediately
+            # Sustained user barge-in detected -> stop TTS & clear echo tail immediately
             self._barge_streak = 0
             self.is_speaking = False
+            self.last_tts_ts = 0.0
             self.last_user_ts = ts
-            return raw_pcm16, True, True
+            return self._apply_hp_agc(raw_pcm16, rms), True, True
 
         self._barge_streak = 0
 
@@ -82,17 +97,5 @@ class AdaptiveVoiceGate:
         if rms < thresh:
             return b"\x00" * len(raw_pcm16), False, False
 
-        # High-pass filter + soft AGC
-        gain = min(3.8, max(1.5, 5000.0 / max(rms, 1.0)))
-        samples = array.array("h")
-        samples.frombytes(raw_pcm16)
-        px, py = self._hp_x, self._hp_y
-        for i in range(len(samples)):
-            x = float(samples[i])
-            y = x - px + 0.935 * py
-            px, py = x, y
-            v = int(y * gain)
-            samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
-        self._hp_x, self._hp_y = px, py
         self.last_user_ts = ts
-        return samples.tobytes(), True, False
+        return self._apply_hp_agc(raw_pcm16, rms), True, False

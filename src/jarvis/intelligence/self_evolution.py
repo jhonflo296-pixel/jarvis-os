@@ -347,8 +347,8 @@ CAPABILITY_META = {
 }
 
 _FALLACY_RULES = (
-    ("falso_dilema", r"\\b(?:o\\s+bien|solo\\s+hay\\s+dos\\s+opciones|todo\\s+o\\s+nada|si\\s+no\\s+.+\\s+entonces\\s+desastre)\\b", "Asume solo dos extremos excluyendo soluciones intermedias."),
-    ("generalizacion_apresurada", r"\\b(?:todos\\s+siempre|nadie\\s+nunca|el\\s+100%|sin\\s+excepcion|jamás\\s+funciona)\\b", "Extrapola casos particulares hacia afirmaciones absolutas sin muestra representativa."),
+    ("falso_dilema", r"\\b(?:o\\s+bien|solo\\s+hay\\s+dos\\s+opciones|todo\\s+o\\s+nada|si\\s+no\\s+.+\\s+entonces\\s+.+)\\b", "Asume solo dos extremos excluyendo soluciones intermedias."),
+    ("generalizacion_apresurada", r"\\b(?:todos\\s+siempre|nadie\\s+nunca|el\\s+100%|sin\\s+excepci[oó]n|jam[aá]s\\s+funcionar?[aá]?|nunca\\s+funcionar[aá])\\b", "Extrapola casos particulares hacia afirmaciones absolutas sin muestra representativa."),
     ("ad_hominem", r"\\b(?:porque\\s+es\\s+un\\s+tonto|no\\s+sabe\\s+nada|su\\s+carácter\\s+invalida)\\b", "Ataca al emisor en lugar de evaluar las premisas verificables."),
     ("pendiente_resbaladiza", r"\\b(?:terminará\\s+inevitablemente\\s+en|colapsará\\s+todo|efecto\\s+dominó\\s+catastrófico)\\b", "Encadena consecuencias extremas sin demostrar probabilidad condicional."),
 )
@@ -356,7 +356,7 @@ _FALLACY_RULES = (
 
 def run(args: dict[str, Any] | None = None) -> dict[str, Any]:
     data = args or {}
-    claim = str(data.get("claim") or "Si no automatizamos todo hoy mismo entonces el proyecto nunca funcionará.").strip()
+    claim = str(data.get("claim") or "Todo o nada: si no automatizamos todo hoy mismo entonces el proyecto nunca funcionará.").strip()
     low = claim.lower()
     detected: list[dict[str, str]] = []
     for f_name, pat, exp in _FALLACY_RULES:

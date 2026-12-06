@@ -86,11 +86,17 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
     assert s1 is False and b1 is False and gate.is_speaking is True
 
     _, s2, b2 = gate.process_frame(spike, now=5.10)
-    assert s2 is True and b2 is True and gate.is_speaking is False
+    assert s2 is True and b2 is True and gate.is_speaking is False and gate.last_tts_ts == 0.0
+
+    # Immediately following normal conversational speech (~500 RMS) is NOT muted by echo tail
+    normal_voice = _tone_pcm16(500)
+    f_next, s3, b3 = gate.process_frame(normal_voice, now=5.12)
+    assert s3 is True and b3 is False and len(f_next) == len(normal_voice)
 
     # Jitter buffer holds until 2400 bytes (50 ms, or flush_turn_audio) and serves contiguous 1920-byte frames
     vs = VoiceSubsystem(language="es")
     assert vs.gate.barge_in_frames_required == 2
+    assert vs.gate.barge_in_rms == 950.0
     assert vs.gate.tail_seconds == 0.22
     bridge = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
     assert bridge._prebuffer_bytes == 2400
@@ -108,12 +114,17 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
         f2 = bridge.pull_playback_frame(1920)
         assert len(f2) == 1920 and f2[:80] == (b"\x01\x02" * 40)
 
-        # Interrupt clears queued audio immediately
+        # Interrupt clears queued audio immediately; suppress_old_turn_s blocks trailing stale PCM until cleared
         bridge.enqueue_pcm(b"\x03\x04" * 5000)
         assert vs.gate.is_speaking is True
-        bridge.interrupt_audio()
-        assert vs.gate.is_speaking is False
+        bridge.interrupt_audio(suppress_old_turn_s=0.85)
+        assert vs.gate.is_speaking is False and vs.gate.last_tts_ts == 0.0
+        bridge.enqueue_pcm(b"\x05\x06" * 3000)  # trailing old-turn chunk dropped
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
+        bridge._suppress_playback_until = 0.0
+        bridge.enqueue_pcm(b"\x07\x08" * 3000)  # new turn audio plays immediately
+        assert vs.gate.is_speaking is True
+        bridge.interrupt_audio()
     finally:
         bridge.stop()
 
