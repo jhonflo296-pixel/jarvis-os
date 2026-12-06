@@ -7,7 +7,7 @@ import sys
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -63,15 +63,31 @@ class CompactOrbWidget(QWidget):
         self.on_expand = on_expand
         self.phase = 0.0
         self._drag_offset = None
+        self._placed = False
 
         self.setWindowTitle("JARVIS — Orbe Compacto")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.resize(240, 240)
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(45)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        if not self._placed:
+            scr = self.screen() or QGuiApplication.primaryScreen()
+            if scr is not None:
+                geo = scr.availableGeometry()
+                self.move(max(geo.left(), geo.right() - self.width() - 28), max(geo.top(), geo.bottom() - self.height() - 48))
+            self._placed = True
+        super().showEvent(event)
 
     def _tick(self) -> None:
         self.phase += 0.06
@@ -494,6 +510,7 @@ class JarvisMainWindow(QMainWindow):
         else:
             self.showMinimized()
         self.compact_orb.show()
+        self.compact_orb.raise_()
 
     def _toggle_indicator(self) -> None:
         if self.indicator is None:

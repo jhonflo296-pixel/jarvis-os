@@ -18,6 +18,7 @@ from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
 from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
+from jarvis.tools.visual_agent import is_jarvis_own_window
 from jarvis.vision.capture import get_foreground_window_title
 
 if TYPE_CHECKING:
@@ -1482,7 +1483,7 @@ class LiveVoiceBridge:
             perc_init = getattr(self.runtime, "perception", None)
             if perc_init is None or not perc_init.context_store.paused:
                 init_title = get_foreground_window_title()
-                if init_title and not self.runtime.capture.is_window_excluded(init_title):
+                if init_title and not is_jarvis_own_window(init_title) and not self.runtime.capture.is_window_excluded(init_title):
                     self.runtime.capture.last_window_title = init_title
                     async with send_lock:
                         await session.send_client_content(
@@ -1509,7 +1510,12 @@ class LiveVoiceBridge:
                 continue
             now = time.monotonic()
             cur_title = get_foreground_window_title()
-            if cur_title and cur_title != last_sent_title and not self.runtime.capture.is_window_excluded(cur_title):
+            if (
+                cur_title
+                and cur_title != last_sent_title
+                and not is_jarvis_own_window(cur_title)
+                and not self.runtime.capture.is_window_excluded(cur_title)
+            ):
                 self.runtime.capture.last_window_title = cur_title
                 if (now - last_title_sent_ts) >= 0.35:
                     sent_title_ok = False

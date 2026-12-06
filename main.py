@@ -117,7 +117,7 @@ def _bring_existing_jarvis_to_front() -> bool:
                 return True
             buf = ctypes.create_unicode_buffer(ln + 1)
             u32.GetWindowTextW(hwnd, buf, ln + 1)
-            if "JARVIS v" in buf.value:
+            if "JARVIS v" in buf.value or "JARVIS — Orbe" in buf.value:
                 u32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 u32.SetForegroundWindow(hwnd)
                 brought["ok"] = True
@@ -128,6 +128,24 @@ def _bring_existing_jarvis_to_front() -> bool:
     except Exception:
         pass
     return brought["ok"]
+
+
+def _kill_port_owner(port: int = 8765) -> None:
+    if os.name != "nt":
+        return
+    try:
+        ps = (
+            f"Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {int(port)} -State Listen "
+            "-ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            timeout=4,
+            creationflags=0x08000000,
+        )
+    except Exception:
+        pass
 
 
 def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
@@ -152,10 +170,24 @@ def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
     if not force_restart:
         active_old = old_pid is not None and old_pid != my_pid and _is_pid_running(old_pid)
         if (os.name == "nt" and already_exists and (active_old or _is_port_listening(8765))) or _is_port_listening(8765):
-            _bring_existing_jarvis_to_front()
-            msg = "JARVIS ya se encuentra activo; conservando la sesión actual sin reiniciar (usa --restart para reemplazarla)."
-            print(msg)
-            return False
+            if _bring_existing_jarvis_to_front():
+                msg = "JARVIS ya se encuentra activo; trayendo ventana existente al frente sin reiniciar."
+                print(msg)
+                return False
+            if old_pid is not None and old_pid != my_pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(old_pid), "/F", "/T"],
+                        capture_output=True,
+                        timeout=4,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                except Exception:
+                    pass
+            _kill_port_owner(8765)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _is_port_listening(8765):
+                time.sleep(0.15)
 
     if force_restart and old_pid is not None and old_pid != my_pid:
         try:

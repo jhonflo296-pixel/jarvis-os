@@ -498,3 +498,33 @@ def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path
         app.processEvents()
     finally:
         rt.shutdown()
+
+
+def test_get_instant_active_tab_prefers_open_chrome_when_foreground_is_jarvis(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.security.secrets import DPAPISecretStore
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.visual_agent import is_jarvis_own_window, register_visual_agent_tools
+
+    assert is_jarvis_own_window("JARVIS v4.0 — Operador Digital Autónomo") is True
+    assert is_jarvis_own_window("YouTube - Google Chrome") is False
+
+    reg = InMemoryToolRegistry()
+    cap = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
+    register_visual_agent_tools(
+        reg,
+        capture_service=cap,
+        secrets=DPAPISecretStore(tmp_path / "s.dpapi"),
+        event_bus=BoundedEventBus(),
+    )
+    monkeypatch.setattr(
+        "jarvis.tools.visual_agent.list_open_browser_windows",
+        lambda: [{"raw_title": "TradingView - Google Chrome", "tab_name": "TradingView", "app": "Google Chrome"}],
+    )
+    res = reg.get("get_instant_active_tab").handler({"title_override": "JARVIS v4.0 — Operador Digital Autónomo"})
+    assert res["ok"] is True
+    assert res["foreground_was_jarvis"] is True
+    assert res["tab_name"] == "TradingView"
+    assert res["app"] == "Google Chrome"

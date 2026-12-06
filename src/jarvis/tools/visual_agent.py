@@ -41,6 +41,11 @@ def parse_active_window_tab(raw_title: str) -> dict[str, str]:
     return {"raw_title": raw, "tab_name": raw, "app": raw}
 
 
+def is_jarvis_own_window(title: str) -> bool:
+    low = (title or "").strip().lower()
+    return any(m in low for m in ("jarvis v", "jarvis — orbe", "jarvis — indicador", "jarvis — cursor"))
+
+
 def list_open_browser_windows() -> list[dict[str, str]]:
     """Lists all visible open browser windows and their active tab titles (<1 ms via Win32 EnumWindows)."""
     if os.name != "nt":
@@ -606,14 +611,19 @@ def register_visual_agent_tools(
         ov = args.get("title_override")
         raw_title = str(ov) if ov is not None else get_foreground_window_title()
         parsed = parse_active_window_tab(raw_title)
-        capture_service.last_window_title = parsed["raw_title"]
         open_browsers = list_open_browser_windows()
+        fg_was_jarvis = is_jarvis_own_window(parsed["raw_title"])
+        if fg_was_jarvis and open_browsers:
+            parsed = dict(open_browsers[0])
+        else:
+            capture_service.last_window_title = parsed["raw_title"]
         out: dict[str, Any] = {
             "ok": True,
             "raw_title": parsed["raw_title"],
             "tab_name": parsed["tab_name"],
             "app": parsed["app"],
             "screen_enabled": capture_service.screen_enabled,
+            "foreground_was_jarvis": fg_was_jarvis,
             "open_browser_windows": open_browsers,
         }
         if args.get("include_all_tabs"):
