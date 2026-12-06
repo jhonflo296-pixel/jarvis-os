@@ -108,6 +108,61 @@ class AgentMeetAccountBody(BaseModel):
     dry_run: bool = False
 
 
+class DeepReasonBody(BaseModel):
+    problem_or_question: str
+    domain: str = "general"
+    constraints: list[str] = []
+    use_cloud_synthesis: bool = True
+
+
+class DeepLearnBody(BaseModel):
+    topic: str = ""
+    experience_or_text: str
+    domain: str = "general"
+    causal_relations: list[dict[str, Any]] | None = None
+    create_skill: bool = False
+
+
+class QuantForecastBody(BaseModel):
+    symbol: str = "BTC-USD"
+    horizon_days: int = 21
+    capital_usd: float | None = None
+    risk_percent: float = 1.5
+    auto_execute_paper: bool = False
+    closes_1d: list[float] | None = None
+    highs_1d: list[float] | None = None
+    lows_1d: list[float] | None = None
+    closes_1h: list[float] | None = None
+
+
+class DatasetAnalyzeBody(BaseModel):
+    file_path: str
+    target_column: str = ""
+    sqlite_table: str = ""
+    max_rows: int = 250000
+    export_report_path: str = ""
+
+
+class ScientificResearchBody(BaseModel):
+    query_or_topic: str
+    local_paths: list[str] = []
+    include_online: bool = True
+    max_papers: int = 8
+    save_to_rag: bool = True
+    export_path: str = ""
+    online_papers_override: list[dict[str, Any]] | None = None
+
+
+class WorkflowAutomateBody(BaseModel):
+    goal: str
+    constraints: list[str] = []
+    pipeline_steps: list[dict[str, Any]] = []
+    schedule_name: str = ""
+    schedule_interval_minutes: float | None = None
+    output_report_path: str = ""
+    crystallize_skill: bool = True
+
+
 class MeetingControlBody(BaseModel):
     action: str = "status"
     chat_message: str = ""
@@ -395,5 +450,95 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             else runtime.store.get_recent_conversation_turns(limit=limit)
         )
         return {"turns": turns}
+
+    @app.post("/v1/intelligence/reason", dependencies=[auth_dep])
+    def intelligence_reason(body: DeepReasonBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_deep_reason",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="deep_reason_world_model",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/intelligence/deep-learn", dependencies=[auth_dep])
+    def intelligence_deep_learn(body: DeepLearnBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_deep_learn",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="deep_self_learn",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/trading/quant-forecast", dependencies=[auth_dep])
+    def trading_quant_forecast(body: QuantForecastBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_quant_forecast",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="forecast_market_regime_and_risk",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/data/analyze", dependencies=[auth_dep])
+    def data_analyze(body: DatasetAnalyzeBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_data_analyze",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="analyze_complex_dataset",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/research/synthesize", dependencies=[auth_dep])
+    def research_synthesize(body: ScientificResearchBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_research_synth",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="synthesize_scientific_research",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/workflows/solve-automate", dependencies=[auth_dep])
+    def workflows_solve_automate(body: WorkflowAutomateBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_workflow_solve",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="solve_and_automate_complex_workflow",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
 
     return app

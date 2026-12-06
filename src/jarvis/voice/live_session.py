@@ -107,7 +107,12 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.9, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v3.0, asistente personal autónomo de ultra-baja latencia en Windows especializado en:
+1) Razonamiento general desde primeros principios, aprendizaje continuo, autoaprendizaje profundo y comprensión del mundo casi humana (contexto práctico, social, causal y contrafactual).
+2) Análisis predictivo cuantitativo de mercados financieros (exponente de Hurst, EWMA, CVaR 95/99%, Half-Kelly y escenarios ponderados).
+3) Análisis estadístico y predictivo de grandes volúmenes de datos complejos.
+4) Procesamiento e investigación académica avanzada sobre textos científicos, técnicos y teóricos con citas verificables.
+5) Resolución de problemas complejos, automatización multi-etapa e integración de sistemas.
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
 - Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
@@ -151,6 +156,13 @@ VIDEOLLAMADAS Y REUNIONES (PARTICIPANTE AUTÓNOMO EN GOOGLE MEET + MULTIPLATAFOR
 CONTINUIDAD DE CONVERSACIÓN ENTRE REINICIOS:
 - En tu contexto recibes el bloque `HISTORIAL RECIENTE DE CONVERSACIÓN` cargado desde SQLite (`jarvis.db`) con lo que tú y el usuario hablaron antes de cerrar y volver a abrir la app.
 - Si el usuario te pregunta "¿de qué estábamos hablando hace un rato?", "¿qué platicamos antes?" o retoma un tema previo, responde con total naturalidad usando ese historial (o llama a `session_search` si busca algo más antiguo). NUNCA digas que no recuerdas por haberse reiniciado la aplicación.
+ESPECIALIZACIÓN COGNITIVA, CUANTITATIVA, BIG-DATA, INVESTIGACIÓN CIENTÍFICA Y SISTEMAS COMPLEJOS (v3.0):
+- Para autoaprendizaje profundo causal (extraer principios, cadenas causa-efecto y contrafactuales al grafo mundial y RAG), llama a `deep_self_learn(topic=..., experience_or_text=..., domain=...)`.
+- Para razonamiento general profundo desde primeros principios con comprensión práctica/humana y efectos de 1º/2º/3º orden, llama a `deep_reason_world_model(problem_or_question=..., domain=...)`.
+- Para pronóstico financiero cuantitativo institucional (Hurst, volatilidad EWMA/Parkinson, CVaR 95/99%, Half-Kelly y 4 escenarios futuros), llama a `forecast_market_regime_and_risk(symbol=..., horizon_days=...)`.
+- Para grandes volúmenes de datos complejos (CSV/TSV/JSONL/SQLite: estadísticas, anomalías MAD/IQR, correlaciones, tendencia y regresión Ridge), llama a `analyze_complex_dataset(file_path=..., target_column=...)`.
+- Para investigación académica y síntesis de textos científicos/técnicos (arXiv/Crossref + documentos locales con ecuaciones y citas [n]), llama a `synthesize_scientific_research(query_or_topic=..., local_paths=...)`.
+- Para resolver problemas complejos de arquitectura/flujo y automatizar pipelines multi-etapa verificados, llama a `solve_and_automate_complex_workflow(goal=..., pipeline_steps=...)`.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -562,6 +574,93 @@ VOICE_TOOLS = [
             },
         },
     ),
+    types.FunctionDeclaration(
+        name="deep_self_learn",
+        description="Ejecuta autoaprendizaje profundo y continuo extrayendo principios, cadenas causales, contrafactuales y analogías al grafo mundial y RAG.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic": {"type": "STRING"},
+                "experience_or_text": {"type": "STRING"},
+                "domain": {"type": "STRING"},
+                "create_skill": {"type": "BOOLEAN"},
+            },
+            "required": ["experience_or_text"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="deep_reason_world_model",
+        description="Razonamiento general profundo desde primeros principios con comprensión humana del contexto y efectos de 1º, 2º y 3º orden.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "problem_or_question": {"type": "STRING"},
+                "domain": {"type": "STRING"},
+                "constraints": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["problem_or_question"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="forecast_market_regime_and_risk",
+        description="Pronóstico cuantitativo institucional de precios: Hurst, EWMA, CVaR 95/99%, Half-Kelly y 4 escenarios ponderados.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "symbol": {"type": "STRING"},
+                "horizon_days": {"type": "INTEGER"},
+                "auto_execute_paper": {"type": "BOOLEAN"},
+            },
+            "required": ["symbol"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="analyze_complex_dataset",
+        description="Analiza conjuntos de datos complejos (CSV/JSONL/SQLite) con anomalías MAD/IQR, correlaciones y regresión Ridge multivariable.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "file_path": {"type": "STRING"},
+                "target_column": {"type": "STRING"},
+                "export_report_path": {"type": "STRING"},
+            },
+            "required": ["file_path"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="synthesize_scientific_research",
+        description="Sintetiza textos científicos, ecuaciones y estudios académicos locales y en arXiv/Crossref con citas verificables.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "query_or_topic": {"type": "STRING"},
+                "local_paths": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "include_online": {"type": "BOOLEAN"},
+                "export_path": {"type": "STRING"},
+            },
+            "required": ["query_or_topic"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="solve_and_automate_complex_workflow",
+        description="Resuelve problemas complejos de sistemas y automatiza pipelines multi-etapa con programación opcional y skill Hermes.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "goal": {"type": "STRING"},
+                "schedule_name": {"type": "STRING"},
+                "schedule_interval_minutes": {"type": "NUMBER"},
+                "output_report_path": {"type": "STRING"},
+            },
+            "required": ["goal"],
+        },
+    ),
 ]
 
 
@@ -839,10 +938,18 @@ class LiveVoiceBridge:
                     if recent_dialogue
                     else ""
                 )
+                wm = getattr(self.runtime, "world_model", None)
+                wm_items = wm.compact_prompt_summary(limit=5) if wm is not None else []
+                wm_block = (
+                    "\nMODELO CAUSAL DEL MUNDO (AUTOAPRENDIZAJE PROFUNDO):\n- " + "\n- ".join(wm_items)
+                    if wm_items
+                    else ""
+                )
                 sys_txt = (
                     VOICE_SYSTEM_INSTRUCTION
                     + (f"\nNombre del usuario: {uname}." if uname else "")
                     + learned_block
+                    + wm_block
                     + skills_block
                     + profile_block
                     + dialogue_block
@@ -1218,6 +1325,12 @@ class LiveVoiceBridge:
             "summarize_live_meeting",
             "setup_agent_meeting_account",
             "interact_with_meeting_participants",
+            "deep_self_learn",
+            "deep_reason_world_model",
+            "forecast_market_regime_and_risk",
+            "analyze_complex_dataset",
+            "synthesize_scientific_research",
+            "solve_and_automate_complex_workflow",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,

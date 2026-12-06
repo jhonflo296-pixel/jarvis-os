@@ -37,6 +37,7 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
             "recall_learned_knowledge",
             "skill_view",
             "session_search",
+            "deep_reason_world_model",
             "read_text_file",
             "list_directory",
         }),
@@ -65,6 +66,7 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
             "scan_market_opportunities",
             "evaluate_financial_scenario",
             "simulate_future_scenarios",
+            "forecast_market_regime_and_risk",
         }),
         max_risk=RiskLevel.R1,
     ),
@@ -90,6 +92,41 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
         description="Revisión de riesgo (sin capacidad de aprobar R2/R3 ni ejecutar efectos).",
         allowed_tools=frozenset({"list_directory", "read_text_file"}),
         max_risk=RiskLevel.R0,
+    ),
+    "quant": SpecialistSpec(
+        role="quant",
+        description="Modelado cuantitativo institucional (Hurst, EWMA, CVaR 95/99%, Half-Kelly y escenarios ponderados).",
+        allowed_tools=frozenset({
+            "analyze_market_ticker",
+            "forecast_market_regime_and_risk",
+            "evaluate_investment_decision",
+            "simulate_future_scenarios",
+            "scan_market_opportunities",
+        }),
+        max_risk=RiskLevel.R1,
+    ),
+    "data_science": SpecialistSpec(
+        role="data_science",
+        description="Análisis estadístico multivariable, detección de anomalías y regresión sobre grandes volúmenes de datos.",
+        allowed_tools=frozenset({
+            "analyze_complex_dataset",
+            "read_text_file",
+            "list_directory",
+            "search_files",
+        }),
+        max_risk=RiskLevel.R0,
+    ),
+    "research": SpecialistSpec(
+        role="research",
+        description="Investigación académica avanzada, síntesis de textos científicos y razonamiento causal profundo.",
+        allowed_tools=frozenset({
+            "synthesize_scientific_research",
+            "deep_reason_world_model",
+            "search_rag_memory",
+            "recall_learned_knowledge",
+            "session_search",
+        }),
+        max_risk=RiskLevel.R1,
     ),
 }
 

@@ -260,7 +260,13 @@ class LocalHeuristicPlannerProvider:
             })
         elif any(k in unquoted_low for k in ("delega a", "delega al", "subagente")):
             role, tool_name, tool_args = "memory", "session_search", {"query": goal_text}
-            if "trading" in unquoted_low:
+            if "quant" in unquoted_low or "cvar" in unquoted_low or "hurst" in unquoted_low:
+                role, tool_name, tool_args = "quant", "forecast_market_regime_and_risk", {"symbol": "BTC"}
+            elif "datos" in unquoted_low or "data_science" in unquoted_low:
+                role, tool_name, tool_args = "data_science", "list_directory", {"path": "."}
+            elif "investig" in unquoted_low or "research" in unquoted_low or "cient" in unquoted_low:
+                role, tool_name, tool_args = "research", "synthesize_scientific_research", {"query_or_topic": goal_text}
+            elif "trading" in unquoted_low:
                 role, tool_name, tool_args = "trading", "scan_market_opportunities", {"capital_usd": 10000.0}
             elif "vision" in unquoted_low or "pantalla" in unquoted_low or "pestaña" in unquoted_low:
                 role, tool_name, tool_args = "vision", "get_instant_active_tab", {}
@@ -275,6 +281,118 @@ class LocalHeuristicPlannerProvider:
                 "arguments": {"role": role, "tool_name": tool_name, "arguments": tool_args},
                 "expected_outcome": "Subtarea ejecutada dentro del perímetro del especialista",
                 "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "autoaprendizaje profundo",
+                "auto aprendizaje profundo",
+                "autoaprendizaje:",
+                "modelo causal:",
+                "aprende profundamente",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Ejecutar autoaprendizaje causal profundo",
+                "tool_name": "deep_self_learn",
+                "arguments": {"topic": goal_text[:56], "experience_or_text": goal_text, "domain": "general"},
+                "expected_outcome": "Grafo causal mundial y memoria RAG actualizados",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "razona a fondo",
+                "razonamiento profundo",
+                "efectos de segundo orden",
+                "escenario contrafactual",
+                "comprensión del mundo",
+                "comprension del mundo",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Razonamiento general causal desde primeros principios",
+                "tool_name": "deep_reason_world_model",
+                "arguments": {"problem_or_question": goal_text, "domain": "general"},
+                "expected_outcome": "Síntesis causal multi-orden y recomendación",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "pronóstico cuantitativo",
+                "pronostico cuantitativo",
+                "anticipa movimientos",
+                "anticipa el precio",
+                "cvar",
+                "hurst",
+            )
+        ):
+            sym = "BTC-USD"
+            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
+                if token.lower() in unquoted_low:
+                    sym = token
+                    break
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Pronóstico cuantitativo CVaR/Hurst ({sym})",
+                "tool_name": "forecast_market_regime_and_risk",
+                "arguments": {"symbol": sym, "horizon_days": 21},
+                "expected_outcome": "Escenarios, riesgo de cola CVaR y plan Half-Kelly calculados",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("analiza el dataset", "analiza datos complejos", "grandes volúmenes", "grandes volumenes", "anomalías en")) and re.search(r"['\"]([^'\"]+\.(?:csv|tsv|jsonl|json|db|sqlite))['\"]", goal_text, flags=re.IGNORECASE):
+            m_ds = re.search(r"['\"]([^'\"]+\.(?:csv|tsv|jsonl|json|db|sqlite))['\"]", goal_text, flags=re.IGNORECASE)
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Analizar dataset complejo con NumPy vectorizado",
+                "tool_name": "analyze_complex_dataset",
+                "arguments": {"file_path": m_ds.group(1)},
+                "expected_outcome": "Perfil estadístico, anomalías MAD/IQR y drivers calculados",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "investigación académica",
+                "investigacion academica",
+                "texto científico",
+                "texto cientifico",
+                "textos científicos",
+                "textos cientificos",
+                "sintetiza estudios",
+                "literatura científica",
+                "arxiv",
+            )
+        ):
+            m_docs = re.findall(r"['\"]([^'\"]+\.(?:md|txt|tex|pdf|json|csv))['\"]", goal_text, flags=re.IGNORECASE)
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Sintetizar literatura e investigación científica",
+                "tool_name": "synthesize_scientific_research",
+                "arguments": {"query_or_topic": goal_text, "local_paths": m_docs, "include_online": True, "save_to_rag": True},
+                "expected_outcome": "Hallazgos, ecuaciones, tendencias y bibliografía [n]",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "resuelve y automatiza",
+                "automatiza el flujo complejo",
+                "integra sistemas avanzados",
+                "diseña arquitectura para",
+                "disena arquitectura para",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Resolver problema complejo y automatizar flujo",
+                "tool_name": "solve_and_automate_complex_workflow",
+                "arguments": {"goal": goal_text, "crystallize_skill": True},
+                "expected_outcome": "Arquitectura, mitigación de fallos y flujo automatizado",
+                "idempotent": False,
             })
         elif any(k in unquoted_low for k in ("aprende ", "aprende:", "aprende esto", "capta ", "captura esto", "guarda esta regla", "ten en cuenta que", "recuerda siempre")):
             topic, knowledge = parse_learning_instruction(goal_text)

@@ -259,9 +259,15 @@ class JarvisMainWindow(QMainWindow):
         self.learn_text_in.setPlaceholderText("Enséñale a JARVIS una nueva regla, dato o procedimiento...")
         b_learn_add = QPushButton("Aprender y Captar")
         b_learn_add.clicked.connect(self._learn_from_ui)
+        b_deep_learn = QPushButton("Auto-Aprendizaje Profundo")
+        b_deep_learn.clicked.connect(self._deep_learn_from_ui)
+        b_deep_reason = QPushButton("Razonar / Investigar")
+        b_deep_reason.clicked.connect(self._deep_research_from_ui)
         learn_row.addWidget(self.learn_topic_in, 1)
         learn_row.addWidget(self.learn_text_in, 3)
         learn_row.addWidget(b_learn_add)
+        learn_row.addWidget(b_deep_learn)
+        learn_row.addWidget(b_deep_reason)
         mem_lay.addLayout(learn_row)
         self.mem_list = QListWidget()
         mem_lay.addWidget(self.mem_list)
@@ -348,6 +354,8 @@ class JarvisMainWindow(QMainWindow):
         b_trd_scan.clicked.connect(self._run_global_scanner)
         b_trd_pred = QPushButton("Predicción Escenarios")
         b_trd_pred.clicked.connect(self._run_scenario_prediction)
+        b_trd_quant = QPushButton("Quant Predictivo (CVaR/Hurst)")
+        b_trd_quant.clicked.connect(self._run_quant_forecast_from_ui)
         b_trd_exec = QPushButton("Ejecutar Decisión en Paper")
         b_trd_exec.clicked.connect(self._execute_ai_paper_decision)
         b_trd_rst = QPushButton("Reiniciar Paper $10,000")
@@ -356,6 +364,7 @@ class JarvisMainWindow(QMainWindow):
         trd_top.addWidget(b_trd_dec)
         trd_top.addWidget(b_trd_scan)
         trd_top.addWidget(b_trd_pred)
+        trd_top.addWidget(b_trd_quant)
         trd_top.addWidget(b_trd_exec)
         trd_top.addWidget(b_trd_rst)
         trd_lay.addLayout(trd_top)
@@ -569,6 +578,35 @@ class JarvisMainWindow(QMainWindow):
         ]
         self.trd_view.setPlainText("\n".join(lines))
 
+    def _run_quant_forecast_from_ui(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_quant_forecast",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="forecast_market_regime_and_risk",
+            arguments={"symbol": sym, "horizon_days": 21},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        tr = out["tail_risk"]
+        pp = out["position_plan"]
+        pr = out["probabilities"]
+        sc = out["scenarios"]
+        self.trd_view.setPlainText(
+            "\n".join([
+                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
+                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
+                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
+                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
+                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
+                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
+            ])
+        )
+
     def _reset_paper_portfolio(self) -> None:
         self.runtime.paper_trading.reset(10000.0)
         self._refresh_trading()
@@ -614,6 +652,35 @@ class JarvisMainWindow(QMainWindow):
         lines.append(f"Portafolio Paper -> Cash: ${rep['cash_usd']} USD | Posiciones: {rep['positions']}")
         self.trd_view.setPlainText("\n".join(lines))
 
+    def _run_quant_forecast_from_ui(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_quant_forecast",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="forecast_market_regime_and_risk",
+            arguments={"symbol": sym, "horizon_days": 21},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        tr = out["tail_risk"]
+        pp = out["position_plan"]
+        pr = out["probabilities"]
+        sc = out["scenarios"]
+        self.trd_view.setPlainText(
+            "\n".join([
+                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
+                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
+                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
+                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
+                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
+                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
+            ])
+        )
+
     def _run_global_scanner(self) -> None:
         cash = float(self.runtime.paper_trading.report().get("cash_usd") or 10000.0)
         res = scan_market_opportunities(capital_usd=cash)
@@ -631,6 +698,35 @@ class JarvisMainWindow(QMainWindow):
         for r in res.get("ranking", []):
             lines.append(f"  * {r['symbol']}: {r['verdict']} | Score {r['conviction_score']} | Sharpe {r['sharpe_ratio']} | Entrada {r['entry_price']}")
         self.trd_view.setPlainText("\n".join(lines))
+
+    def _run_quant_forecast_from_ui(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_quant_forecast",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="forecast_market_regime_and_risk",
+            arguments={"symbol": sym, "horizon_days": 21},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        tr = out["tail_risk"]
+        pp = out["position_plan"]
+        pr = out["probabilities"]
+        sc = out["scenarios"]
+        self.trd_view.setPlainText(
+            "\n".join([
+                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
+                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
+                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
+                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
+                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
+                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
+            ])
+        )
 
     def _execute_ai_paper_decision(self) -> None:
         self._run_investment_decision(auto_execute_paper=True)
@@ -662,6 +758,35 @@ class JarvisMainWindow(QMainWindow):
             f"Si invalida: {plan_if.get('if_invalidation', '')}",
         ]
         self.trd_view.setPlainText("\n".join(lines))
+
+    def _run_quant_forecast_from_ui(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_quant_forecast",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="forecast_market_regime_and_risk",
+            arguments={"symbol": sym, "horizon_days": 21},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
+            return
+        tr = out["tail_risk"]
+        pp = out["position_plan"]
+        pr = out["probabilities"]
+        sc = out["scenarios"]
+        self.trd_view.setPlainText(
+            "\n".join([
+                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
+                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
+                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
+                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
+                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
+                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
+            ])
+        )
 
     def _refresh_ecosystem(self) -> None:
         mons = self.runtime.capture.list_monitors()
@@ -783,6 +908,46 @@ class JarvisMainWindow(QMainWindow):
             self.learn_text_in.clear()
             self.chat_log.append(f"<i>[Aprendizaje] Captado [{out['category']}]: {out['learned_preview']}</i>")
             self._refresh_memory()
+
+    def _deep_learn_from_ui(self) -> None:
+        txt = self.learn_text_in.text().strip()
+        if not txt:
+            return
+        topic = self.learn_topic_in.text().strip()
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_deep_learn",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="deep_self_learn",
+            arguments={"topic": topic or txt[:48], "experience_or_text": txt, "domain": "general"},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if res.ok and out.get("ok"):
+            self.learn_topic_in.clear()
+            self.learn_text_in.clear()
+            self.chat_log.append(
+                f"<i>[Auto-Aprendizaje Profundo] Aristas={out.get('total_graph_edges')} | {out.get('core_principle', '')}</i>"
+            )
+            self._refresh_memory()
+
+    def _deep_research_from_ui(self) -> None:
+        q = self.learn_text_in.text().strip() or self.learn_topic_in.text().strip()
+        if not q:
+            return
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_deep_reason",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="deep_reason_world_model",
+            arguments={"problem_or_question": q, "domain": "general"},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        if res.ok and out.get("ok"):
+            self.chat_log.append(
+                f"<b style='color:#38bdf8'>[Razonamiento Profundo ({out.get('confidence_pct')}%)]</b> {out.get('recommended_decision', '')}"
+            )
 
     def _join_meeting_from_ui(self) -> None:
         link = self.meet_link_in.text().strip()

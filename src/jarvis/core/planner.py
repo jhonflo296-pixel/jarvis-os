@@ -70,6 +70,13 @@ class CognitivePlanner:
                 "de qué estábamos hablando", "de que estabamos hablando",
                 "de qué hablamos", "de que hablamos", "qué hablamos", "que hablamos",
                 "qué platicamos", "que platicamos", "hablamos hace un rato", "platicamos hace un rato",
+                "autoaprendizaje", "auto aprendizaje", "aprendizaje profundo", "modelo causal",
+                "razona a fondo", "razonamiento profundo", "segundo orden", "contrafactual", "comprensión del mundo",
+                "pronóstico cuantitativo", "pronostico cuantitativo", "cvar", "hurst", "anticipa el precio",
+                "dataset", "grandes volúmenes", "grandes volumenes", "anomalías", "anomalias", "correlaciones",
+                "investigación académica", "investigacion academica", "texto científico", "texto cientifico",
+                "sintetiza estudios", "arxiv", "bibliografía", "bibliografia",
+                "resuelve y automatiza", "automatiza el flujo", "integra el flujo", "problema complejo",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

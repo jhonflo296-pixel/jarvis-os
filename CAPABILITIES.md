@@ -1,11 +1,12 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.9)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v3.0)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`53`)
+## 1. Catálogo Verificado de Herramientas Registradas (`59`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
+| `analyze_complex_dataset` | `R0` | `dataset_statistical_profile_verified` | Analiza grandes volúmenes de datos complejos (CSV/TSV/JSON/JSONL/SQLite) con NumPy vectorizado: percentiles, asimetría/curtosis, anomalías MAD+IQR, correlaciones Pearson, tendencia estructural y regresión Ridge multivariable. |
 | `analyze_market_ticker` | `R0` | `real_market_ohlcv_indicators` | Obtiene precios OHLCV reales (Yahoo Finance) e indicadores técnicos (`EMA 9/21/50`, `SMA 200`, `RSI`, `MACD`, `Bollinger`, `ATR`, soportes/resistencias). |
 | `analyze_screen_and_uia` | `R0` | `uia_or_capture_ocr` | Captura monitor real (`mss`), ejecuta OCR local (`Windows.Media.Ocr`), detecta cambios entre fotogramas y extrae controles UIA. |
 | `analyze_web_page` | `R0` | `playwright_dom_readback` | Carga e interpreta DOM real con Playwright + Google Chrome (`channel="chrome"`), detecta marcadores CAPTCHA/auth y aísla texto en `<untrusted_data>`. |
@@ -13,12 +14,15 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `calculate_trading_risk` | `R0` | `deterministic_risk_math` | Calcula tamaño exacto de posición, riesgo monetario, ratio R:R y tasa de acierto de equilibrio. |
 | `control_chrome_tabs` | `R1` | `chrome_tab_action` | Cambia, abre, cierra, refresca o selecciona visualmente una pestaña específica de Google Chrome usando atajos Win32 o grounding visual. |
 | `control_video_meeting` | `R1` | `meeting_control` | Controla videollamadas activas (Meet, Zoom, Teams, Jitsi, Webex, Whereby, Discord): silenciar/activar micro (`toggle_mic`), cámara (`toggle_cam`), mano (`raise_hand`), subtítulos (`toggle_captions`), chat (`send_chat`), colgar (`leave`) y diagnóstico (`status`). |
-| `delegate_subagent_task` | `R1` | `bounded_supervisor_delegation` | Delega una subtarea acotada a un especialista (`coding`, `system`, `memory`, `vision`, `trading`, `browser`) vía `SupervisorAgent` sin escalada de privilegios. |
+| `deep_reason_world_model` | `R0` | `multi_order_causal_reasoning` | Razonamiento general profundo desde primeros principios con cadenas causales (1º/2º/3º orden), comprensión práctica y humana del contexto, síntesis dialéctica tesis/antítesis y escenarios contrafactuales. |
+| `deep_self_learn` | `R1` | `causal_world_model_persisted` | Autoaprendizaje profundo y continuo: extrae principios, relaciones causales y analogías al grafo mundial causal (`data/world_model_graph.json`), RAG híbrido y skills Hermes. |
+| `delegate_subagent_task` | `R1` | `bounded_supervisor_delegation` | Delega una subtarea acotada a un especialista (`coding`, `system`, `memory`, `vision`, `trading`, `browser`, `quant`, `data_science`, `research`) vía `SupervisorAgent` sin escalada de privilegios. |
 | `delete_file` | `R2` | `file_absent` | Elimina un archivo autorizado (siempre exige aprobación humana vinculada por hash). |
 | `diagnose_system_errors` | `R0` | `windows_event_log` | Inspecciona errores críticos recientes (Nivel 2) en los registros `System` y `Application` de Windows y propone acciones. |
 | `evaluate_financial_scenario` | `R0` | `financial_npv_irr_decision` | Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y colchón de liquidez). |
 | `evaluate_investment_decision` | `R1` | `quantitative_investment_decision` | Emite veredicto cuantitativo multi-timeframe (`COMPRAR/MANTENER/VENDER`), puntuación `-100..100`, entrada, SL, TP1/TP2, Sharpe y ejecución opcional en Paper. |
 | `execute_parallel_batch` | `R1` | `parallel_batch_verified` | Ejecuta en paralelo de 1 a 8 acciones/consultas independientes en un único turno pasando por políticas R0–R3 y reportando aceleración (`speedup_factor`). |
+| `forecast_market_regime_and_risk` | `R1` | `institutional_quant_cvar_forecast` | Pronóstico cuantitativo predictivo institucional: exponente de Hurst, volatilidad EWMA/Parkinson, ensamble AR(3)+Momentum+Reversión, 2500 trayectorias Block-Bootstrap con colas pesadas, VaR/CVaR 95–99% y tamaño óptimo Half-Kelly. |
 | `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
 | `get_chrome_profiles` | `R0` | `chrome_local_state` | Lista los perfiles reales de Google Chrome descubiertos en `Local State`. |
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
@@ -52,15 +56,18 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `simulate_future_scenarios` | `R1` | `monte_carlo_scenario_prediction` | Simula escenarios futuros Monte Carlo (`Alcista P80`, `Base P50`, `Bajista P20/VaR95`), probabilidad de éxito, plan si-entonces y decisión autónoma propia. |
 | `skill_manage` | `R1` | `hermes_skill_persisted` | Crea, auto-parcha (`patch`), lista o elimina habilidades reutilizables `SKILL.md` (`agentskills.io`) e indexa en RAG. |
 | `skill_view` | `R0` | `hermes_skill_read` | Carga bajo demanda (Progressive Disclosure) las instrucciones completas `SKILL.md` de una habilidad aprendida. |
+| `solve_and_automate_complex_workflow` | `R1` | `workflow_solution_and_pipeline_verified` | Resuelve problemas complejos de sistemas y automatiza pipelines multi-etapa con ejecución R0–R3, programación recurrente en `PersistentScheduler` y cristalización en skill Hermes. |
 | `summarize_live_meeting` | `R1` | `meeting_summary` | Captura la pantalla de una videollamada activa, extrae participantes/temas/acuerdos con visión y guarda las conclusiones en memoria persistente (`learn_new_knowledge`). |
 | `switch_trading_chart` | `R1` | `chart_switch_verified` | Cambia el gráfico activo de TradingView, Binance u otra plataforma financiera a otra empresa/ticker mediante cursor propio y verificación posterior. |
+| `synthesize_scientific_research` | `R1` | `scientific_synthesis_with_citations` | Procesa y sintetiza textos científicos/técnicos (MD, TXT, LaTeX, PDF) y literatura académica en arXiv/Crossref con ecuaciones, hallazgos, tendencias y bibliografía `[n]`. |
 | `terminate_process` | `R2` | `pid_absent` | Finaliza un proceso no crítico aprobado explícitamente por PID (bloquea procesos críticos de Windows como `R3`). |
 | `type_instant_message` | `R1` | `instant_text_typed` | Escribe al instante en el chat o campo activo (WhatsApp, Messenger, Facebook, etc.) vía Unicode UTF-16LE directo (<15 ms), con foco visual opcional. |
 | `user_profile_model` | `R1` | `hermes_user_profile_state` | Consulta o actualiza el perfil evolutivo del usuario estilo Hermes/Honcho (`identity`, `preferences`, `trading_style`, `active_projects`, `workflows`). |
 | `web_search` | `R0` | `playwright_search_results` | Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados estructurados. |
 | `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
 
-## 2. Subsistema de Voz, Visión, Persistencia (`SCHEMA_V2`) y Participante Autónomo en Meet
+## 2. Subsistema Cognitivo Profundo (v3.0), Voz, Visión, Persistencia (`SCHEMA_V2`) y Participante Autónomo en Meet
+- **Núcleo Cognitivo, Cuantitativo, Big-Data, Investigación y Sistemas (`src/jarvis/intelligence/`)**: Integración nativa de `DeepWorldModelEngine` (`data/world_model_graph.json` + autorreflexión post-misión en `MissionOrchestrator`), pronóstico cuantitativo con Hurst + EWMA + CVaR 95/99% + Half-Kelly (`quant_forecaster.py`), analítica vectorizada en Streaming/NumPy (`data_analytics.py`), síntesis científica local + `arXiv`/`Crossref` (`scientific_research.py`) y orquestador de automatización de flujos complejos (`systems_solver.py`), delegables vía especialistas `quant`, `data_science` y `research`.
 - **Participante Autónomo y Puente Audio WebRTC (`tools/meet_participant.py`, `voice/live_session.py`)**: Cuando JARVIS entra como participante (`as_participant=True`), `MeetParticipantBridge` inicia una sesión Chrome dedicada (`data/agent_meet_profile`, puerto CDP local `9229..9239`), inyecta un micrófono virtual (24 kHz PCM desde `Gemini 3.8 Live`), cámara avatar en canvas y captura digital WebRTC de los demás participantes (16 kHz PCM, cero eco local por altavoces de la PC), aprendiendo quién participa y guardando su experiencia en `ContinuousLearningEngine`.
 - **Persistencia Conversacional entre Reinicios (`memory/migrations.py`, `memory/store.py`, `voice/live_session.py`, `core/orchestrator.py`, `ui/desktop.py`, `api/routes.py`)**: Cada turno de voz y chat se redacta (`redact_secrets`) y persiste en SQLite (`conversation_turns` + índice FTS5 `conversation_turns_fts`, `SCHEMA_V2`), se reinyecta automáticamente en el arranque de Gemini 3.8 Live y del orquestador de misiones, se restaura visualmente al abrir `JarvisMainWindow` y se expone en `GET /v1/conversations` y `HermesCoreEngine.search_sessions`.
 - **Voz en Vivo de Baja Latencia y Rastreo Instantáneo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional `gemini-3.8-live` (voz `Orus`, 16 kHz / 24 kHz) con herramientas `NON_BLOCKING`, saludo natural variado según la hora local, rastreo de cambio de pestaña/ventana cada `120 ms` vía `send_client_content(..., turn_complete=False)`, indicador visual (`DesktopIndicatorWidget`), cursor propio (`JarvisAgentCursorWidget`), *jitter pre-buffer* de `100 ms` (`4800` bytes), captura de micrófono de `40 ms`, VAD rápido (`140 ms` / `340 ms`), reanudación de sesión (`SessionResumptionConfig`), supresión de eco y *barge-in* sostenido (`2` fotogramas, `2600` RMS).

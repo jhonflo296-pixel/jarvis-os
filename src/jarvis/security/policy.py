@@ -53,6 +53,11 @@ class DeterministicPolicyEngine:
         "summarize_live_meeting": "screen",
         "setup_agent_meeting_account": "browser",
         "interact_with_meeting_participants": "browser",
+        "deep_self_learn": "files",
+        "forecast_market_regime_and_risk": "trading_paper",
+        "analyze_complex_dataset": "files",
+        "synthesize_scientific_research": "files",
+        "solve_and_automate_complex_workflow": "files",
         "control_chrome_tabs": "browser",
         "simulate_future_scenarios": "trading_paper",
     }
@@ -75,7 +80,17 @@ class DeterministicPolicyEngine:
     def effective_risk(self, spec: ToolSpec, request: ToolRequest) -> RiskLevel:
         risk = self.risk_overrides.get(spec.name, spec.risk_level)
 
-        for key in ("path", "target_path", "repo_path", "file_path", "directory", "root_path"):
+        for key in (
+            "path",
+            "target_path",
+            "repo_path",
+            "file_path",
+            "directory",
+            "root_path",
+            "export_report_path",
+            "export_path",
+            "output_report_path",
+        ):
             val = request.arguments.get(key)
             if isinstance(val, str) and val.strip():
                 try:

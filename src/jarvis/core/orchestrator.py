@@ -135,6 +135,39 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Resumen de reunión [{out.get('platform')}]: {str(out['meeting_summary'])[:180]}"
             )
+        elif "tail_risk" in out and "hurst_exponent" in out:
+            tr = out["tail_risk"]
+            probs = out.get("probabilities") or {}
+            pp = out.get("position_plan") or {}
+            lines.append(
+                f"Quant [{out.get('symbol')}]: {out.get('strategic_verdict')} | Hurst={out.get('hurst_exponent')} ({out.get('market_dynamics')}) | {out.get('volatility_regime')}"
+            )
+            lines.append(
+                f"CVaR95={tr.get('cvar_95_pct')}% | Prob. Alcista={probs.get('prob_upside_pct')}% | Half-Kelly={pp.get('half_kelly_pct')}% (${pp.get('recommended_position_usd')}) | SL={pp.get('stop_loss')} TP1={pp.get('take_profit_1')}"
+            )
+        elif "rows_analyzed" in out and "top_correlations" in out:
+            rm = out.get("regression_model") or {}
+            lines.append(
+                f"Dataset: {out['rows_analyzed']} filas x {out.get('columns_count')} cols | Anomalías en {len(out.get('outliers') or {})} columnas"
+            )
+            if rm:
+                lines.append(f"Regresión sobre '{rm.get('target')}': R²={rm.get('r2_score')} | RMSE={rm.get('rmse')}")
+        elif "sources_analyzed" in out and "bibliography" in out:
+            lines.append(
+                f"Investigación '{out.get('topic')}': {out['sources_analyzed']} fuentes | {len(out.get('key_findings') or [])} hallazgos | {len(out.get('equations_and_models') or [])} fórmulas"
+            )
+            lines.append(str(out.get("executive_summary") or "")[:220])
+        elif "recommended_decision" in out and "causal_chains" in out:
+            lines.append(f"Razonamiento [{out.get('domain')}, conf={out.get('confidence_pct')}%]: {str(out['recommended_decision'])[:220]}")
+        elif "core_principle" in out and "total_graph_edges" in out:
+            lines.append(
+                f"Autoaprendizaje profundo [{out.get('domain')}]: {out['core_principle']} (aristas causales={out['total_graph_edges']}, skill={out.get('skill_created')})"
+            )
+        elif "blueprint" in out and "pipeline_executed_count" in out:
+            bp = out["blueprint"]
+            lines.append(
+                f"Sistemas/Flujo: {bp.get('recommended_architecture')} | pasos ejecutados={out['pipeline_executed_count']} | job={out.get('scheduled_job_id')}"
+            )
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"
@@ -162,6 +195,7 @@ class MissionOrchestrator:
         learning: Any = None,
         hermes: Any = None,
         store: Any = None,
+        world_model: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -173,6 +207,7 @@ class MissionOrchestrator:
         self.learning = learning
         self.hermes = hermes
         self.store = store
+        self.world_model = world_model
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
@@ -205,6 +240,11 @@ class MissionOrchestrator:
             if snap.status == TaskStatus.SUCCEEDED and self.hermes is not None:
                 try:
                     self.hermes.review_and_crystallize_mission(snap)
+                except Exception:
+                    pass
+            if self.world_model is not None:
+                try:
+                    self.world_model.auto_reflect_mission(snap)
                 except Exception:
                     pass
 
@@ -326,6 +366,7 @@ class MissionOrchestrator:
         hermes_skills = self.hermes.progressive_disclosure_index(limit=12) if self.hermes is not None else []
         user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
         recent_conv = self.store.format_recent_dialogue_context(limit=10) if self.store is not None else ""
+        wm_hints = self.world_model.compact_prompt_summary(limit=5) if self.world_model is not None else []
 
         if task.plan is None:
             task.plan = self.planner.build_plan(
@@ -335,6 +376,7 @@ class MissionOrchestrator:
                     "mode": req.mode.value,
                     "facts": facts,
                     "learned_knowledge": learned_hints,
+                    "world_model": wm_hints,
                     "hermes_skills_index": hermes_skills,
                     "user_profile": user_profile,
                     "recent_conversation": recent_conv,
@@ -349,16 +391,21 @@ class MissionOrchestrator:
             return task
 
         if not task.plan.steps or not intent.requires_tools and len(task.plan.steps) == 0:
-            # Pure conversational turn
+            # Pure conversational turn with human-like world comprehension + persistent continuity
+            wm_ctx = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_hints)) if wm_hints else ""
             conv_prompt = (
-                f"HISTORIAL RECIENTE:\n{recent_conv}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
-                if recent_conv
+                f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
+                if (recent_conv or wm_ctx)
                 else req.text
             )
             reply = self.router.route_and_generate(
                 conv_prompt,
                 sensitivity=req.sensitivity,
-                system="Eres JARVIS, asistente técnico preciso, calmado y natural en español. Usa el historial reciente si retoman un tema previo. No inventes acciones ni resultados de herramientas.",
+                system=(
+                    "Eres JARVIS v3.0, asistente autónomo con razonamiento causal profundo, aprendizaje continuo y "
+                    "comprensión práctica y humana del contexto en español. Razona causas, consecuencias reales y sentido común "
+                    "usando el historial reciente si retoman un tema previo. No inventes acciones ni resultados de herramientas."
+                ),
             )
             task.status = TaskStatus.SUCCEEDED
             task.response_text = str(reply.get("text") or "Operando en modo conversación local.")

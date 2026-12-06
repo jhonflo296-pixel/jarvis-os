@@ -17,6 +17,7 @@ from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockMa
 from jarvis.execution.batch import register_batch_tools
 from jarvis.execution.executor import SafeToolExecutor
 from jarvis.integrations.hub import IntegrationHub
+from jarvis.intelligence import DeepWorldModelEngine, register_intelligence_suite
 from jarvis.memory.ingestion import RagIngestionPipeline
 from jarvis.memory.learning import ContinuousLearningEngine, register_learning_tools
 from jarvis.memory.retrieval import HybridRagRetriever, register_memory_tools
@@ -204,6 +205,13 @@ class JarvisRuntime:
             supervisor=self.supervisor,
             profile_path=self.data_dir / "user_profile.json",
         )
+        self.world_model = DeepWorldModelEngine(
+            data_dir=self.data_dir,
+            learning=self.learning,
+            retriever=self.rag_retriever,
+            hermes=self.hermes,
+            router=self.router,
+        )
         register_hermes_tools(self.registry, engine=self.hermes)
         register_batch_tools(self.registry, executor=self.executor)
 
@@ -226,12 +234,25 @@ class JarvisRuntime:
             learning=self.learning,
             hermes=self.hermes,
             store=self.store,
+            world_model=self.world_model,
         )
         self.scheduler = PersistentScheduler(
             store=self.store,
             event_bus=self.event_bus,
             quiet_hours=config.quiet_hours,
             rule_evaluator=self._eval_health_rule,
+        )
+        register_intelligence_suite(
+            self.registry,
+            sandbox=self.sandbox,
+            world_model=self.world_model,
+            paper_engine=self.paper_trading,
+            learning=self.learning,
+            router=self.router,
+            executor=self.executor,
+            scheduler=self.scheduler,
+            hermes=self.hermes,
+            offline_only=config.offline_only,
         )
         self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
 

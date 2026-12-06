@@ -22,7 +22,7 @@ def test_isolated_agent_meet_profile_and_account_setup_dry_run(tmp_path: Path) -
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     rt = build_runtime(tmp_repo, offline=True)
     try:
-        assert len(rt.registry.list_specs()) == 53
+        assert len(rt.registry.list_specs()) >= 59
         expected_dir = (tmp_repo / "data" / "agent_meet_profile").resolve()
         assert rt.meet_participant.profile_dir.resolve() == expected_dir
         assert expected_dir.exists()

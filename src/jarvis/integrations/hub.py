@@ -51,6 +51,27 @@ DEFAULT_CONNECTORS: list[IntegrationConnector] = [
         required_secrets=(),
         description="Registro modular para servidores MCP y APIs autorizadas.",
     ),
+    IntegrationConnector(
+        id="arxiv_crossref_academic",
+        name="Investigación Académica arXiv + Crossref",
+        category="investigacion",
+        required_secrets=(),
+        description="Búsqueda y síntesis abierta de literatura científica y citas académicas.",
+    ),
+    IntegrationConnector(
+        id="numpy_bigdata_quant",
+        name="Motor Vectorizado Big-Data & Quant CVaR/Hurst",
+        category="analitica",
+        required_secrets=(),
+        description="Cálculo institucional cuantitativo y análisis estadístico multivariable en memoria.",
+    ),
+    IntegrationConnector(
+        id="google_meet_webrtc_participant",
+        name="Participante Autónomo Google Meet WebRTC",
+        category="comunicacion",
+        required_secrets=(),
+        description="Sesión Chrome aislada con audio full-duplex y aprendizaje de equipo en llamadas.",
+    ),
 ]
 
 

@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v2.9 (Participante Autónomo Google Meet + WebRTC Full-Duplex)
+# PROGRESS — JARVIS v3.0 (Razonamiento Causal Profundo, Quant Predictivo, Big-Data, Investigación Científica y Sistemas Complejos)
 
-## Registro de Fases Completadas (F0 → F17)
+## Registro de Fases Completadas (F0 → F18)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -53,6 +53,11 @@
   - **Sesión Chrome Aislada y Puente WebRTC (`tools/meet_participant.py`)**: `MeetParticipantBridge` levanta una instancia Chrome propia en `data/agent_meet_profile` (sin usar la cuenta personal del usuario), inyecta micrófono virtual `24 kHz`, cámara avatar en canvas y captura digital `16 kHz` de audio WebRTC remoto + lista de integrantes y subtítulos vía CDP, respetando login de Google y CAPTCHAs sin evasión.
   - **Ruteo Full-Duplex en Voz + Aprendizaje de Equipo (`voice/live_session.py`, `tools/meetings.py`, `app.py`, `api/routes.py`, `ui/desktop.py`, `main.py`)**: Mientras `is_active_in_call=True`, Gemini 3.8 Live habla directamente dentro de la llamada sin reproducirse en los altavoces locales de la PC, escucha a los participantes con *barge-in* y persiste integrantes y experiencia en `ContinuousLearningEngine`; nuevas herramientas `setup_agent_meeting_account` y `interact_with_meeting_participants` (`53` totales), endpoints `/v1/meetings/agent-account` y `/v1/meetings/participant-status`, botón `"Cuenta Propia JARVIS (Login)"` y reintento seguro de arranque API en `main.py`.
   - **Verificación v2.9**: `ruff check` (`0` errores), `scripts/test.ps1` (**`66/66` pruebas aprobadas**) y `--doctor` (**`53` herramientas registradas**, `sqlite_schema: 2`).
+- [x] **F18 — Especialización Avanzada JARVIS v3.0: Razonamiento General, Autoaprendizaje Profundo, Comprensión Humana, Quant Predictivo, Big-Data, Ciencia y Sistemas Complejos**:
+  - **Cognición Profunda (`intelligence/world_cognition.py`)**: Grafo causal persistente en `data/world_model_graph.json`, `deep_self_learn` (principios, cadenas causa-efecto, contrafactuales, analogías y RAG/Skills), `deep_reason_world_model` (primeros principios, 1º/2º/3º orden, contexto humano/social y síntesis dialéctica) y autorreflexión post-misión en `MissionOrchestrator`.
+  - **Quant Predictivo Institucional (`intelligence/quant_forecaster.py`)**: `forecast_market_regime_and_risk` con exponente de Hurst (`R/S`), volatilidad EWMA ($\lambda=0.94$) + Parkinson, ensamble `AR(3)` + momentum + reversión, `2,500` simulaciones Block-Bootstrap con VaR/CVaR 95–99% y Half-Kelly.
+  - **Analítica Big-Data, Investigación Científica y Solucionador de Sistemas (`intelligence/data_analytics.py`, `scientific_research.py`, `systems_solver.py`)**: `analyze_complex_dataset` (CSV/TSV/JSONL/SQLite con MAD+IQR, correlaciones y regresión Ridge), `synthesize_scientific_research` (LaTeX/TXT/MD/PDF + `arXiv` y `Crossref` con citas `[n]`), `solve_and_automate_complex_workflow` + especialistas `quant`, `data_science` y `research`, rutas `/v1/intelligence/*`, `/v1/trading/quant-forecast`, `/v1/data/analyze`, `/v1/research/synthesize`, `/v1/workflows/solve-automate` y botones en Desktop UI.
+  - **Verificación v3.0**: `ruff check` (`0` errores), `scripts/test.ps1` (**`72/72` pruebas aprobadas**) y `--doctor` (**`59` herramientas registradas**, `sqlite_schema: 2`).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).
