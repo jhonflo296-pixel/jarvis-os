@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import re
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -249,6 +250,9 @@ class AutonomousWebLearner:
         self.event_bus = event_bus
         self.data_dir = Path(data_dir) if data_dir is not None else None
         self.offline_only = bool(offline_only)
+        self._lock = threading.RLock()
+        self._pending_proposals: list[dict[str, str]] = []
+        self._rejected_topics: set[str] = set()
         self._http = httpx.Client(
             timeout=timeout_s,
             follow_redirects=True,
@@ -360,6 +364,9 @@ class AutonomousWebLearner:
             t_low = item["topic"].strip().lower()
             if not t_low or t_low in seen_topics:
                 return
+            with self._lock:
+                if t_low in self._rejected_topics:
+                    return
             key_words = [w for w in re.findall(r"[a-z0-9]{5,}", t_low) if w not in ("sobre", "para", "entre")]
             if key_words and sum(1 for w in key_words[:3] if w in seen_blob) >= min(2, len(key_words)):
                 return
@@ -435,6 +442,59 @@ class AutonomousWebLearner:
         if not chosen:
             chosen.append(dict(ordered[0]) | {"reason": "profundizacion_continua"})
         return chosen[:k]
+
+    def propose_topics(self, *, topic_hint: str = "", max_topics: int = 2) -> dict[str, Any]:
+        """Selects 1-2 candidate research topics and waits for explicit user approval without starting research."""
+        selected = self.select_topics(topic_hint=topic_hint, max_topics=max_topics)
+        with self._lock:
+            self._pending_proposals = [dict(x) for x in selected]
+        topic_names = [str(x.get("topic") or "").strip() for x in selected if str(x.get("topic") or "").strip()]
+        joined = " y ".join(topic_names) if topic_names else "aprendizaje técnico autónomo"
+        proposal_msg = (
+            f"Me gustaría investigar sobre {joined}. "
+            "¿Me das permiso para seguir adelante con eso o prefieres otro tema?"
+        )
+        return {
+            "ok": True,
+            "action": "propose",
+            "investigation_started": False,
+            "authorized_to_investigate": False,
+            "requires_user_approval": True,
+            "browser_opened": False,
+            "persisted_count": 0,
+            "proposed_topics": selected,
+            "proposal_message_es": proposal_msg,
+        }
+
+    def reject_pending_topics(self, *, reason: str = "") -> dict[str, Any]:
+        """Rejects the currently proposed research topics without starting any investigation."""
+        with self._lock:
+            rejected = [str(x.get("topic") or "").strip() for x in self._pending_proposals if str(x.get("topic") or "").strip()]
+            domains = [str(x.get("domain") or "general") for x in self._pending_proposals]
+            for name in rejected:
+                self._rejected_topics.add(name.lower())
+            self._pending_proposals.clear()
+        if self.adaptive_learner is not None:
+            for dom in domains or ["general"]:
+                try:
+                    self.adaptive_learner.record_reward(domain=dom, strategy="autonomous_topic_proposal", reward=-0.75)
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "action": "reject",
+            "rejected_topics": rejected,
+            "reason": (reason or "Rechazado por el usuario").strip(),
+            "investigation_started": False,
+            "authorized_to_investigate": False,
+            "browser_opened": False,
+            "persisted_count": 0,
+            "message_es": "Entendido, descarto esa propuesta y no investigaré ese tema. Dime qué tema prefieres o te propongo otro.",
+        }
+
+    def get_pending_proposals(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(x) for x in self._pending_proposals]
 
     def fetch_background_sources(self, query: str, *, max_sources: int = 3) -> list[dict[str, Any]]:
         if self.offline_only or not (query or "").strip():
@@ -769,8 +829,23 @@ def register_autonomous_learner_tool(
     )
 
     def handler(args: dict[str, Any]) -> dict[str, Any]:
+        act = str(args.get("action") or "investigate").strip().lower()
+        if act == "propose" or bool(args.get("propose_only", False)):
+            return learner.propose_topics(
+                topic_hint=str(args.get("topic_hint") or ""),
+                max_topics=int(args.get("max_topics") or 2),
+            )
+        if act == "reject":
+            return learner.reject_pending_topics(reason=str(args.get("reason") or ""))
+        hint = str(args.get("topic_hint") or "")
+        if act == "approve" and not hint.strip():
+            pending = learner.get_pending_proposals()
+            if pending:
+                hint = str(pending[0].get("topic") or "")
+        with learner._lock:
+            learner._pending_proposals.clear()
         return learner.learn_autonomously(
-            topic_hint=str(args.get("topic_hint") or ""),
+            topic_hint=hint,
             max_topics=int(args.get("max_topics") or 2),
             use_web=bool(args.get("use_web", True)),
             dry_run=bool(args.get("dry_run", False)),
@@ -783,7 +858,8 @@ def register_autonomous_learner_tool(
             verified=ok,
             strategy="autonomous_learning_persisted",
             evidence={
-                "topics": [c.get("topic") for c in (out or {}).get("chosen_topics", [])],
+                "action": (out or {}).get("action", "investigate"),
+                "topics": [c.get("topic") for c in (out or {}).get("chosen_topics", (out or {}).get("proposed_topics", []))],
                 "sources_count": len((out or {}).get("sources", [])),
                 "persisted_count": (out or {}).get("persisted_count", 0),
                 "browser_opened": (out or {}).get("browser_opened"),
@@ -794,18 +870,22 @@ def register_autonomous_learner_tool(
         ToolSpec(
             name="autonomous_web_self_learn",
             description=(
-                "Elige temas por iniciativa propia (o desde una pista), investiga en Internet en segundo plano "
-                "SIN abrir el Chrome del usuario y guarda lo aprendido en memoria SQLite, RAG y modelo causal."
+                "Propone temas candidatos (`action='propose'`) para esperar aprobación ('adelante'/'no'), "
+                "registra rechazo (`action='reject'`), o investiga en Internet en segundo plano "
+                "(`action='investigate'|'approve'`) SIN abrir el Chrome del usuario y guarda en memoria SQLite/RAG."
             ),
             risk_level=RiskLevel.R1,
             side_effects=["background_web_fetch", "memory_write"],
             reversible=True,
             verification_strategy="autonomous_learning_persisted",
             parameters_schema={
+                "action": "string",
                 "topic_hint": "string",
                 "max_topics": "integer",
                 "use_web": "boolean",
                 "dry_run": "boolean",
+                "propose_only": "boolean",
+                "reason": "string",
             },
         ),
         handler,

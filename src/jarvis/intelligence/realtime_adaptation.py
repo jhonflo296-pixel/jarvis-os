@@ -23,6 +23,13 @@ _NEGATIVE_RE = re.compile(
     r"\b(mal|error|no\s+entiendes|otra\s+vez|incorrecto|corrige|no\s+transcribas|equivocado|lento|p[eé]simo)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_REFUSAL_RE = re.compile(
+    r"(?:^\s*no\s*[.!?,]?\s*$|"
+    r"^\s*no[\s,]+(?:as[ií]|quiero|hagas|lo\s+hagas|me\s+gusta|sirve|funciona|es\s+eso|era\s+eso|gracias)\b|"
+    r"\b(?:as[ií]\s+no|mejor\s+no|eso\s+no|ese\s+tema\s+no|no\s+quiero\s+eso|no\s+hagas\s+eso|no\s+me\s+gusta|no\s+sirve|no\s+es\s+as[ií]|cancela)\b)",
+    re.IGNORECASE,
+)
+_NO_THANKS_RE = re.compile(r"\bno[\s,]+gracias\b", re.IGNORECASE)
 _URGENT_RE = re.compile(
     r"\b(urgente|r[aá]pido|ya|inmediato|ahora\s+mismo|ap[uú]rate|al\s+grano|emergencia)\b",
     re.IGNORECASE,
@@ -430,8 +437,9 @@ class RealtimeAdaptationEngine:
 
     @staticmethod
     def _detect_feedback_polarity(text: str) -> tuple[str, float | None]:
-        pos = bool(_POSITIVE_RE.search(text or ""))
-        neg = bool(_NEGATIVE_RE.search(text or ""))
+        raw = text or ""
+        pos = bool(_POSITIVE_RE.search(raw)) and not bool(_NO_THANKS_RE.search(raw))
+        neg = bool(_NEGATIVE_RE.search(raw) or _EXPLICIT_REFUSAL_RE.search(raw))
         if neg and not pos:
             return "negative", -0.75
         if pos and not neg:

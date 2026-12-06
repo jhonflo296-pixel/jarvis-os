@@ -107,6 +107,8 @@ class AutonomousInquiryEngine:
         self.started_at: float = 0.0
         self.stopped_reason: str = ""
         self._saved_voiceprint_enabled: bool | None = None
+        self.pending_proposal: dict[str, Any] | None = None
+        self._rejected_topics: set[str] = set()
 
     @staticmethod
     def is_stop_command(text: str) -> bool:
@@ -212,6 +214,137 @@ class AutonomousInquiryEngine:
             if vp is not None:
                 vp.set_enabled(True)
             self._saved_voiceprint_enabled = None
+
+    def propose_research_topic(
+        self,
+        *,
+        topic_hint: str = "",
+        mode: str = "voice_dialogue",
+        target_partner: str = "ChatGPT",
+        max_topics: int = 2,
+    ) -> dict[str, Any]:
+        """Proposes concrete research topics and waits for explicit user approval before starting inquiry."""
+        norm_mode = (mode or "voice_dialogue").strip().lower()
+        if norm_mode not in ("voice_dialogue", "window_chat", "web_cloud"):
+            norm_mode = "voice_dialogue"
+        partner = (target_partner or "ChatGPT").strip() or "ChatGPT"
+
+        candidates: list[dict[str, str]] = []
+        if self.autonomous_learner is not None and hasattr(self.autonomous_learner, "propose_topics"):
+            prop_res = self.autonomous_learner.propose_topics(topic_hint=topic_hint, max_topics=max_topics)
+            candidates = list(prop_res.get("proposed_topics") or [])
+        if not candidates:
+            hint = (topic_hint or "").strip()
+            fallback_pool = (
+                [hint]
+                if hint
+                else [
+                    "Arquitectura de agentes autónomos multi-herramienta y memoria GraphRAG",
+                    "Optimización de voz full-duplex de baja latencia y razonamiento causal",
+                    "Defensa contra inyección de prompts y sistemas tolerantes a fallos",
+                ]
+            )
+            filtered = [t for t in fallback_pool if t.lower() not in self._rejected_topics]
+            picked = (filtered or fallback_pool)[: max(1, min(2, int(max_topics or 2)))]
+            candidates = [{"topic": t, "domain": "general", "reason": "propuesta_previa"} for t in picked]
+
+        topics_list = [str(c.get("topic") or "").strip() for c in candidates if str(c.get("topic") or "").strip()]
+        joined = " y ".join(topics_list) if topics_list else "sistemas inteligentes autónomos"
+        proposal_msg = (
+            f"Me gustaría investigar sobre {joined}. "
+            "¿Me das permiso para seguir adelante con eso o prefieres otro tema?"
+        )
+        proposal = {
+            "topic": topics_list[0] if topics_list else joined,
+            "topics": topics_list,
+            "candidates": candidates,
+            "mode": norm_mode,
+            "target_partner": partner,
+            "proposed_at": time.time(),
+        }
+        with self._lock:
+            self.pending_proposal = proposal
+
+        self._publish(
+            "inquiry.proposed",
+            {
+                "topics": topics_list,
+                "mode": norm_mode,
+                "target_partner": partner,
+                "authorized": False,
+                "requires_user_approval": True,
+            },
+        )
+        return {
+            "ok": True,
+            "action": "propose",
+            "active": False,
+            "investigation_started": False,
+            "authorized": False,
+            "requires_user_approval": True,
+            "proposed_topics": topics_list,
+            "proposal_message_es": proposal_msg,
+        }
+
+    def reject_proposal(self, *, reason: str = "") -> dict[str, Any]:
+        """Rejects any pending research topic proposal without launching any inquiry or research."""
+        with self._lock:
+            prop = self.pending_proposal
+            self.pending_proposal = None
+            rejected_topics = list((prop or {}).get("topics") or ([] if not prop else [str(prop.get("topic") or "")]))
+            for t in rejected_topics:
+                if t.strip():
+                    self._rejected_topics.add(t.strip().lower())
+        if self.autonomous_learner is not None and hasattr(self.autonomous_learner, "reject_pending_topics"):
+            try:
+                self.autonomous_learner.reject_pending_topics(reason=reason)
+            except Exception:
+                pass
+        self._publish("inquiry.proposal_rejected", {"topics": rejected_topics, "reason": reason})
+        return {
+            "ok": True,
+            "action": "reject",
+            "approved": False,
+            "active": False,
+            "investigation_started": False,
+            "rejected_topics": rejected_topics,
+            "message_es": "Entendido, no investigaré ese tema. Dime otro tema que prefieras o te propongo uno nuevo.",
+        }
+
+    def approve_proposal(
+        self,
+        *,
+        topic_override: str = "",
+        mode: str = "",
+        max_turns: int = 0,
+        max_rounds: int = 3,
+        wait_seconds: float = 4.0,
+        use_web: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Executes research/inquiry ONLY after user approval of the proposed topic."""
+        with self._lock:
+            prop = self.pending_proposal or {}
+            self.pending_proposal = None
+        chosen_topic = (topic_override or prop.get("topic") or "aprendizaje autónomo continuo").strip()
+        chosen_mode = (mode or prop.get("mode") or "voice_dialogue").strip().lower()
+        chosen_partner = str(prop.get("target_partner") or "ChatGPT")
+        if chosen_mode == "window_chat":
+            return self.run_window_chat_loop(
+                topic=chosen_topic,
+                target_window=chosen_partner,
+                max_turns=max_turns,
+                wait_seconds=wait_seconds,
+                dry_run=dry_run,
+            )
+        if chosen_mode == "web_cloud":
+            return self.run_web_inquiry_loop(topic=chosen_topic, max_rounds=max_rounds, use_web=use_web)
+        return self.start_session(
+            topic=chosen_topic,
+            mode=chosen_mode,
+            target_partner=chosen_partner,
+            max_turns=max_turns,
+        )
 
     def start_session(
         self,
@@ -375,7 +508,7 @@ class AutonomousInquiryEngine:
             cycle_res: dict[str, Any] = {}
             if self.autonomous_learner is not None:
                 try:
-                    cycle_res = self.autonomous_learner.run_autonomous_cycle(
+                    cycle_res = self.autonomous_learner.learn_autonomously(
                         topic_hint=current_query,
                         max_topics=1,
                         use_web=use_web,
@@ -591,6 +724,7 @@ class AutonomousInquiryEngine:
                 "insights_count": len(self.insights_learned),
                 "last_insight": self.insights_learned[-1] if self.insights_learned else "",
                 "voiceprint_temporarily_relaxed": bool(self._saved_voiceprint_enabled),
+                "pending_proposal": dict(self.pending_proposal) if self.pending_proposal else None,
                 "stopped_reason": self.stopped_reason,
             }
 
@@ -604,6 +738,25 @@ def register_autonomous_inquiry_tool(
         action = str(args.get("action") or "status").strip().lower()
         if action == "status":
             return engine.status()
+        if action == "propose":
+            return engine.propose_research_topic(
+                topic_hint=str(args.get("topic") or ""),
+                mode=str(args.get("mode") or "voice_dialogue"),
+                target_partner=str(args.get("target_partner") or "ChatGPT"),
+                max_topics=int(args.get("max_turns") or 2) if int(args.get("max_turns") or 0) in (1, 2, 3) else 2,
+            )
+        if action == "reject":
+            return engine.reject_proposal(reason=str(args.get("reason") or args.get("reply_text") or "Rechazado por el usuario"))
+        if action == "approve":
+            return engine.approve_proposal(
+                topic_override=str(args.get("topic") or ""),
+                mode=str(args.get("mode") or ""),
+                max_turns=int(args.get("max_turns") or 0),
+                max_rounds=int(args.get("max_rounds") or 3),
+                wait_seconds=float(args.get("wait_seconds") or 4.0),
+                use_web=bool(args.get("use_web", True)),
+                dry_run=bool(args.get("dry_run", False)),
+            )
         if action == "stop":
             return engine.stop_session(str(args.get("reason") or "Detenido por solicitud"))
         if action == "start":
@@ -664,9 +817,9 @@ def register_autonomous_inquiry_tool(
         ToolSpec(
             name="autonomous_inquiry_loop",
             description=(
-                "Inicia, consulta, continúa o detiene un bucle autónomo multi-turno de preguntas y aprendizaje "
-                "continuo con otro chat de voz (voice_dialogue), una ventana abierta de Windows (run_window_loop) "
-                "o múltiples rondas en web/nube (run_web_loop) sin detenerse tras una sola pregunta."
+                "Propone primero un tema de investigación (`propose`) esperando aprobación (`approve`) o rechazo (`reject`), "
+                "o inicia/detiene un bucle autónomo multi-turno con chat de voz (voice_dialogue), ventana de Windows "
+                "(run_window_loop) o web/nube (run_web_loop)."
             ),
             risk_level=RiskLevel.R1,
             verification_strategy="autonomous_inquiry_verified",

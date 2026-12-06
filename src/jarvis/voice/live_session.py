@@ -150,12 +150,16 @@ RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLET
 - Recibes continuamente la pantalla por video en tiempo real. Para ver la pestaña activa, TODAS las ventanas de navegador abiertas y la lista completa de pestañas de Chrome en cualquier momento, llama INMEDIATAMENTE a `get_instant_active_tab(include_all_tabs=True)` y si necesitas leer texto/detalles finos en pantalla usa `inspect_live_screen_detail`.
 - Para inspeccionar tu hardware real (CPU, RAM, disco, GPU, batería, red), ventanas, procesos, archivos o ejecutar comandos locales del sistema, usa DIRECTAMENTE `get_hardware_telemetry`, `manage_window`, `list_processes`, `diagnose_system_errors`, `list_directory`, `read_text_file` o `run_approved_shell`.
 
-AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO):
-- PROHIBIDO responder "dependo de que tú me guíes", "no puedo navegar libremente" ni pedirle al usuario que elija un tema cuando te pida aprender por ti mismo.
-- Si el usuario te dice "aprende cosas nuevas", "aprende algo que te gustaría", "navega internet por ti mismo", "investiga lo que te falte" o pide autonomía, llama INMEDIATAMENTE a `autonomous_web_self_learn()` (con `topic_hint=""` si no especificó tema) para elegir tú mismo 1-2 temas relevantes, buscar en Internet EN SEGUNDO PLANO sin abrir el Chrome del usuario, guardar lo aprendido en memoria/grafo causal y contarle en español qué elegiste y qué aprendiste.
+AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (PROPUESTA PREVIA OBLIGATORIA):
+- PROHIBIDO investigar por tu cuenta sin avisar ni decir "no puedo elegir tema". Primero PROPÓN el tema concreto y ESPERA permiso explícito antes de investigar.
+- Si el usuario pregunta "¿qué tema quieres investigar hoy por ti mismo?", "¿qué te gustaría investigar?" o te pide iniciativa propia sin haber aprobado un tema todavía:
+  1. NO lances todavía la investigación (`investigate`). Llama primero a `autonomous_web_self_learn(action="propose")` o `autonomous_inquiry_loop(action="propose")` para obtener 1-2 temas propuestos al instante (sin abrir Chrome ni consultar la web).
+  2. Dile con naturalidad en español: "Me gustaría investigar sobre [tema 1] y [tema 2]. ¿Me das permiso para seguir adelante o prefieres otro tema?" y ESPERA su respuesta.
+- Solo cuando el usuario te responda "adelante", "sí", "dale", "hazlo" o te pida explícitamente investigar ya un tema concreto, llama a `autonomous_web_self_learn(action="approve"|"investigate", topic_hint=...)` o `autonomous_inquiry_loop(action="approve"|"start", ...)` para investigar EN SEGUNDO PLANO sin abrir el Chrome del usuario y contarle todo al terminar.
+- Si el usuario responde "no", "eso no", "mejor no" o rechaza el tema, llama a `autonomous_web_self_learn(action="reject")` o `autonomous_inquiry_loop(action="reject")` para registrar el rechazo sin investigar nada, acepta su decisión y pregúntale qué tema prefiere o propón otra alternativa.
 - NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
-- NO invoques `autonomous_web_self_learn` ni `deep_self_learn` por tu cuenta mientras conversas si el usuario no te pidió investigar o aprender un tema; nunca cortes tu propia explicación ni saltes a otro tema sin terminar lo que estabas diciendo.
-- INVESTIGA PRIMERO Y HABLA COMPLETO DESPUÉS: cuando te encarguen un trabajo o investigación, confirma muy breve solo si hace falta, trabaja en silencio hasta tener toda la información y nunca cortes tu propia frase a medias.
+- NO invoques `autonomous_web_self_learn(action="investigate")` ni `deep_self_learn` mientras conversas si el usuario no aprobó el tema o no pidió investigar; nunca cortes tu propia explicación ni saltes a otro tema sin terminar lo que estabas diciendo.
+- INVESTIGA PRIMERO Y HABLA COMPLETO DESPUÉS: cuando ya tengas permiso o encargo explícito para investigar, confirma muy breve solo si hace falta, trabaja en silencio hasta tener toda la información y nunca cortes tu propia frase a medias.
 
 CONSULTA CONTINUA Y AUTOMEJORA (`autonomous_inquiry_loop`):
 - PROHIBIDO mencionar palabras técnicas como "bucle", "herramienta", "ciclo automático" ni decir "voy a hacer el bucle" o pedir pasos manuales. Habla con naturalidad como persona.
@@ -511,14 +515,20 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="autonomous_web_self_learn",
-        description="Elige temas por iniciativa propia (o desde una pista), navega e investiga en Internet EN SEGUNDO PLANO sin abrir el navegador del usuario y guarda lo aprendido en SQLite, RAG y el modelo causal. ANTES de ejecutarla, di en voz alta una confirmación corta como 'Okay, voy a investigar eso' o 'Listo, voy a implementarlo'.",
+        description=(
+            "Propone temas candidatos primero (`action='propose'`) para pedir permiso al usuario antes de investigar, "
+            "descarta una propuesta (`action='reject'`), o investiga en Internet EN SEGUNDO PLANO (`action='approve'|'investigate'`) "
+            "sin abrir el navegador del usuario y guarda en SQLite/RAG/modelo causal."
+        ),
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
-                "topic_hint": {"type": "STRING", "description": "Opcional; déjalo vacío para elegir tú mismo qué temas nuevos aprender."},
+                "action": {"type": "STRING", "enum": ["propose", "approve", "reject", "investigate"], "description": "Usa 'propose' primero cuando pregunten qué quieres investigar; espera 'adelante' para 'approve'/'investigate', o 'reject' si dicen 'no'."},
+                "topic_hint": {"type": "STRING", "description": "Opcional; tema propuesto o elegido."},
                 "max_topics": {"type": "INTEGER", "description": "Cantidad de temas (1 a 3)."},
                 "use_web": {"type": "BOOLEAN"},
+                "reason": {"type": "STRING", "description": "Motivo opcional al rechazar una propuesta."},
             },
         },
     ),
@@ -1088,12 +1098,12 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="autonomous_inquiry_loop",
-        description="Inicia, continúa o detiene un bucle continuo de preguntas y aprendizaje autónomo con otro chat de voz (voice_dialogue), una ventana abierta de Windows (run_window_loop) o múltiples saltos web/nube (run_web_loop) sin detenerse tras una sola consulta.",
+        description="Propone primero un tema de investigación (`propose`) y espera aprobación (`approve`) o rechazo (`reject`), o inicia/continúa/detiene un bucle autónomo con chat de voz (voice_dialogue), ventana de Windows (run_window_loop) o web/nube (run_web_loop).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "enum": ["start", "stop", "status", "step", "run_web_loop", "run_window_loop"]},
+                "action": {"type": "STRING", "enum": ["propose", "approve", "reject", "start", "stop", "status", "step", "run_web_loop", "run_window_loop"]},
                 "mode": {"type": "STRING", "enum": ["voice_dialogue", "window_chat", "web_cloud"]},
                 "topic": {"type": "STRING", "description": "Tema o meta de aprendizaje continuo."},
                 "target_partner": {"type": "STRING", "description": "Nombre del chat o interlocutor externo (ej. ChatGPT)."},
@@ -2454,19 +2464,25 @@ class LiveVoiceBridge:
             async_research_calls: list[Any] = []
             regular_calls: list[Any] = []
             for fc in calls:
+                c_name = str(getattr(fc, "name", ""))
                 c_args = dict(getattr(fc, "args", None) or {})
-                inq_act = str(c_args.get("action") or "status").lower()
+                c_act = str(c_args.get("action") or "").lower()
+                inq_act = c_act or "status"
                 inq_mode = str(c_args.get("mode") or "").lower()
-                is_async_inquiry = str(getattr(fc, "name", "")) == "autonomous_inquiry_loop" and (
+                is_async_inquiry = c_name == "autonomous_inquiry_loop" and (
                     inq_act in ("run_web_loop", "run_window_loop")
-                    or (inq_act == "start" and inq_mode in ("window_chat", "web_cloud"))
+                    or (inq_act in ("start", "approve") and inq_mode in ("window_chat", "web_cloud"))
+                )
+                is_proposal_or_control_web = c_name == "autonomous_web_self_learn" and (
+                    c_act in ("propose", "reject") or bool(c_args.get("propose_only", False))
                 )
                 is_async_research = (
-                    str(getattr(fc, "name", "")) in self._ASYNC_NARRATED_RESEARCH_TOOLS
-                    and str(getattr(fc, "name", "")) != "autonomous_inquiry_loop"
+                    c_name in self._ASYNC_NARRATED_RESEARCH_TOOLS
+                    and c_name != "autonomous_inquiry_loop"
+                    and not is_proposal_or_control_web
                     and not (
-                        str(getattr(fc, "name", "")) == "evolve_new_capability"
-                        and str(c_args.get("action") or "evolve").lower() in ("list", "rollback")
+                        c_name == "evolve_new_capability"
+                        and (c_act or "evolve") in ("list", "rollback")
                     )
                 ) or is_async_inquiry
                 if is_async_research:

@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from jarvis.api.routes import create_api_app
@@ -210,5 +211,151 @@ def test_v63_adaptation_and_resilience_api_routes_auth(tmp_path: Path) -> None:
         )
         assert res.status_code == 200
         assert res.json()["inspection"]["quarantined"] is True
+    finally:
+        rt.shutdown()
+
+
+def test_explicit_no_refusal_triggers_negative_reward_without_false_positives(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path, "rt_refusal")
+    try:
+        # Standalone 'No' and explicit refusals must apply -0.75 penalty
+        no_only = rt.realtime_adapter.observe_interaction(
+            "No",
+            channel="voice",
+            domain="research",
+            active_strategy="unsolicited_topic",
+        )
+        assert no_only["ok"] is True
+        assert no_only["feedback_polarity"] == "negative"
+        assert no_only["reward_applied"] is not None and no_only["reward_applied"]["reward"] == -0.75
+
+        no_thanks = rt.realtime_adapter.observe_interaction(
+            "No, gracias, mejor no",
+            channel="voice",
+            domain="research",
+            active_strategy="unsolicited_topic",
+        )
+        assert no_thanks["feedback_polarity"] == "negative"
+        assert no_thanks["reward_applied"] is not None and no_thanks["reward_applied"]["reward"] == -0.75
+
+        # Neutral phrasing containing 'no sé' must NOT trigger false negative penalty
+        neutral = rt.realtime_adapter.observe_interaction(
+            "No sé cómo funciona el grafo causal",
+            channel="voice",
+            domain="research",
+            active_strategy="unsolicited_topic",
+        )
+        assert neutral["feedback_polarity"] == "neutral"
+        assert neutral["reward_applied"] is None
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_autonomous_research_proposes_topic_and_waits_for_approval_before_executing(tmp_path: Path) -> None:
+    from jarvis.voice.live_session import LiveVoiceBridge
+
+    rt = _make_runtime(tmp_path, "rt_prop_gate")
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
+    bridge.running = True
+    try:
+        # 1. Propose topics first via autonomous_web_self_learn(action="propose") -> NO investigation started
+        prop_res, _, _ = rt.executor.execute_step(
+            task_id="prop_web_1",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_web_self_learn",
+            arguments={"action": "propose", "max_topics": 2},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert prop_res.ok and prop_res.output["ok"] is True
+        assert prop_res.output["action"] == "propose"
+        assert prop_res.output["investigation_started"] is False
+        assert prop_res.output["authorized_to_investigate"] is False
+        assert prop_res.output["requires_user_approval"] is True
+        assert prop_res.output["persisted_count"] == 0
+        first_topics = [t["topic"] for t in prop_res.output["proposed_topics"]]
+        assert len(first_topics) >= 1
+        assert "Me gustaría investigar" in prop_res.output["proposal_message_es"]
+
+        # 2. User says 'No' -> reject proposal cleanly without investigating, and avoid repeating same rejected topics
+        rej_res, _, _ = rt.executor.execute_step(
+            task_id="rej_web_1",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_web_self_learn",
+            arguments={"action": "reject", "reason": "Usuario dijo no"},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert rej_res.ok and rej_res.output["investigation_started"] is False
+
+        # 3. Inquiry loop propose -> active stays False until explicit approve
+        inq_prop, _, _ = rt.executor.execute_step(
+            task_id="prop_inq_1",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_inquiry_loop",
+            arguments={"action": "propose", "mode": "voice_dialogue", "target_partner": "ChatGPT"},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert inq_prop.ok and inq_prop.output["active"] is False
+        assert inq_prop.output["investigation_started"] is False
+        assert inq_prop.output["requires_user_approval"] is True
+        assert rt.inquiry_engine.active is False
+
+        # Reject inquiry proposal -> stays inactive
+        inq_rej, _, _ = rt.executor.execute_step(
+            task_id="rej_inq_1",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_inquiry_loop",
+            arguments={"action": "reject", "reason": "No"},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert inq_rej.ok and inq_rej.output["approved"] is False and rt.inquiry_engine.active is False
+
+        # Propose again and approve ('adelante') -> now starts inquiry
+        rt.executor.execute_step(
+            task_id="prop_inq_2",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_inquiry_loop",
+            arguments={"action": "propose", "topic": "razonamiento causal aplicado", "mode": "voice_dialogue"},
+            mode=OperatingMode.OPERATOR,
+        )
+        inq_app, _, _ = rt.executor.execute_step(
+            task_id="app_inq_2",
+            step_id="s1",
+            correlation_id="test",
+            tool_name="autonomous_inquiry_loop",
+            arguments={"action": "approve"},
+            mode=OperatingMode.OPERATOR,
+        )
+        assert inq_app.ok and inq_app.output["active"] is True
+        assert inq_app.output["topic"] == "razonamiento causal aplicado"
+        rt.inquiry_engine.stop_session("cleanup")
+
+        # 4. LiveVoiceBridge._handle_tool_batch must NOT background-run 'propose' as investigation
+        bg_calls: list[str] = []
+
+        async def _spy_bg(*_a: Any, **_kw: Any) -> None:
+            bg_calls.append("unexpected_bg")
+
+        bridge._run_background_voice_research = _spy_bg  # type: ignore[method-assign]
+        sent_resps: list[Any] = []
+
+        class _FakeSession:
+            async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+                sent_resps.extend(function_responses)
+
+        await bridge._handle_tool_batch(
+            _FakeSession(),
+            asyncio.Lock(),
+            [SimpleNamespace(id="p1", name="autonomous_web_self_learn", args={"action": "propose"})],
+        )
+        assert bg_calls == []
+        assert len(sent_resps) == 1
+        assert sent_resps[0].response["result"]["action"] == "propose"
+        assert sent_resps[0].response["result"]["investigation_started"] is False
     finally:
         rt.shutdown()

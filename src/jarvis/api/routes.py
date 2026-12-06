@@ -124,10 +124,13 @@ class DeepLearnBody(BaseModel):
 
 
 class AutonomousLearnBody(BaseModel):
+    action: str = "investigate"
     topic_hint: str = ""
     max_topics: int = 2
     use_web: bool = True
     dry_run: bool = False
+    propose_only: bool = False
+    reason: str = ""
 
 
 class EvolveCapabilityBody(BaseModel):
