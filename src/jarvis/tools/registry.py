@@ -35,6 +35,9 @@ class InMemoryToolRegistry:
             untrusted_output=untrusted_output,
         )
 
+    def unregister(self, name: str) -> bool:
+        return self._tools.pop(name, None) is not None
+
     def get(self, name: str) -> RegisteredTool | None:
         return self._tools.get(name)
 

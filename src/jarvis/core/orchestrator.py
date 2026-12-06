@@ -87,6 +87,11 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(f"Pestaña activa: {out['tab_name'] or 'ninguna'} ({out.get('app') or ''})")
         elif "chosen_topics" in out and "learned_summary_es" in out:
             lines.append(str(out["learned_summary_es"])[:280])
+        elif "evolution_summary_es" in out and "tool_name" in out:
+            lines.append(str(out["evolution_summary_es"])[:280])
+        elif "evolved_capabilities" in out and "count" in out:
+            names = ", ".join(str(c.get("tool_name") or "") for c in (out.get("evolved_capabilities") or [])[:6])
+            lines.append(f"Habilidades autoevolucionadas ({out['count']}): {names or 'ninguna aún'}")
         elif "platform" in out and "sent" in out and "typed_chars" in out:
             act_lbl = "enviado" if out.get("sent") else "escrito"
             lines.append(f"Mensaje {act_lbl} en {out.get('platform')} ({out.get('typed_chars')} caracteres, modo {out.get('mode')}).")

@@ -12,6 +12,7 @@ from jarvis.intelligence.neuro_symbolic import register_neuro_symbolic_tool
 from jarvis.intelligence.quant_forecaster import register_quant_forecaster_tool
 from jarvis.intelligence.scientific_method import register_scientific_method_tool
 from jarvis.intelligence.scientific_research import register_scientific_research_tool
+from jarvis.intelligence.self_evolution import AutonomousEvolutionEngine, register_self_evolution_tools
 from jarvis.intelligence.self_improvement import (
     SupervisedSelfImprovementEngine,
     register_self_improvement_tool,
@@ -85,7 +86,7 @@ def register_intelligence_suite(
         governor=governor,
         world_model=world_model,
     )
-    register_autonomous_learner_tool(
+    auto_learner = register_autonomous_learner_tool(
         registry,
         learning=learning,
         world_model=world_model,
@@ -93,10 +94,23 @@ def register_intelligence_suite(
         adaptive_learner=adaptive_learner,
         offline_only=offline_only,
     )
+    evo_engine = register_self_evolution_tools(
+        registry,
+        data_dir=world_model.data_dir,
+        autonomous_learner=auto_learner,
+        learning=learning,
+        world_model=world_model,
+        hermes=hermes,
+        adaptive_learner=adaptive_learner,
+        router=router,
+        offline_only=offline_only,
+    )
+    evo_engine.load_persisted_modules()
 
 
 __all__ = [
     "AdaptivePolicyLearner",
+    "AutonomousEvolutionEngine",
     "AutonomousWebLearner",
     "DeepWorldModelEngine",
     "MemoryLifecycleEngine",

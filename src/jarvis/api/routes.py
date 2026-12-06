@@ -130,6 +130,15 @@ class AutonomousLearnBody(BaseModel):
     dry_run: bool = False
 
 
+class EvolveCapabilityBody(BaseModel):
+    action: str = "evolve"
+    goal: str = ""
+    domain: str = ""
+    use_web: bool = True
+    name: str = ""
+    dry_run: bool = False
+
+
 class QuantForecastBody(BaseModel):
     symbol: str = "BTC-USD"
     horizon_days: int = 21
@@ -581,6 +590,33 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
         if not res.ok or not out.get("ok"):
             raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
         return out
+
+    @app.post("/v1/intelligence/evolve", dependencies=[auth_dep])
+    def intelligence_evolve(body: EvolveCapabilityBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_evolve_capability",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="evolve_new_capability",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/intelligence/evolved", dependencies=[auth_dep])
+    def intelligence_list_evolved() -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_list_evolved",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="evolve_new_capability",
+            arguments={"action": "list"},
+            mode=OperatingMode.OPERATOR,
+        )
+        return res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
 
     @app.post("/v1/trading/quant-forecast", dependencies=[auth_dep])
     def trading_quant_forecast(body: QuantForecastBody) -> dict[str, Any]:

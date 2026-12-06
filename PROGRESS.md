@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v5.1 (Percepción Continua, Autoaprendizaje Web Autónomo, Mensajería Social Directa, Modo Orbe y Cierre Total)
+# PROGRESS — JARVIS v5.3 (Auto-Evolución Cognitiva Verificada, Baja Latencia, Percepción Continua y Modo Orbe)
 
-## Registro de Fases Completadas (F0 → F21)
+## Registro de Fases Completadas (F0 → F23)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -77,6 +77,9 @@
 - [x] **F22 — Optimización de Velocidad de Respuesta y Latencia Conversacional (v5.2)**:
   - **Voz e Intercambio de Turnos (`voice/live_session.py`, `voice/audio.py`)**: Reducido el *pre-buffer* de audio a `50 ms` (`2400` bytes), bloques I/O a `20 ms` mic / `10 ms` altavoz (`latency="low"` con fallback automático), cola eco `tail_seconds=0.22`, reset `is_speaking` a `0.10 s`, VAD `START_SENSITIVITY_HIGH` / `END_SENSITIVITY_HIGH` (`silence_duration_ms=170`, `prefix_padding_ms=60`), *watchdog* de `6.5 s`, prompt inicial compacto y respuestas directas de 1–2 frases.
   - **Visión y Grounding Sin Contención (`live_session.py`, `visual_agent.py`)**: `MEDIA_RESOLUTION_LOW` en Gemini Live, fotogramas ligeros `768x432` (q=`52`), pausa automática de fotogramas periódicos mientras hay habla pendiente sin respuesta, grounding visual `800x450` (q=`55`) y *keep-alive* HTTP ampliado (`timeout=8 s`, `max_keepalive_connections=8`).
+- [x] **F23 — Auto-Evolución Cognitiva y Autoprogramación Autónoma Verificada (v5.3)**:
+  - **Motor `AutonomousEvolutionEngine` (`intelligence/self_evolution.py`, `tools/registry.py`)**: Selecciona por iniciativa propia (o desde meta del usuario) nuevas capacidades de razonamiento (`bayesian_decision_tree`, `game_theory_nash_solver`, `socratic_dialectic_reasoner`, `causal_root_cause_5whys`, `kelly_portfolio_rebalancer`, `monte_carlo_project_estimator` o síntesis analítica/LLM a medida), investiga en segundo plano sin abrir Chrome, valida puerta estricta AST (`validate_evolved_code_ast`) y subproceso aislado (`python -I`), carga en caliente herramientas `evolved_<slug>` (`RiskLevel.R0`) persistidas en `data/evolved_modules/manifest.json` y revierte automáticamente ante fallos preservando intacto `src/jarvis/security/`.
+  - **Integración Completa (`evolve_new_capability`, `invoke_evolved_capability`)**: Registradas ambas herramientas (`76` totales), fast-paths en `planner.py`/`llm.py`, resumen en `orchestrator.py`, herramientas en `LiveVoiceBridge`, endpoints `/v1/intelligence/evolve` + `/v1/intelligence/evolved` y suite `tests/unit/test_self_evolution.py` (**`94/94`** pruebas aprobadas, `0` errores `ruff`, `--doctor` con `76` herramientas).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

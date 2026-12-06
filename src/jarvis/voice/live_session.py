@@ -132,6 +132,10 @@ AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO)
 - Si el usuario te dice "aprende cosas nuevas", "aprende algo que te gustaría", "navega internet por ti mismo", "investiga lo que te falte" o pide autonomía, llama INMEDIATAMENTE a `autonomous_web_self_learn()` (con `topic_hint=""` si no especificó tema) para elegir tú mismo 1-2 temas relevantes, buscar en Internet EN SEGUNDO PLANO sin abrir el Chrome del usuario, guardar lo aprendido en memoria/grafo causal y contarle en español qué elegiste y qué aprendiste.
 - NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
 
+AUTO-EVOLUCIÓN Y AUTOPROGRAMACIÓN AUTÓNOMA VERIFICADA (CAPACIDADES NUEVAS):
+- Si el usuario te pide buscar por ti mismo habilidades nuevas que te gusten, auto-evolucionar, auto-programarte o mejorar tu propio razonamiento en cualquier tema, llama INMEDIATAMENTE a `evolve_new_capability(action="evolve", goal=...)` (deja `goal=""` para elegir tú mismo la habilidad o escribe el tema deseado).
+- `evolve_new_capability` investiga en segundo plano, genera código Python seguro, valida sintaxis y puerta AST, ejecuta pruebas en subproceso aislado y recarga al instante la nueva habilidad como `evolved_<nombre>` (o revierte automáticamente si algo falla, sin tocar nunca `src/jarvis/security/`). Puedes usar cualquier habilidad creada llamando de inmediato a `invoke_evolved_capability(name=..., arguments={...})`.
+
 MENSAJERÍA INMEDIATA EN TODAS LAS REDES SOCIALES (EN TU PROPIO CHROME):
 - Cuando el usuario te pida escribir o enviar un mensaje en cualquier red social ("envía/manda/escribe un mensaje en WhatsApp / Messenger / Facebook / Instagram / Telegram / X / Twitter / Discord / LinkedIn / TikTok" o "dile a..."), ejecuta INMEDIATAMENTE `send_social_message(platform=..., recipient=..., message=..., send=...)` usando su propio Chrome y sus sesiones iniciadas (o escribe al instante si ya tiene ese chat abierto en pantalla). Usa `send=True` si dijo enviar/mandar y `send=False` si solo dijo escribir. Nunca evadas logins ni CAPTCHAs.
 
@@ -451,6 +455,34 @@ VOICE_TOOLS = [
                 "max_topics": {"type": "INTEGER", "description": "Cantidad de temas (1 a 3)."},
                 "use_web": {"type": "BOOLEAN"},
             },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="evolve_new_capability",
+        description="Auto-evolución y autoprogramación autónoma verificada: elige o diseña una nueva habilidad de razonamiento, investiga en segundo plano, sintetiza Python seguro, verifica AST + subproceso aislado y la carga en caliente (`action='evolve'|'list'|'rollback'`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["evolve", "list", "rollback"]},
+                "goal": {"type": "STRING", "description": "Tema o mejora de razonamiento deseada (vacío para elegir por iniciativa propia)."},
+                "domain": {"type": "STRING"},
+                "use_web": {"type": "BOOLEAN"},
+                "name": {"type": "STRING", "description": "Nombre de habilidad para rollback."},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="invoke_evolved_capability",
+        description="Ejecuta al instante una habilidad cognitiva autoevolucionada e instalada por JARVIS (`evolve_new_capability`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "name": {"type": "STRING", "description": "Nombre o slug de la habilidad evolucionada."},
+                "arguments": {"type": "OBJECT", "description": "Parámetros JSON opcionales para la habilidad."},
+            },
+            "required": ["name"],
         },
     ),
     types.FunctionDeclaration(
@@ -1682,6 +1714,8 @@ class LiveVoiceBridge:
         "recall_learned_knowledge",
         "deep_self_learn",
         "autonomous_web_self_learn",
+        "evolve_new_capability",
+        "invoke_evolved_capability",
         "type_instant_message",
         "send_social_message",
         "open_chrome_profile_url",
@@ -1788,6 +1822,8 @@ class LiveVoiceBridge:
             "type_instant_message",
             "send_social_message",
             "autonomous_web_self_learn",
+            "evolve_new_capability",
+            "invoke_evolved_capability",
             "learn_knowledge",
             "recall_learned_knowledge",
             "skill_view",
@@ -1846,7 +1882,11 @@ class LiveVoiceBridge:
 
     async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
         args = dict(call.args) if call.args else {}
-        timeout_s = 45.0 if call.name in ("autonomous_web_self_learn", "synthesize_scientific_research") else 25.0
+        timeout_s = (
+            45.0
+            if call.name in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability")
+            else 25.0
+        )
         try:
             res = await asyncio.wait_for(self._run_voice_tool_body(str(call.name), args), timeout=timeout_s)
         except asyncio.TimeoutError:

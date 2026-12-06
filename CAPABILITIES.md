@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v5.1)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v5.3)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`74`)
+## 1. Catálogo Verificado de Herramientas Registradas (`76`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -26,6 +26,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `evaluate_financial_scenario` | `R0` | `financial_npv_irr_decision` | Evalúa escenarios financieros integrales (VAN, TIR, Payback, amortización de deuda vs inversión compuesta y colchón de liquidez). |
 | `evaluate_cognitive_maturity` | `R0` | `cognitive_maturity_evaluated` | Evalúa el nivel cognitivo real de JARVIS (`L01–L07`) en 8 ejes cuantitativos (razonamiento, aprendizaje continuo, memoria, multimodalidad, robustez OOD, coste, ciencia/BI y seguridad). |
 | `evaluate_investment_decision` | `R1` | `quantitative_investment_decision` | Emite veredicto cuantitativo multi-timeframe (`COMPRAR/MANTENER/VENDER`), puntuación `-100..100`, entrada, SL, TP1/TP2, Sharpe y ejecución opcional en Paper. |
+| `evolve_new_capability` | `R1` | `ast_and_isolated_test_verified` | Auto-evolución cognitiva y autoprogramación autónoma verificada: elige por iniciativa propia o desde una meta una nueva habilidad de razonamiento, investiga en segundo plano, genera código Python puro seguro, valida puerta AST + pruebas en subproceso aislado (`python -I`), la registra en caliente (`evolved_<nombre>`) o hace rollback sin tocar nunca `src/jarvis/security/`. |
 | `execute_parallel_batch` | `R1` | `parallel_batch_verified` | Ejecuta en paralelo de 1 a 8 acciones/consultas independientes en un único turno pasando por políticas R0–R3 y reportando aceleración (`speedup_factor`). |
 | `forecast_market_regime_and_risk` | `R1` | `institutional_quant_cvar_forecast` | Pronóstico cuantitativo predictivo institucional: exponente de Hurst, volatilidad EWMA/Parkinson, ensamble AR(3)+Momentum+Reversión, 2500 trayectorias Block-Bootstrap con colas pesadas, VaR/CVaR 95–99% y tamaño óptimo Half-Kelly. |
 | `get_active_window` | `R0` | `none` | Obtiene el HWND y título de la ventana activa en Windows. |
@@ -38,6 +39,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `inspect_browser_context` | `R0` | `browser_adapter_verified` | Lista perfiles Chrome/Edge sin cookies ni contraseñas, inspecciona pestañas y ventanas activas protegiendo contra prompt injection (`<untrusted_data>`). |
 | `interact_with_meeting_participants` | `R1` | `meet_participant_interaction` | Consulta e interactúa por voz/chat con los integrantes presentes en Google Meet y guarda nombres y experiencia social en memoria continua (`ContinuousLearningEngine` + `conversation_turns`). |
 | `interact_with_screen` | `R1` | `visual_action_post_check` | Ubica controles en pantalla con Gemini Vision grounding (`0..1000`), desliza el cursor holográfico propio de JARVIS (`JarvisAgentCursorWidget`) y ejecuta clic/teclado verificados. |
+| `invoke_evolved_capability` | `R0` | `evolved_capability_executed` | Ejecuta de forma segura cualquier habilidad cognitiva autoevolucionada e instalada dinámicamente en `data/evolved_modules/`. |
 | `join_video_meeting` | `R1` | `meeting_join` | Por defecto (`as_participant=True`) une a JARVIS desde su sesión aislada Chrome (`data/agent_meet_profile`) como participante autónomo con micrófono/cámara virtuales WebRTC y respeto estricto de login/CAPTCHA; también soporta navegador en pantalla multiplataforma (`meet`, `zoom`, `teams`, `jitsi`, `webex`, `whereby`, `discord`). |
 | `keyboard_mouse_action` | `R1` | `win32_cursor_readback` | Control real de teclado y ratón (`move`, `click`, `double_click`, `right_click`, `scroll`, `type_text`, `hotkey`) vía Win32 `SendInput`. |
 | `learn_knowledge` | `R1` | `sqlite_and_rag_knowledge_persisted` | Aprende y capta permanentemente cualquier regla, concepto, procedimiento, preferencia o estrategia en SQLite y cuadernos RAG (`FTS5` + vectores). |

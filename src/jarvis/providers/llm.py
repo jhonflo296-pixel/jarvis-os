@@ -520,6 +520,51 @@ class LocalHeuristicPlannerProvider:
         elif any(
             k in unquoted_low
             for k in (
+                "qué habilidades te has implementado",
+                "que habilidades te has implementado",
+                "lista habilidades evolucionadas",
+                "habilidades autoevolucionadas",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Listar habilidades cognitivas autoevolucionadas",
+                "tool_name": "evolve_new_capability",
+                "arguments": {"action": "list"},
+                "expected_outcome": "Catálogo verificado de módulos autoevolucionados",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "autoevoluciona",
+                "auto-evoluciona",
+                "autoprográmate",
+                "autoprogramate",
+                "busca una habilidad que te guste",
+                "implémentate una habilidad",
+                "implementate una habilidad",
+                "crea una nueva habilidad para ti",
+                "evoluciona tus habilidades",
+                "mejora tu razonamiento en",
+                "mejora tu razonamiento sobre",
+            )
+        ):
+            m_sobre = re.search(r"\b(?:en|sobre|de)\s+([^\.,;!?]{3,70})", goal_text, flags=re.IGNORECASE)
+            raw_goal = m_sobre.group(1).strip() if m_sobre else ""
+            if raw_goal.lower() in ("cualquier tema", "razonamiento", "general"):
+                raw_goal = ""
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Auto-evolución y autoprogramación autónoma verificada",
+                "tool_name": "evolve_new_capability",
+                "arguments": {"action": "evolve", "goal": raw_goal, "use_web": True},
+                "expected_outcome": "Nueva habilidad generada, verificada en AST + subproceso aislado y cargada en caliente",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
                 "aprende cosas nuevas",
                 "aprende nuevas cosas",
                 "aprende algo que te gust",
