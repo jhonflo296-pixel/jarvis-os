@@ -1105,6 +1105,7 @@ class LiveVoiceBridge:
         self._stop_evt: asyncio.Event | None = None
         self._bg_research_tasks: set[asyncio.Task[Any]] = set()
         self._bg_announce_lock: asyncio.Lock | None = None
+        self._local_tts_proc: subprocess.Popen[Any] | None = None
         self._http = httpx.Client(
             timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
@@ -1328,6 +1329,7 @@ class LiveVoiceBridge:
 
     def interrupt_audio(self, *, suppress_old_turn_s: float = 0.0) -> dict[str, Any]:
         t0 = time.perf_counter()
+        self._model_turn_active = False
         with self._buf_lock:
             self._audio_buf.clear()
             self._prebuffering = True
@@ -1335,6 +1337,13 @@ class LiveVoiceBridge:
         self.runtime.voice.gate.last_tts_ts = 0.0
         if suppress_old_turn_s > 0.0:
             self._suppress_playback_until = time.monotonic() + float(suppress_old_turn_s)
+        proc = getattr(self, "_local_tts_proc", None)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            self._local_tts_proc = None
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.flush_agent_audio()
@@ -1382,15 +1391,18 @@ class LiveVoiceBridge:
             )
             try:
                 self.runtime.voice.gate.is_speaking = True
-                subprocess.run(
+                proc = subprocess.Popen(
                     ["powershell", "-NoProfile", "-Command", ps],
-                    capture_output=True,
-                    timeout=18,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     creationflags=CREATE_NO_WINDOW,
                 )
+                self._local_tts_proc = proc
+                proc.wait(timeout=18)
             except Exception:
                 pass
             finally:
+                self._local_tts_proc = None
                 self.runtime.voice.gate.is_speaking = False
                 self.runtime.voice.gate.last_tts_ts = time.monotonic()
                 if hasattr(self.runtime.voice, "cognitive_state"):
@@ -1645,7 +1657,13 @@ class LiveVoiceBridge:
         audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
         silent_frame = b"\x00" * (320 * 2)
 
-        def _enqueue(frame: bytes) -> None:
+        def _enqueue(frame: bytes, flush_queue: bool = False) -> None:
+            if flush_queue:
+                while not audio_in_q.empty():
+                    try:
+                        audio_in_q.get_nowait()
+                    except Exception:
+                        break
             if audio_in_q.full():
                 try:
                     audio_in_q.get_nowait()
@@ -1669,19 +1687,24 @@ class LiveVoiceBridge:
                 if vp is not None:
                     vp.push_speech_frame(raw)
                     if vp.enabled and vp.enrolled:
-                        is_owner, _sim = vp.verify_frame(raw)
-                        if not is_owner:
+                        is_owner, sim = vp.verify_frame(raw)
+                        # Durante barge-in hay mezcla acústica con la voz saliente; toleramos un margen doble-talk para no bloquear al amo.
+                        if barge_in:
+                            if not is_owner and sim < max(0.55, float(vp.threshold) - 0.14):
+                                speech = False
+                                barge_in = False
+                        elif not is_owner:
                             speech = False
                             barge_in = False
             if barge_in:
-                self.interrupt_audio(suppress_old_turn_s=0.35)
+                self.interrupt_audio(suppress_old_turn_s=1.40)
             if speech:
                 now_sp = time.monotonic()
                 self._last_user_audio_ts = now_sp
                 if self._pending_user_speech_since is not None:
                     self._pending_user_speech_since = now_sp
             out_chunk = filtered if speech else silent_frame
-            loop.call_soon_threadsafe(_enqueue, out_chunk)
+            loop.call_soon_threadsafe(_enqueue, out_chunk, barge_in)
 
         mic_latency: str = "low"
         while self.running:
@@ -1734,7 +1757,7 @@ class LiveVoiceBridge:
                 continue
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(chunk)
             if barge_in:
-                self.interrupt_audio(suppress_old_turn_s=0.35)
+                self.interrupt_audio(suppress_old_turn_s=1.40)
             if not speech:
                 continue
             now_sp = time.monotonic()
@@ -2487,13 +2510,16 @@ class LiveVoiceBridge:
                             self._persist_voice_buffers(in_buf, out_buf)
 
                         if sc.model_turn and sc.model_turn.parts:
-                            self._model_turn_active = True
+                            suppressing = self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until
+                            if not suppressing:
+                                self._model_turn_active = True
                             if not is_ext_thinking:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
-                                    self._last_model_audio_ts = time.monotonic()
+                                    if not suppressing:
+                                        self._last_model_audio_ts = time.monotonic()
                                     self.enqueue_pcm(part.inline_data.data)
 
                         if sc.input_transcription and sc.input_transcription.text:

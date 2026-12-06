@@ -53,7 +53,7 @@ def test_d1_d2_realtime_voice_turn_detection_barge_in_aec_pronunciation_and_late
         assert det.evaluate("Muestra consumo de memoria actual", silence_ms=420.0)["decision"] == "complete"
 
         # B9: AdaptiveVoiceGate non-vocal click suppression + echo reference guard + barge-in
-        gate = AdaptiveVoiceGate(base_floor=55.0, min_speech_rms=90.0, barge_in_rms=700.0, tail_seconds=0.25)
+        gate = AdaptiveVoiceGate(base_floor=55.0, min_speech_rms=90.0, barge_in_rms=700.0, tail_seconds=0.25, echo_coupling=0.5)
         impulsive = np.zeros(320, dtype=np.int16)
         # Alternating sharp spike + tiny zero-crossing noise -> high crest & high ZCR non-vocal click
         impulsive[0::2] = 40

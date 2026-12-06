@@ -31,6 +31,8 @@ class AdaptiveVoiceGate:
         tail_seconds: float = 0.25,
         barge_in_frames_required: int = 1,
         hangover_seconds: float = 0.30,
+        echo_coupling: float = 0.07,
+        max_echo_barge_in_rms: float | None = None,
     ) -> None:
         self.ambient_floor = base_floor
         self.min_speech_rms = float(min_speech_rms)
@@ -38,6 +40,8 @@ class AdaptiveVoiceGate:
         self.tail_seconds = tail_seconds
         self.barge_in_frames_required = max(1, int(barge_in_frames_required))
         self.hangover_seconds = max(0.0, float(hangover_seconds))
+        self.echo_coupling = max(0.0, float(echo_coupling))
+        self.max_echo_barge_in_rms = float(max_echo_barge_in_rms) if max_echo_barge_in_rms is not None else None
         self.is_speaking = False
         self.last_tts_ts = 0.0
         self.muted = False
@@ -95,6 +99,8 @@ class AdaptiveVoiceGate:
         return {
             "ambient_floor_rms": round(self.ambient_floor, 2),
             "echo_ref_rms": round(self._echo_ref_rms, 2),
+            "barge_in_rms": float(self.barge_in_rms),
+            "echo_coupling": float(self.echo_coupling),
             "non_vocal_rejected": self._non_vocal_rejected,
             "barge_in_count": self._barge_in_count,
             "is_speaking": self.is_speaking,
@@ -133,7 +139,10 @@ class AdaptiveVoiceGate:
         if self.is_speaking or (ts - self.last_tts_ts) < self.tail_seconds:
             effective_barge_in = self.barge_in_rms
             if self._echo_ref_ts > 0.0 and (ts - self._echo_ref_ts) < 0.35:
-                effective_barge_in = max(effective_barge_in, self._echo_ref_rms * 0.85)
+                echo_est = self._echo_ref_rms * self.echo_coupling
+                if self.max_echo_barge_in_rms is not None:
+                    echo_est = min(echo_est, self.max_echo_barge_in_rms)
+                effective_barge_in = max(effective_barge_in, echo_est)
             if rms < effective_barge_in:
                 self._barge_streak = 0
                 return b"\x00" * len(raw_pcm16), False, False

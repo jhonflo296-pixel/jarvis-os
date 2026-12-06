@@ -98,8 +98,8 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
     assert vs.voice_name == "Kore"
     assert vs.voice_gender == "female"
     assert vs.gate.barge_in_frames_required == 2
-    assert vs.gate.barge_in_rms == 780.0
-    assert vs.gate.tail_seconds == 0.20
+    assert vs.gate.barge_in_rms == 360.0
+    assert vs.gate.tail_seconds == 0.18
     assert vs.gate.hangover_seconds == 0.30
 
     # Soft conversational speech (~113 RMS) triggers VAD cleanly and 300ms hangover holds trailing syllables
@@ -1339,5 +1339,47 @@ async def test_background_research_waits_until_model_finishes_speaking_no_self_i
         bridge._last_model_audio_ts = 0.0
         await asyncio.wait_for(task, timeout=2.5)
         assert any("[INVESTIGACIÓN COMPLETADA EN TU NAVEGADOR APARTE" in t for t in sent_texts)
+    finally:
+        bridge.stop()
+
+
+def test_conversational_barge_in_works_during_loud_digital_tts_playback(tmp_path: Path) -> None:
+    vs = VoiceSubsystem(language="es", prefs_path=tmp_path / "vp.json")
+    rt = SimpleNamespace(voice=vs)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    try:
+        # Simulate loud 24 kHz digital TTS audio playing on speaker (~4600 RMS digital)
+        loud_tts = _tone_pcm16(6500, n_samples=2400)
+        bridge.enqueue_pcm(loud_tts)
+        played = bridge.pull_playback_frame(2400)
+        assert played != (b"\x00" * 2400)
+        assert vs.gate.is_speaking is True
+
+        t_base = time.monotonic() + 0.01
+        # Quiet echo bleed (~155 RMS) must still stay suppressed while JARVIS speaks
+        quiet_bleed = _tone_pcm16(220, n_samples=320)
+        _, sp_e, bi_e = vs.gate.process_frame(quiet_bleed, now=t_base)
+        assert sp_e is False and bi_e is False
+
+        # Normal human conversational speech (~600 RMS) speaking over loud TTS MUST interrupt on 2nd frame (40 ms)
+        human_speech = _tone_pcm16(850, n_samples=320)
+        _, sp1, bi1 = vs.gate.process_frame(human_speech, now=t_base + 0.02)
+        assert sp1 is False and bi1 is False
+        filt2, sp2, bi2 = vs.gate.process_frame(human_speech, now=t_base + 0.04)
+        assert sp2 is True and bi2 is True and len(filt2) == len(human_speech)
+        assert vs.gate.is_speaking is False
+
+        bridge._model_turn_active = True
+        bridge.interrupt_audio(suppress_old_turn_s=1.40)
+        assert bridge._model_turn_active is False
+        # Late old-turn PCM packets arriving over the network must NOT resume playback
+        bridge.enqueue_pcm(_tone_pcm16(6500, n_samples=2400))
+        assert bridge.pull_playback_frame(1920) == (b"\x00" * 1920)
+        assert vs.gate.is_speaking is False
+
+        # Immediately continuing soft speech (~212 RMS) stays open cleanly so JARVIS listens
+        follow_up = _tone_pcm16(300, n_samples=320)
+        _, sp_next, bi_next = vs.gate.process_frame(follow_up, now=t_base + 0.08)
+        assert sp_next is True and bi_next is False
     finally:
         bridge.stop()

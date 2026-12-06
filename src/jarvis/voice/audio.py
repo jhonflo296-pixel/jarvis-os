@@ -193,10 +193,12 @@ class VoiceSubsystem:
         self.gate = AdaptiveVoiceGate(
             base_floor=65.0,
             min_speech_rms=90.0,
-            barge_in_rms=780.0,
-            tail_seconds=0.20,
+            barge_in_rms=360.0,
+            tail_seconds=0.18,
             barge_in_frames_required=2,
             hangover_seconds=0.30,
+            echo_coupling=0.07,
+            max_echo_barge_in_rms=560.0,
         )
         self.devices = probe_audio_devices()
         self.stt = FasterWhisperRecognizer()
