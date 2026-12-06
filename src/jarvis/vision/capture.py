@@ -65,10 +65,12 @@ class ScreenCaptureService:
         camera_enabled: bool = False,
     ) -> None:
         enable_dpi_awareness()
-        self.excluded_titles = [
-            t.lower()
-            for t in (excluded_titles or ["KeePass", "1Password", "Bitwarden", "Windows Security", "CredentialUIBroker"])
-        ]
+        raw_excluded = (
+            ["KeePass", "1Password", "Bitwarden", "Windows Security", "CredentialUIBroker"]
+            if excluded_titles is None
+            else excluded_titles
+        )
+        self.excluded_titles = [t.lower() for t in raw_excluded]
         self.screen_enabled = screen_enabled
         self.camera_enabled = camera_enabled
         self._last_thumb: np.ndarray | None = None

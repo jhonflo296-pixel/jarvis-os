@@ -4,6 +4,7 @@ import array
 import asyncio
 import json
 import math
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -365,3 +366,135 @@ async def test_live_forever_preserves_handle_on_mid_drop_and_clears_on_connect_f
         assert not (tmp_path / "live_session_handle.json").exists()
     finally:
         bridge_b.stop()
+
+
+def test_capture_empty_exclusions_and_allow_all_apps_permissions(tmp_path: Path) -> None:
+    cap_none = ScreenCaptureService(excluded_titles=None, camera_enabled=False)
+    assert cap_none.is_window_excluded("KeePass - vault") is True
+
+    cap_empty = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
+    assert cap_empty.is_window_excluded("KeePass - vault") is False
+    assert cap_empty.is_window_excluded("TradingView - Google Chrome") is False
+
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.security.persistent_permissions import PersistentPermissionManager
+    from jarvis.security.secrets import DPAPISecretStore
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.visual_agent import register_visual_agent_tools
+
+    perm_path = tmp_path / "perm_state.json"
+    ppm = PersistentPermissionManager(perm_path)
+    assert ppm.is_application_allowed("custom_unlisted_app.exe") is False
+    assert ppm.set_allow_all_applications(True) is True
+    assert ppm.is_application_allowed("custom_unlisted_app.exe") is True
+
+    ppm_reloaded = PersistentPermissionManager(perm_path)
+    assert ppm_reloaded.is_application_allowed("another_local_tool.exe") is True
+
+    reg = InMemoryToolRegistry()
+    register_visual_agent_tools(
+        reg,
+        capture_service=cap_empty,
+        secrets=DPAPISecretStore(tmp_path / "sec.dpapi"),
+        event_bus=BoundedEventBus(),
+    )
+    tab_res = reg.get("get_instant_active_tab").handler({"title_override": "Panel - Google Chrome"})
+    assert tab_res["ok"] is True
+    assert tab_res["tab_name"] == "Panel"
+    assert isinstance(tab_res["open_browser_windows"], list)
+
+
+@pytest.mark.asyncio
+async def test_stream_screen_delivers_rapid_chrome_tab_switches_and_1fps_without_speech_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    rt.voice.gate.last_user_ts = 9999999999.0  # Simulando usuario recién hablando
+    rt.capture = SimpleNamespace(
+        screen_enabled=True,
+        is_window_excluded=lambda _t: False,
+        last_window_title="",
+        capture_stream_jpeg=lambda *_a, **_kw: {
+            "ok": True,
+            "screen_changed": True,
+            "jpeg_bytes": b"\xff\xd8\xff" + (b"x" * 600),
+        },
+    )
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge.running = True
+
+    clock = {"t": 10.0}
+    monkeypatch.setattr(live_mod.time, "monotonic", lambda: clock["t"])
+
+    titles = [
+        "Tab 1 - Google Chrome",  # init
+        "Tab 2 - Google Chrome",  # rapid switch < 0.35s
+        "Tab 3 - Google Chrome",  # rapid switch settles here
+        "Tab 3 - Google Chrome",
+        "Tab 3 - Google Chrome",
+        "Tab 3 - Google Chrome",
+    ]
+    idx = {"i": 0}
+
+    def _next_title() -> str:
+        val = titles[min(idx["i"], len(titles) - 1)]
+        idx["i"] += 1
+        return val
+
+    monkeypatch.setattr(live_mod, "get_foreground_window_title", _next_title)
+
+    sleep_calls = {"n": 0}
+
+    async def _step_sleep(sec: float) -> None:
+        clock["t"] += max(0.15, float(sec))
+        sleep_calls["n"] += 1
+        if sleep_calls["n"] >= 7:
+            bridge.running = False
+
+    monkeypatch.setattr(live_mod.asyncio, "sleep", _step_sleep)
+
+    client_msgs: list[str] = []
+    video_frames: list[int] = []
+
+    class _FakeStreamSession:
+        async def send_client_content(self, *, turns: Any, turn_complete: bool = False) -> None:
+            for part in getattr(turns, "parts", []):
+                client_msgs.append(str(getattr(part, "text", "")))
+
+        async def send_realtime_input(self, **kwargs: Any) -> None:
+            if "video" in kwargs:
+                video_frames.append(len(kwargs["video"].data))
+
+    try:
+        await bridge._stream_screen(_FakeStreamSession(), asyncio.Lock())
+        joined = "\n".join(client_msgs)
+        assert "Tab 1 - Google Chrome" in joined
+        assert "Tab 3 - Google Chrome" in joined
+        assert len(video_frames) >= 2
+    finally:
+        bridge.stop()
+
+
+def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from jarvis.app import build_runtime
+    from jarvis.ui.desktop import JarvisMainWindow
+
+    rt = build_runtime(Path(__file__).resolve().parents[2], offline=True)
+    app = QApplication.instance() or QApplication([])
+    try:
+        win = JarvisMainWindow(rt)
+        assert hasattr(win, "_tray_menu") and win.tray.contextMenu() is win._tray_menu
+        assert "JARVIS v4.0" in win.tray.toolTip()
+        action_texts = [a.text() for a in win._tray_menu.actions()]
+        assert "Configurar Permisos y Visión" in action_texts
+        win._open_permissions_tab()
+        assert win.tabs.currentWidget() is win._tab_perm
+        win.tray.hide()
+        win.compact_orb.close()
+        win.close()
+        app.processEvents()
+    finally:
+        rt.shutdown()

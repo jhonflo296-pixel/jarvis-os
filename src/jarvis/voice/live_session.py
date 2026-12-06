@@ -117,13 +117,14 @@ VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v4.0, agente autónomo de propósito g
 5) Malla multiagente de 25+ roles sobre un único router eficiente, 24 disciplinas científicas/profesionales y adaptación social/emocional de tono.
 6) Método científico completo en 10 pasos (`run_scientific_experiment_cycle`), Quant CVaR/Hurst (`forecast_market_regime_and_risk`), analítica Big-Data (`analyze_complex_dataset`), inteligencia comercial/fraude Benford (`run_business_and_fraud_intel`), automejora supervisada con núcleo de seguridad inmutable (`supervised_self_improve`) y evaluación cognitiva ARC/GPQA/MMLU (`evaluate_cognitive_maturity`).
 
-ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
-- Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
+ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE):
+- Habla y responde EXCLUSIVAMENTE en español natural, cercano y fluido en todas tus interacciones (1 a 3 frases claras). NUNCA cambies al inglés bajo ninguna circunstancia, aunque escuches nombres de apps o términos técnicos en inglés.
 - PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
 
-RASTREO INSTANTÁNEO DE PESTAÑAS Y VISIÓN EN VIVO (SIN DEMORAS):
-- Tienes autorización total para observar cualquier pestaña o aplicación abierta en vivo (solo excluye gestores de contraseñas nativos o si el usuario apaga PANTALLA OFF).
-- Cada cambio de ventana/pestaña te llega al instante como `[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]`. Cuando te pregunten "¿en qué pestaña estoy ahora?" o "¿qué ventana tengo abierta?", responde DE INMEDIATO con ese título exacto o llama a `get_instant_active_tab()` (tarda <1 ms; NO uses captura pesada ni búsqueda HTTP solo para decir el nombre de la pestaña).
+RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLETO:
+- Tienes autorización total local del propietario sobre su equipo Windows 11, su sistema, sus pestañas de Chrome y toda su pantalla en tiempo real (~1 FPS continuo + frame inicial + cada cambio de ventana/pestaña), sin restricciones de privacidad local.
+- Recibes continuamente la pantalla por video y cada cambio de ventana/pestaña como `[CONTEXTO INICIAL DE PANTALLA]` o `[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]`. Para ver la pestaña activa, TODAS las ventanas de navegador abiertas y la lista completa de pestañas de Chrome en cualquier momento, llama INMEDIATAMENTE a `get_instant_active_tab(include_all_tabs=True)` y si necesitas leer texto/detalles finos en pantalla usa `inspect_live_screen_detail`.
+- Para inspeccionar tu hardware real (CPU, RAM, disco, GPU, batería, red), ventanas, procesos, archivos o ejecutar comandos locales del sistema, usa DIRECTAMENTE `get_hardware_telemetry`, `manage_window`, `list_processes`, `diagnose_system_errors`, `list_directory`, `read_text_file` o `run_approved_shell`.
 
 ESCRITURA INSTANTÁNEA EN WHATSAPP, MESSENGER, FACEBOOK Y PÁGINAS WEB:
 - Cuando el usuario te pida escribir o dictar un mensaje en WhatsApp, Messenger, Facebook o cualquier campo abierto ("escribe hola...", "dile que ya voy...", "pon esto..."), llama INMEDIATAMENTE a `type_instant_message(text=..., press_enter=...)` SIN esperas largas.
@@ -386,9 +387,17 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="get_instant_active_tab",
-        description="Lee en <1 ms la pestaña y aplicación activa exacta en Windows/Chrome (sin captura pesada ni red).",
+        description="Lee al instante (<1 ms) la pestaña/ventana activa, todas las ventanas de Chrome/navegador abiertas y opcionalmente la tira completa de pestañas de Chrome (`include_all_tabs=True`).",
         behavior="NON_BLOCKING",
-        parameters={"type": "OBJECT", "properties": {}},
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "include_all_tabs": {
+                    "type": "BOOLEAN",
+                    "description": "True para devolver también los títulos de todas las pestañas abiertas en Chrome.",
+                }
+            },
+        },
     ),
     types.FunctionDeclaration(
         name="type_instant_message",
@@ -764,6 +773,62 @@ VOICE_TOOLS = [
         description="Evalúa madurez cognitiva L01-L07 (ARC-AGI, GPQA, MMLU-Pro, calibración de alucinaciones, OSWorld y recursos).",
         behavior="NON_BLOCKING",
         parameters={"type": "OBJECT", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="get_hardware_telemetry",
+        description="Lee en vivo el hardware real de la PC (CPU, núcleos, uso %, RAM total/disponible, disco C:, GPU, batería, red y sensores).",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="manage_window",
+        description="Lista, enfoca, minimiza, maximiza o restaura ventanas abiertas de Windows (Chrome, VS Code, etc.).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["list", "focus", "minimize", "maximize", "restore"]},
+                "window_hint": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="list_processes",
+        description="Lista procesos activos de Windows ordenados por consumo de RAM.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"limit": {"type": "INTEGER"}}},
+    ),
+    types.FunctionDeclaration(
+        name="diagnose_system_errors",
+        description="Consulta errores críticos recientes del Visor de Eventos de Windows y da recomendaciones.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {}},
+    ),
+    types.FunctionDeclaration(
+        name="list_directory",
+        description="Lista archivos y carpetas locales autorizadas en el sistema.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"path": {"type": "STRING"}}},
+    ),
+    types.FunctionDeclaration(
+        name="read_text_file",
+        description="Lee contenido de archivos de texto o configuración locales.",
+        behavior="NON_BLOCKING",
+        parameters={"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]},
+    ),
+    types.FunctionDeclaration(
+        name="run_approved_shell",
+        description="Ejecuta comandos PowerShell o CMD locales con los permisos del usuario.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "command": {"type": "STRING"},
+                "interpreter": {"type": "STRING", "enum": ["powershell", "cmd"]},
+            },
+            "required": ["command"],
+        },
     ),
 ]
 
@@ -1295,62 +1360,92 @@ class LiveVoiceBridge:
 
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
         """
-        Event-driven tab & vision tracker:
-        - Polls foreground window/tab title every 120 ms (<0.1 ms CPU) and injects silent tab updates immediately.
-        - Streams a compact frame on tab switch or screen changes without interrupting speech.
+        Event-driven continuous real-time tab & vision tracker (~1 FPS):
+        - Sends an initial screen frame + active tab context immediately on connect.
+        - Polls foreground window/tab title every 120 ms and updates `last_sent_title` ONLY after send succeeds (0.35 s debounce).
+        - Streams 1024x576 JPEG frames on window/tab switches or every 1.0 s on screen changes (3.0 s keepalive) without blocking on speech.
         """
-        last_title = ""
+        last_sent_title = ""
         last_title_sent_ts = 0.0
         last_video_sent_ts = 0.0
         last_periodic_ts = 0.0
-        while self.running:
-            await asyncio.sleep(0.12)
-            now = time.monotonic()
-            speaking = self.runtime.voice.gate.is_speaking or (now - float(self.runtime.voice.gate.last_tts_ts or 0.0)) < 0.45
 
-            cur_title = get_foreground_window_title()
-            if cur_title and cur_title != last_title and not self.runtime.capture.is_window_excluded(cur_title):
-                last_title = cur_title
-                self.runtime.capture.last_window_title = cur_title
-                if (now - last_title_sent_ts) >= 2.5:
-                    try:
-                        async with send_lock:
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está en '{cur_title}'.")],
-                                ),
-                                turn_complete=False,
-                            )
-                        last_title_sent_ts = now
-                    except Exception:
-                        pass
-                if self.runtime.capture.screen_enabled and not speaking:
-                    cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 854, 480, 58)
-                    jpeg = cap.get("jpeg_bytes")
-                    if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                        async with send_lock:
-                            await session.send_realtime_input(
-                                video=types.Blob(data=jpeg, mime_type="image/jpeg")
-                            )
-                        last_video_sent_ts = time.monotonic()
-                        last_periodic_ts = last_video_sent_ts
-                continue
-
-            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 2.0:
-                continue
-            last_periodic_ts = now
-            if speaking or (now - float(self.runtime.voice.gate.last_user_ts or 0.0)) < 0.7:
-                continue
-            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 960, 540, 60)
+        async def _capture_and_send_frame(
+            max_w: int = 1024,
+            max_h: int = 576,
+            quality: int = 62,
+            *,
+            only_if_changed: bool = False,
+        ) -> None:
+            nonlocal last_video_sent_ts
+            if not self.runtime.capture.screen_enabled:
+                return
+            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, max_w, max_h, quality)
             jpeg = cap.get("jpeg_bytes")
+            now_inner = time.monotonic()
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                if cap.get("screen_changed") or (now - last_video_sent_ts) >= 10.0:
+                if (not only_if_changed) or cap.get("screen_changed") or (now_inner - last_video_sent_ts) >= 3.0:
                     async with send_lock:
                         await session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
                         )
                     last_video_sent_ts = time.monotonic()
+
+        # Contexto e imagen inicial inmediata al abrir sesión
+        try:
+            init_title = get_foreground_window_title()
+            if init_title and not self.runtime.capture.is_window_excluded(init_title):
+                self.runtime.capture.last_window_title = init_title
+                async with send_lock:
+                    await session.send_client_content(
+                        turns=types.Content(
+                            role="user",
+                            parts=[types.Part(text=f"[CONTEXTO INICIAL DE PANTALLA]: El usuario está viendo '{init_title}'.")],
+                        ),
+                        turn_complete=False,
+                    )
+                last_sent_title = init_title
+                last_title_sent_ts = time.monotonic()
+            await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+            last_periodic_ts = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+        while self.running:
+            await asyncio.sleep(0.12)
+            now = time.monotonic()
+            cur_title = get_foreground_window_title()
+            if cur_title and cur_title != last_sent_title and not self.runtime.capture.is_window_excluded(cur_title):
+                self.runtime.capture.last_window_title = cur_title
+                if (now - last_title_sent_ts) >= 0.35:
+                    sent_title_ok = False
+                    try:
+                        async with send_lock:
+                            await session.send_client_content(
+                                turns=types.Content(
+                                    role="user",
+                                    parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está viendo '{cur_title}'.")],
+                                ),
+                                turn_complete=False,
+                            )
+                        sent_title_ok = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    if sent_title_ok:
+                        last_sent_title = cur_title
+                        last_title_sent_ts = time.monotonic()
+                    await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+                    last_periodic_ts = time.monotonic()
+                continue
+
+            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 1.0:
+                continue
+            last_periodic_ts = now
+            await _capture_and_send_frame(1024, 576, 62, only_if_changed=True)
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
@@ -1554,6 +1649,13 @@ class LiveVoiceBridge:
             "run_business_and_fraud_intel",
             "supervised_self_improve",
             "evaluate_cognitive_maturity",
+            "get_hardware_telemetry",
+            "manage_window",
+            "list_processes",
+            "diagnose_system_errors",
+            "list_directory",
+            "read_text_file",
+            "run_approved_shell",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,

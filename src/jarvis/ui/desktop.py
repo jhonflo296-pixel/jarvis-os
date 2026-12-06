@@ -129,7 +129,8 @@ class JarvisMainWindow(QMainWindow):
     def __init__(self, runtime: JarvisRuntime) -> None:
         super().__init__()
         self.runtime = runtime
-        self.setWindowTitle("JARVIS v2.0 — Operador Digital Autónomo")
+        self._force_quit = False
+        self.setWindowTitle("JARVIS v4.0 — Operador Digital Autónomo")
         self.setWindowIcon(_build_orb_icon())
         self.resize(1060, 720)
 
@@ -149,7 +150,7 @@ class JarvisMainWindow(QMainWindow):
 
         # Top operational governance & emergency bar
         top_bar = QHBoxLayout()
-        title_lbl = QLabel("◈ JARVIS v2.0")
+        title_lbl = QLabel("◈ JARVIS v4.0")
         title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold;")
         top_bar.addWidget(title_lbl)
 
@@ -291,6 +292,7 @@ class JarvisMainWindow(QMainWindow):
 
         # Tab 6: Persistent Permissions & Allowed Apps
         tab_perm = QWidget()
+        self._tab_perm = tab_perm
         perm_lay = QVBoxLayout(tab_perm)
         perm_res_row = QHBoxLayout()
         self._res_checks: dict[str, QCheckBox] = {}
@@ -448,25 +450,45 @@ class JarvisMainWindow(QMainWindow):
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
-        menu = QMenu()
+        tray.setToolTip("JARVIS v4.0 — Agente Autónomo (Clic para abrir y configurar)")
+        menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
+        act_cfg = menu.addAction("Configurar Permisos y Visión")
         act_orb = menu.addAction("Modo Orbe 3D Compacto")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_cur = menu.addAction("Mostrar/Ocultar Cursor de JARVIS")
         act_stop = menu.addAction("STOP de Emergencia")
         act_quit = menu.addAction("Salir de JARVIS")
         act_show.triggered.connect(self.restore_from_compact)
+        act_cfg.triggered.connect(self._open_permissions_tab)
         act_orb.triggered.connect(self.switch_to_compact)
         act_ind.triggered.connect(self._toggle_indicator)
         act_cur.triggered.connect(self._toggle_agent_cursor)
         act_stop.triggered.connect(self._trigger_stop)
         act_quit.triggered.connect(self.close_cleanly)
+        self._tray_menu = menu
         tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
         tray.show()
         return tray
 
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_compact()
+
+    def _open_permissions_tab(self) -> None:
+        self.restore_from_compact()
+        if hasattr(self, "_tab_perm"):
+            self.tabs.setCurrentWidget(self._tab_perm)
+
     def switch_to_compact(self) -> None:
-        self.hide()
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            self.hide()
+        else:
+            self.showMinimized()
         self.compact_orb.show()
 
     def _toggle_indicator(self) -> None:
@@ -482,7 +504,8 @@ class JarvisMainWindow(QMainWindow):
 
     def restore_from_compact(self) -> None:
         self.compact_orb.hide()
-        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.showNormal()
         self.raise_()
         self.activateWindow()
 
@@ -503,7 +526,15 @@ class JarvisMainWindow(QMainWindow):
             self._refresh_approvals()
             self._refresh_audit()
 
+    def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        if not self._force_quit and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            event.ignore()
+            self.switch_to_compact()
+            return
+        super().closeEvent(event)
+
     def close_cleanly(self) -> None:
+        self._force_quit = True
         self._voice_timer.stop()
         self.runtime.event_bus.unsubscribe(self._voice_sub_id)
         if self.indicator is not None:
@@ -1047,8 +1078,17 @@ class JarvisMainWindow(QMainWindow):
 
 
 def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
+    if os.name == "nt" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JARVIS.AutonomousAgent.v4")
+        except Exception:
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setWindowIcon(_build_orb_icon())
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        app.setQuitOnLastWindowClosed(False)
         runtime.start_live_voice()
     win = JarvisMainWindow(runtime)
     if compact:

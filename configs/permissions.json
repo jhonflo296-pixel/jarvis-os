@@ -11,17 +11,7 @@
     "~\\.aws",
     "~\\AppData\\Local\\Google\\Chrome\\User Data"
   ],
-  "excluded_window_titles": [
-    "KeePass",
-    "1Password",
-    "Bitwarden",
-    "LastPass",
-    "Windows Security",
-    "Seguridad de Windows",
-    "CredentialUIBroker",
-    "Control de cuentas de usuario",
-    "User Account Control"
-  ],
+  "excluded_window_titles": [],
   "protected_processes": [
     "csrss.exe",
     "lsass.exe",

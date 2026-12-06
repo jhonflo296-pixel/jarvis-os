@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
+import os
 import re
+import subprocess
 import time
 from typing import Any
 
@@ -36,6 +39,93 @@ def parse_active_window_tab(raw_title: str) -> dict[str, str]:
     if len(parts) == 2 and parts[1]:
         return {"raw_title": raw, "tab_name": parts[0], "app": parts[1]}
     return {"raw_title": raw, "tab_name": raw, "app": raw}
+
+
+def list_open_browser_windows() -> list[dict[str, str]]:
+    """Lists all visible open browser windows and their active tab titles (<1 ms via Win32 EnumWindows)."""
+    if os.name != "nt":
+        return []
+    found: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+    browser_markers = ("google chrome", "microsoft edge", "mozilla firefox", "comet")
+    try:
+        u32 = ctypes.windll.user32
+        enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _on_win(hwnd: int, _lparam: int) -> bool:
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            ln = u32.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            u32.GetWindowTextW(hwnd, buf, ln + 1)
+            title = buf.value.strip()
+            if not title or title in seen_titles:
+                return True
+            parsed = parse_active_window_tab(title)
+            app_low = parsed["app"].lower()
+            title_low = title.lower()
+            if any(m in app_low or m in title_low for m in browser_markers):
+                seen_titles.add(title)
+                found.append(parsed)
+            return True
+
+        u32.EnumWindows(enum_cb_t(_on_win), 0)
+    except Exception:
+        pass
+    return found
+
+
+def list_chrome_tab_strip(max_tabs: int = 25) -> list[str]:
+    """Reads all open Chrome/Edge tab strip names via Windows UI Automation (TabItem controls)."""
+    if os.name != "nt":
+        return []
+    ps_script = f"""
+Add-Type -AssemblyName UIAutomationClient
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+$tabs = New-Object System.Collections.Generic.List[string]
+$seen = New-Object 'System.Collections.Generic.HashSet[string]'
+$limit = {max(1, int(max_tabs))}
+$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+foreach ($w in $wins) {{
+    if ($tabs.Count -ge $limit) {{ break }}
+    $n = $w.Current.Name
+    if ([string]::IsNullOrWhiteSpace($n)) {{ continue }}
+    if ($n -notmatch 'Chrome|Edge|Firefox|Comet') {{ continue }}
+    $found = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    foreach ($t in $found) {{
+        if ($tabs.Count -ge $limit) {{ break }}
+        $tn = $t.Current.Name
+        if (-not [string]::IsNullOrWhiteSpace($tn) -and $seen.Add($tn)) {{
+            $tabs.Add($tn)
+        }}
+    }}
+}}
+$tabs | ConvertTo-Json -Compress
+"""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            creationflags=0x08000000,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, str):
+            return [data] if data.strip() else []
+        if isinstance(data, list):
+            return [str(x).strip() for x in data if str(x).strip()]
+    except Exception:
+        pass
+    return []
 
 
 def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 960, max_h: int = 540, quality: int = 62) -> bytes:
@@ -517,13 +607,18 @@ def register_visual_agent_tools(
         raw_title = str(ov) if ov is not None else get_foreground_window_title()
         parsed = parse_active_window_tab(raw_title)
         capture_service.last_window_title = parsed["raw_title"]
-        return {
+        open_browsers = list_open_browser_windows()
+        out: dict[str, Any] = {
             "ok": True,
             "raw_title": parsed["raw_title"],
             "tab_name": parsed["tab_name"],
             "app": parsed["app"],
             "screen_enabled": capture_service.screen_enabled,
+            "open_browser_windows": open_browsers,
         }
+        if args.get("include_all_tabs"):
+            out["chrome_tabs"] = list_chrome_tab_strip()
+        return out
 
     def verify_instant_tab(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -665,10 +760,10 @@ def register_visual_agent_tools(
     registry.register(
         ToolSpec(
             name="get_instant_active_tab",
-            description="Lee al instante (<1 ms) la pestaña y aplicación activa actual en Windows/Chrome sin demoras de red.",
+            description="Lee al instante (<1 ms) la pestaña y aplicación activa en Windows/Chrome, todas las ventanas de navegador abiertas y opcionalmente la tira completa de pestañas (`include_all_tabs=True`).",
             risk_level=RiskLevel.R0,
             verification_strategy="win32_instant_title",
-            parameters_schema={},
+            parameters_schema={"include_all_tabs": "boolean"},
         ),
         get_instant_active_tab,
         verify_instant_tab,

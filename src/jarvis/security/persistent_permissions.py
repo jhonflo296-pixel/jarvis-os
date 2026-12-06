@@ -42,6 +42,7 @@ class PersistentPermissionManager:
                 "trading_paper": True,
             },
             "allowed_applications": list(default_apps or ["notepad.exe", "calc.exe", "explorer.exe", "chrome.exe", "msedge.exe", "code"]),
+            "allow_all_applications": False,
             "tool_grants": {},  # tool_name -> {"scope": "permanent"|"temporary", "expires_at": iso|None, "granted_at": iso}
             "app_grants": {},   # app_name -> {"scope": ..., "expires_at": ...}
         }
@@ -57,6 +58,8 @@ class PersistentPermissionManager:
                     self._state["resources"].update(raw["resources"])
                 if isinstance(raw.get("allowed_applications"), list):
                     self._state["allowed_applications"] = list(raw["allowed_applications"])
+                if "allow_all_applications" in raw:
+                    self._state["allow_all_applications"] = bool(raw["allow_all_applications"])
                 if isinstance(raw.get("tool_grants"), dict):
                     self._state["tool_grants"] = dict(raw["tool_grants"])
                 if isinstance(raw.get("app_grants"), dict):
@@ -121,10 +124,18 @@ class PersistentPermissionManager:
             self._save()
             return list(apps)
 
+    def set_allow_all_applications(self, enabled: bool) -> bool:
+        with self._lock:
+            self._state["allow_all_applications"] = bool(enabled)
+            self._save()
+            return bool(self._state["allow_all_applications"])
+
     def is_application_allowed(self, app_name: str) -> bool:
         clean = Path(app_name).name.lower()
         raw = app_name.strip().lower()
         with self._lock:
+            if bool(self._state.get("allow_all_applications", False)):
+                return True
             apps = {a.lower() for a in self._state.get("allowed_applications", [])}
             return clean in apps or raw in apps or self.has_app_grant(raw) or self.has_app_grant(clean)
 

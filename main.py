@@ -103,6 +103,33 @@ def _is_port_listening(port: int = 8765) -> bool:
         return False
 
 
+def _bring_existing_jarvis_to_front() -> bool:
+    if os.name != "nt":
+        return False
+    brought = {"ok": False}
+    try:
+        u32 = ctypes.windll.user32
+        enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _on_win(hwnd: int, _lp: int) -> bool:
+            ln = u32.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            u32.GetWindowTextW(hwnd, buf, ln + 1)
+            if "JARVIS v" in buf.value:
+                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                u32.SetForegroundWindow(hwnd)
+                brought["ok"] = True
+                return False
+            return True
+
+        u32.EnumWindows(enum_cb_t(_on_win), 0)
+    except Exception:
+        pass
+    return brought["ok"]
+
+
 def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
     global _SINGLE_INSTANCE_MUTEX
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
@@ -125,6 +152,7 @@ def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
     if not force_restart:
         active_old = old_pid is not None and old_pid != my_pid and _is_pid_running(old_pid)
         if (os.name == "nt" and already_exists and (active_old or _is_port_listening(8765))) or _is_port_listening(8765):
+            _bring_existing_jarvis_to_front()
             msg = "JARVIS ya se encuentra activo; conservando la sesión actual sin reiniciar (usa --restart para reemplazarla)."
             print(msg)
             return False

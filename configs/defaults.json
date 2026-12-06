@@ -22,7 +22,8 @@
   "sandbox": {
     "allowed_roots": [
       ".",
-      "data/workspace"
+      "data/workspace",
+      "C:\\Users\\HP"
     ]
   },
   "budgets": {
