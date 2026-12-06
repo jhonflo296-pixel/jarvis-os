@@ -156,15 +156,30 @@ def main(argv: list[str] | None = None) -> int:
             from jarvis.api.routes import create_api_app
 
             api_app = create_api_app(runtime)
-            srv = uvicorn.Server(
-                uvicorn.Config(
-                    api_app,
-                    host=runtime.config.api_host,
-                    port=runtime.config.api_port,
-                    log_level="warning",
-                )
-            )
-            threading.Thread(target=srv.run, daemon=True).start()
+
+            def _serve_api() -> None:
+                for attempt in range(4):
+                    try:
+                        srv = uvicorn.Server(
+                            uvicorn.Config(
+                                api_app,
+                                host=runtime.config.api_host,
+                                port=runtime.config.api_port,
+                                log_level="warning",
+                            )
+                        )
+                        srv.run()
+                        return
+                    except SystemExit:
+                        if attempt >= 3:
+                            return
+                        time.sleep(0.6)
+                    except OSError:
+                        if attempt >= 3:
+                            return
+                        time.sleep(0.6)
+
+            threading.Thread(target=_serve_api, daemon=True).start()
 
         runtime.scheduler.start()
         from jarvis.ui.desktop import launch_desktop_ui

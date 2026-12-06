@@ -114,8 +114,18 @@ def _format_mission_results(task: TaskState) -> str:
                 f"(aceleración {out.get('speedup_factor')}x)"
             )
         elif "meeting_status" in out and "platform" in out:
+            role_tag = "participante independiente" if out.get("as_participant") else "navegador"
             lines.append(
-                f"Videollamada [{out['platform']}]: estado={out['meeting_status']} ({out.get('url') or 'en pantalla'})"
+                f"Videollamada [{out['platform']}]: estado={out['meeting_status']} ({role_tag}, {out.get('url') or 'en pantalla'})"
+            )
+        elif "profile_dir" in out and "has_saved_profile_state" in out:
+            lines.append(
+                f"Cuenta Meet de JARVIS ({out['profile_dir']}): lista={out['has_saved_profile_state']}. {out.get('instructions') or ''}".strip()
+            )
+        elif "known_participants" in out and "saved_experience" in out:
+            ppl = ", ".join(out.get("participants") or out.get("known_participants") or []) or "ninguno visible"
+            lines.append(
+                f"Interacción Meet ({ppl}) | experiencia guardada={out['saved_experience']}."
             )
         elif "meeting_action" in out:
             lines.append(

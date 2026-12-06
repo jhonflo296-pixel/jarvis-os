@@ -92,12 +92,20 @@ class MeetingJoinBody(BaseModel):
     link_or_code: str = ""
     platform_hint: str = ""
     profile_hint: str = ""
-    mute_mic_on_join: bool = True
+    as_participant: bool = True
+    participant_name: str = "JARVIS"
+    mute_mic_on_join: bool | None = None
     disable_cam_on_join: bool = True
     auto_click_join: bool = True
     guest_name: str = ""
     dry_run: bool = False
     lobby_override: dict[str, Any] | None = None
+    cdp_override: dict[str, Any] | None = None
+
+
+class AgentMeetAccountBody(BaseModel):
+    url: str = "https://accounts.google.com"
+    dry_run: bool = False
 
 
 class MeetingControlBody(BaseModel):
@@ -359,6 +367,25 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
         if not res.ok:
             raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
         return out
+
+    @app.post("/v1/meetings/agent-account", dependencies=[auth_dep])
+    def setup_agent_meeting_account(body: AgentMeetAccountBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_meeting_agent_account",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="setup_agent_meeting_account",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.get("/v1/meetings/participant-status", dependencies=[auth_dep])
+    def get_meeting_participant_status() -> dict[str, Any]:
+        return runtime.meet_participant.status()
 
     @app.get("/v1/conversations", dependencies=[auth_dep])
     def get_conversations(limit: int = 30, q: str = "") -> dict[str, Any]:

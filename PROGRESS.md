@@ -1,6 +1,6 @@
-# PROGRESS — JARVIS v2.8 (Operador Universal de Videollamadas + Persistencia Conversacional)
+# PROGRESS — JARVIS v2.9 (Participante Autónomo Google Meet + WebRTC Full-Duplex)
 
-## Registro de Fases Completadas (F0 → F16)
+## Registro de Fases Completadas (F0 → F17)
 
 - [x] **F0 — Baseline, Checkpoint Git y Dependencias**:
   - Hardware real diagnosticado: `12th Gen Intel(R) Core(TM) i5-1235U`, `7.68 GB RAM`, `Intel(R) UHD Graphics`.
@@ -45,10 +45,14 @@
   - **Fast-Path Compuesto + Ejecución DAG en Oleadas Paralelas + Hooks en Segundo Plano (`providers/llm.py`, `core/planner.py`, `execution/batch.py`, `core/orchestrator.py`)**: Descomposición de órdenes compuestas (`y además`, `y también`, `luego`, `;`) en `<1 ms`, catálogo compacto al planificador LLM, ejecución concurrente de pasos independientes por oleadas topológicas, aprendizaje/cristalización post-misión asíncronos y nueva herramienta `execute_parallel_batch` (`R1`).
   - **Voz Live Turbo (`voice/live_session.py`)**: VAD optimizado (`100 ms` / `260 ms`), capturas visuales escaladas `1280x720`, y ejecución simultánea con `asyncio.gather` + respuesta combinada para ráfagas multi-herramienta.
   - **Verificación v2.6**: `ruff check` (`0` errores), `scripts/test.ps1` (**`58/58` pruebas aprobadas**), `--doctor` (**`48` herramientas registradas**) y `scripts/benchmark.py` (`p50 = 38.06 ms`).
-- **F16 — Operador Universal de Videollamadas y Continuidad Conversacional entre Reinicios (v2.8)**:
+- [x] **F16 — Operador Universal de Videollamadas y Continuidad Conversacional entre Reinicios (v2.8)**:
   - **Videollamadas Multiplataforma (`tools/meetings.py`, `tools/browser.py`, `security/policy.py`, `agents/supervisor.py`, `api/routes.py`, `ui/desktop.py`)**: Alta de `join_video_meeting`, `control_video_meeting` y `summarize_live_meeting` (`51` herramientas totales) para Google Meet, Zoom, Microsoft Teams, Jitsi Meet, Webex, Whereby y Discord con entrada con micro/cámara apagados por defecto, Vision grounding + cursor propio, atajos en Tab 8 del Desktop y endpoints `/v1/meetings/*`.
   - **Persistencia Conversacional `SCHEMA_V2` (`memory/migrations.py`, `memory/store.py`, `voice/live_session.py`, `core/orchestrator.py`, `agents/hermes.py`, `ui/desktop.py`, `api/routes.py`)**: Tabla `conversation_turns` + índice FTS5 `conversation_turns_fts`, guardado continuo de voz (antes de interrupción/cierre) y chat, restauración automática del contexto en `Gemini Live` y `MissionOrchestrator` tras reiniciar la app, restauración visual en `JarvisMainWindow`, búsqueda en `HermesCoreEngine.search_sessions` y endpoint `GET /v1/conversations`.
   - **Verificación v2.8**: `ruff check` (`0` errores), `scripts/test.ps1` (**`62/62` pruebas aprobadas**) y `--doctor` (**`51` herramientas registradas**, `sqlite_schema: 2`).
+- [x] **F17 — Participante Autónomo en Google Meet con Audio WebRTC Full-Duplex y Aprendizaje Social (v2.9)**:
+  - **Sesión Chrome Aislada y Puente WebRTC (`tools/meet_participant.py`)**: `MeetParticipantBridge` levanta una instancia Chrome propia en `data/agent_meet_profile` (sin usar la cuenta personal del usuario), inyecta micrófono virtual `24 kHz`, cámara avatar en canvas y captura digital `16 kHz` de audio WebRTC remoto + lista de integrantes y subtítulos vía CDP, respetando login de Google y CAPTCHAs sin evasión.
+  - **Ruteo Full-Duplex en Voz + Aprendizaje de Equipo (`voice/live_session.py`, `tools/meetings.py`, `app.py`, `api/routes.py`, `ui/desktop.py`, `main.py`)**: Mientras `is_active_in_call=True`, Gemini 3.8 Live habla directamente dentro de la llamada sin reproducirse en los altavoces locales de la PC, escucha a los participantes con *barge-in* y persiste integrantes y experiencia en `ContinuousLearningEngine`; nuevas herramientas `setup_agent_meeting_account` y `interact_with_meeting_participants` (`53` totales), endpoints `/v1/meetings/agent-account` y `/v1/meetings/participant-status`, botón `"Cuenta Propia JARVIS (Login)"` y reintento seguro de arranque API en `main.py`.
+  - **Verificación v2.9**: `ruff check` (`0` errores), `scripts/test.ps1` (**`66/66` pruebas aprobadas**) y `--doctor` (**`53` herramientas registradas**, `sqlite_schema: 2`).
 
 ## Limitaciones Declaradas y Próximos Pasos Opcionales
 1. Pruebas continuas de micrófono físico y WebSocket `gemini-3.8-live` requieren ejecución en sesión interactiva activa del usuario (`LiveVoiceBridge` se audita mediante `logs/jarvis.jsonl` y pruebas de estado).

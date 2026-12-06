@@ -344,8 +344,9 @@ def register_meeting_tools(
     secrets: SecretStore,
     learning: Any = None,
     event_bus: Any = None,
+    meet_participant: Any = None,
 ) -> None:
-    """Registers universal video meeting tools (`join_video_meeting`, `control_video_meeting`, `summarize_live_meeting`)."""
+    """Registers universal video meeting tools + independent participant & social learning tools."""
 
     def _emit_cursor(state: str, *, xy: list[int] | None = None, label: str = "") -> None:
         if event_bus is None:
@@ -359,17 +360,43 @@ def register_meeting_tools(
         raw_link = str(args.get("link_or_code") or "").strip()
         platform_hint = str(args.get("platform_hint") or "").strip()
         profile_hint = str(args.get("profile_hint") or "").strip()
-        mute_mic = bool(args.get("mute_mic_on_join", True))
+        explicit_as_participant = "as_participant" in args
+        as_participant = bool(args.get("as_participant", True))
+        participant_name = str(args.get("participant_name") or args.get("guest_name") or "JARVIS").strip() or "JARVIS"
         disable_cam = bool(args.get("disable_cam_on_join", True))
         auto_click = bool(args.get("auto_click_join", True))
         guest_name = str(args.get("guest_name") or "").strip()
         lobby_wait_s = min(6.0, max(0.5, float(args.get("lobby_wait_s", 3.0))))
         dry_run = bool(args.get("dry_run", False))
         lobby_ov = args.get("lobby_override")
+        cdp_ov = args.get("cdp_override")
 
         target = parse_meeting_target(raw_link, platform_hint)
         platform = target["platform"]
         url = target["url"]
+
+        use_independent = (
+            meet_participant is not None
+            and lobby_ov is None
+            and as_participant
+            and (explicit_as_participant or not profile_hint)
+        )
+        if use_independent:
+            mute_mic = bool(args.get("mute_mic_on_join", False))
+            out = meet_participant.join_as_participant(
+                url,
+                platform=platform,
+                participant_name=participant_name,
+                mute_mic_on_join=mute_mic,
+                disable_cam_on_join=disable_cam,
+                lobby_wait_s=lobby_wait_s,
+                dry_run=dry_run,
+                cdp_override=cdp_ov,
+            )
+            out["meeting_code"] = target["meeting_code"]
+            return out
+
+        mute_mic = bool(args.get("mute_mic_on_join", True))
         prof_dir = ""
         prof_label = "default"
         if profile_hint:
@@ -503,6 +530,13 @@ def register_meeting_tools(
         platform_hint = str(args.get("platform_hint") or "").strip()
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
+
+        if (
+            meet_participant is not None
+            and grounding_ov is None
+            and (meet_participant.is_active_in_call or getattr(meet_participant, "_ws", None) is not None)
+        ):
+            return meet_participant.control(action, chat_message=chat_msg, dry_run=dry_run)
 
         detected = detect_active_meeting_window()
         platform = _detect_platform_from_hint(platform_hint) or detected.get("platform") or "google_meet"
@@ -669,10 +703,46 @@ def register_meeting_tools(
             evidence={"platform": (out or {}).get("platform"), "saved": (out or {}).get("saved_to_memory")},
         )
 
+    def setup_agent_meeting_account(args: dict[str, Any]) -> dict[str, Any]:
+        if meet_participant is None:
+            return {"ok": False, "error": "Puente de participante Meet no inicializado."}
+        url = str(args.get("url") or "https://accounts.google.com").strip() or "https://accounts.google.com"
+        dry_run = bool(args.get("dry_run", False))
+        return meet_participant.open_account_setup(url=url, dry_run=dry_run)
+
+    def verify_account_setup(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and bool(out.get("profile_dir"))
+        return VerificationResult(
+            verified=ok,
+            strategy="agent_meet_profile_ready",
+            evidence={"profile_dir": (out or {}).get("profile_dir"), "has_saved_state": (out or {}).get("has_saved_profile_state")},
+        )
+
+    def interact_with_meeting_participants(args: dict[str, Any]) -> dict[str, Any]:
+        if meet_participant is None:
+            return {"ok": False, "error": "Puente de participante Meet no inicializado."}
+        return meet_participant.interact_and_learn(
+            say_text=str(args.get("say_text") or ""),
+            chat_message=str(args.get("chat_message") or ""),
+            notes=str(args.get("notes") or ""),
+            learn_participants=bool(args.get("learn_participants", True)),
+        )
+
+    def verify_interact(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="meet_participant_interaction",
+            evidence={
+                "participants_count": len((out or {}).get("participants") or []),
+                "saved_experience": (out or {}).get("saved_experience"),
+            },
+        )
+
     registry.register(
         ToolSpec(
             name="join_video_meeting",
-            description="Abre e ingresa a llamadas de Google Meet, Zoom, Microsoft Teams, Jitsi, Webex, Whereby o URL WebRTC configurando mic/cámara y respetando CAPTCHA/login.",
+            description="Une a JARVIS como participante autónomo (audio WebRTC propio) o vía navegador a Google Meet, Zoom, Microsoft Teams, Jitsi, Webex o Whereby configurando mic/cámara y respetando CAPTCHA/login.",
             risk_level=RiskLevel.R1,
             side_effects=["browser_navigation", "meeting_join"],
             verification_strategy="meeting_session_joined_or_lobby",
@@ -680,6 +750,8 @@ def register_meeting_tools(
                 "link_or_code": "string",
                 "platform_hint": "string",
                 "profile_hint": "string",
+                "as_participant": "boolean",
+                "participant_name": "string",
                 "mute_mic_on_join": "boolean",
                 "disable_cam_on_join": "boolean",
                 "guest_name": "string",
@@ -710,4 +782,28 @@ def register_meeting_tools(
         ),
         summarize_live_meeting,
         verify_summary,
+    )
+    registry.register(
+        ToolSpec(
+            name="setup_agent_meeting_account",
+            description="Abre el perfil aislado de Chrome propio de JARVIS (data/agent_meet_profile) para iniciar sesión una sola vez con su cuenta independiente de Google.",
+            risk_level=RiskLevel.R1,
+            side_effects=["browser_navigation"],
+            verification_strategy="agent_meet_profile_ready",
+            parameters_schema={"url": "string", "dry_run": "boolean"},
+        ),
+        setup_agent_meeting_account,
+        verify_account_setup,
+    )
+    registry.register(
+        ToolSpec(
+            name="interact_with_meeting_participants",
+            description="Consulta e interactúa con los participantes activos de Google Meet, envía mensajes o registra nombres y experiencia social en memoria continua.",
+            risk_level=RiskLevel.R1,
+            side_effects=["meeting_control", "memory_write"],
+            verification_strategy="meet_participant_interaction",
+            parameters_schema={"say_text": "string", "chat_message": "string", "notes": "string", "learn_participants": "boolean"},
+        ),
+        interact_with_meeting_participants,
+        verify_interact,
     )

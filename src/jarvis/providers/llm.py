@@ -295,6 +295,48 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Lecciones y reglas aprendidas recuperadas",
                 "idempotent": True,
             })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "configura tu cuenta de meet",
+                "configura cuenta meet",
+                "cuenta aparte en google meet",
+                "cuenta aparte de meet",
+                "cuenta independiente de meet",
+                "tu propia cuenta de google",
+                "inicia sesión como jarvis",
+                "inicia sesion como jarvis",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Abrir perfil aislado Chrome de JARVIS para su cuenta independiente",
+                "tool_name": "setup_agent_meeting_account",
+                "arguments": {"url": "https://accounts.google.com"},
+                "expected_outcome": "Perfil aislado de Chrome de JARVIS listo para login único",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "saluda a los integrantes",
+                "saluda en el meet",
+                "quiénes están en el meet",
+                "quienes estan en el meet",
+                "interactúa con los participantes",
+                "interactua con los participantes",
+                "aprende de la reunión",
+                "aprende de la reunion",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Interactuar con participantes de Meet y guardar experiencia",
+                "tool_name": "interact_with_meeting_participants",
+                "arguments": {"say_text": goal_text, "learn_participants": True},
+                "expected_outcome": "Lista de integrantes y experiencia registradas en memoria",
+                "idempotent": False,
+            })
         elif any(k in unquoted_low for k in ("resume la reunión", "resume la reunion", "resume la llamada", "toma notas de la reunión", "toma notas de la llamada")):
             steps.append({
                 "step_id": f"{step_prefix}1",
@@ -366,7 +408,7 @@ class LocalHeuristicPlannerProvider:
             m_email = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
             prof_hint = m_email.group(0) if m_email else ("chanchito" if "chanchito" in unquoted_low else "")
             plat_hint = "zoom" if "zoom" in unquoted_low else ("teams" if "teams" in unquoted_low else ("jitsi" if "jitsi" in unquoted_low else ("webex" if "webex" in unquoted_low else ("whereby" if "whereby" in unquoted_low else "google_meet"))))
-            mute_mic = not any(w in unquoted_low for w in ("con micrófono", "con microfono", "micro encendido"))
+            mute_mic = False if ("como participante" in unquoted_low or not prof_hint) else not any(w in unquoted_low for w in ("con micrófono", "con microfono", "micro encendido"))
             dis_cam = not any(w in unquoted_low for w in ("con cámara", "con camara", "camara encendida", "cámara encendida"))
             steps.append({
                 "step_id": f"{step_prefix}1",
@@ -376,6 +418,8 @@ class LocalHeuristicPlannerProvider:
                     "link_or_code": target_meet,
                     "platform_hint": plat_hint,
                     "profile_hint": prof_hint,
+                    "as_participant": bool("como participante" in unquoted_low or not prof_hint),
+                    "participant_name": "JARVIS",
                     "mute_mic_on_join": mute_mic,
                     "disable_cam_on_join": dis_cam,
                 },

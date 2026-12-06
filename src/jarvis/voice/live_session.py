@@ -107,7 +107,7 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.8, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
+VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v2.9, asistente personal autónomo de ultra-baja latencia en Windows con arquitectura Hermes Agent.
 
 ESTILO DE CONVERSACIÓN HUMANA Y NATURAL:
 - Habla SIEMPRE en español natural, cercano y fluido como una persona normal (1 a 3 frases claras y sin tecnicismos robóticos).
@@ -141,9 +141,12 @@ ARQUITECTURA HERMES AGENT (SKILLS AUTO-MEJORABLES, CROSS-SESSION, PERFIL Y SUBAG
 - Para tareas especializadas extensas (código, trading, navegador, memoria, visión), delega con `delegate_subagent_task(role=..., tool_name=..., arguments=...)`.
 - Para órdenes complejas con múltiples consultas o acciones en una misma frase, agrúpalas en una sola llamada a `execute_parallel_batch(steps=[...])` para ejecutarlas en paralelo en un único turno.
 
-VIDEOLLAMADAS Y REUNIONES (GOOGLE MEET, ZOOM, TEAMS, JITSI, WEBEX, DISCORD):
-- Para abrir e ingresar a una videollamada (enlace, código Meet `xxx-xxxx-xxx`, ID Zoom o sala ya en pantalla), usa `join_video_meeting(link_or_code=..., platform_hint=..., profile_hint=..., mute_mic_on_join=..., disable_cam_on_join=...)`. Por defecto entra con micrófono silenciado y cámara apagada salvo petición expresa; si aparece inicio de sesión o CAPTCHA, informa de inmediato sin evadirlo y no afirmes haber entrado si quedó en "Solicitar unirse".
+VIDEOLLAMADAS Y REUNIONES (PARTICIPANTE AUTÓNOMO EN GOOGLE MEET + MULTIPLATAFORMA):
+- Por defecto (`as_participant=True`), te unes a Google Meet desde tu propio navegador aislado (`data/agent_meet_profile`) como un participante más con micrófono virtual conectado directamente a Gemini Live (hablas y escuchas dentro de la reunión sin usar los altavoces locales de la PC ni la cuenta personal del usuario).
+- Si aún no has iniciado sesión con tu cuenta aparte de Google o aparece CAPTCHA/login, llama a `setup_agent_meeting_account()` e informa al usuario para que inicie sesión una sola vez (NUNCA evadas login o CAPTCHA); también puedes entrar como invitado si el enlace lo admite.
+- Para entrar a una llamada usa `join_video_meeting(link_or_code=..., platform_hint=..., as_participant=True, participant_name="JARVIS")`. Para interactuar, saludar por nombre a los integrantes o guardar experiencia social de equipo usa `interact_with_meeting_participants(...)`.
 - Dentro de una reunión activa usa `control_video_meeting(action=...)` (`toggle_mic`, `toggle_cam`, `raise_hand`, `toggle_captions`, `send_chat`, `leave`, `status`) y `summarize_live_meeting()` para tomar notas y guardarlas en memoria.
+- Mientras estés activo dentro de la llamada (`[EVENTO MEET PARTICIPANTE]`), dirígete naturalmente a los participantes presentes por su nombre, escucha sus aportes, aprende cómo trabaja cada integrante y sé cálido y respetuoso.
 
 CONTINUIDAD DE CONVERSACIÓN ENTRE REINICIOS:
 - En tu contexto recibes el bloque `HISTORIAL RECIENTE DE CONVERSACIÓN` cargado desde SQLite (`jarvis.db`) con lo que tú y el usuario hablaron antes de cerrar y volver a abrir la app.
@@ -492,7 +495,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="join_video_meeting",
-        description="Abre e ingresa a llamadas de Google Meet, Zoom, Microsoft Teams, Jitsi, Webex, Whereby o cualquier WebRTC configurando mic/cámara y respetando CAPTCHA/login.",
+        description="Une a JARVIS como participante autónomo con audio WebRTC propio (por defecto `as_participant=True` en su sesión aislada) o en Chrome en pantalla a Google Meet, Zoom, Teams, Jitsi, Webex o Whereby, respetando login/CAPTCHA.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -500,9 +503,36 @@ VOICE_TOOLS = [
                 "link_or_code": {"type": "STRING", "description": "URL completa, código Meet (abc-defg-hij), ID Zoom o vacío para pantalla actual."},
                 "platform_hint": {"type": "STRING"},
                 "profile_hint": {"type": "STRING"},
+                "as_participant": {"type": "BOOLEAN", "description": "True (por defecto) para entrar con la sesión propia de JARVIS y voz directa en la llamada."},
+                "participant_name": {"type": "STRING", "description": "Nombre visible de JARVIS en sala (por defecto 'JARVIS')."},
                 "mute_mic_on_join": {"type": "BOOLEAN"},
                 "disable_cam_on_join": {"type": "BOOLEAN"},
                 "guest_name": {"type": "STRING"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="setup_agent_meeting_account",
+        description="Abre la sesión aislada de Chrome de JARVIS (`data/agent_meet_profile`) para iniciar sesión una sola vez con una cuenta de Google independiente o revisar si ya está lista.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "url": {"type": "STRING", "description": "URL inicial, por defecto 'https://accounts.google.com'."},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="interact_with_meeting_participants",
+        description="Consulta participantes activos en Google Meet, envía un mensaje al chat o habla en sala y guarda la experiencia e integrantes conocidos en memoria continua.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "say_text": {"type": "STRING"},
+                "chat_message": {"type": "STRING"},
+                "notes": {"type": "STRING"},
+                "learn_participants": {"type": "BOOLEAN"},
             },
         },
     ),
@@ -561,6 +591,48 @@ class LiveVoiceBridge:
         self._send_lock: asyncio.Lock | None = None
         self._greeted = False
         self._http = httpx.Client(timeout=10.0)
+        bus = getattr(self.runtime, "event_bus", None)
+        self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
+
+    def _meet_bridge(self) -> Any:
+        return getattr(self.runtime, "meet_participant", None)
+
+    def _on_meet_participant_event(self, _topic: str, payload: dict[str, Any]) -> None:
+        if not self.running or self._session is None or self._loop is None or not self._loop.is_running():
+            return
+        kind = str(payload.get("kind") or "")
+        parts = [str(p) for p in (payload.get("participants") or []) if str(p).strip()]
+        cap = str(payload.get("caption_text") or "").strip()
+        if kind == "joined":
+            msg = (
+                f"[EVENTO MEET PARTICIPANTE]: Ya estás dentro de la llamada como participante independiente. "
+                f"Integrantes visibles: {', '.join(parts) if parts else 'por confirmar'}. "
+                "Tu voz sale directamente dentro del Google Meet (no por el altavoz local). "
+                "Saluda breve y naturalmente a todos en una sola frase."
+            )
+            turn_done = True
+        elif kind == "roster_changed":
+            extra = f" Subtítulo reciente: '{cap}'." if cap else ""
+            msg = f"[CONTEXTO MEET]: Integrantes en llamada: {', '.join(parts) if parts else 'desconocido'}.{extra}"
+            turn_done = False
+        elif kind == "left":
+            msg = "[EVENTO MEET PARTICIPANTE]: Saliste de la llamada. Vuelves a responder por el audio local normal."
+            turn_done = False
+        else:
+            return
+
+        async def _push_evt() -> None:
+            if self._session and self._send_lock:
+                async with self._send_lock:
+                    await self._session.send_client_content(
+                        turns=types.Content(role="user", parts=[types.Part(text=msg)]),
+                        turn_complete=turn_done,
+                    )
+
+        try:
+            asyncio.run_coroutine_threadsafe(_push_evt(), self._loop)
+        except Exception:
+            pass
 
     def start(self) -> None:
         if self.running or sd is None:
@@ -589,12 +661,24 @@ class LiveVoiceBridge:
         self.running = False
         self.interrupt_audio()
         try:
+            bus = getattr(self.runtime, "event_bus", None)
+            if bus is not None and self._meet_sub_id is not None:
+                bus.unsubscribe(self._meet_sub_id)
+        except Exception:
+            pass
+        try:
             self._http.close()
         except Exception:
             pass
 
     def enqueue_pcm(self, data: bytes) -> None:
         if not data or self.runtime.voice.gate.muted:
+            return
+        bridge = self._meet_bridge()
+        if bridge is not None and bridge.is_active_in_call:
+            bridge.push_agent_pcm24k(data)
+            self.runtime.voice.gate.is_speaking = True
+            self.runtime.voice.gate.last_tts_ts = time.monotonic()
             return
         with self._buf_lock:
             self._audio_buf.extend(data)
@@ -641,10 +725,19 @@ class LiveVoiceBridge:
             self._audio_buf.clear()
             self._prebuffering = True
         self.runtime.voice.gate.is_speaking = False
+        bridge = self._meet_bridge()
+        if bridge is not None and bridge.is_active_in_call:
+            bridge.flush_agent_audio()
 
     def speak_local_fallback(self, text: str) -> None:
         clean = (text or "").strip()[:320]
-        if not clean or os.name != "nt" or self.runtime.voice.gate.muted:
+        if not clean or self.runtime.voice.gate.muted:
+            return
+        bridge = self._meet_bridge()
+        if bridge is not None and bridge.is_active_in_call:
+            bridge.interact_and_learn(say_text=clean, chat_message=clean)
+            return
+        if os.name != "nt":
             return
 
         def _speak() -> None:
@@ -797,10 +890,11 @@ class LiveVoiceBridge:
                             )
 
                     mic_task = asyncio.create_task(self._stream_mic(session, send_lock))
+                    meet_audio_task = asyncio.create_task(self._stream_meet_audio(session, send_lock))
                     vid_task = asyncio.create_task(self._stream_screen(session, send_lock))
                     recv_task = asyncio.create_task(self._receive_loop(session, send_lock))
                     done, pending = await asyncio.wait(
-                        [mic_task, vid_task, recv_task],
+                        [mic_task, meet_audio_task, vid_task, recv_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for p in pending:
@@ -851,10 +945,33 @@ class LiveVoiceBridge:
         ):
             while self.running:
                 chunk = await audio_in_q.get()
+                bridge = self._meet_bridge()
+                if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
+                    continue
                 async with send_lock:
                     await session.send_realtime_input(
                         audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
                     )
+
+    async def _stream_meet_audio(self, session: Any, send_lock: asyncio.Lock) -> None:
+        """Streams remote participant audio captured inside JARVIS's Google Meet tab straight to Gemini Live."""
+        while self.running:
+            bridge = self._meet_bridge()
+            if bridge is None or not bridge.is_active_in_call:
+                await asyncio.sleep(0.15)
+                continue
+            chunk = await asyncio.to_thread(bridge.pop_remote_pcm16k, 0.05)
+            if not chunk:
+                continue
+            filtered, speech, barge_in = self.runtime.voice.gate.process_frame(chunk)
+            if barge_in:
+                self.interrupt_audio()
+            if not speech:
+                continue
+            async with send_lock:
+                await session.send_realtime_input(
+                    audio=types.Blob(data=filtered, mime_type="audio/pcm;rate=16000")
+                )
 
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
         """
@@ -1099,6 +1216,8 @@ class LiveVoiceBridge:
             "join_video_meeting",
             "control_video_meeting",
             "summarize_live_meeting",
+            "setup_agent_meeting_account",
+            "interact_with_meeting_participants",
         ):
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,

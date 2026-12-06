@@ -370,14 +370,17 @@ class JarvisMainWindow(QMainWindow):
         meet_bar = QHBoxLayout()
         self.meet_link_in = QLineEdit()
         self.meet_link_in.setPlaceholderText("Enlace o código Meet / Zoom / Teams / Jitsi (ej. abc-defg-hij)...")
-        b_meet_join = QPushButton("Unirse a Llamada (Mic/Cam OFF)")
+        b_meet_join = QPushButton("Unir JARVIS como Participante")
         b_meet_join.clicked.connect(self._join_meeting_from_ui)
+        b_meet_acct = QPushButton("Cuenta Propia JARVIS (Login)")
+        b_meet_acct.clicked.connect(self._setup_agent_meet_account_from_ui)
         b_meet_mic = QPushButton("Alternar Mic")
         b_meet_mic.clicked.connect(self._toggle_meeting_mic_from_ui)
         b_meet_leave = QPushButton("Salir de Llamada")
         b_meet_leave.clicked.connect(self._leave_meeting_from_ui)
         meet_bar.addWidget(self.meet_link_in, 2)
         meet_bar.addWidget(b_meet_join)
+        meet_bar.addWidget(b_meet_acct)
         meet_bar.addWidget(b_meet_mic)
         meet_bar.addWidget(b_meet_leave)
         eco_lay.addLayout(meet_bar)
@@ -663,12 +666,14 @@ class JarvisMainWindow(QMainWindow):
     def _refresh_ecosystem(self) -> None:
         mons = self.runtime.capture.list_monitors()
         profs = list_chrome_profiles()
+        mp_st = self.runtime.meet_participant.status()
         conns = self.runtime.integrations.list_status()
         tools = self.runtime.registry.list_specs()
         lines = [
             f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
             f"Monitores detectados ({len(mons)}): {mons[:4]}",
             f"Perfiles Chrome descubiertos: {len(profs)}",
+            f"Participante Meet Autónomo: perfil='{mp_st['profile_dir']}' | sesion_guardada={mp_st['has_saved_profile_state']} | en_llamada={mp_st['is_active_in_call']} | integrantes={mp_st['participants']}",
             "\nConectores e Integraciones Modulares:",
         ]
         for c in conns:
@@ -786,12 +791,32 @@ class JarvisMainWindow(QMainWindow):
             step_id="s1",
             correlation_id="ui",
             tool_name="join_video_meeting",
-            arguments={"link_or_code": link, "mute_mic_on_join": True, "disable_cam_on_join": True},
+            arguments={
+                "link_or_code": link,
+                "as_participant": True,
+                "participant_name": "JARVIS",
+                "mute_mic_on_join": False,
+                "disable_cam_on_join": True,
+            },
             mode=OperatingMode.OPERATOR,
         )
         out = res.output if isinstance(res.output, dict) else {}
         self.chat_log.append(
-            f"<i>[Videollamada] {out.get('platform', 'meet')}: estado={out.get('meeting_status', res.ok)}</i>"
+            f"<i>[Videollamada Participante] {out.get('platform', 'meet')}: estado={out.get('meeting_status', res.ok)}</i>"
+        )
+
+    def _setup_agent_meet_account_from_ui(self) -> None:
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id="ui_meet_acct",
+            step_id="s1",
+            correlation_id="ui",
+            tool_name="setup_agent_meeting_account",
+            arguments={"url": "https://accounts.google.com"},
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        self.chat_log.append(
+            f"<i>[Cuenta Propia JARVIS] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
         )
 
     def _toggle_meeting_mic_from_ui(self) -> None:

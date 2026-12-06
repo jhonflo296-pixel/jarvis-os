@@ -66,6 +66,7 @@ class CognitivePlanner:
                 "únete", "unete", "entra a la llamada", "entra a la reunión",
                 "entra a la reunion", "levanta la mano", "sal de la llamada",
                 "resume la reunión", "resume la reunion",
+                "participante", "cuenta aparte", "integrantes",
                 "de qué estábamos hablando", "de que estabamos hablando",
                 "de qué hablamos", "de que hablamos", "qué hablamos", "que hablamos",
                 "qué platicamos", "que platicamos", "hablamos hace un rato", "platicamos hace un rato",

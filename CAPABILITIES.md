@@ -1,8 +1,8 @@
-# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.8)
+# CAPABILITIES.md — Registro Real de Herramientas y Modos (JARVIS v2.9)
 
 Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–`R3`), `PersistentPermissionManager` (`data/permissions_state.json`), `PathSandbox` (`C:\Users\HP\.gemini\antigravity\scratch\jarvis-os\data\workspace` y rutas autorizadas) y verificación posterior en `SafeToolExecutor`.
 
-## 1. Catálogo Verificado de Herramientas Registradas (`51`)
+## 1. Catálogo Verificado de Herramientas Registradas (`53`)
 
 | Herramienta (`name`) | Nivel | Estrategia de Verificación | Descripción Operativa Real |
 | :--- | :--- | :--- | :--- |
@@ -24,8 +24,9 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `get_hardware_telemetry` | `R0` | `psutil_real_sensors` | Consulta métricas reales de CPU, RAM, disco `C:`, red, batería, GPU y sensores térmicos (sin inventar valores ausentes). |
 | `get_instant_active_tab` | `R0` | `instant_window_tab_read` | Lectura instantánea local (<1 ms vía Win32 `GetForegroundWindow`) del navegador, pestaña y ventana activa sin espera de red. |
 | `inspect_window_uia` | `R0` | `uia_controls_found` | Obtiene controles semánticos reales mediante Windows UI Automation. |
+| `interact_with_meeting_participants` | `R1` | `meet_participant_interaction` | Consulta e interactúa por voz/chat con los integrantes presentes en Google Meet y guarda nombres y experiencia social en memoria continua (`ContinuousLearningEngine` + `conversation_turns`). |
 | `interact_with_screen` | `R1` | `visual_action_post_check` | Ubica controles en pantalla con Gemini Vision grounding (`0..1000`), desliza el cursor holográfico propio de JARVIS (`JarvisAgentCursorWidget`) y ejecuta clic/teclado verificados. |
-| `join_video_meeting` | `R1` | `meeting_join` | Abre URL, código o sala de videollamada (`meet`, `zoom`, `teams`, `jitsi`, `webex`, `whereby`, `discord`), respeta bloqueos de login/CAPTCHA, desactiva micro y cámara por defecto con Vision grounding + cursor propio y confirma la entrada. |
+| `join_video_meeting` | `R1` | `meeting_join` | Por defecto (`as_participant=True`) une a JARVIS desde su sesión aislada Chrome (`data/agent_meet_profile`) como participante autónomo con micrófono/cámara virtuales WebRTC y respeto estricto de login/CAPTCHA; también soporta navegador en pantalla multiplataforma (`meet`, `zoom`, `teams`, `jitsi`, `webex`, `whereby`, `discord`). |
 | `keyboard_mouse_action` | `R1` | `win32_cursor_readback` | Control real de teclado y ratón (`move`, `click`, `double_click`, `right_click`, `scroll`, `type_text`, `hotkey`) vía Win32 `SendInput`. |
 | `learn_knowledge` | `R1` | `sqlite_and_rag_knowledge_persisted` | Aprende y capta permanentemente cualquier regla, concepto, procedimiento, preferencia o estrategia en SQLite y cuadernos RAG (`FTS5` + vectores). |
 | `list_directory` | `R0` | `dir_exists` | Lista archivos y subdirectorios dentro de una raíz autorizada por el sandbox. |
@@ -47,6 +48,7 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `search_rag_memory` | `R0` | `sqlite_fts5_vector_provenance` | Busca conocimiento con citas exactas en RAG híbrido (`FTS5` + vectores 384d) y memoria SQLite multicapa. |
 | `send_external_message` | `R2` | `none` | Prepara/envía un mensaje externo (siempre exige aprobación humana explícita `R2`). |
 | `session_search` | `R0` | `sqlite_cross_session_recall` | Recuerdo cross-session estilo Hermes Agent: busca en misiones pasadas, recuerdos, perfil y skills sin amnesia entre sesiones. |
+| `setup_agent_meeting_account` | `R1` | `agent_meet_profile_ready` | Abre el perfil aislado de Chrome propio de JARVIS (`data/agent_meet_profile`) para iniciar sesión una sola vez con su cuenta independiente de Google sin usar la cuenta personal del usuario. |
 | `simulate_future_scenarios` | `R1` | `monte_carlo_scenario_prediction` | Simula escenarios futuros Monte Carlo (`Alcista P80`, `Base P50`, `Bajista P20/VaR95`), probabilidad de éxito, plan si-entonces y decisión autónoma propia. |
 | `skill_manage` | `R1` | `hermes_skill_persisted` | Crea, auto-parcha (`patch`), lista o elimina habilidades reutilizables `SKILL.md` (`agentskills.io`) e indexa en RAG. |
 | `skill_view` | `R0` | `hermes_skill_read` | Carga bajo demanda (Progressive Disclosure) las instrucciones completas `SKILL.md` de una habilidad aprendida. |
@@ -58,7 +60,8 @@ Todas las capacidades están gobernadas por `DeterministicPolicyEngine` (`R0`–
 | `web_search` | `R0` | `playwright_search_results` | Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados estructurados. |
 | `write_text_file` | `R1` | `atomic_sha256_readback` | Crea o sobrescribe atómicamente en bytes UTF-8 dentro del sandbox conservando respaldo `.bak` y verificando hash SHA-256 exacto. |
 
-## 2. Subsistema de Voz, Visión, Persistencia (`SCHEMA_V2`) y Permisos Persistentes
+## 2. Subsistema de Voz, Visión, Persistencia (`SCHEMA_V2`) y Participante Autónomo en Meet
+- **Participante Autónomo y Puente Audio WebRTC (`tools/meet_participant.py`, `voice/live_session.py`)**: Cuando JARVIS entra como participante (`as_participant=True`), `MeetParticipantBridge` inicia una sesión Chrome dedicada (`data/agent_meet_profile`, puerto CDP local `9229..9239`), inyecta un micrófono virtual (24 kHz PCM desde `Gemini 3.8 Live`), cámara avatar en canvas y captura digital WebRTC de los demás participantes (16 kHz PCM, cero eco local por altavoces de la PC), aprendiendo quién participa y guardando su experiencia en `ContinuousLearningEngine`.
 - **Persistencia Conversacional entre Reinicios (`memory/migrations.py`, `memory/store.py`, `voice/live_session.py`, `core/orchestrator.py`, `ui/desktop.py`, `api/routes.py`)**: Cada turno de voz y chat se redacta (`redact_secrets`) y persiste en SQLite (`conversation_turns` + índice FTS5 `conversation_turns_fts`, `SCHEMA_V2`), se reinyecta automáticamente en el arranque de Gemini 3.8 Live y del orquestador de misiones, se restaura visualmente al abrir `JarvisMainWindow` y se expone en `GET /v1/conversations` y `HermesCoreEngine.search_sessions`.
 - **Voz en Vivo de Baja Latencia y Rastreo Instantáneo (`LiveVoiceBridge` + `VoiceSubsystem`)**: Sesión bidireccional `gemini-3.8-live` (voz `Orus`, 16 kHz / 24 kHz) con herramientas `NON_BLOCKING`, saludo natural variado según la hora local, rastreo de cambio de pestaña/ventana cada `120 ms` vía `send_client_content(..., turn_complete=False)`, indicador visual (`DesktopIndicatorWidget`), cursor propio (`JarvisAgentCursorWidget`), *jitter pre-buffer* de `100 ms` (`4800` bytes), captura de micrófono de `40 ms`, VAD rápido (`140 ms` / `340 ms`), reanudación de sesión (`SessionResumptionConfig`), supresión de eco y *barge-in* sostenido (`2` fotogramas, `2600` RMS).
 - **Visión Continua Segura**: Transmisión en vivo `1280x720` cuando está autorizada y captura Full-HD bajo demanda con detección de cambios y OCR local (`Windows.Media.Ocr`), bloqueando únicamente gestores de secretos nativos (`KeePass`, `1Password`, `Bitwarden`, `LastPass`, `Windows Security`, `CredentialUIBroker`, `User Account Control`) o cuando el usuario apaga `PANTALLA OFF`.

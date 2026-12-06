@@ -51,6 +51,8 @@ class DeterministicPolicyEngine:
         "join_video_meeting": "browser",
         "control_video_meeting": "keyboard_mouse",
         "summarize_live_meeting": "screen",
+        "setup_agent_meeting_account": "browser",
+        "interact_with_meeting_participants": "browser",
         "control_chrome_tabs": "browser",
         "simulate_future_scenarios": "trading_paper",
     }

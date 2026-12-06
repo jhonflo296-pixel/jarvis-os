@@ -80,6 +80,8 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
             "get_instant_active_tab",
             "join_video_meeting",
             "control_video_meeting",
+            "setup_agent_meeting_account",
+            "interact_with_meeting_participants",
         }),
         max_risk=RiskLevel.R1,
     ),

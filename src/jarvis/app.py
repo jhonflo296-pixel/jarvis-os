@@ -44,6 +44,7 @@ from jarvis.tools.hardware import (
     collect_real_hardware_telemetry,
     register_hardware_tools,
 )
+from jarvis.tools.meet_participant import MeetParticipantBridge
 from jarvis.tools.meetings import register_meeting_tools
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
@@ -132,12 +133,19 @@ class JarvisRuntime:
             event_bus=self.event_bus,
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
+        self.meet_participant = MeetParticipantBridge(
+            data_dir=self.data_dir,
+            learning=self.learning,
+            store=self.store,
+            event_bus=self.event_bus,
+        )
         register_meeting_tools(
             self.registry,
             capture_service=self.capture,
             secrets=self.secrets,
             learning=self.learning,
             event_bus=self.event_bus,
+            meet_participant=self.meet_participant,
         )
         register_memory_tools(self.registry, store=self.store, retriever=self.rag_retriever)
         register_learning_tools(self.registry, engine=self.learning)
@@ -285,6 +293,10 @@ class JarvisRuntime:
                 self.live_voice.stop()
             except Exception:
                 pass
+        try:
+            self.meet_participant.close()
+        except Exception:
+            pass
         self.orchestrator.stop_all("Apagado limpio del sistema")
         self.orchestrator.shutdown()
         self.scheduler.stop()
