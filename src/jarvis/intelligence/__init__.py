@@ -4,6 +4,10 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.intelligence.adaptive_learning import AdaptivePolicyLearner, register_adaptive_learning_tool
+from jarvis.intelligence.autonomous_inquiry import (
+    AutonomousInquiryEngine,
+    register_autonomous_inquiry_tool,
+)
 from jarvis.intelligence.autonomous_learner import AutonomousWebLearner, register_autonomous_learner_tool
 from jarvis.intelligence.business_intel import register_business_intel_tool
 from jarvis.intelligence.cognitive_engine import CognitiveReasoningEngine, register_cognitive_engine_tools
@@ -46,9 +50,12 @@ def register_intelligence_suite(
     governor: Any = None,
     memory_lifecycle: MemoryLifecycleEngine | None = None,
     adaptive_learner: AdaptivePolicyLearner | None = None,
+    capture_service: Any = None,
+    voice: Any = None,
+    cancel_token: Any = None,
     event_bus: Any = None,
     offline_only: bool = False,
-) -> None:
+) -> AutonomousInquiryEngine:
     """Registers all 13 JARVIS v3.0 + v4.0 cognitive, quant, big-data, science, RL, BI, and evaluation tools."""
     register_world_cognition_tools(registry, engine=world_model)
     register_quant_forecaster_tool(registry, paper_engine=paper_engine)
@@ -113,11 +120,25 @@ def register_intelligence_suite(
     evo_engine.load_persisted_modules()
     register_metacognition_tools(registry, retriever=retriever, store=store)
     register_cognitive_engine_tools(registry)
+    inquiry_engine = AutonomousInquiryEngine(
+        learning=learning,
+        world_model=world_model,
+        autonomous_learner=auto_learner,
+        capture_service=capture_service,
+        executor=executor,
+        voice=voice,
+        event_bus=event_bus,
+        cancel_token=cancel_token,
+        data_dir=world_model.data_dir,
+    )
+    register_autonomous_inquiry_tool(registry, engine=inquiry_engine)
+    return inquiry_engine
 
 
 __all__ = [
     "AdaptivePolicyLearner",
     "AutonomousEvolutionEngine",
+    "AutonomousInquiryEngine",
     "AutonomousWebLearner",
     "CognitiveReasoningEngine",
     "DeepWorldModelEngine",

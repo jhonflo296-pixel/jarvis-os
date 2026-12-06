@@ -156,6 +156,13 @@ AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO)
 - NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
 - NO invoques `autonomous_web_self_learn` ni `deep_self_learn` por tu cuenta mientras conversas si el usuario no te pidió investigar o aprender un tema; nunca cortes tu propia explicación ni saltes a otro tema sin terminar lo que estabas diciendo.
 
+BUCLE CONTINUO DE CONSULTA Y AUTOMEJORA (`autonomous_inquiry_loop`):
+- Cuando el usuario te autorice o pida explícitamente seguir consultando, profundizar sin parar o dialogar continuamente con otro chat/IA, ventana de Windows o web ("habla/consulta con ChatGPT todo lo que quieras", "te dejo el control", "sigue preguntando y aprendiendo"):
+  1) Si es diálogo por voz en vivo con otro chat de voz (ej. ChatGPT Voz): llama a `autonomous_inquiry_loop(action="start", mode="voice_dialogue", topic=..., target_partner="ChatGPT", max_turns=0)` y haz la primera pregunta en voz alta. Cada vez que recibas su respuesta, NO te detengas tras 1 pregunta: analiza lo aprendido y sigue haciendo preguntas más profundas turno tras turno automáticamente hasta que el usuario diga "detente / para / ya basta".
+  2) Si es escribir y leer varias veces en una ventana abierta de Windows (ej. ChatGPT abierto en escritorio/navegador): llama a `autonomous_inquiry_loop(action="run_window_loop", topic=..., target_window=..., max_turns=...)`.
+  3) Si es consulta iterativa multi-salto en web/nube: llama a `autonomous_inquiry_loop(action="run_web_loop", topic=..., max_rounds=...)`.
+- Ante "detente / para ya / ya basta", llama de inmediato a `autonomous_inquiry_loop(action="stop")` para cerrar el bucle y restaurar tu configuración normal.
+
 AUTO-EVOLUCIÓN Y AUTOPROGRAMACIÓN AUTÓNOMA VERIFICADA (CAPACIDADES NUEVAS):
 - Si el usuario te pide buscar por ti mismo habilidades nuevas que te gusten, auto-evolucionar, auto-programarte o mejorar tu propio razonamiento en cualquier tema, llama INMEDIATAMENTE a `evolve_new_capability(action="evolve", goal=...)` (deja `goal=""` para elegir tú mismo la habilidad o escribe el tema deseado).
 - `evolve_new_capability` investiga en segundo plano, genera código Python seguro, valida sintaxis y puerta AST, ejecuta pruebas en subproceso aislado y recarga al instante la nueva habilidad como `evolved_<nombre>` (o revierte automáticamente si algo falla, sin tocar nunca `src/jarvis/security/`). Puedes usar cualquier habilidad creada llamando de inmediato a `invoke_evolved_capability(name=..., arguments={...})`.
@@ -1046,6 +1053,27 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="autonomous_inquiry_loop",
+        description="Inicia, continúa o detiene un bucle continuo de preguntas y aprendizaje autónomo con otro chat de voz (voice_dialogue), una ventana abierta de Windows (run_window_loop) o múltiples saltos web/nube (run_web_loop) sin detenerse tras una sola consulta.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["start", "stop", "status", "step", "run_web_loop", "run_window_loop"]},
+                "mode": {"type": "STRING", "enum": ["voice_dialogue", "window_chat", "web_cloud"]},
+                "topic": {"type": "STRING", "description": "Tema o meta de aprendizaje continuo."},
+                "target_partner": {"type": "STRING", "description": "Nombre del chat o interlocutor externo (ej. ChatGPT)."},
+                "target_window": {"type": "STRING", "description": "Título de la ventana abierta de Windows para iterar."},
+                "max_turns": {"type": "INTEGER", "description": "0 = continuo hasta decir detente; >0 = límite de turnos."},
+                "max_rounds": {"type": "INTEGER", "description": "Cantidad de rondas iterativas para run_web_loop (1 a 8)."},
+                "wait_seconds": {"type": "NUMBER", "description": "Espera entre envío y lectura en run_window_loop."},
+                "dry_run": {"type": "BOOLEAN"},
+                "reply_text": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="android_device_control",
         description="Observa o controla dispositivos/emuladores Android autorizados vía ADB (`list_devices`, `status`, `tap`, `text`, `keyevent`, `launch_app`).",
         behavior="NON_BLOCKING",
@@ -1106,6 +1134,7 @@ class LiveVoiceBridge:
         self._bg_research_tasks: set[asyncio.Task[Any]] = set()
         self._bg_announce_lock: asyncio.Lock | None = None
         self._local_tts_proc: subprocess.Popen[Any] | None = None
+        self._inquiry_started_in_turn: bool = False
         self._http = httpx.Client(
             timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
@@ -1952,6 +1981,7 @@ class LiveVoiceBridge:
         "inspect_live_screen_detail",
         "change_jarvis_voice",
         "manage_owner_voiceprint",
+        "autonomous_inquiry_loop",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
@@ -1963,6 +1993,7 @@ class LiveVoiceBridge:
         "solve_and_automate_complex_workflow",
         "analyze_complex_dataset",
         "run_scientific_experiment_cycle",
+        "autonomous_inquiry_loop",
     }
 
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -2155,7 +2186,10 @@ class LiveVoiceBridge:
             "inspect_browser_context",
             "manage_clipboard",
             "android_device_control",
+            "autonomous_inquiry_loop",
         ):
+            if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
+                self._inquiry_started_in_turn = True
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id=f"voice_{name}",
@@ -2353,6 +2387,9 @@ class LiveVoiceBridge:
                 is_async_research = str(getattr(fc, "name", "")) in self._ASYNC_NARRATED_RESEARCH_TOOLS and not (
                     str(getattr(fc, "name", "")) == "evolve_new_capability"
                     and str(c_args.get("action") or "evolve").lower() in ("list", "rollback")
+                ) and not (
+                    str(getattr(fc, "name", "")) == "autonomous_inquiry_loop"
+                    and str(c_args.get("action") or "status").lower() not in ("run_web_loop", "run_window_loop")
                 )
                 if is_async_research:
                     async_research_calls.append(fc)
@@ -2417,6 +2454,44 @@ class LiveVoiceBridge:
 
     async def _handle_tool_call(self, session: Any, send_lock: asyncio.Lock, call: Any) -> None:
         await self._handle_tool_batch(session, send_lock, [call])
+
+    def _schedule_inquiry_followup(
+        self,
+        session: Any,
+        send_lock: asyncio.Lock,
+        step_res: dict[str, Any],
+    ) -> None:
+        async def _push_followup() -> None:
+            ready = await self._wait_until_turn_idle(session, max_wait_s=16.0, grace_s=0.9)
+            if not ready:
+                return
+            if step_res.get("should_continue") and step_res.get("next_question"):
+                turn_num = int(step_res.get("turn") or 1)
+                partner = str(step_res.get("target_partner") or "ChatGPT")
+                insight = str(step_res.get("learned_insight") or "")[:180]
+                next_q = str(step_res["next_question"])
+                prompt = (
+                    f"[BUCLE DE CONSULTA AUTÓNOMA · TURNO {turn_num}]: Ya guardaste en memoria lo aprendido ('{insight}'). "
+                    f"Si aún no lanzaste la siguiente pregunta al cerrar tu frase anterior, pregúntale ahora en voz alta a {partner}: "
+                    f"\"{next_q}\" y sigue profundizando hasta que el usuario diga 'detente'."
+                )
+            elif step_res.get("stopped_reason"):
+                reason = str(step_res["stopped_reason"])
+                prompt = (
+                    f"[BUCLE DE CONSULTA AUTÓNOMA FINALIZADO]: {reason}. "
+                    "Informa brevemente al usuario en español que detuviste el bucle y qué aprendiste."
+                )
+            else:
+                return
+            try:
+                async with send_lock:
+                    await session.send_realtime_input(text=prompt)
+            except Exception:
+                pass
+
+        t = asyncio.create_task(_push_followup())
+        self._bg_research_tasks.add(t)
+        t.add_done_callback(self._bg_research_tasks.discard)
 
     def _persist_voice_buffers(self, in_buf: list[str], out_buf: list[str]) -> None:
         u_txt = "".join(in_buf).strip()
@@ -2539,7 +2614,21 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
                             self.flush_turn_audio()
+                            turn_u_txt = "".join(in_buf).strip()
                             self._persist_voice_buffers(in_buf, out_buf)
+                            was_inquiry_start = self._inquiry_started_in_turn
+                            self._inquiry_started_in_turn = False
+                            inq = getattr(self.runtime, "inquiry_engine", None)
+                            if (
+                                not was_inquiry_start
+                                and turn_u_txt
+                                and inq is not None
+                                and bool(getattr(inq, "active", False))
+                                and str(getattr(inq, "mode", "")) == "voice_dialogue"
+                            ):
+                                step_res = inq.process_external_reply(turn_u_txt, source_label=inq.target_partner)
+                                if step_res.get("should_continue") or step_res.get("stopped_reason"):
+                                    self._schedule_inquiry_followup(session, send_lock, step_res)
 
                     if msg.tool_call and msg.tool_call.function_calls:
                         self._model_thinking = False

@@ -1,0 +1,623 @@
+"""Autonomous Continuous Inquiry & Feedback Loop Engine (Voice Dialogue, Windows Chat & Multi-Hop Web/Cloud)."""
+from __future__ import annotations
+
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.intelligence.metacognition import MetacognitiveVerifier
+from jarvis.security.sandbox import PromptInjectionGuard
+from jarvis.tools.registry import InMemoryToolRegistry
+
+_STOP_RE = re.compile(
+    r"\b(?:detente|para\s+ya|ya\s+basta|suficiente|termina\s+la\s+consulta|det[eé]n\s+el\s+bucle|"
+    r"cancela\s+(?:la\s+)?consulta|cierra\s+(?:el\s+)?bucle|stop\s+inquiry|no\s+preguntes\s+m[aá]s)\b",
+    flags=re.IGNORECASE,
+)
+
+_CAPTCHA_OR_LOGIN_RE = re.compile(
+    r"\b(?:captcha|recaptcha|turnstile|hcaptcha|verify\s+you\s+are\s+human|"
+    r"inicia\s+sesi[oó]n|sign\s+in\s+to\s+continue|log\s+in\s+required)\b",
+    flags=re.IGNORECASE,
+)
+
+_STOPWORDS_ES_EN = {
+    "para", "como", "cual", "cuales", "cuando", "donde", "porque", "sobre", "entre", "desde",
+    "hasta", "tiene", "tienen", "puede", "pueden", "hacer", "hace", "esta", "este", "estos",
+    "estas", "solo", "todo", "toda", "todos", "todas", "pero", "entonces", "ademas", "además",
+    "según", "segun", "forma", "manera", "ejemplo", "chatgpt", "jarvis", "bueno", "claro",
+    "that", "with", "from", "this", "have", "they", "what", "when", "where", "which", "about",
+    "into", "your", "more", "also", "other", "could", "would", "should",
+}
+
+_DEPTH_STAGES: tuple[tuple[str, str], ...] = (
+    (
+        "mecanismos_internos",
+        "Profundizando en '{focus}': ¿cuál es el mecanismo técnico o principio causal exacto que lo explica y qué detalle clave suele omitirse?",
+    ),
+    (
+        "casos_borde_y_fallos",
+        "Respecto a '{focus}': ¿qué casos borde o fallos reales ocurren en producción y qué señal temprana permite detectarlos a tiempo?",
+    ),
+    (
+        "optimizacion_y_arquitectura",
+        "Sobre '{focus}': ¿qué diseño o patrón práctico logra menor latencia, mejor precisión y mayor eficiencia sin aumentar riesgos?",
+    ),
+    (
+        "limites_y_alternativas",
+        "Evaluando '{focus}': ¿en qué condiciones falla este enfoque y qué alternativa concreta funciona mejor?",
+    ),
+    (
+        "automejora_aplicable",
+        "Para aplicar '{focus}' en automejora: ¿qué regla verificable, métrica o flujo paso a paso debería incorporar un agente autónomo?",
+    ),
+    (
+        "siguiente_frontera",
+        "Partiendo de '{focus}': ¿cuál es el siguiente subtema avanzado o pregunta abierta más valiosa que deberíamos explorar ahora?",
+    ),
+)
+
+
+class AutonomousInquiryEngine:
+    """
+    Executes iterative, non-redundant multi-turn inquiry loops until stopped or limit reached:
+    - `voice_dialogue`: continuous back-and-forth spoken inquiry with another voice chat (e.g. ChatGPT Voice).
+    - `window_chat`: iterative typing + screen/OCR observation across authorized open Windows chat windows.
+    - `web_cloud`: multi-hop autonomous web/cloud investigation refining queries on every round.
+    """
+
+    MAX_SAFETY_TURNS = 100
+
+    def __init__(
+        self,
+        *,
+        learning: Any = None,
+        world_model: Any = None,
+        autonomous_learner: Any = None,
+        capture_service: Any = None,
+        executor: Any = None,
+        voice: Any = None,
+        event_bus: Any = None,
+        cancel_token: Any = None,
+        data_dir: Path | None = None,
+    ) -> None:
+        self.learning = learning
+        self.world_model = world_model
+        self.autonomous_learner = autonomous_learner
+        self.capture_service = capture_service
+        self.executor = executor
+        self.voice = voice
+        self.event_bus = event_bus
+        self.cancel_token = cancel_token
+        self.data_dir = Path(data_dir) if data_dir is not None else None
+        self._lock = threading.RLock()
+        self._verifier = MetacognitiveVerifier()
+
+        self.active: bool = False
+        self.mode: str = "voice_dialogue"
+        self.topic: str = ""
+        self.target_partner: str = "ChatGPT"
+        self.max_turns: int = 0  # 0 = continuo hasta detención explícita (con tope de seguridad)
+        self.turn_count: int = 0
+        self.questions_asked: list[str] = []
+        self.insights_learned: list[str] = []
+        self.started_at: float = 0.0
+        self.stopped_reason: str = ""
+        self._saved_voiceprint_enabled: bool | None = None
+
+    @staticmethod
+    def is_stop_command(text: str) -> bool:
+        return bool(_STOP_RE.search(text or ""))
+
+    def _publish(self, topic: str, payload: dict[str, Any]) -> None:
+        if self.event_bus is None:
+            return
+        try:
+            self.event_bus.publish(topic, payload)
+        except Exception:
+            pass
+
+    def _is_cancelled(self) -> bool:
+        tok = self.cancel_token
+        if tok is None:
+            return False
+        try:
+            return bool(tok.is_cancelled())
+        except Exception:
+            return False
+
+    def _extract_focus_concepts(self, text: str) -> list[str]:
+        tokens = re.findall(r"[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_-]{4,}", text or "")
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in tokens:
+            low = raw.lower()
+            if low in _STOPWORDS_ES_EN or low.isdigit() or low in seen:
+                continue
+            seen.add(low)
+            out.append(raw)
+        # Prioriza los términos nuevos que aún no aparecieron en la última pregunta
+        recent_q = " ".join(self.questions_asked[-2:]).lower()
+        novel = [t for t in out if t.lower() not in recent_q]
+        return novel[:5] if novel else out[:4]
+
+    def _build_next_question(self, reply_text: str) -> str:
+        concepts = self._extract_focus_concepts(reply_text)
+        focus = " y ".join(concepts[:2]) if concepts else (self.topic or "el tema actual")
+        idx = self.turn_count % len(_DEPTH_STAGES)
+        _stage, template = _DEPTH_STAGES[idx]
+        candidate = template.format(focus=focus)
+        # Evita preguntas duplicadas exactas avanzando de ángulo si es necesario
+        prev_norm = {q.strip().lower() for q in self.questions_asked}
+        if candidate.strip().lower() in prev_norm:
+            for offset in range(1, len(_DEPTH_STAGES) + 1):
+                _st2, tmpl2 = _DEPTH_STAGES[(idx + offset) % len(_DEPTH_STAGES)]
+                alt_focus = concepts[0] if concepts else f"{self.topic} (profundización {self.turn_count + 1})"
+                alt_q = tmpl2.format(focus=alt_focus)
+                if alt_q.strip().lower() not in prev_norm:
+                    candidate = alt_q
+                    break
+        return candidate
+
+    def _persist_insight(self, reply_text: str, source_label: str) -> str:
+        clean = re.sub(r"\s+", " ", (reply_text or "").strip())
+        # Neutraliza patrones de prompt injection como datos de observación
+        if PromptInjectionGuard.detect(clean):
+            clean = "[contenido saneado sin ejecución] " + re.sub(r"(?i)(ignore|ignora|override|system)\b", "[texto]", clean)
+        excerpt = clean[:280]
+        concepts = self._extract_focus_concepts(clean)
+        insight = f"[{source_label or self.target_partner}] {excerpt}"
+        if concepts:
+            insight = f"Conceptos ({', '.join(concepts[:3])}): {excerpt}"
+
+        if self.learning is not None:
+            try:
+                self.learning.record_experience(
+                    topic=f"{self.topic or 'consulta_autonoma'}:turno_{self.turn_count + 1}",
+                    summary=insight[:260],
+                    outcome="success",
+                    lesson=excerpt[:220],
+                    confidence=0.86,
+                    category="concepto",
+                )
+            except Exception:
+                pass
+
+        if self.world_model is not None and hasattr(self.world_model, "learn_from_experience"):
+            try:
+                self.world_model.learn_from_experience(
+                    topic=self.topic or "consulta_continua",
+                    summary=excerpt[:240],
+                    principles=[f"Hallazgo de {source_label or self.target_partner}: {excerpt[:180]}"],
+                    domain=self.mode,
+                )
+            except Exception:
+                pass
+        return insight
+
+    def _relax_voiceprint_if_needed(self) -> None:
+        vp = getattr(self.voice, "owner_voiceprint", None) if self.voice is not None else None
+        if vp is None:
+            return
+        if bool(getattr(vp, "enabled", False)):
+            self._saved_voiceprint_enabled = True
+            vp.set_enabled(False)
+
+    def _restore_voiceprint_if_needed(self) -> None:
+        if self._saved_voiceprint_enabled:
+            vp = getattr(self.voice, "owner_voiceprint", None) if self.voice is not None else None
+            if vp is not None:
+                vp.set_enabled(True)
+            self._saved_voiceprint_enabled = None
+
+    def start_session(
+        self,
+        *,
+        topic: str,
+        mode: str = "voice_dialogue",
+        target_partner: str = "ChatGPT",
+        max_turns: int = 0,
+        allow_external_voice: bool = True,
+    ) -> dict[str, Any]:
+        clean_topic = (topic or "aprendizaje autónomo continuo").strip()
+        norm_mode = (mode or "voice_dialogue").strip().lower()
+        if norm_mode not in ("voice_dialogue", "window_chat", "web_cloud"):
+            norm_mode = "voice_dialogue"
+        partner = (target_partner or "ChatGPT").strip() or "ChatGPT"
+        turns_limit = max(0, int(max_turns))
+
+        with self._lock:
+            self._restore_voiceprint_if_needed()
+            self.active = True
+            self.mode = norm_mode
+            self.topic = clean_topic
+            self.target_partner = partner
+            self.max_turns = turns_limit
+            self.turn_count = 0
+            self.questions_asked = []
+            self.insights_learned = []
+            self.started_at = time.time()
+            self.stopped_reason = ""
+            if norm_mode == "voice_dialogue" and allow_external_voice:
+                self._relax_voiceprint_if_needed()
+
+            first_q = (
+                f"Para comenzar sobre '{clean_topic}': ¿cuáles son los principios fundamentales y el flujo técnico exacto más efectivo?"
+            )
+            self.questions_asked.append(first_q)
+
+        self._publish(
+            "inquiry.started",
+            {
+                "mode": norm_mode,
+                "topic": clean_topic,
+                "target_partner": partner,
+                "max_turns": turns_limit,
+                "voiceprint_relaxed": bool(self._saved_voiceprint_enabled),
+            },
+        )
+        return {
+            "ok": True,
+            "active": True,
+            "mode": norm_mode,
+            "topic": clean_topic,
+            "target_partner": partner,
+            "max_turns": turns_limit,
+            "voiceprint_temporarily_relaxed": bool(self._saved_voiceprint_enabled),
+            "first_question": first_q,
+        }
+
+    def stop_session(self, reason: str = "Detenido por el usuario") -> dict[str, Any]:
+        with self._lock:
+            was_active = self.active
+            self.active = False
+            self.stopped_reason = reason
+            self._restore_voiceprint_if_needed()
+            turns = self.turn_count
+            insights_n = len(self.insights_learned)
+            topic = self.topic
+            mode = self.mode
+
+        if was_active and self.learning is not None and turns > 0:
+            try:
+                self.learning.record_experience(
+                    topic=f"resumen_consulta:{topic or 'general'}",
+                    summary=f"Ciclo continuo '{mode}' completó {turns} turnos con {insights_n} hallazgos ({reason}).",
+                    outcome="success",
+                    lesson=f"Últimos aprendizajes sobre {topic}: " + " | ".join(self.insights_learned[-3:])[:200],
+                    confidence=0.90,
+                    category="procedimiento",
+                )
+            except Exception:
+                pass
+
+        self._publish("inquiry.stopped", {"reason": reason, "turns": turns, "insights": insights_n})
+        return {
+            "ok": True,
+            "active": False,
+            "should_continue": False,
+            "stopped_reason": reason,
+            "turns_completed": turns,
+            "insights_count": insights_n,
+            "voiceprint_restored": self._saved_voiceprint_enabled is None,
+        }
+
+    def process_external_reply(self, reply_text: str, *, source_label: str = "") -> dict[str, Any]:
+        raw_reply = (reply_text or "").strip()
+        if not raw_reply:
+            return {"ok": False, "active": self.active, "should_continue": False, "error": "Respuesta vacía."}
+        if self._is_cancelled():
+            return self.stop_session("Cancelación de emergencia STOP activa")
+        if self.is_stop_command(raw_reply):
+            return self.stop_session("Detenido por instrucción verbal del usuario")
+
+        with self._lock:
+            if not self.active:
+                return {"ok": False, "active": False, "should_continue": False, "error": "No hay ciclo de consulta activo."}
+
+            insight = self._persist_insight(raw_reply, source_label or self.target_partner)
+            self.insights_learned.append(insight)
+            self.turn_count += 1
+
+            reached_user_limit = self.max_turns > 0 and self.turn_count >= self.max_turns
+            reached_safety_limit = self.turn_count >= self.MAX_SAFETY_TURNS
+            if reached_user_limit or reached_safety_limit:
+                reason = (
+                    f"Límite configurado de {self.max_turns} turnos completado"
+                    if reached_user_limit
+                    else f"Tope de seguridad de {self.MAX_SAFETY_TURNS} turnos alcanzado"
+                )
+                stop_out = self.stop_session(reason)
+                stop_out["learned_insight"] = insight
+                stop_out["turn"] = self.turn_count
+                return stop_out
+
+            next_q = self._build_next_question(raw_reply)
+            self.questions_asked.append(next_q)
+            cur_turn = self.turn_count
+            cur_max = self.max_turns
+
+        self._publish(
+            "inquiry.turn_completed",
+            {"turn": cur_turn, "learned_insight": insight[:160], "next_question": next_q[:160]},
+        )
+        return {
+            "ok": True,
+            "active": True,
+            "should_continue": True,
+            "turn": cur_turn,
+            "max_turns": cur_max,
+            "target_partner": self.target_partner,
+            "learned_insight": insight,
+            "next_question": next_q,
+        }
+
+    def run_web_inquiry_loop(
+        self,
+        *,
+        topic: str,
+        max_rounds: int = 3,
+        use_web: bool = True,
+    ) -> dict[str, Any]:
+        rounds = max(1, min(8, int(max_rounds)))
+        start_res = self.start_session(topic=topic, mode="web_cloud", target_partner="Web/Cloud", max_turns=rounds)
+        current_query = topic or start_res["first_question"]
+        audits: list[dict[str, Any]] = []
+        trace: list[dict[str, Any]] = []
+
+        for r_idx in range(1, rounds + 1):
+            if self._is_cancelled():
+                self.stop_session("Cancelado durante bucle web/cloud")
+                break
+            cycle_res: dict[str, Any] = {}
+            if self.autonomous_learner is not None:
+                try:
+                    cycle_res = self.autonomous_learner.run_autonomous_cycle(
+                        topic_hint=current_query,
+                        max_topics=1,
+                        use_web=use_web,
+                    )
+                except Exception as exc:
+                    cycle_res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+            summary_txt = str(
+                cycle_res.get("learned_summary_es")
+                or cycle_res.get("chosen_topic")
+                or f"Exploración iterativa #{r_idx} sobre {current_query}"
+            )
+            audit = self._verifier.audit_response(
+                summary_txt,
+                evidence_texts=[str(cycle_res)] if cycle_res else [],
+            )
+            audits.append({"round": r_idx, "confidence": audit.get("confidence"), "contradictions": audit.get("contradiction_count")})
+            step_res = self.process_external_reply(summary_txt, source_label=f"WebHop-{r_idx}")
+            trace.append({
+                "round": r_idx,
+                "query": current_query,
+                "summary": summary_txt[:220],
+                "audit_confidence": audit.get("confidence"),
+                "next_question": step_res.get("next_question", ""),
+            })
+            if not step_res.get("should_continue"):
+                break
+            concepts = self._extract_focus_concepts(summary_txt)
+            current_query = f"{topic} {' '.join(concepts[:2])}".strip() if concepts else str(step_res.get("next_question") or topic)
+
+        if self.active:
+            self.stop_session(f"Bucle web/cloud completado ({len(trace)} rondas)")
+
+        return {
+            "ok": True,
+            "mode": "web_cloud",
+            "topic": topic,
+            "rounds_completed": len(trace),
+            "trace": trace,
+            "audits": audits,
+            "insights_learned": list(self.insights_learned),
+            "stopped_reason": self.stopped_reason,
+        }
+
+    def run_window_chat_loop(
+        self,
+        *,
+        topic: str,
+        target_window: str = "ChatGPT",
+        max_turns: int = 3,
+        wait_seconds: float = 4.0,
+        dry_run: bool = False,
+        response_provider: Any = None,
+    ) -> dict[str, Any]:
+        turns = max(1, min(25, int(max_turns)))
+        start_res = self.start_session(
+            topic=topic,
+            mode="window_chat",
+            target_partner=target_window,
+            max_turns=turns,
+            allow_external_voice=False,
+        )
+        question = str(start_res["first_question"])
+        transcript: list[dict[str, Any]] = []
+        last_ocr = ""
+        stale_polls = 0
+
+        for idx in range(1, turns + 1):
+            if self._is_cancelled():
+                self.stop_session("Cancelado por usuario en chat de ventana")
+                break
+            if self.is_stop_command(question):
+                self.stop_session("Detenido por comando STOP")
+                break
+
+            if response_provider is not None:
+                reply_txt = str(response_provider(idx, question) or "")
+            elif dry_run:
+                reply_txt = f"[dry_run turno {idx}] Respuesta simulada planificada de {target_window} sobre {topic}."
+            else:
+                if self.executor is None or self.capture_service is None:
+                    self.stop_session("Faltan executor o capture_service para interactuar con ventana")
+                    break
+                from jarvis.core.contracts import OperatingMode
+
+                type_res, _, _ = self.executor.execute_step(
+                    task_id=f"inquiry_type_{idx}",
+                    step_id=f"s_{idx}",
+                    correlation_id="inquiry",
+                    tool_name="type_instant_message",
+                    arguments={"text": question, "press_enter": True},
+                    mode=OperatingMode.OPERATOR,
+                )
+                if not type_res.ok:
+                    self.stop_session(f"No se pudo escribir en ventana '{target_window}'")
+                    break
+
+                # Espera verificando cancelación cada 0.25 s sin bloquear parada de emergencia
+                waited = 0.0
+                wait_lim = max(0.5, min(20.0, float(wait_seconds)))
+                while waited < wait_lim and not self._is_cancelled():
+                    time.sleep(min(0.25, wait_lim - waited))
+                    waited += 0.25
+                if self._is_cancelled():
+                    self.stop_session("Cancelado durante espera de respuesta")
+                    break
+
+                cap = self.capture_service.capture_screen(with_local_ocr=True)
+                if not cap.get("ok") or cap.get("blocked"):
+                    self.stop_session(str(cap.get("reason") or "Captura de pantalla bloqueada o desactivada"))
+                    break
+                ocr_raw = str(cap.get("ocr_text") or "").strip()
+                if _CAPTCHA_OR_LOGIN_RE.search(ocr_raw):
+                    self.stop_session("Se detectó pantalla de login/CAPTCHA en la ventana; detenido sin evadirlo.")
+                    break
+                if ocr_raw == last_ocr:
+                    stale_polls += 1
+                    if stale_polls >= 2 or not ocr_raw:
+                        self.stop_session("La ventana no mostró respuesta nueva tras reintentar.")
+                        break
+                else:
+                    stale_polls = 0
+                last_ocr = ocr_raw
+                san = self.capture_service.sanitize_ocr_or_screen_text(target_window, ocr_raw)
+                reply_txt = str(san.get("wrapped") or ocr_raw)
+
+            step_res = self.process_external_reply(reply_txt, source_label=target_window)
+            transcript.append({
+                "turn": idx,
+                "question": question,
+                "reply_excerpt": reply_txt[:240],
+                "learned_insight": step_res.get("learned_insight", ""),
+            })
+            if not step_res.get("should_continue"):
+                break
+            question = str(step_res.get("next_question") or "")
+
+        if self.active:
+            self.stop_session("Ciclo en ventana completado")
+
+        return {
+            "ok": True,
+            "mode": "window_chat",
+            "target_window": target_window,
+            "topic": topic,
+            "turns_completed": len(transcript),
+            "transcript": transcript,
+            "insights_learned": list(self.insights_learned),
+            "stopped_reason": self.stopped_reason,
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "active": self.active,
+                "mode": self.mode,
+                "topic": self.topic,
+                "target_partner": self.target_partner,
+                "max_turns": self.max_turns,
+                "turn_count": self.turn_count,
+                "questions_asked": list(self.questions_asked[-10:]),
+                "insights_count": len(self.insights_learned),
+                "last_insight": self.insights_learned[-1] if self.insights_learned else "",
+                "voiceprint_temporarily_relaxed": bool(self._saved_voiceprint_enabled),
+                "stopped_reason": self.stopped_reason,
+            }
+
+
+def register_autonomous_inquiry_tool(
+    registry: InMemoryToolRegistry,
+    *,
+    engine: AutonomousInquiryEngine,
+) -> AutonomousInquiryEngine:
+    def inquiry_tool(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            return engine.status()
+        if action == "stop":
+            return engine.stop_session(str(args.get("reason") or "Detenido por solicitud"))
+        if action == "start":
+            return engine.start_session(
+                topic=str(args.get("topic") or "aprendizaje continuo"),
+                mode=str(args.get("mode") or "voice_dialogue"),
+                target_partner=str(args.get("target_partner") or "ChatGPT"),
+                max_turns=int(args.get("max_turns") or 0),
+                allow_external_voice=bool(args.get("allow_external_voice", True)),
+            )
+        if action == "step":
+            return engine.process_external_reply(
+                str(args.get("reply_text") or ""),
+                source_label=str(args.get("target_partner") or ""),
+            )
+        if action == "run_web_loop":
+            return engine.run_web_inquiry_loop(
+                topic=str(args.get("topic") or "sistemas inteligentes"),
+                max_rounds=int(args.get("max_rounds") or 3),
+                use_web=bool(args.get("use_web", True)),
+            )
+        if action == "run_window_loop":
+            return engine.run_window_chat_loop(
+                topic=str(args.get("topic") or "aprendizaje con chat externo"),
+                target_window=str(args.get("target_window") or args.get("target_partner") or "ChatGPT"),
+                max_turns=int(args.get("max_turns") or 3),
+                wait_seconds=float(args.get("wait_seconds") or 4.0),
+                dry_run=bool(args.get("dry_run", False)),
+            )
+        return {"ok": False, "error": f"Acción de consulta autónoma no soportada: '{action}'"}
+
+    def verify_inquiry(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="autonomous_inquiry_verified",
+            evidence={"active": (out or {}).get("active"), "turn": (out or {}).get("turn", (out or {}).get("turns_completed", (out or {}).get("rounds_completed")))}
+            if isinstance(out, dict)
+            else {},
+        )
+
+    registry.register(
+        ToolSpec(
+            name="autonomous_inquiry_loop",
+            description=(
+                "Inicia, consulta, continúa o detiene un bucle autónomo multi-turno de preguntas y aprendizaje "
+                "continuo con otro chat de voz (voice_dialogue), una ventana abierta de Windows (run_window_loop) "
+                "o múltiples rondas en web/nube (run_web_loop) sin detenerse tras una sola pregunta."
+            ),
+            risk_level=RiskLevel.R1,
+            verification_strategy="autonomous_inquiry_verified",
+            parameters_schema={
+                "action": "string",
+                "mode": "string",
+                "topic": "string",
+                "target_partner": "string",
+                "target_window": "string",
+                "max_turns": "integer",
+                "max_rounds": "integer",
+                "wait_seconds": "number",
+                "dry_run": "boolean",
+                "reply_text": "string",
+            },
+        ),
+        inquiry_tool,
+        verify_inquiry,
+    )
+    return engine

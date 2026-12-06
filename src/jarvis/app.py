@@ -281,7 +281,7 @@ class JarvisRuntime:
         )
         self.orchestrator.governor = self.governor
         self.orchestrator.adaptive_learner = self.adaptive_learner
-        register_intelligence_suite(
+        self.inquiry_engine = register_intelligence_suite(
             self.registry,
             sandbox=self.sandbox,
             world_model=self.world_model,
@@ -299,6 +299,9 @@ class JarvisRuntime:
             governor=self.governor,
             memory_lifecycle=self.memory_lifecycle,
             adaptive_learner=self.adaptive_learner,
+            capture_service=self.capture,
+            voice=self.voice,
+            cancel_token=self.cancel_token,
             event_bus=self.event_bus,
             offline_only=config.offline_only,
         )
@@ -375,6 +378,11 @@ class JarvisRuntime:
             self.meet_participant.close()
         except Exception:
             pass
+        if getattr(self, "inquiry_engine", None) is not None and self.inquiry_engine.active:
+            try:
+                self.inquiry_engine.stop_session("Apagado limpio del sistema")
+            except Exception:
+                pass
         self.orchestrator.stop_all("Apagado limpio del sistema")
         self.orchestrator.shutdown()
         self.scheduler.stop()

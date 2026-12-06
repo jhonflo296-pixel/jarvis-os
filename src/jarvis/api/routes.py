@@ -248,6 +248,19 @@ class CognitionSimulateBody(BaseModel):
     trials: int = 200
 
 
+class InquiryLoopBody(BaseModel):
+    action: str = "status"
+    mode: str = "voice_dialogue"
+    topic: str = ""
+    target_partner: str = "ChatGPT"
+    target_window: str = "ChatGPT"
+    max_turns: int = 0
+    max_rounds: int = 3
+    wait_seconds: float = 4.0
+    dry_run: bool = False
+    reply_text: str = ""
+
+
 class ScientificExperimentBody(BaseModel):
     problem: str
     null_hypothesis: str = ""
@@ -637,6 +650,28 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             mode=OperatingMode.OPERATOR,
         )
         return res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+
+    @app.get("/v1/intelligence/inquiry/status", dependencies=[auth_dep])
+    def intelligence_inquiry_status() -> dict[str, Any]:
+        eng = getattr(runtime, "inquiry_engine", None)
+        if eng is None:
+            return {"ok": True, "active": False, "mode": "none"}
+        return eng.status()
+
+    @app.post("/v1/intelligence/inquiry", dependencies=[auth_dep])
+    def intelligence_inquiry(body: InquiryLoopBody) -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_inquiry_loop",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="autonomous_inquiry_loop",
+            arguments=body.model_dump(),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
 
     @app.post("/v1/trading/quant-forecast", dependencies=[auth_dep])
     def trading_quant_forecast(body: QuantForecastBody) -> dict[str, Any]:
