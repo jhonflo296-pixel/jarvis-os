@@ -265,6 +265,66 @@ class SupervisedSelfImprovementEngine:
             "security_kernel_immutable": True,
         }
 
+    def run_continuous_health_check(
+        self,
+        *,
+        resilience_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructive periodic audit combining AST, git rollback readiness, opportunities, and resilience."""
+        audit = self.audit_codebase()
+        ckpt = self.checkpoint_status()
+        opp = self.detect_improvement_opportunities()
+        res_snap = dict(resilience_snapshot or {})
+
+        open_circuits = len(res_snap.get("open_circuits") or [])
+        injection_hits = int(res_snap.get("injection_hits") or 0)
+        large_fn_count = len(audit.get("large_functions_candidates") or [])
+        rollback_ready = bool(ckpt.get("rollback_ready"))
+
+        score = 1.0
+        if not rollback_ready:
+            score -= 0.15
+        score -= min(0.25, large_fn_count * 0.025)
+        score -= min(0.35, open_circuits * 0.12)
+        if injection_hits > 0:
+            score -= min(0.15, injection_hits * 0.03)
+        health_score = round(max(0.0, min(1.0, score)), 3)
+
+        recommended_actions: list[dict[str, Any]] = []
+        if open_circuits > 0:
+            recommended_actions.append({
+                "kind": "circuit_breaker_alert",
+                "detail": f"{open_circuits} herramienta(s) con circuito abierto temporalmente.",
+                "requires_human_r2_approval": True,
+            })
+        if injection_hits > 0:
+            recommended_actions.append({
+                "kind": "security_quarantine_review",
+                "detail": f"{injection_hits} intento(s) de inyección puestos en cuarentena.",
+                "requires_human_r2_approval": True,
+            })
+        for item in opp.get("opportunities", [])[:3]:
+            recommended_actions.append({
+                "kind": "refactor_candidate",
+                "target": item.get("file"),
+                "symbol": item.get("symbol"),
+                "detail": item.get("suggested_improvement"),
+                "requires_human_r2_approval": True,
+            })
+
+        return {
+            "ok": True,
+            "action": "continuous_health_check",
+            "health_score": health_score,
+            "files_scanned": audit.get("files_scanned", 0),
+            "rollback_ready": rollback_ready,
+            "opportunities_count": opp.get("opportunities_count", 0),
+            "resilience": res_snap,
+            "recommended_actions": recommended_actions,
+            "requires_human_r2_approval": True,
+            "security_kernel_immutable": True,
+        }
+
 
 def register_self_improvement_tool(
     registry: InMemoryToolRegistry,
@@ -294,6 +354,9 @@ def register_self_improvement_tool(
             )
         if act == "detect_improvement_opportunities":
             return engine.detect_improvement_opportunities()
+        if act == "continuous_health_check":
+            res_snap = args.get("resilience_snapshot") if isinstance(args.get("resilience_snapshot"), dict) else None
+            return engine.run_continuous_health_check(resilience_snapshot=res_snap)
         return {"ok": False, "error": f"Acción de automejora no soportada: {act}"}
 
     def verify_si(_args: dict[str, Any], out: Any) -> VerificationResult:

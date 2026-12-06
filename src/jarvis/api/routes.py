@@ -238,6 +238,19 @@ class CognitionAuditBody(BaseModel):
     candidate_text: str
     evidence_texts: list[str] = []
     known_facts: list[str] = []
+
+
+class AdaptationObserveBody(BaseModel):
+    text: str
+    channel: str = "api"
+    domain: str = "general"
+    active_strategy: str = "default"
+    context: dict[str, Any] | None = None
+
+
+class ResilienceInspectBody(BaseModel):
+    text: str = ""
+    source: str = "api"
     source_timestamps: dict[str, str] | None = None
 
 
@@ -977,5 +990,36 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
         if not res.ok or not out.get("ok"):
             raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
         return out
+
+    @app.post("/v1/adaptation/observe", dependencies=[auth_dep])
+    def adaptation_observe(body: AdaptationObserveBody) -> dict[str, Any]:
+        out = runtime.realtime_adapter.observe_interaction(
+            body.text,
+            channel=body.channel,
+            domain=body.domain,
+            active_strategy=body.active_strategy,
+            context=body.context,
+        )
+        if not out.get("ok"):
+            status_code = 429 if out.get("rate_limited") else 400
+            raise HTTPException(status_code=status_code, detail=out.get("error") or "Error al observar interacción")
+        return out
+
+    @app.get("/v1/adaptation/status", dependencies=[auth_dep])
+    def adaptation_status() -> dict[str, Any]:
+        return runtime.realtime_adapter.status()
+
+    @app.post("/v1/resilience/inspect", dependencies=[auth_dep])
+    def resilience_inspect(body: ResilienceInspectBody) -> dict[str, Any]:
+        insp = (
+            runtime.realtime_adapter.resilience.inspect_input(body.text, source=body.source)
+            if body.text.strip()
+            else None
+        )
+        return {
+            "ok": True,
+            "inspection": insp,
+            "snapshot": runtime.realtime_adapter.resilience.snapshot(),
+        }
 
     return app

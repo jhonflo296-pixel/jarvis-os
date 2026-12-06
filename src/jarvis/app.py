@@ -22,6 +22,7 @@ from jarvis.intelligence import (
     AdaptivePolicyLearner,
     DeepWorldModelEngine,
     MemoryLifecycleEngine,
+    RealtimeAdaptationEngine,
     register_intelligence_suite,
 )
 from jarvis.memory.ingestion import RagIngestionPipeline
@@ -279,6 +280,15 @@ class JarvisRuntime:
             learning=self.learning,
             world_model=self.world_model,
         )
+        self.realtime_adapter = RealtimeAdaptationEngine(
+            data_dir=self.data_dir,
+            adaptive_learner=self.adaptive_learner,
+            learning=self.learning,
+            hermes=self.hermes,
+            voice=self.voice,
+            event_bus=self.event_bus,
+            audit=self.audit,
+        )
         self.orchestrator.governor = self.governor
         self.orchestrator.adaptive_learner = self.adaptive_learner
         self.inquiry_engine = register_intelligence_suite(
@@ -304,6 +314,7 @@ class JarvisRuntime:
             cancel_token=self.cancel_token,
             event_bus=self.event_bus,
             offline_only=config.offline_only,
+            realtime_adapter=self.realtime_adapter,
         )
         self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
 

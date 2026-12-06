@@ -16,6 +16,13 @@ from jarvis.intelligence.data_analytics import register_data_analytics_tool
 from jarvis.intelligence.metacognition import MetacognitiveVerifier, register_metacognition_tools
 from jarvis.intelligence.neuro_symbolic import register_neuro_symbolic_tool
 from jarvis.intelligence.quant_forecaster import register_quant_forecaster_tool
+from jarvis.intelligence.realtime_adaptation import (
+    EmotionalToneAdapter,
+    ProactiveAnticipationCoordinator,
+    RealtimeAdaptationEngine,
+    ResilienceGuard,
+    register_realtime_adaptation_tools,
+)
 from jarvis.intelligence.scientific_method import register_scientific_method_tool
 from jarvis.intelligence.scientific_research import register_scientific_research_tool
 from jarvis.intelligence.self_evolution import AutonomousEvolutionEngine, register_self_evolution_tools
@@ -55,6 +62,7 @@ def register_intelligence_suite(
     cancel_token: Any = None,
     event_bus: Any = None,
     offline_only: bool = False,
+    realtime_adapter: RealtimeAdaptationEngine | None = None,
 ) -> AutonomousInquiryEngine:
     """Registers all 13 JARVIS v3.0 + v4.0 cognitive, quant, big-data, science, RL, BI, and evaluation tools."""
     register_world_cognition_tools(registry, engine=world_model)
@@ -120,6 +128,8 @@ def register_intelligence_suite(
     evo_engine.load_persisted_modules()
     register_metacognition_tools(registry, retriever=retriever, store=store)
     register_cognitive_engine_tools(registry)
+    if realtime_adapter is not None:
+        register_realtime_adaptation_tools(registry, engine=realtime_adapter)
     inquiry_engine = AutonomousInquiryEngine(
         learning=learning,
         world_model=world_model,
@@ -142,8 +152,13 @@ __all__ = [
     "AutonomousWebLearner",
     "CognitiveReasoningEngine",
     "DeepWorldModelEngine",
+    "EmotionalToneAdapter",
     "MemoryLifecycleEngine",
     "MetacognitiveVerifier",
+    "ProactiveAnticipationCoordinator",
+    "RealtimeAdaptationEngine",
+    "ResilienceGuard",
     "SupervisedSelfImprovementEngine",
     "register_intelligence_suite",
+    "register_realtime_adaptation_tools",
 ]

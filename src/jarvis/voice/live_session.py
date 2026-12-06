@@ -1125,6 +1125,21 @@ VOICE_TOOLS = [
             "required": ["action"],
         },
     ),
+    types.FunctionDeclaration(
+        name="realtime_behavior_adaptation",
+        description="Consulta o registra adaptación conductual, tono, sugerencias proactivas no intrusivas y estado de resiliencia en tiempo real.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["status", "observe", "proactive_check", "resilience_inspect"]},
+                "text": {"type": "STRING"},
+                "domain": {"type": "STRING"},
+                "active_strategy": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
 ]
 
 
@@ -2031,6 +2046,14 @@ class LiveVoiceBridge:
     }
 
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        adapter = getattr(self.runtime, "realtime_adapter", None)
+        resilience = getattr(adapter, "resilience", None) if adapter is not None else None
+        if resilience is not None and name != "realtime_behavior_adaptation" and resilience.is_circuit_open(name):
+            return {
+                "ok": False,
+                "circuit_open": True,
+                "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
+            }
         if name == "manage_owner_voiceprint":
             vp = getattr(self.runtime.voice, "owner_voiceprint", None)
             if vp is None:
@@ -2064,11 +2087,13 @@ class LiveVoiceBridge:
                 }
             req_voice = str(args.get("voice_name") or "").strip()
             req_mood = str(args.get("mood") or "").strip()
-            chosen_mood = (
-                self.runtime.voice.set_mood(req_mood)
-                if req_mood and hasattr(self.runtime.voice, "set_mood")
-                else str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
-            )
+            if req_mood and hasattr(self.runtime.voice, "set_mood"):
+                chosen_mood = self.runtime.voice.set_mood(req_mood)
+                ra = getattr(self.runtime, "realtime_adapter", None)
+                if ra is not None and hasattr(ra, "set_user_locked_mood"):
+                    ra.set_user_locked_mood(True)
+            else:
+                chosen_mood = str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
             chosen_voice = (
                 self.switch_voice(req_voice)
                 if req_voice
@@ -2168,6 +2193,21 @@ class LiveVoiceBridge:
                 mode=OperatingMode.OPERATOR,
             )
             return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
+        if name in ("get_hardware_telemetry", "realtime_behavior_adaptation"):
+            # Fast-path síncrono en memoria (sin salto de threadpool) manteniendo Policy + Audit en executor.
+            fast_res, _, _ = self.runtime.executor.execute_step(
+                task_id=f"voice_fast_{name}",
+                step_id="s_fast",
+                correlation_id="voice",
+                tool_name=name,
+                arguments=args,
+                mode=OperatingMode.OPERATOR,
+            )
+            return fast_res.output if isinstance(fast_res.output, dict) else {
+                "ok": fast_res.ok,
+                "output": fast_res.output,
+                "error": fast_res.error.message if fast_res.error else "",
+            }
         if name in (
             "interact_with_screen",
             "switch_trading_chart",
@@ -2207,7 +2247,6 @@ class LiveVoiceBridge:
             "run_business_and_fraud_intel",
             "supervised_self_improve",
             "evaluate_cognitive_maturity",
-            "get_hardware_telemetry",
             "manage_window",
             "list_processes",
             "diagnose_system_errors",
@@ -2250,12 +2289,31 @@ class LiveVoiceBridge:
             in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability", "send_whatsapp_voice_note")
             else 25.0
         )
+        t0 = time.perf_counter()
         try:
             res = await asyncio.wait_for(self._run_voice_tool_body(str(call.name), args), timeout=timeout_s)
         except asyncio.TimeoutError:
             res = {"ok": False, "error": f"Tiempo de espera agotado en {call.name}"}
         except Exception as exc:
             res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            telemetry = getattr(self.runtime.voice, "latency_telemetry", None)
+            if telemetry is not None:
+                try:
+                    telemetry.record("tool_exec_ms", elapsed_ms)
+                except Exception:
+                    pass
+
+        adapter = getattr(self.runtime, "realtime_adapter", None)
+        resilience = getattr(adapter, "resilience", None) if adapter is not None else None
+        if resilience is not None and not (isinstance(res, dict) and res.get("circuit_open")):
+            tool_ok = isinstance(res, dict) and bool(res.get("ok", True)) and not bool(res.get("error"))
+            err_msg = str(res.get("error") or "") if isinstance(res, dict) else ""
+            try:
+                resilience.record_tool_outcome(str(call.name), tool_ok, error=err_msg)
+            except Exception:
+                pass
 
         fr_kwargs: dict[str, Any] = {
             "id": getattr(call, "id", None),
@@ -2631,6 +2689,12 @@ class LiveVoiceBridge:
                             self.flush_turn_audio()
                             turn_u_txt = "".join(in_buf).strip()
                             self._persist_voice_buffers(in_buf, out_buf)
+                            ra = getattr(self.runtime, "realtime_adapter", None)
+                            if turn_u_txt and ra is not None:
+                                try:
+                                    ra.observe_interaction(turn_u_txt, channel="voice")
+                                except Exception:
+                                    pass
                             was_inquiry_start = self._inquiry_started_in_turn
                             self._inquiry_started_in_turn = False
                             inq = getattr(self.runtime, "inquiry_engine", None)
