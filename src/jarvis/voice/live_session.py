@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import random
 import subprocess
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -786,7 +788,8 @@ class LiveVoiceBridge:
         self._audio_buf = bytearray()
         self._prebuffering = True
         self._prebuffer_bytes = 4800  # 100 ms jitter buffer @ 24 kHz 16-bit mono
-        self._resume_handle: str | None = None
+        self._go_away_received = False
+        self._resume_handle: str | None = self._load_persisted_resume_handle()
         self._session: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._send_lock: asyncio.Lock | None = None
@@ -794,6 +797,54 @@ class LiveVoiceBridge:
         self._http = httpx.Client(timeout=10.0)
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
+
+    def _resume_handle_path(self) -> Path | None:
+        cfg = getattr(self.runtime, "config", None)
+        data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
+        if not data_dir:
+            return None
+        try:
+            return Path(data_dir) / "live_session_handle.json"
+        except Exception:
+            return None
+
+    def _load_persisted_resume_handle(self, max_age_seconds: float = 6900.0) -> str | None:
+        path = self._resume_handle_path()
+        if path is None or not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            if str(data.get("model") or "") != self.model:
+                return None
+            updated_at = float(data.get("updated_at") or 0.0)
+            if (time.time() - updated_at) > max_age_seconds:
+                return None
+            handle = str(data.get("handle") or "").strip()
+            return handle or None
+        except Exception:
+            return None
+
+    def _save_persisted_resume_handle(self, handle: str | None) -> None:
+        path = self._resume_handle_path()
+        if path is None:
+            return
+        try:
+            clean = str(handle or "").strip()
+            if not clean:
+                if path.exists():
+                    path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "handle": clean,
+                "model": self.model,
+                "updated_at": time.time(),
+            }
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
     def _meet_bridge(self) -> Any:
         return getattr(self.runtime, "meet_participant", None)
@@ -1011,8 +1062,13 @@ class LiveVoiceBridge:
             return
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         self._loop = asyncio.get_running_loop()
+        consecutive_failures = 0
 
         while self.running:
+            connected = False
+            connected_at = 0.0
+            self._go_away_received = False
+            resumed_from_handle = bool(self._resume_handle)
             try:
                 name_mems = self.runtime.store.query_memory("user_name", limit=1)
                 uname = name_mems[0].content if name_mems else ""
@@ -1086,34 +1142,71 @@ class LiveVoiceBridge:
                 cfg = types.LiveConnectConfig(**cfg_kwargs)
 
                 async with client.aio.live.connect(model=self.model, config=cfg) as session:
+                    connected = True
+                    connected_at = time.monotonic()
                     send_lock = asyncio.Lock()
                     self._session = session
                     self._send_lock = send_lock
-                    self.runtime.logger.info("Sesión de voz y visión continua Gemini 3.8 Live conectada")
+                    logger = getattr(self.runtime, "logger", None)
+                    if logger is not None:
+                        logger.info(
+                            "Sesión de voz y visión continua Gemini 3.8 Live conectada",
+                            extra={"extra_data": {"resumed": resumed_from_handle}},
+                        )
 
-                    if not self._greeted:
+                    if not self._greeted and not resumed_from_handle:
                         self._greeted = True
                         async with send_lock:
                             await session.send_realtime_input(
                                 text=build_natural_startup_greeting_prompt(uname)
                             )
+                    else:
+                        self._greeted = True
 
-                    mic_task = asyncio.create_task(self._stream_mic(session, send_lock))
-                    meet_audio_task = asyncio.create_task(self._stream_meet_audio(session, send_lock))
-                    vid_task = asyncio.create_task(self._stream_screen(session, send_lock))
-                    recv_task = asyncio.create_task(self._receive_loop(session, send_lock))
+                    mic_task = asyncio.create_task(self._stream_mic(session, send_lock), name="mic")
+                    meet_audio_task = asyncio.create_task(self._stream_meet_audio(session, send_lock), name="meet_audio")
+                    vid_task = asyncio.create_task(self._stream_screen(session, send_lock), name="screen")
+                    recv_task = asyncio.create_task(self._receive_loop(session, send_lock), name="receive")
                     done, pending = await asyncio.wait(
                         [mic_task, meet_audio_task, vid_task, recv_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for p in pending:
                         p.cancel()
-            except Exception as exc:
-                self.runtime.logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}")
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                    for t in done:
+                        if t.cancelled():
+                            continue
+                        exc_task = t.exception()
+                        if exc_task is not None and logger is not None:
+                            logger.warning(
+                                f"Subtarea '{t.get_name()}' finalizó en LiveVoiceBridge: "
+                                f"{type(exc_task).__name__}: {str(exc_task)[:180]}"
+                            )
+
                 self._session = None
-                self._resume_handle = None
+                if self._go_away_received or (time.monotonic() - connected_at) >= 10.0:
+                    consecutive_failures = 0
                 if self.running:
-                    await asyncio.sleep(1.2)
+                    if self._go_away_received:
+                        await asyncio.sleep(0.25)
+                    else:
+                        delay = min(15.0, 1.0 * (2 ** min(consecutive_failures, 4)))
+                        consecutive_failures += 1
+                        await asyncio.sleep(delay)
+            except Exception as exc:
+                logger = getattr(self.runtime, "logger", None)
+                if logger is not None:
+                    logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}: {str(exc)[:180]}")
+                self._session = None
+                if not connected:
+                    self._resume_handle = None
+                    self._save_persisted_resume_handle(None)
+                if self.running:
+                    delay = min(15.0, 1.0 * (2 ** min(consecutive_failures, 4)))
+                    consecutive_failures += 1
+                    await asyncio.sleep(delay)
 
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
         loop = asyncio.get_running_loop()
@@ -1144,23 +1237,41 @@ class LiveVoiceBridge:
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk)
 
-        with sd.RawInputStream(
-            samplerate=16000,
-            blocksize=640,
-            dtype="int16",
-            channels=1,
-            latency="high",
-            callback=mic_cb,
-        ):
-            while self.running:
-                chunk = await audio_in_q.get()
-                bridge = self._meet_bridge()
-                if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
-                    continue
-                async with send_lock:
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
-                    )
+        while self.running:
+            ws_err: Exception | None = None
+            try:
+                with sd.RawInputStream(
+                    samplerate=16000,
+                    blocksize=640,
+                    dtype="int16",
+                    channels=1,
+                    latency="high",
+                    callback=mic_cb,
+                ):
+                    while self.running:
+                        chunk = await audio_in_q.get()
+                        bridge = self._meet_bridge()
+                        if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
+                            continue
+                        try:
+                            async with send_lock:
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            ws_err = exc
+                            raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if ws_err is not None:
+                    raise ws_err
+                logger = getattr(self.runtime, "logger", None)
+                if logger is not None:
+                    logger.warning(f"Micrófono local reintentando: {type(exc).__name__}: {str(exc)[:140]}")
+                await asyncio.sleep(1.0)
 
     async def _stream_meet_audio(self, session: Any, send_lock: asyncio.Lock) -> None:
         """Streams remote participant audio captured inside JARVIS's Google Meet tab straight to Gemini Live."""
@@ -1189,6 +1300,7 @@ class LiveVoiceBridge:
         - Streams a compact frame on tab switch or screen changes without interrupting speech.
         """
         last_title = ""
+        last_title_sent_ts = 0.0
         last_video_sent_ts = 0.0
         last_periodic_ts = 0.0
         while self.running:
@@ -1200,17 +1312,19 @@ class LiveVoiceBridge:
             if cur_title and cur_title != last_title and not self.runtime.capture.is_window_excluded(cur_title):
                 last_title = cur_title
                 self.runtime.capture.last_window_title = cur_title
-                try:
-                    async with send_lock:
-                        await session.send_client_content(
-                            turns=types.Content(
-                                role="user",
-                                parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está en '{cur_title}'.")],
-                            ),
-                            turn_complete=False,
-                        )
-                except Exception:
-                    pass
+                if (now - last_title_sent_ts) >= 2.5:
+                    try:
+                        async with send_lock:
+                            await session.send_client_content(
+                                turns=types.Content(
+                                    role="user",
+                                    parts=[types.Part(text=f"[CAMBIO INSTANTÁNEO DE PESTAÑA/VENTANA]: Ahora mismo el usuario está en '{cur_title}'.")],
+                                ),
+                                turn_complete=False,
+                            )
+                        last_title_sent_ts = now
+                    except Exception:
+                        pass
                 if self.runtime.capture.screen_enabled and not speaking:
                     cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, 854, 480, 58)
                     jpeg = cap.get("jpeg_bytes")
@@ -1476,28 +1590,34 @@ class LiveVoiceBridge:
         j_txt = "".join(out_buf).strip()
         in_buf.clear()
         out_buf.clear()
+        bus = getattr(self.runtime, "event_bus", None)
+        store = getattr(self.runtime, "store", None)
         if u_txt:
-            self.runtime.event_bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
-            try:
-                self.runtime.store.append_conversation_turn(
-                    role="user",
-                    speaker="Tú",
-                    content=u_txt,
-                    channel="voice",
-                )
-            except Exception:
-                pass
+            if bus is not None:
+                bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
+            if store is not None:
+                try:
+                    store.append_conversation_turn(
+                        role="user",
+                        speaker="Tú",
+                        content=u_txt,
+                        channel="voice",
+                    )
+                except Exception:
+                    pass
         if j_txt:
-            self.runtime.event_bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
-            try:
-                self.runtime.store.append_conversation_turn(
-                    role="assistant",
-                    speaker="JARVIS",
-                    content=j_txt,
-                    channel="voice",
-                )
-            except Exception:
-                pass
+            if bus is not None:
+                bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
+            if store is not None:
+                try:
+                    store.append_conversation_turn(
+                        role="assistant",
+                        speaker="JARVIS",
+                        content=j_txt,
+                        channel="voice",
+                    )
+                except Exception:
+                    pass
 
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []
@@ -1521,8 +1641,26 @@ class LiveVoiceBridge:
                             self.runtime.event_bus.publish("agent.cursor", {"state": "idle"})
 
                     sru = getattr(msg, "session_resumption_update", None)
-                    if sru and getattr(sru, "new_handle", None):
-                        self._resume_handle = sru.new_handle
+                    if sru and getattr(sru, "resumable", True) and getattr(sru, "new_handle", None):
+                        self._resume_handle = str(sru.new_handle)
+                        self._save_persisted_resume_handle(self._resume_handle)
+
+                    go_away = getattr(msg, "go_away", None)
+                    if go_away is not None:
+                        self._go_away_received = True
+                        logger = getattr(self.runtime, "logger", None)
+                        if logger is not None:
+                            logger.info(
+                                "GoAway recibido en Gemini Live; reconectando sesión de forma transparente",
+                                extra={
+                                    "extra_data": {
+                                        "time_left": str(getattr(go_away, "time_left", "")),
+                                        "has_handle": bool(self._resume_handle),
+                                    }
+                                },
+                            )
+                        self._persist_voice_buffers(in_buf, out_buf)
+                        return
 
                     sc = msg.server_content
                     if sc:

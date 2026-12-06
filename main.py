@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 # Ensure `src/` is on sys.path even without editable install
 REPO_ROOT = Path(__file__).resolve().parent
@@ -67,35 +70,92 @@ def handle_autostart(action: str) -> int:
     return 1
 
 
-def _enforce_single_gui_instance() -> None:
+_SINGLE_INSTANCE_MUTEX: Any = None
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _is_port_listening(port: int = 8765) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
+    global _SINGLE_INSTANCE_MUTEX
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-        return
+        return True
     pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
     my_pid = os.getpid()
+    already_exists = False
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        _SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\JARVIS_v4_SingleInstance")
+        already_exists = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+
+    old_pid: int | None = None
     if pid_file.exists():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if old_pid != my_pid:
-                subprocess.run(
-                    ["taskkill", "/PID", str(old_pid), "/F", "/T"],
-                    capture_output=True,
-                    timeout=4,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
-                )
-                time.sleep(0.4)
+        except Exception:
+            old_pid = None
+
+    if not force_restart:
+        active_old = old_pid is not None and old_pid != my_pid and _is_pid_running(old_pid)
+        if (os.name == "nt" and already_exists and (active_old or _is_port_listening(8765))) or _is_port_listening(8765):
+            msg = "JARVIS ya se encuentra activo; conservando la sesión actual sin reiniciar (usa --restart para reemplazarla)."
+            print(msg)
+            return False
+
+    if force_restart and old_pid is not None and old_pid != my_pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(old_pid), "/F", "/T"],
+                capture_output=True,
+                timeout=4,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
         except Exception:
             pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _is_port_listening(8765):
+            time.sleep(0.15)
+
     pid_file.write_text(str(my_pid), encoding="utf-8")
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="JARVIS v2.0 — Advanced Autonomous Operator")
+    parser = argparse.ArgumentParser(description="JARVIS v4.0 — Advanced Autonomous Operator")
     parser.add_argument("--doctor", action="store_true", help="Ejecuta autodiagnóstico completo de hardware y servicios.")
     parser.add_argument("--cli", action="store_true", help="Inicia sesión interactiva por línea de comandos.")
     parser.add_argument("--prompt", type=str, default="", help="Ejecuta una misión única verificada por CLI y sale.")
     parser.add_argument("--compact", action="store_true", help="Inicia GUI en modo Orbe 3D compacto con bandeja.")
     parser.add_argument("--offline", action="store_true", help="Fuerza modo estrictamente local sin llamadas externas.")
     parser.add_argument("--no-api", action="store_true", help="Omite el servidor FastAPI loopback en modo GUI.")
+    parser.add_argument("--restart", action="store_true", help="Reinicia cualquier instancia GUI previa de JARVIS.")
     parser.add_argument("--autostart", choices=["enable", "disable", "status"], help="Gestiona inicio reversible en Windows.")
     args = parser.parse_args(argv)
 
@@ -103,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_autostart(args.autostart)
 
     if not (args.doctor or args.prompt or args.cli):
-        _enforce_single_gui_instance()
+        if not _enforce_single_gui_instance(force_restart=args.restart):
+            return 0
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     try:

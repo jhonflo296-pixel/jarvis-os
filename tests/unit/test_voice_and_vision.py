@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import array
+import asyncio
+import json
 import math
+import time
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import pytest
+
+import jarvis.voice.live_session as live_mod
 from jarvis.vision.capture import ScreenCaptureService
 from jarvis.voice.audio import VoiceSubsystem
 from jarvis.voice.live_session import (
@@ -131,3 +139,229 @@ def test_natural_time_of_day_greetings_vary_and_avoid_robotic_phrases() -> None:
         low = text.lower()
         assert "ya tengo acceso" not in low
         assert "ya veo tu monitor" not in low
+
+
+def _make_stub_runtime(tmp_path: Path) -> Any:
+    logs: list[str] = []
+    vs = VoiceSubsystem(language="es")
+    return SimpleNamespace(
+        voice=vs,
+        config=SimpleNamespace(data_dir=tmp_path),
+        secrets=SimpleNamespace(get_secret=lambda _k: "fake_test_key"),
+        store=SimpleNamespace(
+            query_memory=lambda *_a, **_kw: [],
+            format_recent_dialogue_context=lambda **_kw: "",
+            append_conversation_turn=lambda **_kw: None,
+        ),
+        learning=SimpleNamespace(recall_for_prompt=lambda **_kw: []),
+        hermes=SimpleNamespace(
+            progressive_disclosure_index=lambda **_kw: [],
+            profile=SimpleNamespace(compact_summary=lambda **_kw: []),
+        ),
+        capture=SimpleNamespace(screen_enabled=False, is_window_excluded=lambda _t: True, last_window_title=""),
+        event_bus=SimpleNamespace(subscribe=lambda *_a, **_kw: "sub1", unsubscribe=lambda *_a: None, publish=lambda *_a: None),
+        logger=SimpleNamespace(info=lambda m, **_kw: logs.append(m), warning=lambda m, **_kw: logs.append(m), logs=logs),
+    )
+
+
+def test_live_resume_handle_persistence_expiry_and_minimal_stub(tmp_path: Path) -> None:
+    vs = VoiceSubsystem(language="es")
+    minimal = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
+    assert minimal._resume_handle is None
+    assert minimal._go_away_received is False
+    minimal.stop()
+
+    rt = _make_stub_runtime(tmp_path)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    try:
+        bridge._save_persisted_resume_handle("handle_abc_123")
+        path = tmp_path / "live_session_handle.json"
+        assert path.exists()
+
+        # Loaded cleanly on next initialization for same model
+        bridge2 = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+        assert bridge2._resume_handle == "handle_abc_123"
+        bridge2.stop()
+
+        # Model mismatch ignores handle
+        bridge_other = LiveVoiceBridge(rt, model="gemini-3.8-live-extended-thinking")  # type: ignore[arg-type]
+        assert bridge_other._resume_handle is None
+        bridge_other.stop()
+
+        # Expired handle (> max_age_seconds) is ignored
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["updated_at"] = time.time() - 8000.0
+        path.write_text(json.dumps(data), encoding="utf-8")
+        assert bridge._load_persisted_resume_handle(max_age_seconds=6900.0) is None
+
+        # Clearing handle removes file
+        bridge._save_persisted_resume_handle(None)
+        assert not path.exists()
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_handles_resumption_and_go_away(tmp_path: Path) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge.running = True
+
+    class _FakeSession:
+        async def receive(self):
+            yield SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=SimpleNamespace(resumable=False, new_handle="ignore_me"),
+                go_away=None,
+                server_content=None,
+                tool_call=None,
+            )
+            yield SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=SimpleNamespace(resumable=True, new_handle="hdl_good_99"),
+                go_away=None,
+                server_content=None,
+                tool_call=None,
+            )
+            yield SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=None,
+                go_away=SimpleNamespace(time_left="5s"),
+                server_content=None,
+                tool_call=None,
+            )
+
+    try:
+        await bridge._receive_loop(_FakeSession(), asyncio.Lock())
+        assert bridge._go_away_received is True
+        assert bridge._resume_handle == "hdl_good_99"
+        assert bridge._load_persisted_resume_handle() == "hdl_good_99"
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_forever_preserves_handle_on_mid_drop_and_clears_on_connect_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    seen_handles: list[str | None] = []
+    greetings_sent: list[str] = []
+
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(live_mod.asyncio, "sleep", _fast_sleep)
+
+    # Case A: mid-session drop keeps handle and skips redundant startup greeting
+    bridge_a = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge_a.running = True
+
+    async def _idle_loop(*_a: Any, **_kw: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bridge_a, "_stream_mic", _idle_loop)
+    monkeypatch.setattr(bridge_a, "_stream_meet_audio", _idle_loop)
+    monkeypatch.setattr(bridge_a, "_stream_screen", _idle_loop)
+
+    attempt_a = {"n": 0}
+
+    class _FakeSessionA1:
+        async def send_realtime_input(self, **kwargs: Any) -> None:
+            if "text" in kwargs:
+                greetings_sent.append(kwargs["text"])
+
+        async def receive(self):
+            yield SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=SimpleNamespace(resumable=True, new_handle="hdl_mid_1"),
+                go_away=None,
+                server_content=None,
+                tool_call=None,
+            )
+            raise RuntimeError("transient_socket_drop")
+
+    class _FakeSessionA2:
+        async def send_realtime_input(self, **kwargs: Any) -> None:
+            if "text" in kwargs:
+                greetings_sent.append(kwargs["text"])
+
+        async def receive(self):
+            bridge_a.running = False
+            if False:
+                yield None
+
+    class _ConnectCtxA:
+        def __init__(self, cfg: Any) -> None:
+            seen_handles.append(getattr(cfg.session_resumption, "handle", None))
+            attempt_a["n"] += 1
+            self._idx = attempt_a["n"]
+
+        async def __aenter__(self):
+            return _FakeSessionA1() if self._idx == 1 else _FakeSessionA2()
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(
+        live_mod.genai,
+        "Client",
+        lambda **_kw: SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=lambda model, config: _ConnectCtxA(config)))),
+    )
+
+    try:
+        await bridge_a._live_forever()
+        assert seen_handles == [None, "hdl_mid_1"]
+        assert len(greetings_sent) == 1
+        assert bridge_a._resume_handle == "hdl_mid_1"
+    finally:
+        bridge_a.stop()
+
+    # Case B: initial connect failure clears stale handle and retries fresh
+    seen_handles.clear()
+    bridge_b = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge_b.running = True
+    assert bridge_b._resume_handle == "hdl_mid_1"
+
+    monkeypatch.setattr(bridge_b, "_stream_mic", _idle_loop)
+    monkeypatch.setattr(bridge_b, "_stream_meet_audio", _idle_loop)
+    monkeypatch.setattr(bridge_b, "_stream_screen", _idle_loop)
+
+    attempt_b = {"n": 0}
+
+    class _FakeSessionB2:
+        async def send_realtime_input(self, **_kw: Any) -> None:
+            return None
+
+        async def receive(self):
+            bridge_b.running = False
+            if False:
+                yield None
+
+    class _ConnectCtxB:
+        def __init__(self, cfg: Any) -> None:
+            seen_handles.append(getattr(cfg.session_resumption, "handle", None))
+            attempt_b["n"] += 1
+            self._idx = attempt_b["n"]
+
+        async def __aenter__(self):
+            if self._idx == 1:
+                raise RuntimeError("stale_handle_rejected")
+            return _FakeSessionB2()
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(
+        live_mod.genai,
+        "Client",
+        lambda **_kw: SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=lambda model, config: _ConnectCtxB(config)))),
+    )
+
+    try:
+        await bridge_b._live_forever()
+        assert seen_handles == ["hdl_mid_1", None]
+        assert bridge_b._resume_handle is None
+        assert not (tmp_path / "live_session_handle.json").exists()
+    finally:
+        bridge_b.stop()
