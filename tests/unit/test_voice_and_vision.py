@@ -100,7 +100,7 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
     assert vs.gate.tail_seconds == 0.22
     bridge = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
     assert bridge._prebuffer_bytes == 2400
-    assert bridge._stall_timeout_s == 6.5
+    assert bridge._stall_timeout_s == 10.0
     try:
         bridge.enqueue_pcm(b"\x01\x02" * 1000)  # 2000 bytes < 2400 prebuffer
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
@@ -117,7 +117,7 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
         # Interrupt clears queued audio immediately; suppress_old_turn_s blocks trailing stale PCM until cleared
         bridge.enqueue_pcm(b"\x03\x04" * 5000)
         assert vs.gate.is_speaking is True
-        bridge.interrupt_audio(suppress_old_turn_s=0.85)
+        bridge.interrupt_audio(suppress_old_turn_s=0.35)
         assert vs.gate.is_speaking is False and vs.gate.last_tts_ts == 0.0
         bridge.enqueue_pcm(b"\x05\x06" * 3000)  # trailing old-turn chunk dropped
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
@@ -653,3 +653,161 @@ async def test_voice_scheduling_timeout_watchdog_and_1011_recovery(
         assert bridge._resume_handle is None
     finally:
         bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_refreshes_during_active_speech_and_respects_thinking_state(tmp_path: Path) -> None:
+    rt = _make_stub_runtime(tmp_path)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
+    bridge.running = True
+    bridge._stall_timeout_s = 0.08
+    try:
+        # While _model_thinking is True, watchdog must NOT recycle even past timeout
+        bridge._pending_user_speech_since = time.monotonic() - 1.0
+        bridge._model_thinking = True
+        bridge._stop_evt = asyncio.Event()
+
+        async def _stop_soon() -> None:
+            await asyncio.sleep(0.12)
+            assert bridge._stall_detected is False
+            bridge._stop_evt.set()  # type: ignore[union-attr]
+
+        await asyncio.gather(bridge._stall_watchdog(None, asyncio.Lock()), _stop_soon())
+        assert bridge._stall_detected is False
+
+        # Continuous input_transcription chunks refresh _pending_user_speech_since and interaction_status clears thinking
+        chunks = [
+            SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=None,
+                go_away=None,
+                tool_call=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    model_turn=None,
+                    input_transcription=SimpleNamespace(text="Hola "),
+                    output_transcription=None,
+                    turn_complete=False,
+                ),
+            ),
+            SimpleNamespace(
+                interaction_status=None,
+                session_resumption_update=None,
+                go_away=None,
+                tool_call=None,
+                server_content=SimpleNamespace(
+                    interrupted=False,
+                    model_turn=None,
+                    input_transcription=SimpleNamespace(text="Antigravity"),
+                    output_transcription=None,
+                    turn_complete=False,
+                ),
+            ),
+        ]
+
+        class _FakeRecvSess:
+            async def receive(self):
+                t_before = bridge._pending_user_speech_since
+                yield chunks[0]
+                t_first = bridge._pending_user_speech_since
+                assert t_first is not None and (t_before is None or t_first >= t_before)
+                await asyncio.sleep(0.03)
+                yield chunks[1]
+                t_second = bridge._pending_user_speech_since
+                assert t_second is not None and t_second > t_first
+                bridge.running = False
+
+        bridge._model_thinking = False
+        await bridge._receive_loop(_FakeRecvSess(), asyncio.Lock())
+        assert bridge._pending_user_speech_since is not None
+
+        # Once post-speech silence exceeds _stall_timeout_s and not thinking, watchdog fires
+        bridge.running = True
+        bridge._model_thinking = False
+        bridge._stop_evt = asyncio.Event()
+        bridge._pending_user_speech_since = time.monotonic() - 0.2
+        bridge._last_user_audio_ts = 0.0
+        await asyncio.wait_for(bridge._stall_watchdog(None, asyncio.Lock()), timeout=1.0)
+        assert bridge._stall_detected is True
+        assert bridge._pending_user_speech_since is None
+    finally:
+        bridge.stop()
+
+
+def test_send_social_message_deduplication_and_active_recipient_fast_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.security.secrets import DPAPISecretStore
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.visual_agent import register_visual_agent_tools, reset_outbound_send_history
+
+    reset_outbound_send_history()
+    typed_texts: list[str] = []
+    pressed_combos: list[str] = []
+
+    monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_window_title", lambda: "Antigravity Chat - Google Chrome")
+    monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda txt: typed_texts.append(txt))
+    monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda combo: pressed_combos.append(combo))
+
+    reg = InMemoryToolRegistry()
+    cap = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
+    register_visual_agent_tools(
+        reg,
+        capture_service=cap,
+        secrets=DPAPISecretStore(tmp_path / "s.dpapi"),
+        event_bus=BoundedEventBus(),
+    )
+    handler = reg.get("send_social_message").handler
+
+    try:
+        # 1) platform="active" with recipient must stay on instant_active_social and NEVER type "Antigravity"
+        res1 = handler(
+            {
+                "platform": "active",
+                "recipient": "Antigravity",
+                "message": "Hola Antigravity, te reporto la falla del sistema.",
+                "send": True,
+                "dry_run": False,
+            }
+        )
+        assert res1["ok"] is True
+        assert res1["mode"] == "instant_active_social"
+        assert res1["sent"] is True
+        assert typed_texts == ["Hola Antigravity, te reporto la falla del sistema."]
+        assert pressed_combos == ["enter"]
+        assert "Antigravity" not in typed_texts
+
+        # 2) Rapid paraphrased retry must be blocked by deduplicated_guard
+        res2 = handler(
+            {
+                "platform": "active",
+                "recipient": "Antigravity",
+                "message": "Hola Antigravity, les escribo para reportar la falla del sistema.",
+                "send": True,
+                "dry_run": False,
+            }
+        )
+        assert res2["ok"] is True
+        assert res2["mode"] == "deduplicated_guard"
+        assert res2["deduplicated"] is True
+        assert res2["sent"] is False
+        assert len(typed_texts) == 1
+
+        # 3) Explicit force_resend=True overrides guard cleanly
+        res3 = handler(
+            {
+                "platform": "active",
+                "recipient": "Antigravity",
+                "message": "Hola Antigravity, reenvío confirmado.",
+                "send": True,
+                "force_resend": True,
+                "dry_run": False,
+            }
+        )
+        assert res3["ok"] is True
+        assert res3["mode"] == "instant_active_social"
+        assert res3["sent"] is True
+        assert len(typed_texts) == 2
+    finally:
+        reset_outbound_send_history()

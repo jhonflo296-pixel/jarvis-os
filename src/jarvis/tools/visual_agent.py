@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -23,6 +24,66 @@ _VISION_HTTP = httpx.Client(
     timeout=8.0,
     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
 )
+
+_OUTBOUND_MSG_LOCK = threading.Lock()
+_RECENT_OUTBOUND_SENDS: list[dict[str, Any]] = []
+
+
+def reset_outbound_send_history() -> None:
+    """Clears the recent outbound send buffer (used by tests and clean resets)."""
+    with _OUTBOUND_MSG_LOCK:
+        _RECENT_OUTBOUND_SENDS.clear()
+
+
+def _normalize_msg_tokens(text: str) -> tuple[str, set[str]]:
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    tokens = {tok for tok in re.findall(r"[^\W_]{3,}", norm, flags=re.UNICODE)}
+    return norm, tokens
+
+
+def _check_outbound_duplicate(
+    target_key: str,
+    text: str,
+    *,
+    cooldown_s: float = 12.0,
+    burst_s: float = 5.0,
+) -> float | None:
+    """Returns age_s if an outbound message to target_key would be a rapid duplicate; caller holds _OUTBOUND_MSG_LOCK."""
+    now = time.monotonic()
+    cutoff = now - 30.0
+    _RECENT_OUTBOUND_SENDS[:] = [e for e in _RECENT_OUTBOUND_SENDS if float(e.get("ts", 0.0)) >= cutoff]
+    norm, tokens = _normalize_msg_tokens(text)
+    t_key = (target_key or "active").strip().lower()
+    for entry in reversed(_RECENT_OUTBOUND_SENDS):
+        e_key = str(entry.get("target_key") or "active").strip().lower()
+        same_target = (e_key == t_key) or (e_key == "active") or (t_key == "active")
+        if not same_target:
+            continue
+        age_s = max(0.0, now - float(entry.get("ts", 0.0)))
+        if age_s <= burst_s:
+            return age_s
+        if age_s <= cooldown_s:
+            if entry.get("norm") == norm:
+                return age_s
+            e_tokens = entry.get("tokens") or set()
+            if tokens and e_tokens:
+                overlap = len(tokens & e_tokens) / float(min(len(tokens), len(e_tokens)))
+                if overlap >= 0.40:
+                    return age_s
+    return None
+
+
+def _record_outbound_send(target_key: str, text: str) -> None:
+    """Records a completed outbound send; caller holds _OUTBOUND_MSG_LOCK."""
+    norm, tokens = _normalize_msg_tokens(text)
+    _RECENT_OUTBOUND_SENDS.append(
+        {
+            "ts": time.monotonic(),
+            "target_key": (target_key or "active").strip().lower(),
+            "norm": norm,
+            "tokens": tokens,
+        }
+    )
 
 
 def parse_active_window_tab(raw_title: str) -> dict[str, str]:
@@ -677,13 +738,26 @@ def register_visual_agent_tools(
         press_enter = bool(args.get("press_enter", False))
         focus_box_hint = str(args.get("focus_box_hint") or "").strip()
         replace_text = bool(args.get("replace_text", False))
+        force_resend = bool(args.get("force_resend", False))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
 
-        cur_title = get_foreground_window_title() if not dry_run else capture_service.last_window_title
-        if not focus_box_hint:
-            _emit_cursor("move", label="Escribiendo...")
-            if not dry_run:
+        def _type_or_dedup(click_xy: tuple[int, int] | None = None, click_label: str = "") -> dict[str, Any] | None:
+            if dry_run:
+                if click_xy is not None:
+                    _emit_cursor("click", x=click_xy[0], y=click_xy[1], label=click_label)
+                return None
+
+            def _do_type() -> None:
+                if click_xy is not None:
+                    perform_click_at(
+                        click_xy[0],
+                        click_xy[1],
+                        action="click",
+                        event_bus=event_bus,
+                        label=click_label,
+                    )
+                    time.sleep(0.06)
                 if replace_text:
                     send_vk_combo("ctrl+a")
                     send_vk_combo("backspace")
@@ -691,6 +765,33 @@ def register_visual_agent_tools(
                 if press_enter:
                     time.sleep(0.03)
                     send_vk_combo("enter")
+
+            if press_enter:
+                with _OUTBOUND_MSG_LOCK:
+                    if not force_resend:
+                        age_s = _check_outbound_duplicate("active", text)
+                        if age_s is not None:
+                            _emit_cursor("idle", label="")
+                            return {
+                                "ok": True,
+                                "mode": "deduplicated_guard",
+                                "deduplicated": True,
+                                "typed_chars": 0,
+                                "press_enter": False,
+                                "already_sent_ago_s": round(age_s, 2),
+                            }
+                    _do_type()
+                    _record_outbound_send("active", text)
+            else:
+                _do_type()
+            return None
+
+        cur_title = get_foreground_window_title() if not dry_run else capture_service.last_window_title
+        if not focus_box_hint:
+            _emit_cursor("move", label="Escribiendo...")
+            dedup_out = _type_or_dedup()
+            if dedup_out is not None:
+                return dedup_out
             _emit_cursor("idle", label="")
             return {
                 "ok": True,
@@ -701,6 +802,20 @@ def register_visual_agent_tools(
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "dry_run": dry_run,
             }
+
+        if not dry_run and press_enter and not force_resend:
+            with _OUTBOUND_MSG_LOCK:
+                age_s = _check_outbound_duplicate("active", text)
+                if age_s is not None:
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "mode": "deduplicated_guard",
+                        "deduplicated": True,
+                        "typed_chars": 0,
+                        "press_enter": False,
+                        "already_sent_ago_s": round(age_s, 2),
+                    }
 
         # Focused box path via fast persistent-HTTP visual grounding (zero 0.4s post sleep)
         cap = capture_service.capture_screen(with_local_ocr=False)
@@ -723,18 +838,12 @@ def register_visual_agent_tools(
             return {"ok": False, "found": False, "thought": loc.get("thought") or "Caja de texto no localizada."}
 
         px, py = int(loc["px"]), int(loc["py"])
-        if not dry_run:
-            perform_click_at(px, py, action="click", event_bus=event_bus, label=loc.get("element_label") or "Caja de texto")
-            time.sleep(0.06)
-            if replace_text:
-                send_vk_combo("ctrl+a")
-                send_vk_combo("backspace")
-            send_unicode_text(text)
-            if press_enter:
-                time.sleep(0.03)
-                send_vk_combo("enter")
-        else:
-            _emit_cursor("click", x=px, y=py, label=loc.get("element_label") or "Caja de texto")
+        dedup_out = _type_or_dedup(
+            click_xy=(px, py),
+            click_label=str(loc.get("element_label") or "Caja de texto"),
+        )
+        if dedup_out is not None:
+            return dedup_out
         _emit_cursor("idle", x=px, y=py, label="")
         return {
             "ok": True,
@@ -769,33 +878,15 @@ def register_visual_agent_tools(
         recipient = str(args.get("recipient") or "").strip()
         send_flag = bool(args.get("send", True))
         profile_hint = str(args.get("profile_hint") or "").strip()
+        force_resend = bool(args.get("force_resend", False))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
 
         cur_title = str(args.get("window_title_override") or (get_foreground_window_title() if not dry_run else capture_service.last_window_title))
         cur_low = cur_title.lower()
         already_in_platform = (norm_plat == "active") or (bool(markers) and any(m in cur_low for m in markers))
-
-        # Fast path: chat ya abierto en pantalla y sin necesidad de cambiar de destinatario
-        if already_in_platform and not recipient:
-            _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
-            if not dry_run:
-                send_unicode_text(message)
-                if send_flag:
-                    time.sleep(0.04)
-                    send_vk_combo("enter")
-            _emit_cursor("idle", label="")
-            return {
-                "ok": True,
-                "mode": "instant_active_social",
-                "platform": norm_plat,
-                "opened_chrome": False,
-                "sent": send_flag,
-                "typed_chars": len(message),
-                "window_title": cur_title,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "dry_run": dry_run,
-            }
+        recipient_already_open = bool(recipient) and (norm_plat == "active" or recipient.lower() in cur_low)
+        target_key = f"{norm_plat}:{recipient.lower()}" if (recipient and not recipient_already_open) else norm_plat
 
         profile_dir = ""
         resolved_label = "default"
@@ -805,6 +896,20 @@ def register_visual_agent_tools(
                 profile_dir, resolved_label = matched
 
         if dry_run:
+            if already_in_platform and (not recipient or recipient_already_open):
+                _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "mode": "instant_active_social",
+                    "platform": norm_plat,
+                    "opened_chrome": False,
+                    "sent": send_flag,
+                    "typed_chars": len(message),
+                    "window_title": cur_title,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "dry_run": True,
+                }
             return {
                 "ok": True,
                 "mode": "user_chrome_social_dry_run",
@@ -820,27 +925,109 @@ def register_visual_agent_tools(
                 "dry_run": True,
             }
 
-        opened_chrome = False
-        if not already_in_platform:
-            if not target_url:
-                return {"ok": False, "reason": "No se especificó plataforma social ni ventana activa."}
-            if not CHROME_EXE.exists():
-                raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
-            cmd = [str(CHROME_EXE)]
-            if profile_dir:
-                cmd.append(f"--profile-directory={profile_dir}")
-            cmd.append(target_url)
-            subprocess.Popen(cmd, shell=False)
-            opened_chrome = True
-            time.sleep(1.2)
-            focus_chrome_foreground()
-            time.sleep(0.35)
+        with _OUTBOUND_MSG_LOCK:
+            if not force_resend:
+                age_s = _check_outbound_duplicate(target_key, message)
+                if age_s is not None:
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "mode": "deduplicated_guard",
+                        "deduplicated": True,
+                        "sent": False,
+                        "already_sent_ago_s": round(age_s, 2),
+                        "platform": norm_plat,
+                        "recipient": recipient,
+                        "note": "Mensaje duplicado bloqueado automáticamente: ya se envió un mensaje equivalente hace unos segundos.",
+                    }
 
-        api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-        if recipient:
-            _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
-            cap_rec = capture_service.capture_screen(with_local_ocr=False)
-            if not cap_rec.get("ok"):
+            # Fast path: chat ya abierto en pantalla (platform="active" o destinatario ya en título)
+            if already_in_platform and (not recipient or recipient_already_open):
+                _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
+                send_unicode_text(message)
+                if send_flag:
+                    time.sleep(0.04)
+                    send_vk_combo("enter")
+                    _record_outbound_send(target_key, message)
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": True,
+                    "mode": "instant_active_social",
+                    "platform": norm_plat,
+                    "opened_chrome": False,
+                    "sent": send_flag,
+                    "typed_chars": len(message),
+                    "window_title": cur_title,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "dry_run": False,
+                }
+
+            opened_chrome = False
+            if not already_in_platform:
+                if not target_url:
+                    return {"ok": False, "reason": "No se especificó plataforma social ni ventana activa."}
+                if not CHROME_EXE.exists():
+                    raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+                cmd = [str(CHROME_EXE)]
+                if profile_dir:
+                    cmd.append(f"--profile-directory={profile_dir}")
+                cmd.append(target_url)
+                subprocess.Popen(cmd, shell=False)
+                opened_chrome = True
+                time.sleep(1.2)
+                focus_chrome_foreground()
+                time.sleep(0.35)
+
+            api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+            if recipient:
+                _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
+                cap_rec = capture_service.capture_screen(with_local_ocr=False)
+                if not cap_rec.get("ok"):
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "opened_chrome": opened_chrome,
+                        "sent": False,
+                        "needs_user_chat_or_login": True,
+                        "platform": norm_plat,
+                        "url": target_url,
+                        "recipient": recipient,
+                        "message_ready": message,
+                        "reason": cap_rec.get("reason", "Pantalla no disponible para localizar chat."),
+                    }
+                loc_rec = locate_element_on_screen(
+                    cap_rec.get("jpeg_bytes") or b"",
+                    int(cap_rec.get("width") or 1920),
+                    int(cap_rec.get("height") or 1080),
+                    f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en {norm_plat}",
+                    api_key=api_key,
+                    goal=f"Abrir conversación con {recipient} en {norm_plat}",
+                    override_result=grounding_ov,
+                )
+                if not loc_rec.get("ok") or not loc_rec.get("found"):
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "opened_chrome": opened_chrome,
+                        "sent": False,
+                        "needs_user_chat_or_login": True,
+                        "platform": norm_plat,
+                        "url": target_url,
+                        "recipient": recipient,
+                        "message_ready": message,
+                    }
+                perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
+                time.sleep(0.15)
+                lbl_low = str(loc_rec.get("element_label") or "").lower()
+                if any(w in lbl_low for w in ("busc", "search")):
+                    send_unicode_text(recipient)
+                    time.sleep(0.65)
+                    send_vk_combo("enter")
+                time.sleep(0.55)
+
+            _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
+            cap_msg = capture_service.capture_screen(with_local_ocr=False)
+            if not cap_msg.get("ok"):
                 _emit_cursor("idle", label="")
                 return {
                     "ok": True,
@@ -849,20 +1036,18 @@ def register_visual_agent_tools(
                     "needs_user_chat_or_login": True,
                     "platform": norm_plat,
                     "url": target_url,
-                    "recipient": recipient,
                     "message_ready": message,
-                    "reason": cap_rec.get("reason", "Pantalla no disponible para localizar chat."),
                 }
-            loc_rec = locate_element_on_screen(
-                cap_rec.get("jpeg_bytes") or b"",
-                int(cap_rec.get("width") or 1920),
-                int(cap_rec.get("height") or 1080),
-                f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en {norm_plat}",
+            loc_msg = locate_element_on_screen(
+                cap_msg.get("jpeg_bytes") or b"",
+                int(cap_msg.get("width") or 1920),
+                int(cap_msg.get("height") or 1080),
+                f"La caja de texto inferior para escribir mensaje o comentario en {norm_plat}",
                 api_key=api_key,
-                goal=f"Abrir conversación con {recipient} en {norm_plat}",
+                goal=f"Escribir mensaje en {norm_plat}",
                 override_result=grounding_ov,
             )
-            if not loc_rec.get("ok") or not loc_rec.get("found"):
+            if not loc_msg.get("ok") or not loc_msg.get("found"):
                 _emit_cursor("idle", label="")
                 return {
                     "ok": True,
@@ -874,70 +1059,28 @@ def register_visual_agent_tools(
                     "recipient": recipient,
                     "message_ready": message,
                 }
-            perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
-            time.sleep(0.15)
-            lbl_low = str(loc_rec.get("element_label") or "").lower()
-            if any(w in lbl_low for w in ("busc", "search", "input", "campo", "barra")):
-                send_unicode_text(recipient)
-                time.sleep(0.65)
-                send_vk_combo("enter")
-            time.sleep(0.55)
 
-        _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
-        cap_msg = capture_service.capture_screen(with_local_ocr=False)
-        if not cap_msg.get("ok"):
-            _emit_cursor("idle", label="")
+            px, py = int(loc_msg["px"]), int(loc_msg["py"])
+            perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
+            time.sleep(0.1)
+            send_unicode_text(message)
+            if send_flag:
+                time.sleep(0.05)
+                send_vk_combo("enter")
+                _record_outbound_send(target_key, message)
+            _emit_cursor("idle", x=px, y=py, label="")
             return {
                 "ok": True,
-                "opened_chrome": opened_chrome,
-                "sent": False,
-                "needs_user_chat_or_login": True,
-                "platform": norm_plat,
-                "url": target_url,
-                "message_ready": message,
-            }
-        loc_msg = locate_element_on_screen(
-            cap_msg.get("jpeg_bytes") or b"",
-            int(cap_msg.get("width") or 1920),
-            int(cap_msg.get("height") or 1080),
-            f"La caja de texto inferior para escribir mensaje o comentario en {norm_plat}",
-            api_key=api_key,
-            goal=f"Escribir mensaje en {norm_plat}",
-            override_result=grounding_ov,
-        )
-        if not loc_msg.get("ok") or not loc_msg.get("found"):
-            _emit_cursor("idle", label="")
-            return {
-                "ok": True,
-                "opened_chrome": opened_chrome,
-                "sent": False,
-                "needs_user_chat_or_login": True,
+                "mode": "user_chrome_social_grounded",
                 "platform": norm_plat,
                 "url": target_url,
                 "recipient": recipient,
-                "message_ready": message,
+                "opened_chrome": opened_chrome,
+                "sent": send_flag,
+                "target_xy": [px, py],
+                "typed_chars": len(message),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-
-        px, py = int(loc_msg["px"]), int(loc_msg["py"])
-        perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
-        time.sleep(0.1)
-        send_unicode_text(message)
-        if send_flag:
-            time.sleep(0.05)
-            send_vk_combo("enter")
-        _emit_cursor("idle", x=px, y=py, label="")
-        return {
-            "ok": True,
-            "mode": "user_chrome_social_grounded",
-            "platform": norm_plat,
-            "url": target_url,
-            "recipient": recipient,
-            "opened_chrome": opened_chrome,
-            "sent": send_flag,
-            "target_xy": [px, py],
-            "typed_chars": len(message),
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
 
     def verify_social_message(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -1010,7 +1153,7 @@ def register_visual_agent_tools(
             risk_level=RiskLevel.R1,
             side_effects=["instant_text_input"],
             verification_strategy="instant_unicode_sendinput",
-            parameters_schema={"text": "string", "press_enter": "boolean", "focus_box_hint": "string", "replace_text": "boolean"},
+            parameters_schema={"text": "string", "press_enter": "boolean", "focus_box_hint": "string", "replace_text": "boolean", "force_resend": "boolean"},
         ),
         type_instant_message,
         verify_instant_message,
@@ -1029,6 +1172,7 @@ def register_visual_agent_tools(
                 "message": "string",
                 "send": "boolean",
                 "profile_hint": "string",
+                "force_resend": "boolean",
             },
         ),
         send_social_message,

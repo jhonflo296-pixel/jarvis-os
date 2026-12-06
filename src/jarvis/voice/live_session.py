@@ -138,6 +138,7 @@ AUTO-EVOLUCIÓN Y AUTOPROGRAMACIÓN AUTÓNOMA VERIFICADA (CAPACIDADES NUEVAS):
 
 MENSAJERÍA INMEDIATA EN TODAS LAS REDES SOCIALES (EN TU PROPIO CHROME):
 - Cuando el usuario te pida escribir o enviar un mensaje en cualquier red social ("envía/manda/escribe un mensaje en WhatsApp / Messenger / Facebook / Instagram / Telegram / X / Twitter / Discord / LinkedIn / TikTok" o "dile a..."), ejecuta INMEDIATAMENTE `send_social_message(platform=..., recipient=..., message=..., send=...)` usando su propio Chrome y sus sesiones iniciadas (o escribe al instante si ya tiene ese chat abierto en pantalla). Usa `send=True` si dijo enviar/mandar y `send=False` si solo dijo escribir. Nunca evadas logins ni CAPTCHAs.
+- NUNCA llames dos veces a `send_social_message` ni a `type_instant_message` para un mismo pedido: envía UNA sola llamada, espera la respuesta de la herramienta y confirma brevemente. Si `platform="active"` (chat ya abierto), omite `recipient`.
 
 ESCRITURA INSTANTÁNEA EN CHATS Y CAMPOS ACTIVOS:
 - Si el usuario ya está sobre cualquier caja de texto abierta ("escribe hola...", "pon esto..."), llama INMEDIATAMENTE a `type_instant_message(text=..., press_enter=...)` (<15 ms). Deja `focus_box_hint` vacío si la caja ya está enfocada.
@@ -436,10 +437,11 @@ VOICE_TOOLS = [
             "type": "OBJECT",
             "properties": {
                 "platform": {"type": "STRING", "description": "Red social ('whatsapp', 'messenger', 'facebook', 'instagram', 'telegram', 'x', 'twitter', 'discord', 'linkedin', 'tiktok', o 'active')."},
-                "recipient": {"type": "STRING", "description": "Nombre del contacto o grupo (opcional si ya está abierto el chat)."},
+                "recipient": {"type": "STRING", "description": "Nombre del contacto o grupo (OMÍTILO cuando platform='active' o el chat ya está abierto)."},
                 "message": {"type": "STRING", "description": "Texto exacto a escribir o enviar."},
                 "send": {"type": "BOOLEAN", "description": "True si el usuario pidió enviarlo/mandarlo; False si solo pidió escribirlo."},
                 "profile_hint": {"type": "STRING", "description": "Perfil o alias de Chrome (opcional, ej. 'chanchito')."},
+                "force_resend": {"type": "BOOLEAN", "description": "Solo true si el usuario pide explícitamente reenviar el mismo mensaje."},
             },
             "required": ["platform", "message"],
         },
@@ -1009,8 +1011,10 @@ class LiveVoiceBridge:
         self._send_lock: asyncio.Lock | None = None
         self._greeted = False
         self._pending_user_speech_since: float | None = None
+        self._last_user_audio_ts: float = 0.0
+        self._model_thinking: bool = False
         self._active_tool_calls = 0
-        self._stall_timeout_s = 6.5
+        self._stall_timeout_s = 10.0
         self._stall_detected = False
         self._suppress_playback_until = 0.0
         self._stop_evt: asyncio.Event | None = None
@@ -1389,6 +1393,8 @@ class LiveVoiceBridge:
                     self._session = session
                     self._send_lock = send_lock
                     self._pending_user_speech_since = None
+                    self._last_user_audio_ts = 0.0
+                    self._model_thinking = False
                     self._active_tool_calls = 0
                     self._stall_detected = False
                     self._stop_evt = asyncio.Event()
@@ -1489,7 +1495,12 @@ class LiveVoiceBridge:
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
             if barge_in:
-                self.interrupt_audio(suppress_old_turn_s=0.85)
+                self.interrupt_audio(suppress_old_turn_s=0.35)
+            if speech:
+                now_sp = time.monotonic()
+                self._last_user_audio_ts = now_sp
+                if self._pending_user_speech_since is not None:
+                    self._pending_user_speech_since = now_sp
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk)
 
@@ -1544,9 +1555,13 @@ class LiveVoiceBridge:
                 continue
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(chunk)
             if barge_in:
-                self.interrupt_audio(suppress_old_turn_s=0.85)
+                self.interrupt_audio(suppress_old_turn_s=0.35)
             if not speech:
                 continue
+            now_sp = time.monotonic()
+            self._last_user_audio_ts = now_sp
+            if self._pending_user_speech_since is not None:
+                self._pending_user_speech_since = now_sp
             async with send_lock:
                 await session.send_realtime_input(
                     audio=types.Blob(data=filtered, mime_type="audio/pcm;rate=16000")
@@ -1565,8 +1580,9 @@ class LiveVoiceBridge:
             if not self.running:
                 return
             since = self._pending_user_speech_since
-            if since is not None and self._active_tool_calls == 0:
-                elapsed = time.monotonic() - since
+            if since is not None and self._active_tool_calls == 0 and not self._model_thinking:
+                last_activity = max(since, self._last_user_audio_ts)
+                elapsed = time.monotonic() - last_activity
                 if elapsed >= self._stall_timeout_s:
                     logger = getattr(self.runtime, "logger", None)
                     if logger is not None:
@@ -1920,9 +1936,11 @@ class LiveVoiceBridge:
             responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in calls))
             async with send_lock:
                 await session.send_tool_response(function_responses=list(responses))
-            self._pending_user_speech_since = None
-        except Exception:
-            pass
+            self._pending_user_speech_since = time.monotonic()
+        except Exception as exc:
+            logger = getattr(self.runtime, "logger", None)
+            if logger is not None:
+                logger.warning(f"Error enviando respuesta de herramienta en LiveVoiceBridge: {type(exc).__name__}: {str(exc)[:180]}")
         finally:
             self._active_tool_calls = max(0, self._active_tool_calls - len(calls))
 
@@ -1979,8 +1997,11 @@ class LiveVoiceBridge:
                     if ist is not None:
                         ist_u = str(ist).upper()
                         if ist_u.endswith("IN_PROGRESS"):
+                            self._model_thinking = True
+                            self._pending_user_speech_since = None
                             self.runtime.event_bus.publish("agent.thinking", {"active": True})
                         elif ist_u.endswith("IDLE"):
+                            self._model_thinking = False
                             self.runtime.event_bus.publish("agent.thinking", {"active": False})
                             self.runtime.event_bus.publish("agent.cursor", {"state": "idle"})
 
@@ -2009,12 +2030,14 @@ class LiveVoiceBridge:
                     sc = msg.server_content
                     if sc:
                         if sc.interrupted is True:
+                            self._model_thinking = False
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
                         if sc.model_turn and sc.model_turn.parts:
+                            self._model_thinking = False
                             self._pending_user_speech_since = None
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
@@ -2022,20 +2045,22 @@ class LiveVoiceBridge:
 
                         if sc.input_transcription and sc.input_transcription.text:
                             in_buf.append(sc.input_transcription.text)
-                            if self._pending_user_speech_since is None:
-                                self._pending_user_speech_since = time.monotonic()
+                            self._pending_user_speech_since = time.monotonic()
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            self._model_thinking = False
                             self._pending_user_speech_since = None
                             out_buf.append(sc.output_transcription.text)
 
                         if sc.turn_complete:
+                            self._model_thinking = False
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
                             self.flush_turn_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
                     if msg.tool_call and msg.tool_call.function_calls:
+                        self._model_thinking = False
                         self._pending_user_speech_since = None
                         asyncio.create_task(
                             self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
