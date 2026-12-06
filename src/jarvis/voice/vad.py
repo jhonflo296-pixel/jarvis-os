@@ -120,11 +120,11 @@ class AdaptiveVoiceGate:
         return frames
 
     def _apply_hp_agc(self, raw_pcm16: bytes, rms: float) -> bytes:
-        max_gain = 2.4 if self.ambient_floor > 120.0 else 3.5
-        base_gain = min(max_gain, max(1.3, 4600.0 / max(rms, 1.0)))
+        max_gain = 2.6 if self.ambient_floor > 110.0 else 4.2
+        base_gain = min(max_gain, max(1.35, 4800.0 / max(rms, 1.0)))
         snr_scale = 1.0
-        if rms < (self.ambient_floor * 2.2):
-            snr_scale = max(0.32, min(1.0, (rms - self.ambient_floor * 0.80) / max(self.min_speech_rms, 1.0)))
+        if rms < (self.ambient_floor * 1.65):
+            snr_scale = max(0.68, min(1.0, (rms - self.ambient_floor * 0.70) / max(self.min_speech_rms, 1.0)))
         gain = base_gain * snr_scale
         samples = array.array("h")
         samples.frombytes(raw_pcm16)
@@ -192,14 +192,14 @@ class AdaptiveVoiceGate:
         self._barge_streak = 0
 
         crest, zcr = self._signal_stats(raw_pcm16)
-        if rms >= self.min_speech_rms and ((crest > 7.0 and zcr > 0.38) or crest > 8.0 or zcr > 0.44) and rms < 2200.0:
+        if not self._speech_active and rms >= self.min_speech_rms and ((crest > 7.5 and zcr > 0.38) or crest > 8.8) and rms < 2200.0:
             self._non_vocal_rejected += 1
             return b"\x00" * len(raw_pcm16), False, False
 
         if rms < self.ambient_floor * 1.35:
-            self.ambient_floor = max(28.0, min(190.0, self.ambient_floor * 0.94 + rms * 0.06))
+            self.ambient_floor = max(22.0, min(170.0, self.ambient_floor * 0.94 + rms * 0.06))
 
-        thresh = max(self.min_speech_rms, self.ambient_floor * 1.50)
+        thresh = max(self.min_speech_rms, self.ambient_floor * 1.38)
         if rms >= thresh:
             self.last_user_ts = ts
             self._speech_active = True
@@ -209,6 +209,6 @@ class AdaptiveVoiceGate:
             return self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)), True, False
 
         self._speech_active = False
-        if rms >= (self.min_speech_rms * 0.68):
-            self._preroll.append(self._apply_hp_agc(raw_pcm16, rms))
+        if rms >= max(18.0, self.ambient_floor * 0.85):
+            self._preroll.append(self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)))
         return b"\x00" * len(raw_pcm16), False, False

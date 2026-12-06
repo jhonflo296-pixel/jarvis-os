@@ -272,8 +272,8 @@ class VoiceSubsystem:
         self.comprehension = SpanishTurnComprehensionEngine()
         self.command_ledger = ActiveCommandLedger()
         self.gate = AdaptiveVoiceGate(
-            base_floor=65.0,
-            min_speech_rms=90.0,
+            base_floor=48.0,
+            min_speech_rms=60.0,
             barge_in_rms=360.0,
             tail_seconds=0.18,
             barge_in_frames_required=2,

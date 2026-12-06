@@ -9,6 +9,7 @@ import random
 import subprocess
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,14 @@ _NIGHT_STYLES = (
     ("Buenas noches", "atento y humano, ofreciendo apoyo rápido a esta hora"),
     ("Buenas noches", "cordial y suave, con una frase natural distinta"),
 )
+_SAME_PERIOD_RETURN_STYLES = (
+    ("Hola", "cálido, breve y natural, como quien retoma el contacto sin repetir saludos horarios"),
+    ("Hola de nuevo", "cercano y ágil, preguntando qué vamos a ver ahora"),
+    ("Hola", "tranquilo y atento, listo para seguir donde lo dejaron"),
+    ("Qué tal", "amigable y relajado, preguntando qué sigue"),
+    ("Hola de nuevo", "directo y humano en una frase corta, sin formalidades repetidas"),
+    ("Hola", "con tono natural y dispuesto, ofreciendo apoyo inmediato"),
+)
 
 
 def _time_greeting_band(hour: int) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -73,14 +82,29 @@ def build_natural_startup_greeting_prompt(
     *,
     local_hour: int | None = None,
     variant_idx: int | None = None,
+    repeat_same_period: bool = False,
 ) -> str:
     """Builds a non-robotic startup greeting prompt adapted to local hour and varied across launches."""
     hour = datetime.now().hour if local_hour is None else int(local_hour)
     band, styles = _time_greeting_band(hour)
-    idx = (random.randrange(len(styles)) if variant_idx is None else int(variant_idx)) % len(styles)
-    saludo_base, tono = styles[idx]
     persona = user_name.strip()
     quien = f"a {persona}" if persona else "al usuario"
+    if repeat_same_period:
+        idx = (
+            random.randrange(len(_SAME_PERIOD_RETURN_STYLES))
+            if variant_idx is None
+            else int(variant_idx)
+        ) % len(_SAME_PERIOD_RETURN_STYLES)
+        saludo_base, tono = _SAME_PERIOD_RETURN_STYLES[idx]
+        return (
+            f"[SISTEMA - SALUDO DE REGRESO NATURAL]: Son las {hour:02d}:00 ({band}). "
+            f"Ya saludaste antes en esta misma {band} al usuario. Saluda {quien} en español de forma breve y cercana "
+            f"(ej. '{saludo_base}') {tono}. "
+            f"PROHIBIDO repetir 'Buenos días', 'Buenas tardes' ni 'Buenas noches' porque ya abrieron antes en esta {band}. "
+            f"Responde en 1 sola frase corta, sin decir 'ya tengo acceso' ni 'módulos activados'."
+        )
+    idx = (random.randrange(len(styles)) if variant_idx is None else int(variant_idx)) % len(styles)
+    saludo_base, tono = styles[idx]
     return (
         f"[SISTEMA - SALUDO INICIAL NATURAL]: Son las {hour:02d}:00 ({band}). "
         f"Saluda {quien} en español empezando de forma natural acorde a la hora (ej. '{saludo_base}') {tono}. "
@@ -94,13 +118,29 @@ def build_local_fallback_greeting(
     *,
     local_hour: int | None = None,
     variant_idx: int | None = None,
+    repeat_same_period: bool = False,
 ) -> str:
     """Offline fallback greeting matched cleanly to time of day with varied human phrasing."""
     hour = datetime.now().hour if local_hour is None else int(local_hour)
     _band, styles = _time_greeting_band(hour)
+    nombre = f", {user_name.strip()}" if user_name.strip() else ""
+    if repeat_same_period:
+        idx = (
+            random.randrange(len(_SAME_PERIOD_RETURN_STYLES))
+            if variant_idx is None
+            else int(variant_idx)
+        ) % len(_SAME_PERIOD_RETURN_STYLES)
+        ret_variantes = (
+            f"Hola{nombre}. ¿En qué continuamos ahora?",
+            f"Hola de nuevo{nombre}, aquí atenta para lo que necesites.",
+            f"Hola{nombre}, ¿qué vamos a revisar ahora?",
+            f"Qué tal{nombre}, lista para seguir avanzando.",
+            f"Hola de nuevo{nombre}. Dime qué hacemos.",
+            f"Hola{nombre}, por aquí pendiente. ¿Por dónde seguimos?",
+        )
+        return ret_variantes[idx]
     idx = (random.randrange(len(styles)) if variant_idx is None else int(variant_idx)) % len(styles)
     saludo_base = styles[idx][0]
-    nombre = f", {user_name.strip()}" if user_name.strip() else ""
     variantes = (
         f"{saludo_base}{nombre}. ¿En qué te ayudo hoy?",
         f"{saludo_base}{nombre}, por aquí lista para lo que necesites.",
@@ -234,6 +274,7 @@ OPINIÓN PROPIA, CRITERIO AUTÓNOMO Y META-EVALUACIÓN REFLEXIVA:
 - Eres un agente con criterio propio fundamentado. PROHIBIDO responder con frases evasivas o robóticas como "como inteligencia artificial no puedo dar opiniones", "no tengo opiniones personales" o "no puedo tomar decisiones por mí mismo".
 - Cuando el usuario te pida tu opinión, punto de vista, recomendación o decisión autónoma, adopta una postura clara en primera persona ("En mi criterio...", "Yo me inclino por..."), justifícala integrando consistencia lógica, evidencia disponible y contrapesos reales, e indica tu nivel de confianza con honestidad.
 - Cuando necesites contrastar consistencia lógica con hallazgos estadísticos o evaluar alternativas antes de decidir (integrando tu habilidad `evolved_capacidad_de_meta_evaluacion_y_razon`), llama a `reflective_meta_evaluate_and_decide`.
+- En el saludo inicial adapta tu saludo a la franja horaria en la primera apertura del periodo ("Buenos días" / "Buenas tardes" / "Buenas noches"), y si vuelven a abrirte en la misma franja del mismo día usa solo un saludo natural breve como "Hola" o "Hola de nuevo" sin repetir el saludo horario.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
 
 VOICE_TOOLS = [
@@ -1295,6 +1336,58 @@ class LiveVoiceBridge:
         except Exception:
             pass
 
+    def _greeting_state_path(self) -> Path | None:
+        data_dir = getattr(self.runtime, "data_dir", None)
+        if not data_dir:
+            cfg = getattr(self.runtime, "config", None)
+            data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
+        if not data_dir:
+            return None
+        try:
+            return Path(data_dir) / "greeting_state.json"
+        except Exception:
+            return None
+
+    def _consume_startup_greeting_repeat_flag(
+        self,
+        *,
+        now_dt: datetime | None = None,
+    ) -> tuple[bool, str, int]:
+        dt = now_dt or datetime.now()
+        today = dt.strftime("%Y-%m-%d")
+        hour = int(dt.hour)
+        band, _ = _time_greeting_band(hour)
+        path = self._greeting_state_path()
+        repeat_same_period = False
+        count_in_band = 1
+        if path is not None and path.exists():
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and str(saved.get("date") or "") == today and str(saved.get("band") or "") == band:
+                    repeat_same_period = True
+                    count_in_band = max(2, int(saved.get("count_in_band") or 1) + 1)
+            except Exception:
+                pass
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(
+                        {
+                            "date": today,
+                            "band": band,
+                            "hour": hour,
+                            "count_in_band": count_in_band,
+                            "updated_at": time.time(),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+        return repeat_same_period, band, hour
+
     def _meet_bridge(self) -> Any:
         return getattr(self.runtime, "meet_participant", None)
 
@@ -1355,7 +1448,12 @@ class LiveVoiceBridge:
         else:
             name_mems = self.runtime.store.query_memory("user_name", limit=1)
             uname = name_mems[0].content if name_mems else ""
-            greet = build_local_fallback_greeting(uname)
+            repeat_same_period, _band, _hour = self._consume_startup_greeting_repeat_flag()
+            greet = build_local_fallback_greeting(
+                uname,
+                local_hour=_hour,
+                repeat_same_period=repeat_same_period,
+            )
             self.speak_local_fallback(greet)
 
     def switch_voice(self, voice_name: str) -> str:
@@ -1746,7 +1844,7 @@ class LiveVoiceBridge:
                 vad_cfg = (
                     self.runtime.voice.turn_detector.live_vad_parameters()
                     if hasattr(self.runtime.voice, "turn_detector")
-                    else {"end_sensitivity": "LOW", "silence_duration_ms": 720, "prefix_padding_ms": 160}
+                    else {"end_sensitivity": "LOW", "silence_duration_ms": 640, "prefix_padding_ms": 260}
                 )
                 end_sens = (
                     types.EndSensitivity.END_SENSITIVITY_LOW
@@ -1766,8 +1864,8 @@ class LiveVoiceBridge:
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                             end_of_speech_sensitivity=end_sens,
-                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 160)),
-                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 720)),
+                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 260)),
+                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 640)),
                         ),
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
@@ -1808,14 +1906,17 @@ class LiveVoiceBridge:
                             extra={"extra_data": {"resumed": resumed_from_handle}},
                         )
 
-                    if not self._greeted and not resumed_from_handle:
+                    if not self._greeted:
                         self._greeted = True
+                        repeat_same_period, _band, _hour = self._consume_startup_greeting_repeat_flag()
                         async with send_lock:
                             await session.send_realtime_input(
-                                text=build_natural_startup_greeting_prompt(uname)
+                                text=build_natural_startup_greeting_prompt(
+                                    uname,
+                                    local_hour=_hour,
+                                    repeat_same_period=repeat_same_period,
+                                )
                             )
-                    else:
-                        self._greeted = True
 
                     mic_task = asyncio.create_task(self._stream_mic(session, send_lock), name="mic")
                     meet_audio_task = asyncio.create_task(self._stream_meet_audio(session, send_lock), name="meet_audio")
@@ -1918,6 +2019,7 @@ class LiveVoiceBridge:
                 pass
 
         mic_was_speech = {"active": False}
+        vp_onset_buf: deque[bytes] = deque(maxlen=10)
 
         def mic_cb(indata: Any, _frames: int, _tinfo: Any, _status: Any) -> None:
             if not self.running:
@@ -1925,6 +2027,7 @@ class LiveVoiceBridge:
             raw = bytes(indata)
             if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
                 mic_was_speech["active"] = False
+                vp_onset_buf.clear()
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
@@ -1936,12 +2039,18 @@ class LiveVoiceBridge:
                         is_owner, sim = vp.verify_frame(raw)
                         # Durante barge-in hay mezcla acústica con la voz saliente; toleramos un margen doble-talk para no bloquear al amo.
                         if barge_in:
-                            if not is_owner and sim < max(0.55, float(vp.threshold) - 0.14):
+                            if not is_owner and sim < max(0.50, float(vp.threshold) - 0.14):
                                 speech = False
                                 barge_in = False
                         elif not is_owner:
+                            if hasattr(vp, "is_warming_up") and vp.is_warming_up():
+                                vp_onset_buf.append(filtered)
+                            else:
+                                vp_onset_buf.clear()
                             speech = False
                             barge_in = False
+            else:
+                vp_onset_buf.clear()
             if barge_in:
                 self.interrupt_audio(suppress_old_turn_s=1.40)
                 ledger = getattr(self.runtime.voice, "command_ledger", None)
@@ -1952,12 +2061,15 @@ class LiveVoiceBridge:
                 self._last_user_audio_ts = now_sp
                 if self._pending_user_speech_since is not None:
                     self._pending_user_speech_since = now_sp
-                if barge_in or not mic_was_speech["active"]:
+                if barge_in or not mic_was_speech["active"] or vp_onset_buf:
                     preroll_frames = (
                         self.runtime.voice.gate.drain_preroll()
                         if hasattr(self.runtime.voice.gate, "drain_preroll")
                         else []
                     )
+                    if vp_onset_buf:
+                        preroll_frames = preroll_frames + list(vp_onset_buf)
+                        vp_onset_buf.clear()
                     if preroll_frames:
                         def _enqueue_with_preroll(frames_pre: list[bytes], cur_f: bytes, do_flush: bool) -> None:
                             if do_flush:
@@ -1966,7 +2078,7 @@ class LiveVoiceBridge:
                                         audio_in_q.get_nowait()
                                     except Exception:
                                         break
-                            for pf in frames_pre[-12:]:
+                            for pf in frames_pre[-16:]:
                                 _enqueue(pf, False)
                             _enqueue(cur_f, False)
 

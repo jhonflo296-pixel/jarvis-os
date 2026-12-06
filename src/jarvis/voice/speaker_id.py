@@ -116,8 +116,8 @@ class OwnerVoiceBiometricProfile:
         self,
         prefs_path: Path | None = None,
         *,
-        threshold: float = 0.78,
-        lock_seconds: float = 0.65,
+        threshold: float = 0.66,
+        lock_seconds: float = 2.50,
     ) -> None:
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.threshold = float(threshold)
@@ -238,10 +238,18 @@ class OwnerVoiceBiometricProfile:
             "owner_label": self.owner_label,
         }
 
+    def is_warming_up(self, *, now: float | None = None) -> bool:
+        """True while accumulating the initial spectral window before rejecting an utterance onset."""
+        if not self.enabled or not self.enrolled:
+            return False
+        ts = now if now is not None else time.monotonic()
+        return len(self._eval_buf) < 3200 and ts > self.owner_verified_until
+
     def verify_frame(self, pcm16: bytes, *, now: float | None = None) -> tuple[bool, float]:
         if not self.enabled or not self.enrolled:
             return True, 1.0
         ts = now if now is not None else time.monotonic()
+        in_lock = ts <= self.owner_verified_until
         if pcm16:
             self._eval_buf.extend(pcm16)
         if len(self._eval_buf) >= 3200:
@@ -250,13 +258,14 @@ class OwnerVoiceBiometricProfile:
             if len(emb) == 24:
                 sim = cosine_similarity(emb, self.centroid)
                 self.last_similarity = sim
-                if sim >= self.threshold:
+                eff_threshold = max(0.52, self.threshold - 0.14) if in_lock else self.threshold
+                if sim >= eff_threshold:
                     self.owner_verified_until = ts + self.lock_seconds
                     del self._eval_buf[:-3200]
                     return True, sim
             del self._eval_buf[:-3200]
 
-        if ts <= self.owner_verified_until:
+        if in_lock:
             return True, self.last_similarity
         return False, self.last_similarity
 
