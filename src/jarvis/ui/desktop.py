@@ -41,7 +41,7 @@ from jarvis.tools.trading import (
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
-from jarvis.voice.audio import AVAILABLE_LIVE_VOICES
+from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
 def _build_orb_icon() -> QIcon:
@@ -232,6 +232,21 @@ class JarvisMainWindow(QMainWindow):
             self.voice_combo.setCurrentIndex(vidx)
         self.voice_combo.currentIndexChanged.connect(self._on_voice_changed)
         top_bar.addWidget(self.voice_combo)
+
+        self.fallback_voice_combo = QComboBox()
+        self.fallback_voice_combo.setToolTip("Voz concreta usada si entra el respaldo local de Windows.")
+        cur_fb = str(getattr(runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop") or "Microsoft Sabina Desktop")
+        for fbid, fblabel, _fbgender in AVAILABLE_FALLBACK_VOICES:
+            self.fallback_voice_combo.addItem(f"Respaldo: {fblabel}", fbid)
+        fbidx = self.fallback_voice_combo.findData(cur_fb)
+        if fbidx >= 0:
+            self.fallback_voice_combo.setCurrentIndex(fbidx)
+        self.fallback_voice_combo.currentIndexChanged.connect(self._on_fallback_voice_changed)
+        top_bar.addWidget(self.fallback_voice_combo)
+
+        self.lbl_active_voice = QLabel(f"Voz activa: {cur_voice} (en vivo)")
+        self.lbl_active_voice.setStyleSheet("color: #7dd3fc; font-size: 11px;")
+        top_bar.addWidget(self.lbl_active_voice)
 
         vp = getattr(runtime.voice, "owner_voiceprint", None)
         vp_active = bool(vp is not None and vp.enabled and vp.enrolled)
@@ -513,7 +528,11 @@ class JarvisMainWindow(QMainWindow):
         self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
         self._voice_sub_id = runtime.event_bus.subscribe(
             "voice.transcript",
-            lambda _t, p: self._voice_q.put(p),
+            lambda _t, p: self._voice_q.put({"kind": "transcript", **p}),
+        )
+        self._voice_out_sub_id = runtime.event_bus.subscribe(
+            "voice.active_output",
+            lambda _t, p: self._voice_q.put({"kind": "active_output", **p}),
         )
         self._voice_timer = QTimer(self)
         self._voice_timer.timeout.connect(self._poll_voice_events)
@@ -608,11 +627,22 @@ class JarvisMainWindow(QMainWindow):
         try:
             while True:
                 ev = self._voice_q.get_nowait()
+                if ev.get("kind") == "active_output":
+                    lbl = str(ev.get("voice_label") or ev.get("voice_name") or "").strip()
+                    if lbl:
+                        self.lbl_active_voice.setText(f"Voz activa: {lbl}")
+                    continue
                 spk = str(ev.get("speaker") or "JARVIS")
                 txt = str(ev.get("text") or "").strip()
                 if txt:
-                    col = "#38bdf8" if spk == "Tú" else "#fbbf24"
-                    self.chat_log.append(f"<b style='color:{col}'>{spk} (voz):</b> {txt}")
+                    col = "#38bdf8" if spk == "Tú" else ("#f59e0b" if ev.get("voice_source") == "fallback" else "#fbbf24")
+                    v_lbl = str(ev.get("voice_label") or "").strip()
+                    if v_lbl and spk != "Tú":
+                        tag = v_lbl
+                        self.lbl_active_voice.setText(f"Voz activa: {v_lbl}")
+                    else:
+                        tag = "voz"
+                    self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {txt}")
                     updated = True
         except queue.Empty:
             pass
@@ -635,6 +665,8 @@ class JarvisMainWindow(QMainWindow):
         self.runtime.voice.set_muted(True)
         self._voice_timer.stop()
         self.runtime.event_bus.unsubscribe(self._voice_sub_id)
+        if hasattr(self, "_voice_out_sub_id"):
+            self.runtime.event_bus.unsubscribe(self._voice_out_sub_id)
         if self.indicator is not None:
             self.indicator.close()
         self.agent_cursor.close()
@@ -670,7 +702,13 @@ class JarvisMainWindow(QMainWindow):
             chosen = self.runtime.live_voice.switch_voice(vid)
         else:
             chosen = self.runtime.voice.set_voice_name(vid)
-        self.chat_log.append(f"<i>[Voz] Voz seleccionada: {chosen}</i>")
+        self.lbl_active_voice.setText(f"Voz activa: Voz en vivo · {chosen}")
+        self.chat_log.append(f"<i>[Voz] Voz principal seleccionada: {chosen}</i>")
+
+    def _on_fallback_voice_changed(self) -> None:
+        fbid = str(self.fallback_voice_combo.currentData() or "Microsoft Sabina Desktop")
+        chosen_fb = self.runtime.voice.set_fallback_voice(fbid)
+        self.chat_log.append(f"<i>[Voz] Voz de respaldo configurada: {chosen_fb}</i>")
 
     def _refresh_owner_voice_buttons(self) -> None:
         vp = getattr(self.runtime.voice, "owner_voiceprint", None)

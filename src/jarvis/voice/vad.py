@@ -3,6 +3,7 @@ from __future__ import annotations
 import array
 import math
 import time
+from collections import deque
 
 
 def rms_int16(raw: bytes) -> float:
@@ -56,6 +57,9 @@ class AdaptiveVoiceGate:
         self._echo_ref_ts = 0.0
         self._non_vocal_rejected = 0
         self._barge_in_count = 0
+        self._echo_suppressed_frames = 0
+        self._preroll: deque[bytes] = deque(maxlen=18)  # 360 ms @ 20 ms frames (RAM-only, never persisted)
+        self._speech_active = False
 
     def feed_playback_reference(self, pcm16: bytes, *, now: float | None = None) -> None:
         """Feeds recent loudspeaker playback audio so AEC/echo suppression scales with real output volume."""
@@ -103,18 +107,31 @@ class AdaptiveVoiceGate:
             "echo_coupling": float(self.echo_coupling),
             "non_vocal_rejected": self._non_vocal_rejected,
             "barge_in_count": self._barge_in_count,
+            "echo_suppressed_frames": self._echo_suppressed_frames,
+            "preroll_frames_buffered": len(self._preroll),
             "is_speaking": self.is_speaking,
             "muted": self.muted,
         }
 
+    def drain_preroll(self) -> list[bytes]:
+        """Returns buffered pre-onset PCM frames so the very first word on barge-in/onset is preserved."""
+        frames = list(self._preroll)
+        self._preroll.clear()
+        return frames
+
     def _apply_hp_agc(self, raw_pcm16: bytes, rms: float) -> bytes:
-        gain = min(3.8, max(1.5, 5000.0 / max(rms, 1.0)))
+        max_gain = 2.4 if self.ambient_floor > 120.0 else 3.5
+        base_gain = min(max_gain, max(1.3, 4600.0 / max(rms, 1.0)))
+        snr_scale = 1.0
+        if rms < (self.ambient_floor * 2.2):
+            snr_scale = max(0.32, min(1.0, (rms - self.ambient_floor * 0.80) / max(self.min_speech_rms, 1.0)))
+        gain = base_gain * snr_scale
         samples = array.array("h")
         samples.frombytes(raw_pcm16)
         px, py = self._hp_x, self._hp_y
         for i in range(len(samples)):
             x = float(samples[i])
-            y = x - px + 0.935 * py
+            y = x - px + 0.945 * py
             px, py = x, y
             v = int(y * gain)
             samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
@@ -129,6 +146,8 @@ class AdaptiveVoiceGate:
         if self.muted or not raw_pcm16:
             self.level = 0.0
             self.last_frame_ts = ts
+            self._preroll.clear()
+            self._speech_active = False
             return b"\x00" * len(raw_pcm16), False, False
 
         rms = rms_int16(raw_pcm16)
@@ -143,11 +162,23 @@ class AdaptiveVoiceGate:
                 if self.max_echo_barge_in_rms is not None:
                     echo_est = min(echo_est, self.max_echo_barge_in_rms)
                 effective_barge_in = max(effective_barge_in, echo_est)
+
+            crest, zcr = self._signal_stats(raw_pcm16)
+            if rms >= self.min_speech_rms and ((crest > 5.0 and zcr > 0.28) or crest > 6.5 or zcr > 0.40):
+                # Reject coughs, desk knocks, and sharp impulsive transients during JARVIS speech
+                self._barge_streak = 0
+                self._non_vocal_rejected += 1
+                self._preroll.clear()
+                return b"\x00" * len(raw_pcm16), False, False
+
             if rms < effective_barge_in:
                 self._barge_streak = 0
+                self._echo_suppressed_frames += 1
                 return b"\x00" * len(raw_pcm16), False, False
             self._barge_streak += 1
+            filtered_candidate = self._apply_hp_agc(raw_pcm16, rms)
             if self._barge_streak < self.barge_in_frames_required:
+                self._preroll.append(filtered_candidate)
                 return b"\x00" * len(raw_pcm16), False, False
             # Sustained user barge-in detected -> stop TTS & clear echo tail immediately
             self._barge_streak = 0
@@ -155,12 +186,13 @@ class AdaptiveVoiceGate:
             self.is_speaking = False
             self.last_tts_ts = 0.0
             self.last_user_ts = ts
-            return self._apply_hp_agc(raw_pcm16, rms), True, True
+            self._speech_active = True
+            return filtered_candidate, True, True
 
         self._barge_streak = 0
 
         crest, zcr = self._signal_stats(raw_pcm16)
-        if rms >= self.min_speech_rms and crest > 7.5 and zcr > 0.42 and rms < 1800.0:
+        if rms >= self.min_speech_rms and ((crest > 7.0 and zcr > 0.38) or crest > 8.0 or zcr > 0.44) and rms < 2200.0:
             self._non_vocal_rejected += 1
             return b"\x00" * len(raw_pcm16), False, False
 
@@ -170,9 +202,13 @@ class AdaptiveVoiceGate:
         thresh = max(self.min_speech_rms, self.ambient_floor * 1.50)
         if rms >= thresh:
             self.last_user_ts = ts
+            self._speech_active = True
             return self._apply_hp_agc(raw_pcm16, rms), True, False
 
         if self.last_user_ts > 0.0 and (ts - self.last_user_ts) <= self.hangover_seconds:
             return self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)), True, False
 
+        self._speech_active = False
+        if rms >= (self.min_speech_rms * 0.68):
+            self._preroll.append(self._apply_hp_agc(raw_pcm16, rms))
         return b"\x00" * len(raw_pcm16), False, False

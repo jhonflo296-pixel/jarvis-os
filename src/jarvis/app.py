@@ -262,6 +262,7 @@ class JarvisRuntime:
             hermes=self.hermes,
             store=self.store,
             world_model=self.world_model,
+            voice=self.voice,
         )
         self.scheduler = PersistentScheduler(
             store=self.store,

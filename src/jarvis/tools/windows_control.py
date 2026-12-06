@@ -497,12 +497,72 @@ def register_advanced_windows_tools(
         return VerificationResult(verified=ok, strategy="win32_hwnd_action", evidence={"window": (out or {}).get("window")})
 
     def open_or_focus_app(args: dict[str, Any]) -> dict[str, Any]:
-        app_name = str(args.get("app_name") or args.get("app") or "").strip()
-        if not app_name:
-            raise ValueError("Debes indicar el nombre de la aplicación a abrir o enfocar.")
+        raw_req = str(args.get("app_name") or args.get("app") or "").strip()
+        if not raw_req:
+            raise ValueError("Debes indicar el nombre de la aplicación o carpeta a abrir o enfocar.")
+        app_name = re.sub(
+            r"^(?:la\s+carpeta\s+|carpeta\s+|el\s+directorio\s+|directorio\s+|mi\s+carpeta\s+|mis\s+)",
+            "",
+            raw_req,
+            flags=re.IGNORECASE,
+        ).strip() or raw_req
         dry_run = bool(args.get("dry_run", False))
         win_override = args.get("windows_override")
         wins = list(win_override) if isinstance(win_override, list) else _enum_visible_windows()
+
+        known_folders: dict[str, tuple[str, str]] = {
+            "descargas": ("Descargas", "Downloads"),
+            "descarga": ("Descargas", "Downloads"),
+            "downloads": ("Descargas", "Downloads"),
+            "documentos": ("Documentos", "Documents"),
+            "documento": ("Documentos", "Documents"),
+            "documents": ("Documentos", "Documents"),
+            "escritorio": ("Escritorio", "Desktop"),
+            "desktop": ("Escritorio", "Desktop"),
+            "imagenes": ("Imágenes", "Pictures"),
+            "imágenes": ("Imágenes", "Pictures"),
+            "pictures": ("Imágenes", "Pictures"),
+            "musica": ("Música", "Music"),
+            "música": ("Música", "Music"),
+            "music": ("Música", "Music"),
+            "videos": ("Videos", "Videos"),
+            "vídeos": ("Videos", "Videos"),
+        }
+        norm_key = app_name.lower()
+        if norm_key in known_folders:
+            label_es, sub_en = known_folders[norm_key]
+            home = Path.home()
+            folder_path = (home / sub_en) if (home / sub_en).exists() else ((home / label_es) if (home / label_es).exists() else (home / sub_en))
+            match_folder = _find_matching_desktop_window(label_es, wins) or _find_matching_desktop_window(sub_en, wins)
+            if match_folder is not None:
+                hwnd = int(match_folder.get("hwnd") or 0)
+                if not dry_run and os.name == "nt" and hwnd:
+                    user32 = ctypes.windll.user32
+                    if user32.IsIconic(hwnd):
+                        user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.keybd_event(VK_MENU, 0, 0, 0)
+                    user32.SetForegroundWindow(hwnd)
+                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+                return {
+                    "ok": True,
+                    "mode": "focused_existing_folder",
+                    "app": label_es,
+                    "folder_path": str(folder_path),
+                    "window": str(match_folder.get("title") or label_es),
+                    "hwnd": hwnd,
+                    "dry_run": dry_run,
+                }
+            if not dry_run and os.name == "nt" and win_override is None:
+                subprocess.Popen(["explorer.exe", str(folder_path)], shell=False)
+            return {
+                "ok": True,
+                "mode": "opened_folder",
+                "app": label_es,
+                "folder_path": str(folder_path),
+                "window": label_es,
+                "dry_run": dry_run,
+            }
+
         match = _find_matching_desktop_window(app_name, wins)
         if match is not None:
             hwnd = int(match.get("hwnd") or 0)

@@ -209,6 +209,10 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(f"Sentimiento: {out.get('regime')} (score={out['sentiment_score']})")
         elif "forecasts" in out and "backtest_rmse" in out:
             lines.append(f"Demanda Holt: nivel={out.get('current_level')} | RMSE={out['backtest_rmse']}")
+        elif "mode" in out and out.get("mode") in ("opened_folder", "focused_existing_folder"):
+            lines.append(
+                f"Carpeta lista: {out.get('app')} ({out.get('folder_path') or out.get('window') or ''})"
+            )
         elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
             lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
@@ -241,6 +245,7 @@ class MissionOrchestrator:
         world_model: Any = None,
         governor: Any = None,
         adaptive_learner: Any = None,
+        voice: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -255,6 +260,7 @@ class MissionOrchestrator:
         self.world_model = world_model
         self.governor = governor
         self.adaptive_learner = adaptive_learner
+        self.voice = voice
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
@@ -430,6 +436,31 @@ class MissionOrchestrator:
             self._persist(t)
             return t
 
+        repair_note = ""
+        effective_goal = req.text
+        v_sub = getattr(self, "voice", None)
+        comp = getattr(v_sub, "comprehension", None) if v_sub is not None else None
+        ledger = getattr(v_sub, "command_ledger", None) if v_sub is not None else None
+        if existing_task is None and comp is not None and req.source in ("voice", "gui", "api"):
+            rep = comp.resolve_repair_or_ambiguity(req.text, ledger)
+            if rep.get("needs_clarification"):
+                q_task = TaskState(
+                    correlation_id=req.correlation_id,
+                    source=req.source,
+                    scope=req.scope,
+                    goal=req.text,
+                    mode=req.mode,
+                    status=TaskStatus.SUCCEEDED,
+                    response_text=str(rep["clarification_question"]),
+                )
+                self._persist(q_task)
+                self._record_mission_dialogue(req, q_task.response_text)
+                return q_task
+            if rep.get("effective_text"):
+                effective_goal = str(rep["effective_text"])
+            if rep.get("repaired"):
+                repair_note = str(rep.get("acknowledgment_prefix") or "").strip()
+
         # Interrupt current active mission safely if a new urgent mission arrives
         paused = self.session.pause_active_for_interrupt()
         if paused is not None and (existing_task is None or paused.task_id != existing_task.task_id):
@@ -439,7 +470,7 @@ class MissionOrchestrator:
             correlation_id=req.correlation_id,
             source=req.source,
             scope=req.scope,
-            goal=req.text,
+            goal=effective_goal,
             mode=req.mode,
             status=TaskStatus.PLANNING,
         )
@@ -508,6 +539,21 @@ class MissionOrchestrator:
         retries_used = 0
         retry_lock = threading.Lock()
         all_steps = list(task.plan.steps)
+
+        ledger_ids: dict[str, str] = {}
+        if ledger is not None:
+            for st in all_steps:
+                if st.tool_name in ("open_or_focus_app", "open_application"):
+                    targ = str(st.arguments.get("app_name") or st.arguments.get("app") or "").strip()
+                    verb_guess = "abre la carpeta" if "carpeta" in effective_goal.lower() else "abre"
+                    entry = ledger.register_command(
+                        raw_text=effective_goal,
+                        verb=verb_guess,
+                        target=targ,
+                        tool_name=st.tool_name,
+                        status="executing",
+                    )
+                    ledger_ids[st.step_id] = str(entry["command_id"])
 
         def _exec_step_with_retry(step: Any, cur_approval: str | None) -> tuple[Any, Any, Any]:
             res, pause_status, apr_req = self.executor.execute_step(
@@ -615,6 +661,9 @@ class MissionOrchestrator:
                 if res.ok:
                     s.status = TaskStatus.SUCCEEDED
                     task.completed_steps.append(s.step_id)
+                    if ledger is not None and s.step_id in ledger_ids:
+                        done_targ = str(res.output.get("app") or "") if isinstance(res.output, dict) else ""
+                        ledger.mark_status(ledger_ids[s.step_id], "completed", target=done_targ or None)
 
             for s, (res, pause_status, apr_req) in zip(wave, outcomes):
                 if pause_status == TaskStatus.AWAITING_APPROVAL:
@@ -648,7 +697,8 @@ class MissionOrchestrator:
             f"({verified_count} verificados con evidencia real)."
         )
         summary = _format_mission_results(task)
-        task.response_text = f"{base_msg}\n{summary}" if summary else base_msg
+        core_reply = f"{base_msg}\n{summary}" if summary else base_msg
+        task.response_text = f"{repair_note}\n{core_reply}" if repair_note else core_reply
         self._persist(task)
         self._record_mission_dialogue(req, task.response_text)
         self._schedule_post_mission(task)

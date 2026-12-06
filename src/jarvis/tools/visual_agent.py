@@ -556,7 +556,10 @@ def synthesize_voice_note_file(
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {}; "
+                "try { "
+                "$esv = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es-*' -and $_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1; "
+                "if ($esv) { $s.SelectVoice($esv.VoiceInfo.Name) } else { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } "
+                "} catch {}; "
                 f"$s.SetOutputToWaveFile('{safe_wav}'); "
                 f"$s.Speak('{safe_txt}'); "
                 "$s.Dispose()"

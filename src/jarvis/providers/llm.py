@@ -1090,8 +1090,14 @@ class LocalHeuristicPlannerProvider:
                     "idempotent": False,
                 })
             else:
+                if re.match(
+                    r"^(?:por\s+favor\s+)?(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta|el\s+directorio|la\s+app|la\s+aplicaci[oó]n|el\s+programa)?\s*$",
+                    goal_text.strip(),
+                    flags=re.IGNORECASE,
+                ):
+                    return steps
                 m_app = re.search(
-                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+app\s+|la\s+aplicaci[oó]n\s+|el\s+programa\s+|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
+                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta\s+|carpeta\s+|el\s+directorio\s+|directorio\s+|la\s+app\s+|la\s+aplicaci[oó]n\s+|el\s+programa\s+|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
                     goal_text,
                     flags=re.IGNORECASE,
                 )
@@ -1099,10 +1105,10 @@ class LocalHeuristicPlannerProvider:
                 if target_app:
                     steps.append({
                         "step_id": f"{step_prefix}1",
-                        "title": f"Abrir o enfocar aplicación ({target_app})",
+                        "title": f"Abrir o enfocar ({target_app})",
                         "tool_name": "open_or_focus_app",
                         "arguments": {"app_name": target_app},
-                        "expected_outcome": "Ventana o aplicación abierta y enfocada en Windows",
+                        "expected_outcome": "Ventana, carpeta o aplicación abierta en Windows",
                         "idempotent": False,
                     })
                 else:

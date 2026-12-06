@@ -20,7 +20,7 @@ from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequ
 from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
 from jarvis.tools.visual_agent import is_jarvis_own_window
 from jarvis.vision.capture import get_foreground_window_title
-from jarvis.voice.audio import AVAILABLE_LIVE_VOICES
+from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 if TYPE_CHECKING:
     from jarvis.app import JarvisRuntime
@@ -139,7 +139,10 @@ CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVES
 - REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "¡Ya voy! Voy a investigar eso ahora mismo en mi navegador aparte", "Listo, ya me encargo", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
 
 SEPARACIÓN CRÍTICA — ABRIR APLICACIONES/VENTANAS vs ENVIAR MENSAJES EN CHATS:
-- Cuando el usuario diga "abre <app>", "enfoca <app>", "muéstrame <app>" o "pasa a <app>" (ej. "abre Antigravity", "abre Chrome", "abre VS Code", "abre Spotify", "abre Calculadora"), llama SIEMPRE a `open_or_focus_app(app_name=...)`.
+- Cuando el usuario diga "abre <app>", "enfoca <app>", "muéstrame <app>" o "pasa a <app>" (ej. "abre Antigravity", "abre Chrome", "abre VS Code", "abre Spotify", "abre Calculadora", "abre la carpeta Descargas", "abre Documentos"), llama SIEMPRE a `open_or_focus_app(app_name=...)`.
+- CORRECCIONES AL INTERRUMPIR Y CLARIDAD EN ESPAÑOL:
+  - Si el usuario te interrumpe para corregir una orden en curso (ej. tras "abre la carpeta Descargas" dice "espera, mejor Documentos"), conserva el contexto previo, corrige solo el destino a "Documentos" y ejecuta la orden nueva con `open_or_focus_app` / `execute_jarvis_mission`. Si la carpeta o acción anterior ("Descargas") ya se había abierto antes de su corrección, díselo brevemente y continúa con "Documentos".
+  - Si falta un dato indispensable que cambia la acción (ej. "abre la carpeta" sin decir cuál), haz UNA sola pregunta corta y clara pidiendo únicamente ese dato.
 - PROHIBIDO llamar a `send_social_message`, `send_whatsapp_voice_note` ni buscar en WhatsApp cuando el usuario pidió abrir o enfocar una aplicación o programa. `send_social_message` y `send_whatsapp_voice_note` son EXCLUSIVAMENTE para enviar mensajes/audios a un contacto o grupo en redes sociales.
 
 NOTAS DE VOZ / MENSAJES DE AUDIO POR WHATSAPP:
@@ -1075,8 +1078,9 @@ VOICE_TOOLS = [
         parameters={
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "enum": ["set", "list"], "description": "'set' para cambiar la voz o el tono emocional, o 'list' para listar opciones."},
-                "voice_name": {"type": "STRING", "description": "Nombre o pista de voz deseada (ej. 'Kore', 'Aoede', 'Leda', 'Sulafat', 'mujer')."},
+                "action": {"type": "STRING", "enum": ["set", "list"], "description": "'set' para cambiar la voz, la voz de respaldo o el tono emocional, o 'list' para listar opciones."},
+                "voice_name": {"type": "STRING", "description": "Nombre o pista de voz principal deseada (ej. 'Kore', 'Aoede', 'Leda', 'Sulafat', 'mujer')."},
+                "fallback_voice_name": {"type": "STRING", "description": "Nombre de voz concreta para respaldo local Windows (ej. 'Microsoft Sabina Desktop', 'es-MX-DaliaNeural')."},
                 "mood": {"type": "STRING", "description": "Estilo emocional opcional: 'natural_expresiva', 'alegre', 'divertida', 'triste', 'cariñosa', 'empatica', 'seria'."},
             },
             "required": ["action"],
@@ -1194,6 +1198,8 @@ class LiveVoiceBridge:
         self._bg_announce_lock: asyncio.Lock | None = None
         self._local_tts_proc: subprocess.Popen[Any] | None = None
         self._inquiry_started_in_turn: bool = False
+        self._reconnecting_until: float = 0.0
+        self._last_active_voice_label: str = ""
         self._http = httpx.Client(
             timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
@@ -1202,8 +1208,10 @@ class LiveVoiceBridge:
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
 
     def _resume_handle_path(self) -> Path | None:
-        cfg = getattr(self.runtime, "config", None)
-        data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
+        data_dir = getattr(self.runtime, "data_dir", None)
+        if not data_dir:
+            cfg = getattr(self.runtime, "config", None)
+            data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
         if not data_dir:
             return None
         try:
@@ -1220,6 +1228,11 @@ class LiveVoiceBridge:
             if not isinstance(data, dict):
                 return None
             if str(data.get("model") or "") != self.model:
+                return None
+            cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "") or "").strip()
+            saved_voice = str(data.get("voice_name") or "").strip()
+            if cur_voice and saved_voice and saved_voice.lower() != cur_voice.lower():
+                # Un cambio de timbre previo no debe restaurarse por un handle antiguo.
                 return None
             updated_at = float(data.get("updated_at") or 0.0)
             if (time.time() - updated_at) > max_age_seconds:
@@ -1240,9 +1253,11 @@ class LiveVoiceBridge:
                     path.unlink(missing_ok=True)
                 return
             path.parent.mkdir(parents=True, exist_ok=True)
+            cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "Kore") or "Kore")
             payload = {
                 "handle": clean,
                 "model": self.model,
+                "voice_name": cur_voice,
                 "updated_at": time.time(),
             }
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -1354,6 +1369,21 @@ class LiveVoiceBridge:
         if self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until:
             return
         voice = self.runtime.voice
+        if hasattr(voice, "output_coordinator"):
+            cur_voice = str(getattr(voice, "voice_name", "Kore") or "Kore")
+            sw_evt = voice.output_coordinator.begin_live_output(
+                cur_voice,
+                terminate_fallback_fn=self._terminate_local_tts,
+            )
+            lbl = str(sw_evt.get("voice_label") or "")
+            if lbl and lbl != self._last_active_voice_label:
+                self._last_active_voice_label = lbl
+                bus = getattr(self.runtime, "event_bus", None)
+                if bus is not None:
+                    try:
+                        bus.publish("voice.active_output", sw_evt)
+                    except Exception:
+                        pass
         if hasattr(voice, "spoken_context"):
             voice.spoken_context.add_queued_bytes(len(data))
         if hasattr(voice, "cognitive_state"):
@@ -1415,6 +1445,18 @@ class LiveVoiceBridge:
                     self.runtime.voice.cognitive_state.update(speaking=False)
             return b"\x00" * num_bytes
 
+    def _terminate_local_tts(self) -> None:
+        proc = getattr(self, "_local_tts_proc", None)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            self._local_tts_proc = None
+        coord = getattr(self.runtime.voice, "output_coordinator", None)
+        if coord is not None:
+            coord.end_output("fallback")
+
     def interrupt_audio(self, *, suppress_old_turn_s: float = 0.0) -> dict[str, Any]:
         t0 = time.perf_counter()
         self._model_turn_active = False
@@ -1425,13 +1467,10 @@ class LiveVoiceBridge:
         self.runtime.voice.gate.last_tts_ts = 0.0
         if suppress_old_turn_s > 0.0:
             self._suppress_playback_until = time.monotonic() + float(suppress_old_turn_s)
-        proc = getattr(self, "_local_tts_proc", None)
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            self._local_tts_proc = None
+        self._terminate_local_tts()
+        coord = getattr(self.runtime.voice, "output_coordinator", None)
+        if coord is not None:
+            coord.end_output("all")
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.flush_agent_audio()
@@ -1451,30 +1490,72 @@ class LiveVoiceBridge:
         if not raw_clean or self.runtime.voice.gate.muted:
             return
         voice = self.runtime.voice
-        if hasattr(voice, "deduplicator"):
-            if voice.deduplicator.is_duplicate(raw_clean):
+        coord = getattr(voice, "output_coordinator", None)
+        if coord is not None and hasattr(voice, "deduplicator"):
+            allowed, _reason = coord.can_start_fallback(
+                raw_clean,
+                live_connected=self._session is not None,
+                deduplicator=voice.deduplicator,
+            )
+            if not allowed:
                 return
+        elif hasattr(voice, "deduplicator"):
+            if voice.deduplicator.is_similar_or_duplicate(raw_clean):
+                return
+        if hasattr(voice, "deduplicator"):
             voice.deduplicator.record(raw_clean)
         clean = voice.pronunciation.apply(raw_clean) if hasattr(voice, "pronunciation") else raw_clean
+        fb_voice = str(getattr(voice, "fallback_voice_name", "Microsoft Sabina Desktop") or "Microsoft Sabina Desktop").strip()
         if hasattr(voice, "spoken_context"):
             voice.spoken_context.register_utterance(clean)
         if hasattr(voice, "cognitive_state"):
             voice.cognitive_state.update(speaking=True, interrupted=False)
+        if coord is not None:
+            fb_evt = coord.begin_fallback_output("fallback_sapi", fb_voice, raw_clean)
+            self._last_active_voice_label = str(fb_evt.get("voice_label") or "")
+            bus = getattr(self.runtime, "event_bus", None)
+            if bus is not None:
+                try:
+                    bus.publish("voice.active_output", fb_evt)
+                    bus.publish(
+                        "voice.transcript",
+                        {
+                            "speaker": "JARVIS",
+                            "text": raw_clean,
+                            "voice_source": "fallback",
+                            "voice_name": fb_voice,
+                            "voice_label": fb_evt["voice_label"],
+                        },
+                    )
+                except Exception:
+                    pass
         bridge = self._meet_bridge()
         if bridge is not None and bridge.is_active_in_call:
             bridge.interact_and_learn(say_text=clean, chat_message=clean)
+            if coord is not None:
+                coord.end_output("fallback")
             return
         if os.name != "nt":
+            if coord is not None:
+                coord.end_output("fallback")
             return
 
         def _speak() -> None:
             safe = clean.replace("'", " ")
+            safe_fb = fb_voice.replace("'", "''")
             voice_gender = str(getattr(self.runtime.voice, "voice_gender", "female") or "female").lower()
-            gender_ps = "try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {}; " if voice_gender != "male" else ""
+            sapi_gender = "Female" if voice_gender != "male" else "Male"
+            explicit_block = (
+                f"$selected = $false; try {{ $s.SelectVoice('{safe_fb}'); $selected = $true }} catch {{}}; "
+                if (safe_fb and "neural" not in safe_fb.lower())
+                else "$selected = $false; "
+            )
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                + gender_ps
+                + explicit_block
+                + f"if (-not $selected) {{ try {{ $esv = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es-*' -and $_.VoiceInfo.Gender -eq '{sapi_gender}' }} | Select-Object -First 1; if ($esv) {{ $s.SelectVoice($esv.VoiceInfo.Name); $selected = $true }} }} catch {{}} }}; "
+                + f"if (-not $selected) {{ try {{ $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::{sapi_gender}) }} catch {{}} }}; "
                 + f"$s.Speak('{safe}')"
             )
             try:
@@ -1493,6 +1574,8 @@ class LiveVoiceBridge:
                 self._local_tts_proc = None
                 self.runtime.voice.gate.is_speaking = False
                 self.runtime.voice.gate.last_tts_ts = time.monotonic()
+                if coord is not None:
+                    coord.end_output("fallback")
                 if hasattr(self.runtime.voice, "cognitive_state"):
                     self.runtime.voice.cognitive_state.update(speaking=False)
 
@@ -1517,6 +1600,18 @@ class LiveVoiceBridge:
                 return
             except Exception:
                 pass
+        if self.running and time.monotonic() < self._reconnecting_until:
+            def _wait_live_then_fallback() -> None:
+                deadline = min(self._reconnecting_until, time.monotonic() + 1.5)
+                while self.running and time.monotonic() < deadline:
+                    if self._session is not None and self._loop is not None and self._loop.is_running():
+                        self.say_text(text)
+                        return
+                    time.sleep(0.15)
+                self.speak_local_fallback(text)
+
+            threading.Thread(target=_wait_live_then_fallback, daemon=True).start()
+            return
         self.speak_local_fallback(text)
 
     def _speaker_worker(self) -> None:
@@ -1612,9 +1707,20 @@ class LiveVoiceBridge:
                     + dialogue_block
                 )
                 cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "Kore") or "Kore")
+                vad_cfg = (
+                    self.runtime.voice.turn_detector.live_vad_parameters()
+                    if hasattr(self.runtime.voice, "turn_detector")
+                    else {"end_sensitivity": "LOW", "silence_duration_ms": 720, "prefix_padding_ms": 160}
+                )
+                end_sens = (
+                    types.EndSensitivity.END_SENSITIVITY_LOW
+                    if str(vad_cfg.get("end_sensitivity") or "LOW").upper() == "LOW"
+                    else types.EndSensitivity.END_SENSITIVITY_HIGH
+                )
                 cfg_kwargs: dict[str, Any] = {
                     "response_modalities": [types.Modality.AUDIO],
                     "speech_config": types.SpeechConfig(
+                        language_code="es-US",
                         voice_config=types.VoiceConfig(
                             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cur_voice)
                         ),
@@ -1623,9 +1729,9 @@ class LiveVoiceBridge:
                         activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                            prefix_padding_ms=100,
-                            silence_duration_ms=260,
+                            end_of_speech_sensitivity=end_sens,
+                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 160)),
+                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 720)),
                         ),
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
@@ -1710,9 +1816,11 @@ class LiveVoiceBridge:
                     consecutive_failures = 0
                 if self.running:
                     if self._go_away_received:
+                        self._reconnecting_until = time.monotonic() + 1.5
                         await asyncio.sleep(0.25)
                     else:
                         delay = min(15.0, 1.0 * (2 ** min(consecutive_failures, 4)))
+                        self._reconnecting_until = time.monotonic() + min(2.5, delay + 0.5)
                         consecutive_failures += 1
                         await asyncio.sleep(delay)
             except Exception as exc:
@@ -1762,11 +1870,14 @@ class LiveVoiceBridge:
             except Exception:
                 pass
 
+        mic_was_speech = {"active": False}
+
         def mic_cb(indata: Any, _frames: int, _tinfo: Any, _status: Any) -> None:
             if not self.running:
                 return
             raw = bytes(indata)
             if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
+                mic_was_speech["active"] = False
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
@@ -1786,11 +1897,38 @@ class LiveVoiceBridge:
                             barge_in = False
             if barge_in:
                 self.interrupt_audio(suppress_old_turn_s=1.40)
+                ledger = getattr(self.runtime.voice, "command_ledger", None)
+                if ledger is not None:
+                    ledger.mark_interrupted_on_barge_in()
             if speech:
                 now_sp = time.monotonic()
                 self._last_user_audio_ts = now_sp
                 if self._pending_user_speech_since is not None:
                     self._pending_user_speech_since = now_sp
+                if barge_in or not mic_was_speech["active"]:
+                    preroll_frames = (
+                        self.runtime.voice.gate.drain_preroll()
+                        if hasattr(self.runtime.voice.gate, "drain_preroll")
+                        else []
+                    )
+                    if preroll_frames:
+                        def _enqueue_with_preroll(frames_pre: list[bytes], cur_f: bytes, do_flush: bool) -> None:
+                            if do_flush:
+                                while not audio_in_q.empty():
+                                    try:
+                                        audio_in_q.get_nowait()
+                                    except Exception:
+                                        break
+                            for pf in frames_pre[-12:]:
+                                _enqueue(pf, False)
+                            _enqueue(cur_f, False)
+
+                        mic_was_speech["active"] = True
+                        loop.call_soon_threadsafe(_enqueue_with_preroll, preroll_frames, filtered, barge_in)
+                        return
+                mic_was_speech["active"] = True
+            else:
+                mic_was_speech["active"] = False
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk, barge_in)
 
@@ -2089,13 +2227,19 @@ class LiveVoiceBridge:
                 return {
                     "ok": True,
                     "current_voice": str(getattr(self.runtime.voice, "voice_name", "Kore")),
+                    "fallback_voice_name": str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop")),
                     "current_mood": str(getattr(self.runtime.voice, "mood", "natural_expresiva")),
                     "available_voices": [
                         {"id": vid, "label": vlabel, "gender": vgender}
                         for vid, vlabel, vgender in AVAILABLE_LIVE_VOICES
                     ],
+                    "available_fallback_voices": [
+                        {"id": vid, "label": vlabel, "gender": vgender}
+                        for vid, vlabel, vgender in AVAILABLE_FALLBACK_VOICES
+                    ],
                 }
             req_voice = str(args.get("voice_name") or "").strip()
+            req_fb = str(args.get("fallback_voice_name") or "").strip()
             req_mood = str(args.get("mood") or "").strip()
             if req_mood and hasattr(self.runtime.voice, "set_mood"):
                 chosen_mood = self.runtime.voice.set_mood(req_mood)
@@ -2104,6 +2248,11 @@ class LiveVoiceBridge:
                     ra.set_user_locked_mood(True)
             else:
                 chosen_mood = str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
+            chosen_fb = (
+                self.runtime.voice.set_fallback_voice(req_fb)
+                if req_fb and hasattr(self.runtime.voice, "set_fallback_voice")
+                else str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop"))
+            )
             chosen_voice = (
                 self.switch_voice(req_voice)
                 if req_voice
@@ -2112,6 +2261,7 @@ class LiveVoiceBridge:
             return {
                 "ok": True,
                 "voice_name": chosen_voice,
+                "fallback_voice_name": chosen_fb,
                 "voice_gender": str(getattr(self.runtime.voice, "voice_gender", "female")),
                 "mood": chosen_mood,
             }
@@ -2275,6 +2425,21 @@ class LiveVoiceBridge:
         ):
             if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
                 self._inquiry_started_in_turn = True
+            ledger = getattr(self.runtime.voice, "command_ledger", None)
+            cmd_entry: dict[str, Any] | None = None
+            prev_completed_target = ""
+            if name == "open_or_focus_app" and ledger is not None:
+                prev_latest = ledger.latest_actionable()
+                if prev_latest and prev_latest.get("status") == "completed":
+                    prev_completed_target = str(prev_latest.get("target") or "")
+                targ = str(args.get("app_name") or args.get("app") or "").strip()
+                cmd_entry = ledger.register_command(
+                    raw_text=f"abre {targ}",
+                    verb="abre",
+                    target=targ,
+                    tool_name="open_or_focus_app",
+                    status="executing",
+                )
             vis_res, _, _ = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id=f"voice_{name}",
@@ -2284,11 +2449,19 @@ class LiveVoiceBridge:
                 arguments=args,
                 mode=OperatingMode.OPERATOR,
             )
-            return vis_res.output if isinstance(vis_res.output, dict) else {
+            out_dict = vis_res.output if isinstance(vis_res.output, dict) else {
                 "ok": vis_res.ok,
                 "output": vis_res.output,
                 "error": vis_res.error.message if vis_res.error else "",
             }
+            if cmd_entry is not None and ledger is not None:
+                if vis_res.ok and isinstance(out_dict, dict) and out_dict.get("ok"):
+                    ledger.mark_status(cmd_entry["command_id"], "completed", target=str(out_dict.get("app") or cmd_entry["target"]))
+                    if prev_completed_target and prev_completed_target.lower() != str(out_dict.get("app") or "").lower():
+                        out_dict["previous_target_already_opened"] = prev_completed_target
+                else:
+                    ledger.mark_status(cmd_entry["command_id"], "failed")
+            return out_dict
         return {"error": f"Herramienta no reconocida: {name}"}
 
     async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
@@ -2589,6 +2762,8 @@ class LiveVoiceBridge:
         out_buf.clear()
         bus = getattr(self.runtime, "event_bus", None)
         store = getattr(self.runtime, "store", None)
+        voice = getattr(self.runtime, "voice", None)
+        cur_voice = str(getattr(voice, "voice_name", "Kore") or "Kore")
         if u_txt:
             if bus is not None:
                 bus.publish("voice.transcript", {"speaker": "Tú", "text": u_txt})
@@ -2604,7 +2779,16 @@ class LiveVoiceBridge:
                     pass
         if j_txt:
             if bus is not None:
-                bus.publish("voice.transcript", {"speaker": "JARVIS", "text": j_txt})
+                bus.publish(
+                    "voice.transcript",
+                    {
+                        "speaker": "JARVIS",
+                        "text": j_txt,
+                        "voice_source": "live",
+                        "voice_name": cur_voice,
+                        "voice_label": f"Voz en vivo · {cur_voice}",
+                    },
+                )
             if store is not None:
                 try:
                     store.append_conversation_turn(
@@ -2695,6 +2879,11 @@ class LiveVoiceBridge:
                                 self._model_thinking = False
                             self._pending_user_speech_since = None
                             out_buf.append(sc.output_transcription.text)
+                            coord = getattr(self.runtime.voice, "output_coordinator", None)
+                            dedup = getattr(self.runtime.voice, "deduplicator", None)
+                            if coord is not None and dedup is not None and coord.is_live_repeating_fallback("".join(out_buf), deduplicator=dedup):
+                                self.interrupt_audio(suppress_old_turn_s=0.8)
+                                out_buf.clear()
 
                         if sc.turn_complete:
                             self._model_turn_active = False
@@ -2703,6 +2892,9 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             self._suppress_playback_until = 0.0
                             self.flush_turn_audio()
+                            coord = getattr(self.runtime.voice, "output_coordinator", None)
+                            if coord is not None:
+                                coord.end_output("live")
                             turn_u_txt = "".join(in_buf).strip()
                             self._persist_voice_buffers(in_buf, out_buf)
                             ra = getattr(self.runtime, "realtime_adapter", None)

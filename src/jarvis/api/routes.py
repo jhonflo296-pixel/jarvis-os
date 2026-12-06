@@ -237,6 +237,13 @@ class PronunciationBody(BaseModel):
     spoken: str = ""
 
 
+class VoiceConfigUpdateBody(BaseModel):
+    voice_name: str = ""
+    fallback_voice_name: str = ""
+    turn_sensitivity: str = ""
+    mood: str = ""
+
+
 class CognitionAuditBody(BaseModel):
     candidate_text: str
     evidence_texts: list[str] = []
@@ -947,6 +954,24 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     @app.get("/v1/voice/telemetry", dependencies=[auth_dep])
     def voice_telemetry() -> dict[str, Any]:
         return runtime.voice.status()
+
+    @app.post("/v1/voice/config", dependencies=[auth_dep])
+    def voice_config_update(body: VoiceConfigUpdateBody) -> dict[str, Any]:
+        if body.voice_name.strip():
+            if runtime.live_voice is not None and hasattr(runtime.live_voice, "switch_voice"):
+                runtime.live_voice.switch_voice(body.voice_name.strip())
+            else:
+                runtime.voice.set_voice_name(body.voice_name.strip())
+        if body.fallback_voice_name.strip() and hasattr(runtime.voice, "set_fallback_voice"):
+            runtime.voice.set_fallback_voice(body.fallback_voice_name.strip())
+        if body.turn_sensitivity.strip():
+            runtime.voice.set_turn_sensitivity(body.turn_sensitivity.strip())
+        if body.mood.strip():
+            runtime.voice.set_mood(body.mood.strip())
+            ra = getattr(runtime, "realtime_adapter", None)
+            if ra is not None and hasattr(ra, "set_user_locked_mood"):
+                ra.set_user_locked_mood(True)
+        return {"ok": True, "voice": runtime.voice.status()}
 
     @app.post("/v1/voice/pronunciation", dependencies=[auth_dep])
     def voice_pronunciation(body: PronunciationBody) -> dict[str, Any]:

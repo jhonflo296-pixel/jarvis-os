@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +136,13 @@ class PronunciationDictionary:
         "RAG": "R-A-G",
         "VAD": "V-A-D",
         "AEC": "A-E-C",
+        "WhatsApp": "Guatsap",
+        "JSON": "Yeison",
+        "URL": "U-R-L",
+        "CPU": "C-P-U",
+        "RAM": "R-A-M",
+        "GPU": "G-P-U",
+        "Windows": "Güindous",
     }
 
     def __init__(self, prefs_path: Path | None = None) -> None:
@@ -200,13 +208,24 @@ class SemanticTurnDetector:
 
     _HESITATION_TAILS: tuple[str, ...] = (
         "eh", "emm", "em", "este", "o sea", "pero", "y", "porque", "entonces",
-        "además", "ademas", "bueno", "pues", "digamos", "um", "uh", "and", "but", "because", "so",
+        "además", "ademas", "bueno", "pues", "digamos", "espera", "mejor",
+        "digo", "quiero decir", "es decir", "a ver", "mira", "para", "de",
+        "del", "la", "el", "los", "las", "en", "con", "que", "si", "como",
+        "cuando", "aunque", "mientras", "um", "uh", "and", "but", "because", "so",
     )
     _SENSITIVITY_WAIT_MS: dict[str, tuple[float, float]] = {
-        "high": (380.0, 1450.0),
-        "balanced": (650.0, 1800.0),
-        "low": (1050.0, 2400.0),
+        "high": (420.0, 1450.0),
+        "balanced": (720.0, 1950.0),
+        "low": (1080.0, 2500.0),
     }
+
+    def live_vad_parameters(self) -> dict[str, Any]:
+        """Returns Gemini Live AutomaticActivityDetection parameters aligned with turn sensitivity."""
+        if self.sensitivity == "low":
+            return {"end_sensitivity": "LOW", "silence_duration_ms": 1050, "prefix_padding_ms": 180}
+        if self.sensitivity == "high":
+            return {"end_sensitivity": "HIGH", "silence_duration_ms": 450, "prefix_padding_ms": 120}
+        return {"end_sensitivity": "LOW", "silence_duration_ms": 720, "prefix_padding_ms": 160}
 
     def __init__(self, *, sensitivity: str = "balanced") -> None:
         self.sensitivity = sensitivity if sensitivity in self._SENSITIVITY_WAIT_MS else "balanced"
@@ -397,6 +416,36 @@ class ConversationDeduplicator:
                 return True
         return False
 
+    def is_similar_or_duplicate(
+        self,
+        text: str,
+        *,
+        window_s: float = 25.0,
+        similarity_threshold: float = 0.62,
+        now: float | None = None,
+    ) -> bool:
+        """Detects exact duplicates as well as paraphrased/overlapping phrases across Live <-> Fallback transitions."""
+        if self.is_duplicate(text, window_s=window_s, now=now):
+            return True
+        norm = self._normalize(text)
+        toks = set(norm.split())
+        if len(toks) < 3:
+            return False
+        ts = now if now is not None else time.monotonic()
+        with self._lock:
+            for prev_ts, prev_norm in self._recent:
+                if (ts - prev_ts) > window_s:
+                    continue
+                if len(prev_norm.split()) >= 4 and (norm in prev_norm or prev_norm in norm):
+                    return True
+                prev_toks = set(prev_norm.split())
+                if len(prev_toks) < 3:
+                    continue
+                union_n = len(toks | prev_toks)
+                if union_n > 0 and (len(toks & prev_toks) / float(union_n)) >= similarity_threshold:
+                    return True
+        return False
+
     def record(self, text: str, *, now: float | None = None) -> None:
         norm = self._normalize(text)
         if not norm:
@@ -406,3 +455,358 @@ class ConversationDeduplicator:
             self._recent.append((ts, norm))
             if self.is_greeting(text):
                 self._last_greeting_ts = ts
+
+
+class VoiceOutputCoordinator:
+    """Enforces single active speech output across Gemini Live and local Windows fallback TTS."""
+
+    def __init__(self, *, primary_voice_name: str = "Kore", fallback_voice_name: str = "Microsoft Sabina Desktop") -> None:
+        self._lock = threading.RLock()
+        self.active_source: str = "idle"
+        self.active_voice_name: str = primary_voice_name
+        self.active_voice_label: str = f"Voz en vivo · {primary_voice_name}"
+        self.fallback_voice_name: str = fallback_voice_name
+        self.fallback_speaking: bool = False
+        self.live_speaking: bool = False
+        self.overlap_prevented_count: int = 0
+        self.duplicate_suppressed_count: int = 0
+        self.last_fallback_text: str = ""
+        self.last_fallback_ts: float = 0.0
+        self.switch_events: deque[dict[str, Any]] = deque(maxlen=40)
+
+    def configure_voices(self, *, primary_voice_name: str | None = None, fallback_voice_name: str | None = None) -> None:
+        with self._lock:
+            if fallback_voice_name:
+                self.fallback_voice_name = str(fallback_voice_name).strip()
+            if primary_voice_name and self.active_source in ("idle", "live"):
+                self.active_voice_name = str(primary_voice_name).strip()
+                self.active_voice_label = f"Voz en vivo · {self.active_voice_name}"
+
+    def begin_live_output(
+        self,
+        voice_name: str,
+        *,
+        terminate_fallback_fn: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Switches output cleanly to Gemini Live, terminating any concurrent local fallback audio first."""
+        terminated_fallback = False
+        with self._lock:
+            was_fb = self.fallback_speaking or self.active_source.startswith("fallback")
+            self.fallback_speaking = False
+            self.live_speaking = True
+            self.active_source = "live"
+            self.active_voice_name = str(voice_name or self.active_voice_name or "Kore")
+            self.active_voice_label = f"Voz en vivo · {self.active_voice_name}"
+            if was_fb:
+                self.overlap_prevented_count += 1
+        if was_fb and callable(terminate_fallback_fn):
+            try:
+                terminate_fallback_fn()
+                terminated_fallback = True
+            except Exception:
+                pass
+        evt = {
+            "source": "live",
+            "voice_name": self.active_voice_name,
+            "voice_label": self.active_voice_label,
+            "terminated_fallback": terminated_fallback,
+            "timestamp": time.time(),
+        }
+        with self._lock:
+            if was_fb or not self.switch_events or self.switch_events[-1].get("voice_label") != evt["voice_label"]:
+                self.switch_events.append(evt)
+        return evt
+
+    def can_start_fallback(
+        self,
+        text: str,
+        *,
+        live_connected: bool,
+        deduplicator: ConversationDeduplicator,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            if live_connected or self.live_speaking:
+                return False, "live_connected"
+        if deduplicator.is_similar_or_duplicate(text, window_s=22.0, now=now):
+            with self._lock:
+                self.duplicate_suppressed_count += 1
+            return False, "duplicate_phrase"
+        return True, "ok"
+
+    def begin_fallback_output(self, engine: str, voice_name: str, text: str, *, now: float | None = None) -> dict[str, Any]:
+        ts = now if now is not None else time.monotonic()
+        src = "fallback_edge" if engine == "edge_tts" else "fallback_sapi"
+        with self._lock:
+            self.fallback_speaking = True
+            self.live_speaking = False
+            self.active_source = src
+            self.active_voice_name = str(voice_name or self.fallback_voice_name)
+            self.active_voice_label = f"Voz respaldo · {self.active_voice_name}"
+            self.last_fallback_text = (text or "").strip()
+            self.last_fallback_ts = ts
+            evt = {
+                "source": src,
+                "voice_name": self.active_voice_name,
+                "voice_label": self.active_voice_label,
+                "timestamp": time.time(),
+            }
+            self.switch_events.append(evt)
+            return evt
+
+    def is_live_repeating_fallback(
+        self,
+        live_text: str,
+        *,
+        deduplicator: ConversationDeduplicator,
+        window_s: float = 20.0,
+        now: float | None = None,
+    ) -> bool:
+        ts = now if now is not None else time.monotonic()
+        with self._lock:
+            if not self.last_fallback_text or (ts - self.last_fallback_ts) > window_s:
+                return False
+            fb_norm = deduplicator._normalize(self.last_fallback_text)
+        live_norm = deduplicator._normalize(live_text)
+        if not fb_norm or not live_norm:
+            return False
+        fb_toks = set(fb_norm.split())
+        live_toks = set(live_norm.split())
+        if len(live_toks) < 3 or len(fb_toks) < 3:
+            return fb_norm == live_norm
+        jaccard = len(fb_toks & live_toks) / float(len(fb_toks | live_toks))
+        is_rep = (fb_norm == live_norm) or (live_norm in fb_norm and len(live_toks) >= 4) or jaccard >= 0.62
+        if is_rep:
+            with self._lock:
+                self.duplicate_suppressed_count += 1
+        return is_rep
+
+    def end_output(self, source: str = "all") -> None:
+        with self._lock:
+            if source in ("live", "all"):
+                self.live_speaking = False
+            if source in ("fallback", "fallback_sapi", "fallback_edge", "all"):
+                self.fallback_speaking = False
+            if not self.live_speaking and not self.fallback_speaking:
+                self.active_source = "idle"
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_source": self.active_source,
+                "active_voice_name": self.active_voice_name,
+                "active_voice_label": self.active_voice_label,
+                "fallback_voice_name": self.fallback_voice_name,
+                "live_speaking": self.live_speaking,
+                "fallback_speaking": self.fallback_speaking,
+                "overlap_prevented_count": self.overlap_prevented_count,
+                "duplicate_suppressed_count": self.duplicate_suppressed_count,
+                "recent_switches": list(self.switch_events)[-5:],
+            }
+
+
+class ActiveCommandLedger:
+    """Tracks recent actionable voice commands to support mid-turn cancellation, repair, and status honesty."""
+
+    def __init__(self, *, window_s: float = 45.0) -> None:
+        self._lock = threading.RLock()
+        self.window_s = max(5.0, float(window_s))
+        self._entries: deque[dict[str, Any]] = deque(maxlen=25)
+        self._seq = 0
+
+    def register_command(
+        self,
+        *,
+        raw_text: str,
+        verb: str,
+        target: str,
+        tool_name: str = "open_or_focus_app",
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "command_id": f"cmd_{self._seq}",
+                "raw_text": (raw_text or "").strip(),
+                "verb": (verb or "").strip(),
+                "target": (target or "").strip(),
+                "tool_name": tool_name,
+                "status": status,
+                "timestamp": time.monotonic(),
+            }
+            self._entries.append(entry)
+            return dict(entry)
+
+    def mark_status(self, command_id: str, status: str, *, target: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            for item in reversed(self._entries):
+                if item["command_id"] == command_id:
+                    item["status"] = status
+                    if target is not None and target.strip():
+                        item["target"] = target.strip()
+                    item["timestamp"] = time.monotonic()
+                    return dict(item)
+        return None
+
+    def mark_interrupted_on_barge_in(self) -> dict[str, Any] | None:
+        with self._lock:
+            now = time.monotonic()
+            for item in reversed(self._entries):
+                if (now - float(item["timestamp"])) > self.window_s:
+                    continue
+                if item["status"] in ("pending", "executing"):
+                    item["status"] = "interrupted_pending"
+                    return dict(item)
+                if item["status"] == "completed":
+                    return dict(item)
+        return None
+
+    def latest_actionable(self) -> dict[str, Any] | None:
+        with self._lock:
+            now = time.monotonic()
+            for item in reversed(self._entries):
+                if (now - float(item["timestamp"])) <= self.window_s:
+                    return dict(item)
+        return None
+
+
+class SpanishTurnComprehensionEngine:
+    """
+    Deterministic Spanish STT normalization, colloquial understanding, barge-in self-repair resolution,
+    and single-datum clarification for ambiguous commands.
+    """
+
+    _PHONETIC_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+        (re.compile(r"\bblogs?\s+de\s+notas\b", re.IGNORECASE), "bloc de notas"),
+        (re.compile(r"\b(?:guasap|wasap|guatsap|watsap|whatsap)\b", re.IGNORECASE), "WhatsApp"),
+        (re.compile(r"\b(carpeta\s+(?:de\s+)?)descarga\b", re.IGNORECASE), r"\1Descargas"),
+        (re.compile(r"\b(carpeta\s+(?:de\s+)?)documento\b", re.IGNORECASE), r"\1Documentos"),
+        (re.compile(r"\bal\s+toque\b", re.IGNORECASE), "rápido"),
+        (re.compile(r"\bchom\b", re.IGNORECASE), "Chrome"),
+    )
+
+    _REPAIR_RE = re.compile(
+        r"^(?:(?:eh+|este|mmm+|no|espera|esp[eé]rate|perd[oó]n|disculpa|mejor|digo|quise\s+decir|cambia(?:\s+eso)?\s+a)"
+        r"[\s,.:;]+)+"
+        r"(?:en\s+vez\s+de\s+[A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]+?[\s,]+(?:a|por|abre|pon)?\s*)?"
+        r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\-/\\ ]{2,80})$",
+        re.IGNORECASE,
+    )
+
+    _OPEN_FOLDER_RE = re.compile(
+        r"^(?:por\s+favor\s+)?(?:abre|abrir|mu[eé]strame|lleva(?:me)?\s+a)\s+(?:la\s+|el\s+)?(carpeta|directorio)(?:\s+de)?\s*$",
+        re.IGNORECASE,
+    )
+    _OPEN_APP_RE = re.compile(
+        r"^(?:por\s+favor\s+)?(?:abre|abrir|inicia|ejecuta)\s+(?:la\s+app|la\s+aplicaci[oó]n|el\s+programa|eso)?\s*$",
+        re.IGNORECASE,
+    )
+    _WHATSAPP_NO_TARGET_RE = re.compile(
+        r"^(?:por\s+favor\s+)?(?:env[ií]a|manda|escribe)\s+(?:un\s+)?(?:mensaje|audio|nota\s+de\s+voz)?\s*(?:por|en)\s+whatsapp\s*$",
+        re.IGNORECASE,
+    )
+    _READ_FILE_NO_TARGET_RE = re.compile(
+        r"^(?:por\s+favor\s+)?(?:lee|abre)\s+(?:el|un)\s+(?:archivo|fichero|documento)\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def normalize_spanish_utterance(cls, text: str) -> str:
+        clean = re.sub(r"\s+", " ", (text or "").strip())
+        for pat, rep in cls._PHONETIC_FIXES:
+            clean = pat.sub(rep, clean)
+        return re.sub(r"\s+", " ", clean).strip()
+
+    @classmethod
+    def detect_clarification(cls, normalized_text: str) -> tuple[str, str] | None:
+        if cls._OPEN_FOLDER_RE.match(normalized_text):
+            return "¿Qué carpeta quieres que abra?", "carpeta"
+        if cls._OPEN_APP_RE.match(normalized_text):
+            return "¿Qué aplicación quieres que abra?", "aplicacion"
+        if cls._WHATSAPP_NO_TARGET_RE.match(normalized_text):
+            return "¿A quién quieres enviarle el mensaje por WhatsApp?", "destinatario"
+        if cls._READ_FILE_NO_TARGET_RE.match(normalized_text):
+            return "¿Qué archivo quieres que abra o lea?", "archivo"
+        return None
+
+    @classmethod
+    def resolve_repair_or_ambiguity(
+        cls,
+        raw_text: str,
+        ledger: ActiveCommandLedger | None = None,
+    ) -> dict[str, Any]:
+        normalized = cls.normalize_spanish_utterance(raw_text)
+        last_cmd = ledger.latest_actionable() if ledger is not None else None
+
+        m_rep = cls._REPAIR_RE.match(normalized)
+        if m_rep and last_cmd is not None:
+            candidate_tail = m_rep.group(1).strip(" .,:;\"'")
+            has_repair_cue = bool(
+                re.search(
+                    r"\b(?:espera|esp[eé]rate|mejor|quise\s+decir|perd[oó]n|en\s+vez\s+de|cambia(?:\s+eso)?\s+a)\b",
+                    normalized,
+                    re.IGNORECASE,
+                )
+            )
+            if has_repair_cue and candidate_tail:
+                # If user already repeated verb ("mejor abre Documentos"), strip redundant leading verb for clean target extraction
+                m_verb_tail = re.match(
+                    r"^(?:abre|abrir|mu[eé]strame)\s+(?:la\s+carpeta\s+|el\s+directorio\s+)?(.+)$",
+                    candidate_tail,
+                    re.IGNORECASE,
+                )
+                if m_verb_tail:
+                    new_target = m_verb_tail.group(1).strip()
+                    effective = f"{last_cmd['verb']} {new_target}".strip() if last_cmd.get("verb") else candidate_tail
+                else:
+                    new_target = re.sub(r"^(?:la\s+carpeta|carpeta|el\s+directorio)\s+", "", candidate_tail, flags=re.IGNORECASE).strip()
+                    verb = str(last_cmd.get("verb") or "abre").strip()
+                    effective = f"{verb} {new_target}".strip()
+                prev_target = str(last_cmd.get("target") or "").strip()
+                prev_done = str(last_cmd.get("status") or "") == "completed"
+                ack = (
+                    f"{prev_target or 'La acción anterior'} ya se había abierto antes de la corrección; ahora sigo con {new_target}."
+                    if prev_done
+                    else ""
+                )
+                return {
+                    "normalized_text": normalized,
+                    "repaired": True,
+                    "effective_text": effective,
+                    "new_target": new_target,
+                    "previous_target": prev_target,
+                    "previous_already_executed": prev_done,
+                    "acknowledgment_prefix": ack,
+                    "needs_clarification": False,
+                    "clarification_question": "",
+                    "missing_datum": "",
+                }
+
+        clar = cls.detect_clarification(normalized)
+        if clar is not None:
+            q, datum = clar
+            return {
+                "normalized_text": normalized,
+                "repaired": False,
+                "effective_text": normalized,
+                "new_target": "",
+                "previous_target": "",
+                "previous_already_executed": False,
+                "acknowledgment_prefix": "",
+                "needs_clarification": True,
+                "clarification_question": q,
+                "missing_datum": datum,
+            }
+
+        return {
+            "normalized_text": normalized,
+            "repaired": False,
+            "effective_text": normalized,
+            "new_target": "",
+            "previous_target": "",
+            "previous_already_executed": False,
+            "acknowledgment_prefix": "",
+            "needs_clarification": False,
+            "clarification_question": "",
+            "missing_datum": "",
+        }

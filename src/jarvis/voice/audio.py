@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
+import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -10,12 +12,15 @@ from typing import Any
 from jarvis.observability.metrics import MetricsRegistry
 from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
 from jarvis.voice.speech_engine import (
+    ActiveCommandLedger,
     ConversationDeduplicator,
     PronunciationDictionary,
     SemanticTurnDetector,
+    SpanishTurnComprehensionEngine,
     SpokenContextTracker,
     VoiceCognitiveState,
     VoiceLatencyTelemetry,
+    VoiceOutputCoordinator,
 )
 from jarvis.voice.vad import AdaptiveVoiceGate
 
@@ -37,6 +42,63 @@ AVAILABLE_LIVE_VOICES: tuple[tuple[str, str, str], ...] = (
 
 _VOICE_GENDER_MAP: dict[str, str] = {vid.lower(): gender for vid, _lbl, gender in AVAILABLE_LIVE_VOICES}
 _VOICE_CANONICAL_MAP: dict[str, str] = {vid.lower(): vid for vid, _lbl, _g in AVAILABLE_LIVE_VOICES}
+
+AVAILABLE_FALLBACK_VOICES: tuple[tuple[str, str, str], ...] = (
+    ("Microsoft Sabina Desktop", "Microsoft Sabina Desktop (Mujer · Español MX)", "female"),
+    ("es-MX-DaliaNeural", "Dalia Neural (Mujer · Español MX)", "female"),
+    ("es-ES-ElviraNeural", "Elvira Neural (Mujer · Español ES)", "female"),
+    ("Microsoft Helena Desktop", "Microsoft Helena Desktop (Mujer · Español ES)", "female"),
+    ("Microsoft Zira Desktop", "Microsoft Zira Desktop (Mujer · EN)", "female"),
+    ("es-MX-JorgeNeural", "Jorge Neural (Hombre · Español MX)", "male"),
+    ("Microsoft David Desktop", "Microsoft David Desktop (Hombre · EN)", "male"),
+)
+
+_CACHED_SAPI_VOICES: list[dict[str, str]] | None = None
+
+
+def probe_installed_sapi_voices(*, force: bool = False) -> list[dict[str, str]]:
+    """Probes installed Windows SAPI voices once per process (fast cached default when offscreen)."""
+    global _CACHED_SAPI_VOICES
+    if _CACHED_SAPI_VOICES is not None and not force:
+        return list(_CACHED_SAPI_VOICES)
+    default_list = [
+        {"name": "Microsoft Sabina Desktop", "gender": "female", "culture": "es-MX"},
+        {"name": "Microsoft Zira Desktop", "gender": "female", "culture": "en-US"},
+        {"name": "Microsoft David Desktop", "gender": "male", "culture": "en-US"},
+    ]
+    if os.name != "nt" or (os.environ.get("QT_QPA_PLATFORM") == "offscreen" and not force):
+        _CACHED_SAPI_VOICES = default_list
+        return list(default_list)
+    ps = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { "
+        "$v = $_.VoiceInfo; [PSCustomObject]@{ name=$v.Name; gender=$v.Gender.ToString().ToLower(); culture=$v.Culture.Name } "
+        "} | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+        raw = json.loads((proc.stdout or "").strip() or "[]")
+        items = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        parsed = [
+            {
+                "name": str(it.get("name") or "").strip(),
+                "gender": str(it.get("gender") or "female").strip().lower(),
+                "culture": str(it.get("culture") or "").strip(),
+            }
+            for it in items
+            if str(it.get("name") or "").strip()
+        ]
+        _CACHED_SAPI_VOICES = parsed or default_list
+    except Exception:
+        _CACHED_SAPI_VOICES = default_list
+    return list(_CACHED_SAPI_VOICES)
 
 
 def probe_audio_devices() -> dict[str, Any]:
@@ -96,6 +158,7 @@ class EdgeTTSSynthesizer:
         gender: str = "female",
         rate: str = "+0%",
         pitch: str = "+0Hz",
+        voice_override: str = "",
     ) -> bytes:
         if not self.is_available() or not text.strip():
             return b""
@@ -108,6 +171,7 @@ class EdgeTTSSynthesizer:
                 gender=gender,
                 rate=rate,
                 pitch=pitch,
+                voice_override=voice_override,
             ):
                 chunks.append(chunk)
             return b"".join(chunks)
@@ -124,12 +188,16 @@ class EdgeTTSSynthesizer:
         gender: str = "female",
         rate: str = "+0%",
         pitch: str = "+0Hz",
+        voice_override: str = "",
     ) -> AsyncIterator[bytes]:
         if not self.is_available() or not text.strip():
             return
         import edge_tts
 
-        if language.startswith("es"):
+        override = (voice_override or "").strip()
+        if "neural" in override.lower():
+            voice = override
+        elif language.startswith("es"):
             voice = "es-MX-DaliaNeural" if gender != "male" else "es-MX-JorgeNeural"
         else:
             voice = "en-US-AriaNeural" if gender != "male" else "en-US-GuyNeural"
@@ -157,6 +225,7 @@ class VoiceSubsystem:
         speech_pitch: str = "+0Hz",
         turn_sensitivity: str = "balanced",
         mood: str = "natural_expresiva",
+        fallback_voice_name: str = "Microsoft Sabina Desktop",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
@@ -169,6 +238,7 @@ class VoiceSubsystem:
         self.speech_rate = str(speech_rate or "+0%")
         self.speech_pitch = str(speech_pitch or "+0Hz")
         initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
+        initial_fallback = str(fallback_voice_name or "Microsoft Sabina Desktop").strip() or "Microsoft Sabina Desktop"
         loaded_sens = str(turn_sensitivity or "balanced")
         if self._prefs_path is not None and self._prefs_path.exists():
             try:
@@ -176,6 +246,8 @@ class VoiceSubsystem:
                 saved_v = str((saved or {}).get("voice_name") or "").strip().lower()
                 if saved_v in _VOICE_CANONICAL_MAP:
                     initial_voice = _VOICE_CANONICAL_MAP[saved_v]
+                if (saved or {}).get("fallback_voice_name"):
+                    initial_fallback = str(saved["fallback_voice_name"]).strip()
                 if (saved or {}).get("speech_rate"):
                     self.speech_rate = str(saved["speech_rate"])
                 if (saved or {}).get("speech_pitch"):
@@ -185,11 +257,18 @@ class VoiceSubsystem:
             except Exception:
                 pass
         self.voice_name = initial_voice
+        self.fallback_voice_name = initial_fallback
         self.turn_detector = SemanticTurnDetector(sensitivity=loaded_sens)
         self.spoken_context = SpokenContextTracker()
         self.deduplicator = ConversationDeduplicator()
         self.latency_telemetry = VoiceLatencyTelemetry()
         self.cognitive_state = VoiceCognitiveState()
+        self.output_coordinator = VoiceOutputCoordinator(
+            primary_voice_name=self.voice_name,
+            fallback_voice_name=self.fallback_voice_name,
+        )
+        self.comprehension = SpanishTurnComprehensionEngine()
+        self.command_ledger = ActiveCommandLedger()
         self.gate = AdaptiveVoiceGate(
             base_floor=65.0,
             min_speech_rms=90.0,
@@ -216,6 +295,7 @@ class VoiceSubsystem:
                     json.dumps(
                         {
                             "voice_name": self.voice_name,
+                            "fallback_voice_name": self.fallback_voice_name,
                             "speech_rate": self.speech_rate,
                             "speech_pitch": self.speech_pitch,
                             "turn_sensitivity": self.turn_detector.sensitivity,
@@ -250,8 +330,37 @@ class VoiceSubsystem:
                 chosen = "Kore"
         if chosen:
             self.voice_name = chosen
+            self.output_coordinator.configure_voices(primary_voice_name=chosen)
             self._save_voice_prefs()
         return self.voice_name
+
+    def set_fallback_voice(self, voice_name_or_hint: str) -> str:
+        raw = (voice_name_or_hint or "").strip()
+        if not raw:
+            return self.fallback_voice_name
+        low = raw.lower()
+        chosen = ""
+        for vid, _lbl, _g in AVAILABLE_FALLBACK_VOICES:
+            if vid.lower() == low or low in vid.lower():
+                chosen = vid
+                break
+        if not chosen:
+            if any(w in low for w in ("sabina", "mujer", "femenin", "español")):
+                chosen = "Microsoft Sabina Desktop"
+            elif "dalia" in low:
+                chosen = "es-MX-DaliaNeural"
+            elif "elvira" in low:
+                chosen = "es-ES-ElviraNeural"
+            elif "jorge" in low:
+                chosen = "es-MX-JorgeNeural"
+            elif any(w in low for w in ("david", "hombre", "masculin")):
+                chosen = "Microsoft David Desktop"
+            else:
+                chosen = raw[:80]
+        self.fallback_voice_name = chosen
+        self.output_coordinator.configure_voices(fallback_voice_name=chosen)
+        self._save_voice_prefs()
+        return self.fallback_voice_name
 
     def set_prosody(self, rate: str | None = None, pitch: str | None = None) -> dict[str, str]:
         if rate is not None and str(rate).strip():
@@ -297,11 +406,17 @@ class VoiceSubsystem:
         return self.listen_mode
 
     def status(self) -> dict[str, Any]:
+        out_snap = self.output_coordinator.snapshot()
         return {
             "audio_hardware_available": self.devices.get("available", False),
             "listen_mode": self.listen_mode,
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
+            "fallback_voice_name": self.fallback_voice_name,
+            "active_voice_source": out_snap["active_source"],
+            "active_voice_name": out_snap["active_voice_name"],
+            "active_voice_label": out_snap["active_voice_label"],
+            "output_coordinator": out_snap,
             "speech_rate": self.speech_rate,
             "speech_pitch": self.speech_pitch,
             "turn_sensitivity": self.turn_detector.sensitivity,
