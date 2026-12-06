@@ -589,19 +589,19 @@ async def test_voice_scheduling_timeout_watchdog_and_1011_recovery(
         fr_learn = await bridge._execute_single_voice_call(
             SimpleNamespace(id="c1", name="learn_knowledge", args={"topic": "t", "knowledge": "k"})
         )
-        assert fr_learn.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert fr_learn.scheduling == live_mod.types.FunctionResponseScheduling.WHEN_IDLE
         assert "learn_knowledge" in executed_steps
 
         fr_auto = await bridge._execute_single_voice_call(
             SimpleNamespace(id="c2", name="autonomous_web_self_learn", args={"use_web": False})
         )
-        assert fr_auto.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert fr_auto.scheduling == live_mod.types.FunctionResponseScheduling.WHEN_IDLE
         assert "autonomous_web_self_learn" in executed_steps
 
         fr_soc = await bridge._execute_single_voice_call(
             SimpleNamespace(id="c3", name="send_social_message", args={"platform": "whatsapp", "message": "Hola"})
         )
-        assert fr_soc.scheduling == live_mod.types.FunctionResponseScheduling.INTERRUPT
+        assert fr_soc.scheduling == live_mod.types.FunctionResponseScheduling.WHEN_IDLE
         assert "send_social_message" in executed_steps
 
         # Watchdog fires cleanly when user speech goes unanswered past _stall_timeout_s

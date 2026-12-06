@@ -233,6 +233,42 @@ def test_window_chat_and_web_cloud_multihop_loops_and_api_routes(tmp_path: Path)
             json={"action": "stop", "reason": "Prueba API terminada"},
         )
         assert r_stop.status_code == 200 and r_stop.json()["active"] is False
+
+        # 5. _extract_new_response_diff isolates only newly generated OCR lines
+        diff = rt.inquiry_engine._extract_new_response_diff(
+            "ChatGPT\nPregunta previa\nRespuesta vieja",
+            "ChatGPT\nPregunta previa\nRespuesta vieja\nNueva explicación sobre arquitecturas resilientes",
+        )
+        assert diff == "Nueva explicación sobre arquitecturas resilientes"
+
+        # 6. action="start" + mode="window_chat" executes silent multi-turn loop directly (no manual step needed)
+        r_win_start = client.post(
+            "/v1/intelligence/inquiry",
+            headers=hdrs,
+            json={"action": "start", "mode": "window_chat", "topic": "caché L1", "target_window": "ChatGPT", "max_turns": 2, "dry_run": True},
+        )
+        assert r_win_start.status_code == 200
+        assert r_win_start.json()["mode"] == "window_chat"
+        assert r_win_start.json()["turns_completed"] == 2
+
+        # 7. max_turns=0 continues indefinitely across multiple turns until CancelToken triggers
+        calls_inf = {"n": 0}
+
+        def _infinite_until_cancel(turn_idx: int, _q: str) -> str:
+            calls_inf["n"] = turn_idx
+            if turn_idx >= 5:
+                rt.cancel_token.cancel()
+            return f"Profundización continua #{turn_idx} sobre consenso tolerante a fallos."
+
+        inf_res = rt.inquiry_engine.run_window_chat_loop(
+            topic="consenso tolerante a fallos",
+            target_window="ChatGPT",
+            max_turns=0,
+            response_provider=_infinite_until_cancel,
+        )
+        assert inf_res["turns_completed"] == 5
+        rt.cancel_token = CancellationToken()
+        rt.inquiry_engine.cancel_token = rt.cancel_token
     finally:
         assert math.isfinite(time.monotonic())
         rt.shutdown()

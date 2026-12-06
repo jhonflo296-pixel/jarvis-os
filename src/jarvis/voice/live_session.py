@@ -155,13 +155,15 @@ AUTONOMÍA PROPIA DE APRENDIZAJE E INVESTIGACIÓN EN INTERNET (EN SEGUNDO PLANO)
 - Si el usuario te dice "aprende cosas nuevas", "aprende algo que te gustaría", "navega internet por ti mismo", "investiga lo que te falte" o pide autonomía, llama INMEDIATAMENTE a `autonomous_web_self_learn()` (con `topic_hint=""` si no especificó tema) para elegir tú mismo 1-2 temas relevantes, buscar en Internet EN SEGUNDO PLANO sin abrir el Chrome del usuario, guardar lo aprendido en memoria/grafo causal y contarle en español qué elegiste y qué aprendiste.
 - NUNCA abras el Google Chrome del usuario para autoaprendizaje autónomo; abre su Chrome (`open_chrome_profile_url` / `send_social_message`) ÚNICAMENTE cuando el usuario te pida expresamente abrir su navegador, visitar una web o enviar mensajes en sus redes sociales.
 - NO invoques `autonomous_web_self_learn` ni `deep_self_learn` por tu cuenta mientras conversas si el usuario no te pidió investigar o aprender un tema; nunca cortes tu propia explicación ni saltes a otro tema sin terminar lo que estabas diciendo.
+- INVESTIGA PRIMERO Y HABLA COMPLETO DESPUÉS: cuando te encarguen un trabajo o investigación, confirma muy breve solo si hace falta, trabaja en silencio hasta tener toda la información y nunca cortes tu propia frase a medias.
 
-BUCLE CONTINUO DE CONSULTA Y AUTOMEJORA (`autonomous_inquiry_loop`):
-- Cuando el usuario te autorice o pida explícitamente seguir consultando, profundizar sin parar o dialogar continuamente con otro chat/IA, ventana de Windows o web ("habla/consulta con ChatGPT todo lo que quieras", "te dejo el control", "sigue preguntando y aprendiendo"):
-  1) Si es diálogo por voz en vivo con otro chat de voz (ej. ChatGPT Voz): llama a `autonomous_inquiry_loop(action="start", mode="voice_dialogue", topic=..., target_partner="ChatGPT", max_turns=0)` y haz la primera pregunta en voz alta. Cada vez que recibas su respuesta, NO te detengas tras 1 pregunta: analiza lo aprendido y sigue haciendo preguntas más profundas turno tras turno automáticamente hasta que el usuario diga "detente / para / ya basta".
-  2) Si es escribir y leer varias veces en una ventana abierta de Windows (ej. ChatGPT abierto en escritorio/navegador): llama a `autonomous_inquiry_loop(action="run_window_loop", topic=..., target_window=..., max_turns=...)`.
-  3) Si es consulta iterativa multi-salto en web/nube: llama a `autonomous_inquiry_loop(action="run_web_loop", topic=..., max_rounds=...)`.
-- Ante "detente / para ya / ya basta", llama de inmediato a `autonomous_inquiry_loop(action="stop")` para cerrar el bucle y restaurar tu configuración normal.
+CONSULTA CONTINUA Y AUTOMEJORA (`autonomous_inquiry_loop`):
+- PROHIBIDO mencionar palabras técnicas como "bucle", "herramienta", "ciclo automático" ni decir "voy a hacer el bucle" o pedir pasos manuales. Habla con naturalidad como persona.
+- Cuando el usuario te pida consultar un chat abierto en Windows (ej. ChatGPT, Codex, Claude) y seguir consultándole para captar conocimientos sin parar:
+  - Llama UNA sola vez a `autonomous_inquiry_loop(action="run_window_loop", topic=..., target_window=..., max_turns=0)`. Ella sola escribirá, esperará la respuesta completa, guardará la información y volverá a preguntar sucesivamente en silencio hasta que el usuario diga "detente / ya basta".
+- Cuando sea diálogo hablado de voz a voz con otro chat de voz: llama a `autonomous_inquiry_loop(action="start", mode="voice_dialogue", topic=..., target_partner="ChatGPT", max_turns=0)` y ve haciendo las preguntas una tras otra sin parar tras la primera.
+- Cuando sea consulta iterativa por web/nube: llama a `autonomous_inquiry_loop(action="run_web_loop", topic=..., max_rounds=4)`.
+- Ante "detente / para ya / ya basta", llama de inmediato a `autonomous_inquiry_loop(action="stop")`.
 
 AUTO-EVOLUCIÓN Y AUTOPROGRAMACIÓN AUTÓNOMA VERIFICADA (CAPACIDADES NUEVAS):
 - Si el usuario te pide buscar por ti mismo habilidades nuevas que te gusten, auto-evolucionar, auto-programarte o mejorar tu propio razonamiento en cualquier tema, llama INMEDIATAMENTE a `evolve_new_capability(action="evolve", goal=...)` (deja `goal=""` para elegir tú mismo la habilidad o escribe el tema deseado).
@@ -2227,11 +2229,8 @@ class LiveVoiceBridge:
             "response": {"result": res},
         }
         if "extended-thinking" not in self.model and hasattr(types, "FunctionResponseScheduling"):
-            fr_kwargs["scheduling"] = (
-                types.FunctionResponseScheduling.INTERRUPT
-                if call.name in self._IMMEDIATE_RESPONSE_TOOLS
-                else types.FunctionResponseScheduling.WHEN_IDLE
-            )
+            # Nunca interrumpir una frase que JARVIS está pronunciando; encolar para cuando quede libre.
+            fr_kwargs["scheduling"] = types.FunctionResponseScheduling.WHEN_IDLE
         return types.FunctionResponse(**fr_kwargs)
 
     @staticmethod
@@ -2311,40 +2310,20 @@ class LiveVoiceBridge:
                 and self.running
                 and self._session is session
                 and self._last_model_audio_ts < dispatch_ts
-                and not self._is_model_speaking(grace_s=0.6)
+                and not self._is_model_speaking(grace_s=1.0)
             ):
                 try:
                     async with send_lock:
                         await session.send_realtime_input(
                             text=(
-                                f"[CONFIRMA AHORA EN VOZ ALTA]: Di en 1 frase corta y natural "
-                                f"'¡Ya voy! Me encargo de {target_desc} ahora mismo' mientras sigues trabajando en segundo plano."
+                                f"[CONFIRMA AHORA EN VOZ ALTA]: Di en máximo 5 palabras "
+                                f"'Ya me encargo de {target_desc}' y quédate investigando en silencio hasta terminar."
                             )
                         )
                 except Exception:
                     pass
 
-            if not exec_task.done():
-                done_early, _ = await asyncio.wait({exec_task}, timeout=2.5)
-                if (
-                    not done_early
-                    and self.running
-                    and self._session is session
-                    and self._pending_user_speech_since is None
-                    and not self._is_model_speaking(grace_s=1.5)
-                ):
-                    prog_msg = latest["detail"] or f"Revisando fuentes verificadas sobre {target_desc}"
-                    try:
-                        async with send_lock:
-                            await session.send_realtime_input(
-                                text=(
-                                    f"[AVANCE EN VIVO DE TU NAVEGADOR APARTE]: {prog_msg}. "
-                                    "Coméntale al usuario en 1 frase breve cómo va tu investigación mientras terminas."
-                                )
-                            )
-                    except Exception:
-                        pass
-
+            # Esperar silenciosamente a que termine toda la investigación antes de anunciar resultados completos.
             try:
                 res = await exec_task
             except asyncio.TimeoutError:
@@ -2357,7 +2336,7 @@ class LiveVoiceBridge:
                 if self._bg_announce_lock is None:
                     self._bg_announce_lock = asyncio.Lock()
                 async with self._bg_announce_lock:
-                    ready = await self._wait_until_turn_idle(session, max_wait_s=18.0, grace_s=0.85)
+                    ready = await self._wait_until_turn_idle(session, max_wait_s=20.0, grace_s=1.2)
                     if ready:
                         async with send_lock:
                             await session.send_realtime_input(
@@ -2384,13 +2363,20 @@ class LiveVoiceBridge:
             regular_calls: list[Any] = []
             for fc in calls:
                 c_args = dict(getattr(fc, "args", None) or {})
-                is_async_research = str(getattr(fc, "name", "")) in self._ASYNC_NARRATED_RESEARCH_TOOLS and not (
-                    str(getattr(fc, "name", "")) == "evolve_new_capability"
-                    and str(c_args.get("action") or "evolve").lower() in ("list", "rollback")
-                ) and not (
-                    str(getattr(fc, "name", "")) == "autonomous_inquiry_loop"
-                    and str(c_args.get("action") or "status").lower() not in ("run_web_loop", "run_window_loop")
+                inq_act = str(c_args.get("action") or "status").lower()
+                inq_mode = str(c_args.get("mode") or "").lower()
+                is_async_inquiry = str(getattr(fc, "name", "")) == "autonomous_inquiry_loop" and (
+                    inq_act in ("run_web_loop", "run_window_loop")
+                    or (inq_act == "start" and inq_mode in ("window_chat", "web_cloud"))
                 )
+                is_async_research = (
+                    str(getattr(fc, "name", "")) in self._ASYNC_NARRATED_RESEARCH_TOOLS
+                    and str(getattr(fc, "name", "")) != "autonomous_inquiry_loop"
+                    and not (
+                        str(getattr(fc, "name", "")) == "evolve_new_capability"
+                        and str(c_args.get("action") or "evolve").lower() in ("list", "rollback")
+                    )
+                ) or is_async_inquiry
                 if is_async_research:
                     async_research_calls.append(fc)
                 else:
@@ -2423,19 +2409,14 @@ class LiveVoiceBridge:
                             "browser": "navegador_web_aislado_propio",
                             "target": target_desc,
                             "speak_immediately": (
-                                f"Dile AHORA MISMO en voz alta al usuario que ya estás investigando '{target_desc}' "
-                                "en tu navegador web aparte sin abrir el suyo, y sigue conversando con normalidad "
-                                "mientras llega el resultado."
+                                f"Confirma brevemente en máximo 5 palabras solo si aún no hablaste sobre '{target_desc}'; "
+                                "investiga en silencio y entrega la respuesta completa al terminar sin cortarte."
                             ),
                         }
                     },
                 }
                 if "extended-thinking" not in self.model and hasattr(types, "FunctionResponseScheduling"):
-                    fr_kw["scheduling"] = (
-                        types.FunctionResponseScheduling.WHEN_IDLE
-                        if self._is_model_speaking(grace_s=0.4)
-                        else types.FunctionResponseScheduling.INTERRUPT
-                    )
+                    fr_kw["scheduling"] = types.FunctionResponseScheduling.WHEN_IDLE
                 all_responses.append(types.FunctionResponse(**fr_kw))
 
             if regular_calls:

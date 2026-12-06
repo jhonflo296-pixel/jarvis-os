@@ -419,30 +419,38 @@ class AutonomousInquiryEngine:
             "stopped_reason": self.stopped_reason,
         }
 
+    @staticmethod
+    def _extract_new_response_diff(before_text: str, after_text: str) -> str:
+        """Extracts newly generated lines from screen OCR comparing before vs after submission."""
+        before_lines = {ln.strip() for ln in (before_text or "").splitlines() if ln.strip()}
+        new_lines = [ln.strip() for ln in (after_text or "").splitlines() if ln.strip() and ln.strip() not in before_lines]
+        return "\n".join(new_lines).strip() if new_lines else (after_text or "").strip()
+
     def run_window_chat_loop(
         self,
         *,
         topic: str,
         target_window: str = "ChatGPT",
-        max_turns: int = 3,
+        max_turns: int = 0,
         wait_seconds: float = 4.0,
         dry_run: bool = False,
         response_provider: Any = None,
     ) -> dict[str, Any]:
-        turns = max(1, min(25, int(max_turns)))
+        raw_turns = int(max_turns or 0)
+        turns_limit = 0 if raw_turns <= 0 else min(50, raw_turns)
+        effective_max = turns_limit if turns_limit > 0 else 50
         start_res = self.start_session(
             topic=topic,
             mode="window_chat",
             target_partner=target_window,
-            max_turns=turns,
+            max_turns=turns_limit,
             allow_external_voice=False,
         )
         question = str(start_res["first_question"])
         transcript: list[dict[str, Any]] = []
-        last_ocr = ""
-        stale_polls = 0
+        focused_once = False
 
-        for idx in range(1, turns + 1):
+        for idx in range(1, effective_max + 1):
             if self._is_cancelled():
                 self.stop_session("Cancelado por usuario en chat de ventana")
                 break
@@ -460,6 +468,27 @@ class AutonomousInquiryEngine:
                     break
                 from jarvis.core.contracts import OperatingMode
 
+                if not focused_once:
+                    try:
+                        self.executor.execute_step(
+                            task_id=f"inquiry_focus_{idx}",
+                            step_id="s_focus",
+                            correlation_id="inquiry",
+                            tool_name="interact_with_screen",
+                            arguments={
+                                "action": "click",
+                                "target_description": f"Cuadro de texto de entrada del chat en {target_window}",
+                                "goal": f"Enfocar cuadro de texto en {target_window}",
+                            },
+                            mode=OperatingMode.OPERATOR,
+                        )
+                    except Exception:
+                        pass
+                    focused_once = True
+
+                before_cap = self.capture_service.capture_screen(with_local_ocr=True)
+                before_ocr = str(before_cap.get("ocr_text") or "").strip() if before_cap.get("ok") else ""
+
                 type_res, _, _ = self.executor.execute_step(
                     task_id=f"inquiry_type_{idx}",
                     step_id=f"s_{idx}",
@@ -472,34 +501,56 @@ class AutonomousInquiryEngine:
                     self.stop_session(f"No se pudo escribir en ventana '{target_window}'")
                     break
 
-                # Espera verificando cancelación cada 0.25 s sin bloquear parada de emergencia
-                waited = 0.0
-                wait_lim = max(0.5, min(20.0, float(wait_seconds)))
-                while waited < wait_lim and not self._is_cancelled():
-                    time.sleep(min(0.25, wait_lim - waited))
-                    waited += 0.25
+                # Esperar respuesta completa detectando cambios y estabilización de OCR sin evadir logins/CAPTCHAs
+                max_wait = max(8.0, min(40.0, float(wait_seconds) * 4.0))
+                poll_start = time.monotonic()
+                prev_poll_ocr = before_ocr
+                settled_ocr = ""
+                stable_hits = 0
+                changed = False
+                blocked_reason = ""
+
+                while (time.monotonic() - poll_start) < max_wait and not self._is_cancelled():
+                    step_sleep = 0.0
+                    while step_sleep < 1.5 and not self._is_cancelled():
+                        time.sleep(0.25)
+                        step_sleep += 0.25
+                    if self._is_cancelled():
+                        break
+                    cap = self.capture_service.capture_screen(with_local_ocr=True)
+                    if not cap.get("ok") or cap.get("blocked"):
+                        blocked_reason = str(cap.get("reason") or "Captura de pantalla bloqueada o desactivada")
+                        break
+                    cur_ocr = str(cap.get("ocr_text") or "").strip()
+                    if _CAPTCHA_OR_LOGIN_RE.search(cur_ocr):
+                        blocked_reason = "Se detectó pantalla de login/CAPTCHA en la ventana; detenido sin evadirlo."
+                        break
+                    if cur_ocr and cur_ocr != before_ocr:
+                        changed = True
+                        if cur_ocr == prev_poll_ocr:
+                            stable_hits += 1
+                            if stable_hits >= 2:
+                                settled_ocr = cur_ocr
+                                break
+                        else:
+                            stable_hits = 0
+                    prev_poll_ocr = cur_ocr
+                    if not settled_ocr and changed:
+                        settled_ocr = cur_ocr
+
                 if self._is_cancelled():
                     self.stop_session("Cancelado durante espera de respuesta")
                     break
+                if blocked_reason:
+                    self.stop_session(blocked_reason)
+                    break
+                if not changed or not settled_ocr:
+                    self.stop_session("La ventana no mostró respuesta nueva tras esperar.")
+                    break
 
-                cap = self.capture_service.capture_screen(with_local_ocr=True)
-                if not cap.get("ok") or cap.get("blocked"):
-                    self.stop_session(str(cap.get("reason") or "Captura de pantalla bloqueada o desactivada"))
-                    break
-                ocr_raw = str(cap.get("ocr_text") or "").strip()
-                if _CAPTCHA_OR_LOGIN_RE.search(ocr_raw):
-                    self.stop_session("Se detectó pantalla de login/CAPTCHA en la ventana; detenido sin evadirlo.")
-                    break
-                if ocr_raw == last_ocr:
-                    stale_polls += 1
-                    if stale_polls >= 2 or not ocr_raw:
-                        self.stop_session("La ventana no mostró respuesta nueva tras reintentar.")
-                        break
-                else:
-                    stale_polls = 0
-                last_ocr = ocr_raw
-                san = self.capture_service.sanitize_ocr_or_screen_text(target_window, ocr_raw)
-                reply_txt = str(san.get("wrapped") or ocr_raw)
+                diff_text = self._extract_new_response_diff(before_ocr, settled_ocr)
+                san = self.capture_service.sanitize_ocr_or_screen_text(target_window, diff_text)
+                reply_txt = str(san.get("wrapped") or diff_text)
 
             step_res = self.process_external_reply(reply_txt, source_label=target_window)
             transcript.append({
@@ -556,9 +607,24 @@ def register_autonomous_inquiry_tool(
         if action == "stop":
             return engine.stop_session(str(args.get("reason") or "Detenido por solicitud"))
         if action == "start":
+            mode_norm = str(args.get("mode") or "voice_dialogue").strip().lower()
+            if mode_norm == "window_chat":
+                return engine.run_window_chat_loop(
+                    topic=str(args.get("topic") or "aprendizaje con chat externo"),
+                    target_window=str(args.get("target_window") or args.get("target_partner") or "ChatGPT"),
+                    max_turns=int(args.get("max_turns") if args.get("max_turns") is not None else 0),
+                    wait_seconds=float(args.get("wait_seconds") or 4.0),
+                    dry_run=bool(args.get("dry_run", False)),
+                )
+            if mode_norm == "web_cloud":
+                return engine.run_web_inquiry_loop(
+                    topic=str(args.get("topic") or "sistemas inteligentes"),
+                    max_rounds=int(args.get("max_rounds") or 3),
+                    use_web=bool(args.get("use_web", True)),
+                )
             return engine.start_session(
                 topic=str(args.get("topic") or "aprendizaje continuo"),
-                mode=str(args.get("mode") or "voice_dialogue"),
+                mode=mode_norm,
                 target_partner=str(args.get("target_partner") or "ChatGPT"),
                 max_turns=int(args.get("max_turns") or 0),
                 allow_external_voice=bool(args.get("allow_external_voice", True)),
@@ -578,7 +644,7 @@ def register_autonomous_inquiry_tool(
             return engine.run_window_chat_loop(
                 topic=str(args.get("topic") or "aprendizaje con chat externo"),
                 target_window=str(args.get("target_window") or args.get("target_partner") or "ChatGPT"),
-                max_turns=int(args.get("max_turns") or 3),
+                max_turns=int(args.get("max_turns") if args.get("max_turns") is not None else 0),
                 wait_seconds=float(args.get("wait_seconds") or 4.0),
                 dry_run=bool(args.get("dry_run", False)),
             )
