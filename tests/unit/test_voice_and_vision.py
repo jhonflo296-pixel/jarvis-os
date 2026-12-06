@@ -1105,3 +1105,54 @@ async def test_live_voice_speaks_immediately_while_investigating_and_switches_fe
         assert bridge._stop_evt.is_set()
     finally:
         bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_emotional_voice_expressiveness_mood_and_whatsapp_style(tmp_path: Path) -> None:
+    from jarvis.core.state import BoundedEventBus
+    from jarvis.security.secrets import DPAPISecretStore
+    from jarvis.tools.registry import InMemoryToolRegistry
+    from jarvis.tools.visual_agent import register_visual_agent_tools
+    from jarvis.voice.live_session import VOICE_SYSTEM_INSTRUCTION
+
+    assert "EXPRESIVIDAD EMOCIONAL HUMANA REAL" in VOICE_SYSTEM_INSTRUCTION
+    assert "No tengo la capacidad de reír ni de sentir emociones" in VOICE_SYSTEM_INSTRUCTION
+    assert "libertad creativa completa" in VOICE_SYSTEM_INSTRUCTION.lower()
+
+    vs = VoiceSubsystem(language="es")
+    assert vs.status()["mood"] == "natural_expresiva"
+    assert vs.set_mood("feliz") == "alegre"
+    assert vs.set_mood("tristeza") == "triste"
+    assert vs.set_mood("risa") == "divertida"
+    assert vs.status()["mood"] == "divertida"
+
+    rt = _make_stub_runtime(tmp_path)
+    rt.voice = vs
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live-extended-thinking")  # type: ignore[arg-type]
+    bridge.running = True
+    try:
+        res_mood = await bridge._run_voice_tool_body("change_jarvis_voice", {"action": "set", "mood": "alegre"})
+        assert res_mood["ok"] is True
+        assert res_mood["mood"] == "alegre"
+        assert res_mood["voice_name"] == "Kore"
+    finally:
+        bridge.stop()
+
+    reg = InMemoryToolRegistry()
+    cap = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
+    register_visual_agent_tools(
+        reg,
+        capture_service=cap,
+        secrets=DPAPISecretStore(tmp_path / "s.dpapi"),
+        event_bus=BoundedEventBus(),
+        data_dir=tmp_path,
+    )
+    res_wn = reg.get("send_whatsapp_voice_note").handler(
+        {
+            "message": "Qué alegría escucharte hoy.",
+            "emotion_style": "alegre y riendo",
+            "dry_run": True,
+        }
+    )
+    assert res_wn["ok"] is True
+    assert res_wn["emotion_style"] == "alegre y riendo"

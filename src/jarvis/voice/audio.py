@@ -114,11 +114,13 @@ class VoiceSubsystem:
         listen_mode: str = "continuous",
         voice_name: str = "Kore",
         prefs_path: Path | None = None,
+        mood: str = "natural_expresiva",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
+        self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
         if self._prefs_path is not None and self._prefs_path.exists():
@@ -176,6 +178,27 @@ class VoiceSubsystem:
                     pass
         return self.voice_name
 
+    @staticmethod
+    def _normalize_mood(mood: str) -> str:
+        raw = (mood or "natural_expresiva").strip().lower()
+        if any(w in raw for w in ("feliz", "alegre", "entusias", "content")):
+            return "alegre"
+        if any(w in raw for w in ("risa", "reir", "reír", "divert", "chiste", "broma", "gracios")):
+            return "divertida"
+        if any(w in raw for w in ("trist", "melancol", "llor", "dolor", "pena")):
+            return "triste"
+        if any(w in raw for w in ("cariñ", "carin", "dulc", "tiern", "afect")):
+            return "cariñosa"
+        if any(w in raw for w in ("empat", "comprens", "consol")):
+            return "empatica"
+        if any(w in raw for w in ("seri", "formal", "firme")):
+            return "seria"
+        return "natural_expresiva"
+
+    def set_mood(self, mood: str) -> str:
+        self.mood = self._normalize_mood(mood)
+        return self.mood
+
     def set_muted(self, muted: bool) -> None:
         self.gate.muted = muted
 
@@ -191,6 +214,7 @@ class VoiceSubsystem:
             "listen_mode": self.listen_mode,
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
+            "mood": self.mood,
             "muted": self.gate.muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),

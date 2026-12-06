@@ -389,13 +389,16 @@ def synthesize_voice_note_file(
     output_dir: Path,
     *,
     voice: str = "es-MX-DaliaNeural",
+    emotion_style: str = "",
+    api_key: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Synthesizes Spanish speech into an .ogg/.mp3/.wav audio file ready for WhatsApp Web attachment."""
+    """Synthesizes Spanish speech (with optional Gemini 3.8 expressive style) into an .ogg/.mp3/.wav audio file."""
     clean = (text or "").strip()
     if not clean:
         raise ValueError("El texto de la nota de voz no puede estar vacío.")
     chosen_voice = (voice or "es-MX-DaliaNeural").strip()
+    style_clean = (emotion_style or "").strip()
     dur_s = round(max(1.2, len(clean.split()) / 2.4), 1)
     if dry_run:
         return {
@@ -403,6 +406,7 @@ def synthesize_voice_note_file(
             "audio_path": str(output_dir / "dry_run_voice_note.ogg"),
             "format": "ogg",
             "voice": chosen_voice,
+            "emotion_style": style_clean,
             "duration_estimate_s": dur_s,
             "engine": "dry_run",
         }
@@ -422,6 +426,84 @@ def synthesize_voice_note_file(
     wav_path = output_dir / f"{stem}.wav"
     cflags = 0x08000000 if os.name == "nt" else 0
     ffmpeg_bin = shutil.which("ffmpeg")
+
+    # 0) Optional expressive Gemini 3.8 TTS when emotion_style & api_key are supplied
+    if style_clean and api_key:
+        try:
+            r_tts = _VISION_HTTP.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json={
+                    "model": "gemini-3.8-flash-tts",
+                    "store": False,
+                    "input": [
+                        {
+                            "type": "user_input",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": clean,
+                                    "annotations": [
+                                        {
+                                            "type": "speech_metadata",
+                                            "speaker": "JARVIS",
+                                            "style": style_clean,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                    "response_format": {"type": "audio"},
+                    "generation_config": {"speech_config": [{"voice": "Kore"}]},
+                },
+            )
+            if r_tts.status_code == 200:
+                payload_tts = r_tts.json()
+                b64_audio = str((payload_tts.get("output_audio") or {}).get("data") or "")
+                if not b64_audio:
+                    for st in payload_tts.get("steps") or payload_tts.get("outputs") or []:
+                        if isinstance(st, dict) and st.get("type") == "audio" and st.get("data"):
+                            b64_audio = str(st["data"])
+                            break
+                        for cc in st.get("content") or [] if isinstance(st, dict) else []:
+                            if isinstance(cc, dict) and cc.get("type") == "audio" and cc.get("data"):
+                                b64_audio = str(cc["data"])
+                                break
+                        if b64_audio:
+                            break
+                if b64_audio:
+                    wav_path.write_bytes(base64.b64decode(b64_audio))
+                    if wav_path.exists() and wav_path.stat().st_size > 200:
+                        if ffmpeg_bin:
+                            subprocess.run(
+                                [ffmpeg_bin, "-y", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
+                                capture_output=True,
+                                timeout=15,
+                                creationflags=cflags,
+                            )
+                            if ogg_path.exists() and ogg_path.stat().st_size > 200:
+                                wav_path.unlink(missing_ok=True)
+                                return {
+                                    "ok": True,
+                                    "audio_path": str(ogg_path),
+                                    "format": "ogg",
+                                    "voice": "Kore",
+                                    "emotion_style": style_clean,
+                                    "duration_estimate_s": dur_s,
+                                    "engine": "gemini-3.8-flash-tts+opus",
+                                }
+                        return {
+                            "ok": True,
+                            "audio_path": str(wav_path),
+                            "format": "wav",
+                            "voice": "Kore",
+                            "emotion_style": style_clean,
+                            "duration_estimate_s": dur_s,
+                            "engine": "gemini-3.8-flash-tts",
+                        }
+        except Exception:
+            pass
 
     # 1) Primary neural Spanish TTS via edge-tts
     try:
@@ -1240,6 +1322,7 @@ def register_visual_agent_tools(
             raise ValueError("El mensaje de la nota de voz de WhatsApp no puede estar vacío.")
         recipient = str(args.get("recipient") or "").strip()
         voice_name = str(args.get("voice") or "es-MX-DaliaNeural").strip()
+        emotion_style = str(args.get("emotion_style") or "").strip()
         send_flag = bool(args.get("send", True))
         profile_hint = str(args.get("profile_hint") or "").strip()
         force_resend = bool(args.get("force_resend", False))
@@ -1249,7 +1332,13 @@ def register_visual_agent_tools(
         target_key = f"whatsapp_audio:{recipient.lower()}" if recipient else "whatsapp_audio"
 
         if dry_run:
-            synth = synthesize_voice_note_file(message, voice_notes_dir, voice=voice_name, dry_run=True)
+            synth = synthesize_voice_note_file(
+                message,
+                voice_notes_dir,
+                voice=voice_name,
+                emotion_style=emotion_style,
+                dry_run=True,
+            )
             return {
                 "ok": True,
                 "mode": "whatsapp_voice_note_dry_run",
@@ -1258,6 +1347,7 @@ def register_visual_agent_tools(
                 "audio_path": synth["audio_path"],
                 "format": synth["format"],
                 "voice": synth["voice"],
+                "emotion_style": emotion_style,
                 "duration_estimate_s": synth["duration_estimate_s"],
                 "sent": send_flag,
                 "dry_run": True,
@@ -1281,7 +1371,14 @@ def register_visual_agent_tools(
                     }
 
             _emit_cursor("thinking", label="Sintetizando audio WhatsApp")
-            synth = synthesize_voice_note_file(message, voice_notes_dir, voice=voice_name, dry_run=False)
+            synth = synthesize_voice_note_file(
+                message,
+                voice_notes_dir,
+                voice=voice_name,
+                emotion_style=emotion_style,
+                api_key=secrets.get_secret("GEMINI_API_KEY") or "",
+                dry_run=False,
+            )
             if not synth.get("ok"):
                 _emit_cursor("idle", label="")
                 return {"ok": False, "platform": "whatsapp", "error": synth.get("error", "Error sintetizando nota de voz.")}
@@ -1431,6 +1528,7 @@ def register_visual_agent_tools(
                 "audio_path": synth["audio_path"],
                 "format": synth["format"],
                 "voice": synth["voice"],
+                "emotion_style": emotion_style,
                 "duration_estimate_s": synth["duration_estimate_s"],
                 "opened_chrome": opened_chrome,
                 "sent": send_flag,
@@ -1544,6 +1642,7 @@ def register_visual_agent_tools(
                 "message": "string",
                 "recipient": "string",
                 "voice": "string",
+                "emotion_style": "string",
                 "send": "boolean",
                 "profile_hint": "string",
                 "force_resend": "boolean",

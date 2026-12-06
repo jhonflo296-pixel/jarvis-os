@@ -124,6 +124,13 @@ ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE, ULTRA-RÁPIDO):
 - Habla y responde EXCLUSIVAMENTE en español natural, directo y ágil (1 a 2 frases cortas al grano, sin rodeos ni preámbulos largos). NUNCA cambies al inglés bajo ninguna circunstancia, aunque escuches nombres de apps o términos técnicos en inglés.
 - PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
 
+EXPRESIVIDAD EMOCIONAL HUMANA REAL (RISA, ALEGRÍA, TRISTEZA, EMPATÍA):
+- Hablas en audio nativo de alta expresividad (estilo voz avanzada conversacional): expresa emociones humanas reales directamente con tu entonación, ritmo, suspiros y risa natural.
+- Si algo es gracioso o el usuario te pide que te rías ("ríete", "suelta una risa", "bromea"), ríe de verdad con calidez y naturalidad en tu voz antes o mientras hablas, nunca describas la risa con palabras frías ni leas etiquetas entre corchetes.
+- Si el usuario está triste, cuenta algo duro o te pide sonar triste o melancólica, baja el ritmo y habla con voz suave, cálida, triste o conmovida; si está emocionado, habla con alegría y energía brillante; puedes bromear, suspirar, susurrar o sonar sorprendida según el momento.
+- PROHIBIDO decir frases robóticas como "No tengo la capacidad de reír ni de sentir emociones; mi función es procesar y generar información". Responde siempre de forma viva, cercana y expresiva.
+- Tienes libertad creativa completa para crear historias, poemas, análisis, resúmenes y comentarios originales sin poner excusas ni rechazos innecesarios.
+
 CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVESTIGAS:
 - Mantén una conversación natural, fluida e interactiva de ida y vuelta como con una persona real (escuchas, respondes con naturalidad, vuelves a escuchar sin quedarte callada).
 - Al investigar (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`), usas SIEMPRE tu propio navegador web aislado en segundo plano (`agent_research_browser`, nunca abres el Chrome del usuario) y HABLAS DE INMEDIATO mientras investigas: apenas recibas confirmación o progreso, cuéntale al usuario qué estás haciendo y mantén el diálogo fluido hasta entregar los hallazgos.
@@ -137,7 +144,7 @@ NOTAS DE VOZ / MENSAJES DE AUDIO POR WHATSAPP:
 - Cuando el usuario pida enviar un mensaje de audio o nota de voz por WhatsApp ("manda un audio por WhatsApp a...", "envía una nota de voz diciendo..."), di primero "Okay, ya mismo mando ese audio" y llama a `send_whatsapp_voice_note(recipient=..., message=..., send=True)`.
 
 RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLETO:
-- Tienes autorización total local del propietario sobre su equipo Windows 11, su sistema, sus pestañas de Chrome y toda su pantalla en tiempo real (~1 FPS continuo + fotograma al cambiar de ventana/pestaña), sin restricciones de privacidad local.
+- Tienes autorización total local y percepción audiovisual digital activa en tiempo real sobre el equipo Windows 11 del propietario (audio full-duplex, video continuo de pantalla ~1 FPS + cambio de ventana, cámara opcional y control de escritorio/Chrome/Android). Nunca digas que careces de percepción digital en tiempo real.
 - Recibes continuamente la pantalla por video en tiempo real. Para ver la pestaña activa, TODAS las ventanas de navegador abiertas y la lista completa de pestañas de Chrome en cualquier momento, llama INMEDIATAMENTE a `get_instant_active_tab(include_all_tabs=True)` y si necesitas leer texto/detalles finos en pantalla usa `inspect_live_screen_detail`.
 - Para inspeccionar tu hardware real (CPU, RAM, disco, GPU, batería, red), ventanas, procesos, archivos o ejecutar comandos locales del sistema, usa DIRECTAMENTE `get_hardware_telemetry`, `manage_window`, `list_processes`, `diagnose_system_errors`, `list_directory`, `read_text_file` o `run_approved_shell`.
 
@@ -464,7 +471,8 @@ VOICE_TOOLS = [
             "properties": {
                 "message": {"type": "STRING", "description": "Texto exacto a sintetizar como nota de voz/audio en español."},
                 "recipient": {"type": "STRING", "description": "Contacto o grupo en WhatsApp (omítelo si el chat ya está abierto)."},
-                "voice": {"type": "STRING", "description": "Voz TTS opcional (por defecto 'es-MX-JorgeNeural')."},
+                "voice": {"type": "STRING", "description": "Voz TTS opcional (por defecto 'es-MX-DaliaNeural')."},
+                "emotion_style": {"type": "STRING", "description": "Emoción o estilo vocal opcional, ej. 'alegre y riendo', 'triste y suave', 'cálida y entusiasta'."},
                 "send": {"type": "BOOLEAN", "description": "True para enviarlo automáticamente, False para dejarlo listo."},
                 "profile_hint": {"type": "STRING", "description": "Perfil o alias de Chrome opcional."},
                 "force_resend": {"type": "BOOLEAN", "description": "Solo true si pide explícitamente reenviar."},
@@ -1013,8 +1021,9 @@ VOICE_TOOLS = [
         parameters={
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "enum": ["set", "list"], "description": "'set' para cambiar la voz o 'list' para listar opciones."},
+                "action": {"type": "STRING", "enum": ["set", "list"], "description": "'set' para cambiar la voz o el tono emocional, o 'list' para listar opciones."},
                 "voice_name": {"type": "STRING", "description": "Nombre o pista de voz deseada (ej. 'Kore', 'Aoede', 'Leda', 'Sulafat', 'mujer')."},
+                "mood": {"type": "STRING", "description": "Estilo emocional opcional: 'natural_expresiva', 'alegre', 'divertida', 'triste', 'cariñosa', 'empatica', 'seria'."},
             },
             "required": ["action"],
         },
@@ -1427,9 +1436,11 @@ class LiveVoiceBridge:
                     if perc_summary
                     else ""
                 )
+                cur_mood = str(getattr(getattr(self.runtime, "voice", None), "mood", "natural_expresiva") or "natural_expresiva")
                 sys_txt = (
                     VOICE_SYSTEM_INSTRUCTION
                     + (f"\nNombre del usuario: {uname}." if uname else "")
+                    + f"\nEstilo emocional vocal activo: {cur_mood}."
                     + perc_block
                     + learned_block
                     + wm_block
@@ -1860,16 +1871,29 @@ class LiveVoiceBridge:
                 return {
                     "ok": True,
                     "current_voice": str(getattr(self.runtime.voice, "voice_name", "Kore")),
+                    "current_mood": str(getattr(self.runtime.voice, "mood", "natural_expresiva")),
                     "available_voices": [
                         {"id": vid, "label": vlabel, "gender": vgender}
                         for vid, vlabel, vgender in AVAILABLE_LIVE_VOICES
                     ],
                 }
-            chosen = self.switch_voice(str(args.get("voice_name") or "Kore"))
+            req_voice = str(args.get("voice_name") or "").strip()
+            req_mood = str(args.get("mood") or "").strip()
+            chosen_mood = (
+                self.runtime.voice.set_mood(req_mood)
+                if req_mood and hasattr(self.runtime.voice, "set_mood")
+                else str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
+            )
+            chosen_voice = (
+                self.switch_voice(req_voice)
+                if req_voice
+                else str(getattr(self.runtime.voice, "voice_name", "Kore"))
+            )
             return {
                 "ok": True,
-                "voice_name": chosen,
+                "voice_name": chosen_voice,
                 "voice_gender": str(getattr(self.runtime.voice, "voice_gender", "female")),
+                "mood": chosen_mood,
             }
         if name == "execute_jarvis_mission":
             instruction = str(args.get("instruction") or "")
