@@ -9,7 +9,6 @@ import random
 import subprocess
 import threading
 import time
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,8 +18,6 @@ from google import genai
 from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
-from jarvis.tools.trading import calculate_position_risk, fetch_market_analysis, run_strategy_backtest
-from jarvis.tools.visual_agent import is_jarvis_own_window
 from jarvis.vision.capture import get_foreground_window_title
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
@@ -175,7 +172,6 @@ EXPRESIVIDAD EMOCIONAL HUMANA REAL (RISA, ALEGRÍA, TRISTEZA, EMPATÍA):
 CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVESTIGAS:
 - Mantén una conversación natural, fluida e interactiva de ida y vuelta como con una persona real (escuchas, respondes con naturalidad, vuelves a escuchar sin quedarte callada).
 - EJECUCIÓN RÁPIDA SIN PAUSAS: Ya cuentas con habilidades prácticas preinstaladas y herramientas directas (`skill_view`, `list_directory`, `read_text_file`, `patch_file_diff`, `open_or_focus_app`, `send_social_message`, `send_whatsapp_voice_note`, `autonomous_web_self_learn`). Ejecuta al instante sin quedarte pensando en silencio; cuando algo tome más de un segundo, di "¡Ya voy!" o "Ya me encargo de eso" de inmediato mientras lo haces.
-- RECONOCIMIENTO DE VOZ DEL AMO: Si tu amo pide registrar, activar, desactivar o revisar el reconocimiento de su voz para priorizarlo en lugares con gente o ruido, usa `manage_owner_voiceprint(action="enroll"|"enable"|"disable"|"status"|"reset")`.
 - Al investigar (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`), usas SIEMPRE tu propio navegador web aislado en segundo plano (`agent_research_browser`, nunca abres el Chrome del usuario) y HABLAS DE INMEDIATO mientras investigas: apenas recibas confirmación o progreso, cuéntale al usuario qué estás haciendo y mantén el diálogo fluido hasta entregar los hallazgos.
 - REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "¡Ya voy! Voy a investigar eso ahora mismo en mi navegador aparte", "Listo, ya me encargo", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
 
@@ -1134,20 +1130,6 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
-        name="manage_owner_voiceprint",
-        description="Registra o controla la biometría vocal del amo para priorizar únicamente su voz cuando hay varias personas o ruido alrededor (`enroll`, `enable`, `disable`, `status`, `reset`).",
-        behavior="NON_BLOCKING",
-        parameters={
-            "type": "OBJECT",
-            "properties": {
-                "action": {"type": "STRING", "enum": ["enroll", "enable", "disable", "status", "reset"], "description": "Acción de huella vocal del amo."},
-                "threshold": {"type": "NUMBER", "description": "Umbral de similitud opcional (0.55 a 0.95)."},
-                "owner_label": {"type": "STRING", "description": "Nombre o etiqueta opcional del propietario."},
-            },
-            "required": ["action"],
-        },
-    ),
-    types.FunctionDeclaration(
         name="autonomous_inquiry_loop",
         description="Propone primero un tema de investigación (`propose`) y espera aprobación (`approve`) o rechazo (`reject`), o inicia/continúa/detiene un bucle autónomo con chat de voz (voice_dialogue), ventana de Windows (run_window_loop) o web/nube (run_web_loop).",
         behavior="NON_BLOCKING",
@@ -1218,6 +1200,98 @@ VOICE_TOOLS = [
     ),
 ]
 
+VOICE_LIVE_COMPACT_INSTRUCTION = """Eres JARVIS, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
+
+REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
+- Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
+- Responde AL INSTANTE cualquier saludo, charla casual, opinión, chiste o pregunta general SIN llamar herramientas ni quedarte pensando en silencio.
+- Usa concordancia femenina ("estoy lista", "atenta"). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
+- Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
+- OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
+- SALUDOS DE INICIO: En la primera apertura del periodo saluda según la hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); si te reabren en la misma franja del mismo día usa solo "Hola" o "Hola de nuevo" sin repetir el saludo horario.
+
+USO RÁPIDO DE HERRAMIENTAS:
+- Para abrir apps/carpetas ("abre Chrome/Descargas"), archivos, hardware, código o análisis generales usa `execute_jarvis_mission(instruction=...)` o `run_jarvis_tool(tool_name=..., arguments={...})`.
+- Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
+- Si algo tarda más de 1 segundo, avisa en 1 frase corta ("¡Ya voy!", "Listo, ya me encargo") antes/durante la llamada.
+- Para ver detalles de pantalla usa `inspect_live_screen_detail`; para escribir en el chat activo usa `type_instant_message`; para herramientas avanzadas (trading `analyze_trading_market`/`forecast_market_regime_and_risk`, memoria `learn_knowledge`/`recall_learned_knowledge`/`session_search`, meta-evaluación `reflective_meta_evaluate_and_decide`, autoevolución `evolve_new_capability`, Chrome `open_chrome_profile_url`/`control_chrome_tabs`, Meet `join_video_meeting`, investigación `autonomous_web_self_learn`/`autonomous_inquiry_loop`) llama a `run_jarvis_tool` con el nombre exacto. Nunca inventes resultados ni evadas logins/CAPTCHAs."""
+
+LIVE_FAST_TOOLS = [
+    types.FunctionDeclaration(
+        name="execute_jarvis_mission",
+        description="Ejecuta misiones en PC: abrir apps/carpetas, archivos, hardware, memoria, trading, código o análisis generales.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"instruction": {"type": "STRING", "description": "Orden o consulta exacta en español."}},
+            "required": ["instruction"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="inspect_live_screen_detail",
+        description="Captura Full-HD y lee precios, velas, pestañas o textos visibles en pantalla.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"question": {"type": "STRING"}},
+            "required": ["question"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="send_social_message",
+        description="Escribe o envía un mensaje en WhatsApp, Messenger, Instagram, Telegram, Discord o chat abierto.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "platform": {"type": "STRING"},
+                "recipient": {"type": "STRING"},
+                "message": {"type": "STRING"},
+                "send": {"type": "BOOLEAN"},
+            },
+            "required": ["message"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="type_instant_message",
+        description="Escribe texto de inmediato en la caja enfocada actual (<15 ms).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}},
+            "required": ["text"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="change_jarvis_voice",
+        description="Lista o cambia voz principal ('Kore', 'Aoede', 'Leda', 'Sulafat'), respaldo o tono emocional.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["set", "list"]},
+                "voice_name": {"type": "STRING"},
+                "fallback_voice_name": {"type": "STRING"},
+                "mood": {"type": "STRING"},
+            },
+            "required": ["action"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="run_jarvis_tool",
+        description="Ejecuta cualquier herramienta especializada de JARVIS por nombre (`open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "tool_name": {"type": "STRING"},
+                "arguments": {"type": "OBJECT"},
+            },
+            "required": ["tool_name"],
+        },
+    ),
+]
+
 
 class LiveVoiceBridge:
     """
@@ -1239,6 +1313,8 @@ class LiveVoiceBridge:
         self._audio_buf = bytearray()
         self._prebuffering = True
         self._prebuffer_bytes = 2400  # 50 ms low-latency jitter buffer @ 24 kHz 16-bit mono
+        self._active_prebuffer_bytes = self._prebuffer_bytes
+        self._underrun_count = 0
         self._go_away_received = False
         self._resume_handle: str | None = self._load_persisted_resume_handle()
         self._session: Any = None
@@ -1533,13 +1609,14 @@ class LiveVoiceBridge:
             return
         with self._buf_lock:
             self._audio_buf.extend(data)
-            if len(self._audio_buf) >= self._prebuffer_bytes:
+            if len(self._audio_buf) >= self._active_prebuffer_bytes:
                 self._prebuffering = False
                 voice.gate.is_speaking = True
                 voice.gate.last_tts_ts = time.monotonic()
 
     def flush_turn_audio(self) -> None:
         with self._buf_lock:
+            self._active_prebuffer_bytes = self._prebuffer_bytes
             if len(self._audio_buf) > 0:
                 self._prebuffering = False
                 self.runtime.voice.gate.is_speaking = True
@@ -1570,6 +1647,9 @@ class LiveVoiceBridge:
                     self.runtime.voice.spoken_context.record_played_bytes(len(chunk))
                 if take < num_bytes:
                     self._prebuffering = True
+                    if self._model_turn_active:
+                        self._underrun_count += 1
+                        self._active_prebuffer_bytes = min(7680, self._prebuffer_bytes * 3)
                     return chunk + (b"\x00" * (num_bytes - take))
                 return chunk
 
@@ -1597,6 +1677,7 @@ class LiveVoiceBridge:
         with self._buf_lock:
             self._audio_buf.clear()
             self._prebuffering = True
+            self._active_prebuffer_bytes = self._prebuffer_bytes
         self.runtime.voice.gate.is_speaking = False
         self.runtime.voice.gate.last_tts_ts = 0.0
         if suppress_old_turn_s > 0.0:
@@ -1759,7 +1840,7 @@ class LiveVoiceBridge:
                     samplerate=24000,
                     channels=1,
                     dtype="int16",
-                    blocksize=240,
+                    blocksize=960,
                     latency=pref_latency,
                     callback=out_cb,
                 ):
@@ -1790,47 +1871,47 @@ class LiveVoiceBridge:
             try:
                 name_mems = self.runtime.store.query_memory("user_name", limit=1)
                 uname = name_mems[0].content if name_mems else ""
-                learned_items = self.runtime.learning.recall_for_prompt(limit=5)
+                learned_items = self.runtime.learning.recall_for_prompt(limit=3)
                 learned_block = (
-                    "\nCONOCIMIENTOS Y REGLAS YA APRENDIDAS:\n- " + "\n- ".join(learned_items)
+                    "\nREGLAS APRENDIDAS:\n- " + "\n- ".join(learned_items)
                     if learned_items
                     else ""
                 )
-                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=8)
+                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=5)
                 skills_block = (
-                    "\nSKILLS HERMES DISPONIBLES (usa `skill_view` para abrir detalle):\n- " + "\n- ".join(skills_idx)
+                    "\nSKILLS HERMES:\n- " + "\n- ".join(skills_idx)
                     if skills_idx
                     else ""
                 )
-                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=4)
+                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=3)
                 profile_block = (
-                    "\nPERFIL EVOLUTIVO DEL USUARIO:\n- " + "\n- ".join(profile_idx)
+                    "\nPERFIL:\n- " + "\n- ".join(profile_idx)
                     if profile_idx
                     else ""
                 )
-                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=10)
+                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=4)
                 dialogue_block = (
-                    "\nHISTORIAL RECIENTE DE CONVERSACIÓN (PERSISTIDO EN BASE DE DATOS):\n" + recent_dialogue
+                    "\nHISTORIAL RECIENTE:\n" + recent_dialogue
                     if recent_dialogue
                     else ""
                 )
                 wm = getattr(self.runtime, "world_model", None)
-                wm_items = wm.compact_prompt_summary(limit=3) if wm is not None else []
+                wm_items = wm.compact_prompt_summary(limit=2) if wm is not None else []
                 wm_block = (
-                    "\nMODELO CAUSAL DEL MUNDO (AUTOAPRENDIZAJE PROFUNDO):\n- " + "\n- ".join(wm_items)
+                    "\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_items)
                     if wm_items
                     else ""
                 )
                 perc = getattr(self.runtime, "perception", None)
                 perc_summary = perc.context_store.compact_voice_summary() if perc is not None else ""
                 perc_block = (
-                    "\nCONTEXTO DIGITAL ACTUAL (PERCEPCIÓN EN VIVO):\n" + perc_summary
+                    "\nCONTEXTO ACTUAL:\n" + perc_summary
                     if perc_summary
                     else ""
                 )
                 cur_mood = str(getattr(getattr(self.runtime, "voice", None), "mood", "natural_expresiva") or "natural_expresiva")
                 sys_txt = (
-                    VOICE_SYSTEM_INSTRUCTION
+                    VOICE_LIVE_COMPACT_INSTRUCTION
                     + (f"\nNombre del usuario: {uname}." if uname else "")
                     + f"\nEstilo emocional vocal activo: {cur_mood}."
                     + perc_block
@@ -1844,7 +1925,7 @@ class LiveVoiceBridge:
                 vad_cfg = (
                     self.runtime.voice.turn_detector.live_vad_parameters()
                     if hasattr(self.runtime.voice, "turn_detector")
-                    else {"end_sensitivity": "LOW", "silence_duration_ms": 640, "prefix_padding_ms": 260}
+                    else {"end_sensitivity": "LOW", "silence_duration_ms": 520, "prefix_padding_ms": 220}
                 )
                 end_sens = (
                     types.EndSensitivity.END_SENSITIVITY_LOW
@@ -1864,13 +1945,13 @@ class LiveVoiceBridge:
                         automatic_activity_detection=types.AutomaticActivityDetection(
                             start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                             end_of_speech_sensitivity=end_sens,
-                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 260)),
-                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 640)),
+                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 220)),
+                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 520)),
                         ),
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
-                    "tools": [types.Tool(function_declarations=VOICE_TOOLS)],
+                    "tools": [types.Tool(function_declarations=LIVE_FAST_TOOLS)],
                     "context_window_compression": types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow()
                     ),
@@ -2019,7 +2100,6 @@ class LiveVoiceBridge:
                 pass
 
         mic_was_speech = {"active": False}
-        vp_onset_buf: deque[bytes] = deque(maxlen=10)
 
         def mic_cb(indata: Any, _frames: int, _tinfo: Any, _status: Any) -> None:
             if not self.running:
@@ -2027,30 +2107,9 @@ class LiveVoiceBridge:
             raw = bytes(indata)
             if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
                 mic_was_speech["active"] = False
-                vp_onset_buf.clear()
                 loop.call_soon_threadsafe(_enqueue, silent_frame)
                 return
             filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
-            if speech:
-                vp = getattr(self.runtime.voice, "owner_voiceprint", None)
-                if vp is not None:
-                    vp.push_speech_frame(raw)
-                    if vp.enabled and vp.enrolled:
-                        is_owner, sim = vp.verify_frame(raw)
-                        # Durante barge-in hay mezcla acústica con la voz saliente; toleramos un margen doble-talk para no bloquear al amo.
-                        if barge_in:
-                            if not is_owner and sim < max(0.50, float(vp.threshold) - 0.14):
-                                speech = False
-                                barge_in = False
-                        elif not is_owner:
-                            if hasattr(vp, "is_warming_up") and vp.is_warming_up():
-                                vp_onset_buf.append(filtered)
-                            else:
-                                vp_onset_buf.clear()
-                            speech = False
-                            barge_in = False
-            else:
-                vp_onset_buf.clear()
             if barge_in:
                 self.interrupt_audio(suppress_old_turn_s=1.40)
                 ledger = getattr(self.runtime.voice, "command_ledger", None)
@@ -2061,15 +2120,12 @@ class LiveVoiceBridge:
                 self._last_user_audio_ts = now_sp
                 if self._pending_user_speech_since is not None:
                     self._pending_user_speech_since = now_sp
-                if barge_in or not mic_was_speech["active"] or vp_onset_buf:
+                if barge_in or not mic_was_speech["active"]:
                     preroll_frames = (
                         self.runtime.voice.gate.drain_preroll()
                         if hasattr(self.runtime.voice.gate, "drain_preroll")
                         else []
                     )
-                    if vp_onset_buf:
-                        preroll_frames = preroll_frames + list(vp_onset_buf)
-                        vp_onset_buf.clear()
                     if preroll_frames:
                         def _enqueue_with_preroll(frames_pre: list[bytes], cur_f: bytes, do_flush: bool) -> None:
                             if do_flush:
@@ -2223,6 +2279,8 @@ class LiveVoiceBridge:
         - Streams JPEG video frames ONLY via `send_realtime_input(video=...)` (never `send_client_content(turn_complete=False)`,
           preventing open-turn delays on Gemini 3.8 Live) on window/tab switches (0.35 s debounce) or every 1.5 s when changed (6.0 s keepalive).
         """
+        from jarvis.tools.visual_agent import is_jarvis_own_window
+
         last_sent_title = ""
         last_title_sent_ts = 0.0
         last_video_sent_ts = 0.0
@@ -2372,7 +2430,6 @@ class LiveVoiceBridge:
         "get_instant_active_tab",
         "inspect_live_screen_detail",
         "change_jarvis_voice",
-        "manage_owner_voiceprint",
         "autonomous_inquiry_loop",
     }
 
@@ -2397,25 +2454,30 @@ class LiveVoiceBridge:
                 "circuit_open": True,
                 "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
             }
-        if name == "manage_owner_voiceprint":
-            vp = getattr(self.runtime.voice, "owner_voiceprint", None)
-            if vp is None:
-                return {"ok": False, "error": "Módulo de biometría vocal no inicializado."}
-            action = str(args.get("action") or "status").strip().lower()
-            if args.get("threshold") is not None:
-                vp.set_threshold(float(args["threshold"]))
-            if action == "enroll":
-                return vp.enroll_from_frames(owner_label=str(args.get("owner_label") or "Amo"))
-            if action == "enable":
-                en = vp.set_enabled(True)
-                return {"ok": True, "enabled": en, **vp.status()}
-            if action == "disable":
-                en = vp.set_enabled(False)
-                return {"ok": True, "enabled": en, **vp.status()}
-            if action == "reset":
-                vp.reset()
-                return {"ok": True, "reset": True, **vp.status()}
-            return {"ok": True, **vp.status()}
+        if name == "run_jarvis_tool":
+            target = str(args.get("tool_name") or "").strip()
+            if not target or target == "run_jarvis_tool":
+                return {"ok": False, "error": "Falta especificar 'tool_name' válido."}
+            sub_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            res_sub = await self._run_voice_tool_body(target, sub_args)
+            if isinstance(res_sub, dict) and str(res_sub.get("error") or "").startswith("Herramienta no reconocida:"):
+                registry = getattr(self.runtime, "registry", None)
+                if registry is not None and registry.get_spec(target) is not None:
+                    exec_res, _, _ = await asyncio.to_thread(
+                        self.runtime.executor.execute_step,
+                        task_id=f"voice_{target}",
+                        step_id="s_v",
+                        correlation_id="voice",
+                        tool_name=target,
+                        arguments=sub_args,
+                        mode=OperatingMode.OPERATOR,
+                    )
+                    return exec_res.output if isinstance(exec_res.output, dict) else {
+                        "ok": exec_res.ok,
+                        "output": exec_res.output,
+                        "error": exec_res.error.message if exec_res.error else "",
+                    }
+            return res_sub
         if name == "change_jarvis_voice":
             action = str(args.get("action") or "set").strip().lower()
             if action == "list":
@@ -2490,12 +2552,16 @@ class LiveVoiceBridge:
             )
             return {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
         if name == "analyze_trading_market":
+            from jarvis.tools.trading import fetch_market_analysis
+
             return await asyncio.to_thread(
                 fetch_market_analysis,
                 str(args.get("symbol") or "BTC-USD"),
                 str(args.get("interval") or "1d"),
             )
         if name == "calculate_trading_risk":
+            from jarvis.tools.trading import calculate_position_risk
+
             return await asyncio.to_thread(
                 calculate_position_risk,
                 float(args.get("capital") or 0),
@@ -2505,6 +2571,8 @@ class LiveVoiceBridge:
                 float(args.get("take_profit") or 0.0),
             )
         if name == "run_trading_backtest":
+            from jarvis.tools.trading import fetch_market_analysis, run_strategy_backtest
+
             def _bt() -> dict[str, Any]:
                 sym = str(args.get("symbol") or "BTC-USD")
                 mkt = fetch_market_analysis(sym, str(args.get("interval") or "1d"), "6mo")

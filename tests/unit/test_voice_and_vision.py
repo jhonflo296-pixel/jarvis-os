@@ -527,7 +527,7 @@ def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path
         assert "Configurar Permisos y Visión" in action_texts
         assert hasattr(win, "voice_combo") and win.voice_combo.count() >= 6
         assert win.voice_combo.currentData() == rt.voice.voice_name
-        assert hasattr(win, "btn_enroll_voice") and hasattr(win, "btn_owner_only")
+        assert hasattr(win, "btn_mute") and hasattr(win, "btn_screen")
         win._open_permissions_tab()
         assert win.tabs.currentWidget() is win._tab_perm
         win.tray.hide()
@@ -1157,59 +1157,6 @@ async def test_emotional_voice_expressiveness_mood_and_whatsapp_style(tmp_path: 
     )
     assert res_wn["ok"] is True
     assert res_wn["emotion_style"] == "alegre y riendo"
-
-
-@pytest.mark.asyncio
-async def test_owner_voice_biometric_profile_enrollment_crowd_rejection_and_persistence(tmp_path: Path) -> None:
-    from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
-
-    def _synth_voice(freqs: tuple[float, ...], amp: int = 3500, n_samples: int = 3200, sr: int = 16000) -> bytes:
-        arr = array.array("h")
-        for i in range(n_samples):
-            t = i / float(sr)
-            val = sum(math.sin(2.0 * math.pi * f * t) for f in freqs) / float(len(freqs))
-            arr.append(int(max(-32767, min(32767, amp * val))))
-        return arr.tobytes()
-
-    vp_path = tmp_path / "owner_voiceprint.json"
-    vp = OwnerVoiceBiometricProfile(prefs_path=vp_path, threshold=0.78, lock_seconds=0.10)
-
-    owner_w = _synth_voice((130.0, 260.0, 390.0))
-    crowd_w = _synth_voice((950.0, 1900.0, 2850.0))
-
-    enroll_res = vp.enroll_from_frames([owner_w, owner_w, owner_w], owner_label="Amo")
-    assert enroll_res["ok"] is True
-    assert enroll_res["enrolled"] is True
-    assert enroll_res["enabled"] is True
-
-    # Owner frames match with high similarity; crowd frames rejected after lock expiry
-    ok_owner, sim_owner = vp.verify_frame(owner_w, now=10.0)
-    assert ok_owner is True and sim_owner >= 0.78
-
-    ok_crowd, sim_crowd = vp.verify_frame(crowd_w, now=10.5)
-    assert ok_crowd is False and sim_crowd < 0.78
-
-    # JSON stores only 24-dim float vector (zero raw audio bytes persisted)
-    raw_json = vp_path.read_text(encoding="utf-8")
-    assert '"centroid"' in raw_json and "RIFF" not in raw_json
-
-    vp_reloaded = OwnerVoiceBiometricProfile(prefs_path=vp_path, threshold=0.78, lock_seconds=0.10)
-    assert vp_reloaded.enrolled is True and vp_reloaded.enabled is True
-    ok_reloaded, sim_reloaded = vp_reloaded.verify_frame(owner_w, now=20.0)
-    assert ok_reloaded is True and sim_reloaded >= 0.78
-
-    vs = VoiceSubsystem(language="es", voiceprint_path=vp_path)
-    rt = _make_stub_runtime(tmp_path)
-    rt.voice = vs
-    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
-    bridge.running = True
-    try:
-        st_res = await bridge._run_voice_tool_body("manage_owner_voiceprint", {"action": "status"})
-        assert st_res["ok"] is True and st_res["enrolled"] is True
-        dis_res = await bridge._run_voice_tool_body("manage_owner_voiceprint", {"action": "disable"})
-        assert dis_res["ok"] is True and dis_res["enabled"] is False
-    finally:
-        bridge.stop()
 
 
 @pytest.mark.asyncio

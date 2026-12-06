@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -28,22 +27,11 @@ def _make_runtime(tmp_path: Path, name: str = "jarvis_inq") -> Any:
     return build_runtime(tmp_repo, offline=True)
 
 
-def _synth_voice(freqs: tuple[float, ...], amp: int = 3500, n_samples: int = 3200, sr: int = 16000) -> bytes:
-    t = np.arange(n_samples, dtype=np.float32) / float(sr)
-    sig = sum(np.sin(2.0 * np.pi * f * t) for f in freqs) / float(len(freqs))
-    return np.clip(sig * amp, -32767, 32767).astype(np.int16).tobytes()
-
-
-def test_voice_dialogue_continuous_inquiry_iterates_deeply_relaxes_and_restores_voiceprint_and_stops_on_command(
+def test_voice_dialogue_continuous_inquiry_iterates_deeply_and_stops_on_command(
     tmp_path: Path,
 ) -> None:
     rt = _make_runtime(tmp_path, "inq_voice")
     try:
-        # Enroll owner voiceprint with strict 'Solo Amo' enabled
-        owner_w = _synth_voice((130.0, 260.0, 390.0))
-        enroll = rt.voice.owner_voiceprint.enroll_from_frames([owner_w, owner_w, owner_w], owner_label="Amo")
-        assert enroll["enrolled"] is True and enroll["enabled"] is True
-
         # Start continuous voice dialogue with ChatGPT (max_turns=0 -> never stops after 1 question)
         start = rt.inquiry_engine.start_session(
             topic="arquitectura multiagente y latencia cero",
@@ -52,9 +40,6 @@ def test_voice_dialogue_continuous_inquiry_iterates_deeply_relaxes_and_restores_
             max_turns=0,
         )
         assert start["ok"] is True and start["active"] is True
-        assert start["voiceprint_temporarily_relaxed"] is True
-        # While talking with an external voice chat, Solo Amo is temporarily relaxed so external replies enter
-        assert rt.voice.owner_voiceprint.enabled is False
 
         replies = [
             "El primer paso es usar colas acotadas y aislamiento de hilos entre audio y herramientas.",
@@ -76,11 +61,10 @@ def test_voice_dialogue_continuous_inquiry_iterates_deeply_relaxes_and_restores_
         recalled = rt.learning.recall_for_prompt("colas acotadas backpressure jitter buffer", limit=5)
         assert len(recalled) >= 1
 
-        # Explicit stop phrase ends loop AND restores Solo Amo voiceprint automatically
+        # Explicit stop phrase ends loop cleanly
         stop_step = rt.inquiry_engine.process_external_reply("Detente ya basta por ahora", source_label="Amo")
         assert stop_step["active"] is False
         assert stop_step["should_continue"] is False
-        assert rt.voice.owner_voiceprint.enabled is True
         assert len(asked) == 5
         assert len(set(asked)) == 5
     finally:

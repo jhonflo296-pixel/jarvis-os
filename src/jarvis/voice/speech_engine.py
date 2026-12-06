@@ -316,7 +316,7 @@ class SemanticTurnDetector:
             return {"end_sensitivity": "LOW", "silence_duration_ms": 1050, "prefix_padding_ms": 180}
         if self.sensitivity == "high":
             return {"end_sensitivity": "HIGH", "silence_duration_ms": 420, "prefix_padding_ms": 120}
-        return {"end_sensitivity": "LOW", "silence_duration_ms": 640, "prefix_padding_ms": 260}
+        return {"end_sensitivity": "LOW", "silence_duration_ms": 520, "prefix_padding_ms": 220}
 
     def __init__(self, *, sensitivity: str = "balanced") -> None:
         self.sensitivity = sensitivity if sensitivity in self._SENSITIVITY_WAIT_MS else "balanced"

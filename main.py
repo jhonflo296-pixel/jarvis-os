@@ -207,6 +207,17 @@ def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
     return True
 
 
+def _prewarm_voice_imports() -> None:
+    """Overlaps heavy Live API & audio imports with SQLite/Qt initialization so voice connects early."""
+    try:
+        import google.genai  # noqa: F401
+        import sounddevice  # noqa: F401
+
+        import jarvis.voice.live_session  # noqa: F401
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="JARVIS v4.0 — Advanced Autonomous Operator")
     parser.add_argument("--doctor", action="store_true", help="Ejecuta autodiagnóstico completo de hardware y servicios.")
@@ -222,12 +233,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.autostart:
         return handle_autostart(args.autostart)
 
-    if not (args.doctor or args.prompt or args.cli):
+    gui_mode = not (args.doctor or args.prompt or args.cli)
+    if gui_mode:
         if not _enforce_single_gui_instance(force_restart=args.restart):
             return 0
+        if not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     try:
+        if gui_mode and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            runtime.start_live_voice()
         if args.doctor:
             print(json.dumps(runtime.run_doctor(), ensure_ascii=False, indent=2))
             return 0

@@ -251,18 +251,6 @@ class JarvisMainWindow(QMainWindow):
         self.lbl_active_voice.setStyleSheet("color: #7dd3fc; font-size: 11px;")
         top_bar.addWidget(self.lbl_active_voice)
 
-        vp = getattr(runtime.voice, "owner_voiceprint", None)
-        vp_active = bool(vp is not None and vp.enabled and vp.enrolled)
-        self.btn_enroll_voice = QPushButton("👑 Registrar Mi Voz")
-        self.btn_enroll_voice.setToolTip("Graba o usa tu voz reciente para priorizar únicamente al amo entre varias personas.")
-        self.btn_enroll_voice.clicked.connect(self._enroll_owner_voice)
-        top_bar.addWidget(self.btn_enroll_voice)
-
-        self.btn_owner_only = QPushButton("🛡 Solo Amo: ON" if vp_active else "🛡 Solo Amo: OFF")
-        self.btn_owner_only.setToolTip("Activa o desactiva el filtro biométrico para ignorar voces de otras personas.")
-        self.btn_owner_only.clicked.connect(self._toggle_owner_only)
-        top_bar.addWidget(self.btn_owner_only)
-
         self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
@@ -740,60 +728,6 @@ class JarvisMainWindow(QMainWindow):
         fbid = str(self.fallback_voice_combo.currentData() or "Microsoft Sabina Desktop")
         chosen_fb = self.runtime.voice.set_fallback_voice(fbid)
         self.chat_log.append(f"<i>[Voz] Voz de respaldo configurada: {chosen_fb}</i>")
-
-    def _refresh_owner_voice_buttons(self) -> None:
-        vp = getattr(self.runtime.voice, "owner_voiceprint", None)
-        vp_active = bool(vp is not None and vp.enabled and vp.enrolled)
-        self.btn_owner_only.setText("🛡 Solo Amo: ON" if vp_active else "🛡 Solo Amo: OFF")
-
-    def _enroll_owner_voice(self) -> None:
-        vp = getattr(self.runtime.voice, "owner_voiceprint", None)
-        if vp is None:
-            self.chat_log.append("<i>[Voz] Biometría vocal no disponible en este perfil.</i>")
-            return
-        res = vp.enroll_from_frames()
-        if res.get("ok"):
-            self._refresh_owner_voice_buttons()
-            self.chat_log.append(
-                f"<i>[Voz] Huella vocal del amo registrada ({res.get('windows_used', 0)} segmentos). Filtro Solo Amo activo.</i>"
-            )
-            return
-
-        self.chat_log.append("<i>[Voz] Habla naturalmente 3 segundos para registrar tu huella vocal...</i>")
-
-        def _capture_and_enroll() -> None:
-            try:
-                import sounddevice as sd
-
-                rec = sd.rec(int(16000 * 3.0), samplerate=16000, channels=1, dtype="int16", blocking=True)
-                raw = bytes(rec.tobytes())
-                frames = [raw[i : i + 640] for i in range(0, len(raw), 640) if len(raw[i : i + 640]) == 640]
-                out = vp.enroll_from_frames(frames)
-            except Exception as exc:
-                out = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
-
-            def _apply_ui() -> None:
-                self._refresh_owner_voice_buttons()
-                if out.get("ok"):
-                    self.chat_log.append(
-                        f"<i>[Voz] Huella vocal del amo registrada ({out.get('windows_used', 0)} segmentos). Filtro Solo Amo activo.</i>"
-                    )
-                else:
-                    self.chat_log.append(f"<span style='color:#f87171'>[Voz] {out.get('error', 'No se pudo registrar voz.')}</span>")
-
-            QTimer.singleShot(0, _apply_ui)
-
-        threading.Thread(target=_capture_and_enroll, daemon=True).start()
-
-    def _toggle_owner_only(self) -> None:
-        vp = getattr(self.runtime.voice, "owner_voiceprint", None)
-        if vp is None or not vp.enrolled:
-            self.chat_log.append("<i>[Voz] Primero registra tu voz con '👑 Registrar Mi Voz'.</i>")
-            self._refresh_owner_voice_buttons()
-            return
-        new_en = vp.set_enabled(not vp.enabled)
-        self._refresh_owner_voice_buttons()
-        self.chat_log.append(f"<i>[Voz] Filtro biométrico Solo Amo: {'ACTIVADO' if new_en else 'DESACTIVADO'}.</i>")
 
     def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
         self.runtime.persistent_permissions.set_resource_permission(resource, enabled)

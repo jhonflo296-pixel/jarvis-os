@@ -18,12 +18,11 @@ from jarvis.voice.live_session import (
     build_local_fallback_greeting,
     build_natural_startup_greeting_prompt,
 )
-from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
 from jarvis.voice.speech_engine import SemanticTurnDetector
 
 
 def _make_stub_runtime(tmp_path: Path) -> Any:
-    vs = VoiceSubsystem(language="es", voiceprint_path=tmp_path / "owner_voiceprint.json")
+    vs = VoiceSubsystem(language="es")
     return SimpleNamespace(
         voice=vs,
         config=SimpleNamespace(data_dir=tmp_path),
@@ -225,34 +224,5 @@ def test_vad_preserves_spanish_sibilants_and_soft_speech_while_keeping_cough_rej
     assert gate.telemetry()["non_vocal_rejected"] >= 1
 
     vad_cfg = SemanticTurnDetector(sensitivity="balanced").live_vad_parameters()
-    assert vad_cfg["silence_duration_ms"] >= 600
-    assert vad_cfg["prefix_padding_ms"] >= 240
-
-
-def test_owner_voiceprint_warmup_hysteresis_and_crowd_rejection(tmp_path: Path) -> None:
-    vp_path = tmp_path / "owner_vp.json"
-    vp = OwnerVoiceBiometricProfile(prefs_path=vp_path)
-    assert vp.threshold == pytest.approx(0.66)
-    assert vp.lock_seconds >= 2.0
-
-    owner_w = _synth_voice((135.0, 270.0, 405.0), n_samples=3200)
-    crowd_w = _synth_voice((980.0, 1960.0, 2940.0), n_samples=3200)
-    res = vp.enroll_from_frames([owner_w, owner_w, owner_w], owner_label="Amo")
-    assert res["ok"] is True
-
-    # Verify fresh utterance warmup tracking before 3200 bytes accumulate
-    vp.owner_verified_until = 0.0
-    vp._eval_buf.clear()
-    first_chunk = owner_w[:640]  # 20ms frame
-    ok1, _ = vp.verify_frame(first_chunk, now=10.0)
-    assert ok1 is False
-    assert vp.is_warming_up(now=10.0) is True
-
-    # Remaining frames complete warmup window and verify owner cleanly
-    ok2, sim2 = vp.verify_frame(owner_w[640:], now=10.08)
-    assert ok2 is True and sim2 >= 0.66
-    assert vp.is_warming_up(now=10.08) is False
-
-    # After lock expiry (> 2.5s), distinct crowd voice is rejected
-    ok_crowd, sim_crowd = vp.verify_frame(crowd_w, now=15.0)
-    assert ok_crowd is False and sim_crowd < 0.66
+    assert vad_cfg["silence_duration_ms"] >= 520
+    assert vad_cfg["prefix_padding_ms"] >= 200

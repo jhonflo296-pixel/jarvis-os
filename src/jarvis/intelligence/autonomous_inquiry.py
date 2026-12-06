@@ -106,7 +106,6 @@ class AutonomousInquiryEngine:
         self.insights_learned: list[str] = []
         self.started_at: float = 0.0
         self.stopped_reason: str = ""
-        self._saved_voiceprint_enabled: bool | None = None
         self.pending_proposal: dict[str, Any] | None = None
         self._rejected_topics: set[str] = set()
 
@@ -199,21 +198,6 @@ class AutonomousInquiryEngine:
             except Exception:
                 pass
         return insight
-
-    def _relax_voiceprint_if_needed(self) -> None:
-        vp = getattr(self.voice, "owner_voiceprint", None) if self.voice is not None else None
-        if vp is None:
-            return
-        if bool(getattr(vp, "enabled", False)):
-            self._saved_voiceprint_enabled = True
-            vp.set_enabled(False)
-
-    def _restore_voiceprint_if_needed(self) -> None:
-        if self._saved_voiceprint_enabled:
-            vp = getattr(self.voice, "owner_voiceprint", None) if self.voice is not None else None
-            if vp is not None:
-                vp.set_enabled(True)
-            self._saved_voiceprint_enabled = None
 
     def propose_research_topic(
         self,
@@ -363,7 +347,6 @@ class AutonomousInquiryEngine:
         turns_limit = max(0, int(max_turns))
 
         with self._lock:
-            self._restore_voiceprint_if_needed()
             self.active = True
             self.mode = norm_mode
             self.topic = clean_topic
@@ -374,8 +357,6 @@ class AutonomousInquiryEngine:
             self.insights_learned = []
             self.started_at = time.time()
             self.stopped_reason = ""
-            if norm_mode == "voice_dialogue" and allow_external_voice:
-                self._relax_voiceprint_if_needed()
 
             first_q = (
                 f"Para comenzar sobre '{clean_topic}': ¿cuáles son los principios fundamentales y el flujo técnico exacto más efectivo?"
@@ -389,7 +370,6 @@ class AutonomousInquiryEngine:
                 "topic": clean_topic,
                 "target_partner": partner,
                 "max_turns": turns_limit,
-                "voiceprint_relaxed": bool(self._saved_voiceprint_enabled),
             },
         )
         return {
@@ -399,7 +379,6 @@ class AutonomousInquiryEngine:
             "topic": clean_topic,
             "target_partner": partner,
             "max_turns": turns_limit,
-            "voiceprint_temporarily_relaxed": bool(self._saved_voiceprint_enabled),
             "first_question": first_q,
         }
 
@@ -408,7 +387,6 @@ class AutonomousInquiryEngine:
             was_active = self.active
             self.active = False
             self.stopped_reason = reason
-            self._restore_voiceprint_if_needed()
             turns = self.turn_count
             insights_n = len(self.insights_learned)
             topic = self.topic
@@ -435,7 +413,6 @@ class AutonomousInquiryEngine:
             "stopped_reason": reason,
             "turns_completed": turns,
             "insights_count": insights_n,
-            "voiceprint_restored": self._saved_voiceprint_enabled is None,
         }
 
     def process_external_reply(self, reply_text: str, *, source_label: str = "") -> dict[str, Any]:
@@ -723,7 +700,6 @@ class AutonomousInquiryEngine:
                 "questions_asked": list(self.questions_asked[-10:]),
                 "insights_count": len(self.insights_learned),
                 "last_insight": self.insights_learned[-1] if self.insights_learned else "",
-                "voiceprint_temporarily_relaxed": bool(self._saved_voiceprint_enabled),
                 "pending_proposal": dict(self.pending_proposal) if self.pending_proposal else None,
                 "stopped_reason": self.stopped_reason,
             }

@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.observability.metrics import MetricsRegistry
-from jarvis.voice.speaker_id import OwnerVoiceBiometricProfile
 from jarvis.voice.speech_engine import (
     ActiveCommandLedger,
     AsyncRuntimeProfiler,
@@ -220,7 +219,6 @@ class VoiceSubsystem:
         listen_mode: str = "continuous",
         voice_name: str = "Kore",
         prefs_path: Path | None = None,
-        voiceprint_path: Path | None = None,
         pronunciation_path: Path | None = None,
         speech_rate: str = "+0%",
         speech_pitch: str = "+0Hz",
@@ -234,7 +232,6 @@ class VoiceSubsystem:
         self.push_to_talk_active = False
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
-        self.owner_voiceprint = OwnerVoiceBiometricProfile(prefs_path=voiceprint_path)
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
         self.speech_rate = str(speech_rate or "+0%")
         self.speech_pitch = str(speech_pitch or "+0Hz")
@@ -423,7 +420,6 @@ class VoiceSubsystem:
             "speech_pitch": self.speech_pitch,
             "turn_sensitivity": self.turn_detector.sensitivity,
             "mood": self.mood,
-            "owner_voiceprint": self.owner_voiceprint.status(),
             "pronunciation_count": len(self.pronunciation.list_entries()),
             "cognitive_state": self.cognitive_state.snapshot(),
             "spoken_context": self.spoken_context.snapshot(),

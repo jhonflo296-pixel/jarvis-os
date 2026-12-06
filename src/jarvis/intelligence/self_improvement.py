@@ -10,7 +10,7 @@ from jarvis.observability.logging import redact_secrets
 from jarvis.tools.registry import InMemoryToolRegistry
 
 _BLOCKED_SECRET_SUFFIXES: tuple[str, ...] = (".dpapi", ".bin", ".db", ".sqlite", ".sqlite3", ".key", ".pem", ".pfx")
-_BLOCKED_SECRET_NAMES: tuple[str, ...] = (".env", ".env.local", ".env.production", "secrets.dpapi", "owner_voiceprint.json")
+_BLOCKED_SECRET_NAMES: tuple[str, ...] = (".env", ".env.local", ".env.production", "secrets.dpapi")
 
 # Security kernel is permanently immutable to any self-improvement proposal or rewrite.
 IMMUTABLE_SECURITY_PREFIXES: tuple[str, ...] = (

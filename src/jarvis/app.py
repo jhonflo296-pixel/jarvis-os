@@ -123,7 +123,6 @@ class JarvisRuntime:
             save_raw_audio=config.save_raw_audio,
             voice_name=gem_voice,
             prefs_path=self.data_dir / "voice_preferences.json",
-            voiceprint_path=self.data_dir / "owner_voiceprint.json",
             pronunciation_path=self.data_dir / "pronunciation_dict.json",
         )
         self.live_voice: Any = None
