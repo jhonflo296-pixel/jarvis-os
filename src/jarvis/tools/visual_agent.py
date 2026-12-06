@@ -19,7 +19,10 @@ from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.windows_control import perform_click_at, send_unicode_text, send_vk_combo
 from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
 
-_VISION_HTTP = httpx.Client(timeout=10.0)
+_VISION_HTTP = httpx.Client(
+    timeout=8.0,
+    limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+)
 
 
 def parse_active_window_tab(raw_title: str) -> dict[str, str]:
@@ -161,7 +164,7 @@ $tabs | ConvertTo-Json -Compress
     return []
 
 
-def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 960, max_h: int = 540, quality: int = 62) -> bytes:
+def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 800, max_h: int = 450, quality: int = 55) -> bytes:
     if not jpeg_bytes:
         return jpeg_bytes
     try:

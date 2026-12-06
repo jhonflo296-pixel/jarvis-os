@@ -88,13 +88,15 @@ def test_voice_sustained_barge_in_and_live_jitter_buffer() -> None:
     _, s2, b2 = gate.process_frame(spike, now=5.10)
     assert s2 is True and b2 is True and gate.is_speaking is False
 
-    # Jitter buffer holds until 4800 bytes (100 ms, or flush_turn_audio) and serves contiguous 1920-byte frames
+    # Jitter buffer holds until 2400 bytes (50 ms, or flush_turn_audio) and serves contiguous 1920-byte frames
     vs = VoiceSubsystem(language="es")
     assert vs.gate.barge_in_frames_required == 2
+    assert vs.gate.tail_seconds == 0.22
     bridge = LiveVoiceBridge(SimpleNamespace(voice=vs))  # type: ignore[arg-type]
-    assert bridge._prebuffer_bytes == 4800
+    assert bridge._prebuffer_bytes == 2400
+    assert bridge._stall_timeout_s == 6.5
     try:
-        bridge.enqueue_pcm(b"\x01\x02" * 1000)  # 2000 bytes < 4800 prebuffer
+        bridge.enqueue_pcm(b"\x01\x02" * 1000)  # 2000 bytes < 2400 prebuffer
         assert bridge.pull_playback_frame(1920) == b"\x00" * 1920
         assert vs.gate.is_speaking is False
 
@@ -470,6 +472,15 @@ async def test_stream_screen_delivers_rapid_chrome_tab_switches_and_1fps_without
         assert client_msgs == []
         assert rt.capture.last_window_title == "Tab 3 - Google Chrome"
         assert len(video_frames) >= 2
+
+        # When user speech is awaiting model reply, periodic background video frames yield to avoid send_lock contention
+        video_frames.clear()
+        bridge.running = True
+        bridge._pending_user_speech_since = 100.0
+        sleep_calls["n"] = 0
+        clock["t"] = 20.0
+        await bridge._stream_screen(_FakeStreamSession(), asyncio.Lock())
+        assert len(video_frames) <= 2
     finally:
         bridge.stop()
 

@@ -118,8 +118,8 @@ VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v4.0, agente autónomo de propósito g
 5) Malla multiagente de 25+ roles sobre un único router eficiente, 24 disciplinas científicas/profesionales y adaptación social/emocional de tono.
 6) Método científico completo en 10 pasos (`run_scientific_experiment_cycle`), Quant CVaR/Hurst (`forecast_market_regime_and_risk`), analítica Big-Data (`analyze_complex_dataset`), inteligencia comercial/fraude Benford (`run_business_and_fraud_intel`), automejora supervisada con núcleo de seguridad inmutable (`supervised_self_improve`) y evaluación cognitiva ARC/GPQA/MMLU (`evaluate_cognitive_maturity`).
 
-ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE):
-- Habla y responde EXCLUSIVAMENTE en español natural, cercano y fluido en todas tus interacciones (1 a 3 frases claras). NUNCA cambies al inglés bajo ninguna circunstancia, aunque escuches nombres de apps o términos técnicos en inglés.
+ESTILO DE CONVERSACIÓN HUMANA Y NATURAL (100% ESPAÑOL SIEMPRE, ULTRA-RÁPIDO):
+- Habla y responde EXCLUSIVAMENTE en español natural, directo y ágil (1 a 2 frases cortas al grano, sin rodeos ni preámbulos largos). NUNCA cambies al inglés bajo ninguna circunstancia, aunque escuches nombres de apps o términos técnicos en inglés.
 - PROHIBIDO empezar tus saludos o respuestas diciendo "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" o "módulos activados".
 
 RASTREO INSTANTÁNEO DE PESTAÑAS, VISIÓN EN TIEMPO REAL Y ACCESO LOCAL COMPLETO:
@@ -969,7 +969,7 @@ class LiveVoiceBridge:
         self._buf_lock = threading.Lock()
         self._audio_buf = bytearray()
         self._prebuffering = True
-        self._prebuffer_bytes = 4800  # 100 ms jitter buffer @ 24 kHz 16-bit mono
+        self._prebuffer_bytes = 2400  # 50 ms low-latency jitter buffer @ 24 kHz 16-bit mono
         self._go_away_received = False
         self._resume_handle: str | None = self._load_persisted_resume_handle()
         self._session: Any = None
@@ -978,10 +978,13 @@ class LiveVoiceBridge:
         self._greeted = False
         self._pending_user_speech_since: float | None = None
         self._active_tool_calls = 0
-        self._stall_timeout_s = 9.0
+        self._stall_timeout_s = 6.5
         self._stall_detected = False
         self._stop_evt: asyncio.Event | None = None
-        self._http = httpx.Client(timeout=10.0)
+        self._http = httpx.Client(
+            timeout=8.0,
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+        )
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
 
@@ -1155,7 +1158,7 @@ class LiveVoiceBridge:
                     return chunk + (b"\x00" * (num_bytes - take))
                 return chunk
 
-            if (time.monotonic() - float(self.runtime.voice.gate.last_tts_ts or 0.0)) > 0.25:
+            if (time.monotonic() - float(self.runtime.voice.gate.last_tts_ts or 0.0)) > 0.10:
                 self.runtime.voice.gate.is_speaking = False
             return b"\x00" * num_bytes
 
@@ -1224,21 +1227,24 @@ class LiveVoiceBridge:
         def out_cb(outdata: Any, frames: int, _tinfo: Any, _status: Any) -> None:
             outdata[:] = self.pull_playback_frame(frames * 2)
 
+        pref_latency: str = "low"
         while self.running:
             try:
                 with sd.RawOutputStream(
                     samplerate=24000,
                     channels=1,
                     dtype="int16",
-                    blocksize=480,
-                    latency="high",
+                    blocksize=240,
+                    latency=pref_latency,
                     callback=out_cb,
                 ):
                     while self.running:
-                        time.sleep(0.15)
+                        time.sleep(0.10)
             except Exception:
                 self.runtime.voice.gate.is_speaking = False
-                time.sleep(0.4)
+                if pref_latency == "low":
+                    pref_latency = "high"
+                time.sleep(0.25)
 
     def _run_asyncio_loop(self) -> None:
         asyncio.run(self._live_forever())
@@ -1259,32 +1265,32 @@ class LiveVoiceBridge:
             try:
                 name_mems = self.runtime.store.query_memory("user_name", limit=1)
                 uname = name_mems[0].content if name_mems else ""
-                learned_items = self.runtime.learning.recall_for_prompt(limit=8)
+                learned_items = self.runtime.learning.recall_for_prompt(limit=5)
                 learned_block = (
                     "\nCONOCIMIENTOS Y REGLAS YA APRENDIDAS:\n- " + "\n- ".join(learned_items)
                     if learned_items
                     else ""
                 )
-                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=12)
+                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=8)
                 skills_block = (
                     "\nSKILLS HERMES DISPONIBLES (usa `skill_view` para abrir detalle):\n- " + "\n- ".join(skills_idx)
                     if skills_idx
                     else ""
                 )
-                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=6)
+                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=4)
                 profile_block = (
                     "\nPERFIL EVOLUTIVO DEL USUARIO:\n- " + "\n- ".join(profile_idx)
                     if profile_idx
                     else ""
                 )
-                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=18)
+                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=10)
                 dialogue_block = (
                     "\nHISTORIAL RECIENTE DE CONVERSACIÓN (PERSISTIDO EN BASE DE DATOS):\n" + recent_dialogue
                     if recent_dialogue
                     else ""
                 )
                 wm = getattr(self.runtime, "world_model", None)
-                wm_items = wm.compact_prompt_summary(limit=5) if wm is not None else []
+                wm_items = wm.compact_prompt_summary(limit=3) if wm is not None else []
                 wm_block = (
                     "\nMODELO CAUSAL DEL MUNDO (AUTOAPRENDIZAJE PROFUNDO):\n- " + "\n- ".join(wm_items)
                     if wm_items
@@ -1317,12 +1323,13 @@ class LiveVoiceBridge:
                     ),
                     "realtime_input_config": types.RealtimeInputConfig(
                         automatic_activity_detection=types.AutomaticActivityDetection(
-                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
-                            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
-                            prefix_padding_ms=100,
-                            silence_duration_ms=260,
+                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                            prefix_padding_ms=60,
+                            silence_duration_ms=170,
                         )
                     ),
+                    "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
                     "tools": [types.Tool(function_declarations=VOICE_TOOLS)],
                     "context_window_compression": types.ContextWindowCompressionConfig(
@@ -1421,7 +1428,7 @@ class LiveVoiceBridge:
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
         loop = asyncio.get_running_loop()
         audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
-        silent_frame = b"\x00" * (640 * 2)
+        silent_frame = b"\x00" * (320 * 2)
 
         def _enqueue(frame: bytes) -> None:
             if audio_in_q.full():
@@ -1447,15 +1454,16 @@ class LiveVoiceBridge:
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk)
 
+        mic_latency: str = "low"
         while self.running:
             ws_err: Exception | None = None
             try:
                 with sd.RawInputStream(
                     samplerate=16000,
-                    blocksize=640,
+                    blocksize=320,
                     dtype="int16",
                     channels=1,
-                    latency="high",
+                    latency=mic_latency,
                     callback=mic_cb,
                 ):
                     while self.running:
@@ -1478,6 +1486,8 @@ class LiveVoiceBridge:
             except Exception as exc:
                 if ws_err is not None:
                     raise ws_err
+                if mic_latency == "low":
+                    mic_latency = "high"
                 logger = getattr(self.runtime, "logger", None)
                 if logger is not None:
                     logger.warning(f"Micrófono local reintentando: {type(exc).__name__}: {str(exc)[:140]}")
@@ -1541,9 +1551,9 @@ class LiveVoiceBridge:
         last_periodic_ts = 0.0
 
         async def _capture_and_send_frame(
-            max_w: int = 1024,
-            max_h: int = 576,
-            quality: int = 62,
+            max_w: int = 768,
+            max_h: int = 432,
+            quality: int = 52,
             *,
             only_if_changed: bool = False,
         ) -> bool:
@@ -1572,7 +1582,7 @@ class LiveVoiceBridge:
                     self.runtime.capture.last_window_title = init_title
                     last_sent_title = init_title
                     last_title_sent_ts = time.monotonic()
-                await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+                await _capture_and_send_frame(768, 432, 54, only_if_changed=False)
                 last_periodic_ts = time.monotonic()
         except asyncio.CancelledError:
             raise
@@ -1596,7 +1606,7 @@ class LiveVoiceBridge:
                 self.runtime.capture.last_window_title = cur_title
                 if (now - last_title_sent_ts) >= 0.35:
                     try:
-                        await _capture_and_send_frame(1024, 576, 65, only_if_changed=False)
+                        await _capture_and_send_frame(768, 432, 54, only_if_changed=False)
                         last_sent_title = cur_title
                         last_title_sent_ts = time.monotonic()
                         last_periodic_ts = time.monotonic()
@@ -1606,15 +1616,17 @@ class LiveVoiceBridge:
                         pass
                 continue
 
+            if self._pending_user_speech_since is not None:
+                continue
             if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 1.5:
                 continue
             last_periodic_ts = now
-            await _capture_and_send_frame(1024, 576, 62, only_if_changed=True)
+            await _capture_and_send_frame(768, 432, 52, only_if_changed=True)
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
         if callable(cap_fn):
-            cap = cap_fn(1280, 720, 68)
+            cap = cap_fn(1024, 576, 60)
         else:
             cap = self.runtime.capture.capture_screen()
         if not cap.get("ok"):
