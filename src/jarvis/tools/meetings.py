@@ -362,7 +362,7 @@ def register_meeting_tools(
         profile_hint = str(args.get("profile_hint") or "").strip()
         explicit_as_participant = "as_participant" in args
         as_participant = bool(args.get("as_participant", True))
-        participant_name = str(args.get("participant_name") or args.get("guest_name") or "JARVIS").strip() or "JARVIS"
+        participant_name = str(args.get("participant_name") or args.get("guest_name") or "NOVA").strip() or "NOVA"
         disable_cam = bool(args.get("disable_cam_on_join", True))
         auto_click = bool(args.get("auto_click_join", True))
         guest_name = str(args.get("guest_name") or "").strip()

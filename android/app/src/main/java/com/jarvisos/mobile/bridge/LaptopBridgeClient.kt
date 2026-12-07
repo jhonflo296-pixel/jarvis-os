@@ -85,7 +85,7 @@ class LaptopBridgeClient(
                 val json = JSONObject(rawBody)
                 if (json.optString("status") != "ok") {
                     state = BridgeState.ERROR
-                    lastError = "Respuesta inesperada del puente JARVIS en laptop."
+                    lastError = "Respuesta inesperada del puente NOVA en laptop."
                     return Result.failure(IllegalStateException(lastError))
                 }
                 activeUrl = cleanUrl

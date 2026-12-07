@@ -161,10 +161,10 @@ class GeminiLiveClient(
             if (laptopBridge.isConnected()) {
                 scope.launch(Dispatchers.IO) {
                     val res = laptopBridge.executeMission(clean)
-                    onTranscript("JARVIS · Laptop", res.responseText)
+                    onTranscript("NOVA · Laptop", res.responseText)
                 }
             } else {
-                onTranscript("JARVIS", "Configura tu Gemini API Key en ⚙ para conversar desde el celular.")
+                onTranscript("NOVA", "Configura tu Gemini API Key en ⚙ para conversar desde el celular.")
             }
             return
         }
@@ -204,7 +204,7 @@ class GeminiLiveClient(
                 httpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        onTranscript("JARVIS", "Error HTTP ${resp.code} al consultar Gemini.")
+                        onTranscript("NOVA", "Error HTTP ${resp.code} al consultar Gemini.")
                         return@use
                     }
                     val parsed = JSONObject(raw)
@@ -226,11 +226,11 @@ class GeminiLiveClient(
                         }
                     }
                     val finalReply = textReplies.joinToString("\n").trim().ifEmpty { "Listo." }
-                    val tag = if (laptopBridge.isConnected()) "JARVIS · Híbrido" else "JARVIS · Celular"
+                    val tag = if (laptopBridge.isConnected()) "NOVA · Híbrido" else "NOVA · Celular"
                     onTranscript(tag, finalReply)
                 }
             } catch (exc: Exception) {
-                onTranscript("JARVIS", "Error de red: ${exc.message.orEmpty().take(120)}")
+                onTranscript("NOVA", "Error de red: ${exc.message.orEmpty().take(120)}")
             }
         }
     }
@@ -352,7 +352,7 @@ class GeminiLiveClient(
             onTranscript("Tú", u)
         }
         if (j.isNotEmpty()) {
-            val spk = if (laptopBridge.isConnected()) "JARVIS · Híbrido" else "JARVIS · Celular"
+            val spk = if (laptopBridge.isConnected()) "NOVA · Híbrido" else "NOVA · Celular"
             onTranscript(spk, j)
         }
     }

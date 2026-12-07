@@ -46,7 +46,7 @@ class JarvisAgentCursorWidget(QWidget):
         self._phase = 0.0
         self._manually_hidden = False
 
-        self.setWindowTitle("JARVIS — Cursor Visual")
+        self.setWindowTitle("NOVA — Cursor Visual")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
@@ -185,7 +185,7 @@ class JarvisAgentCursorWidget(QWidget):
         p.drawPath(path)
 
         # Label pill showing active thought or target
-        caption = f"◈ JARVIS • {self._label}" if self._label else "◈ JARVIS"
+        caption = f"◈ NOVA • {self._label}" if self._label else "◈ NOVA"
         p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
         fm = p.fontMetrics()
         tw = min(215, fm.horizontalAdvance(caption) + 14)

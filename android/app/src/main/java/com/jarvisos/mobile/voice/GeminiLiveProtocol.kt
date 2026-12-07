@@ -22,7 +22,7 @@ object GeminiLiveProtocol {
             "MODO SOLO CELULAR (AUTÓNOMO): La laptop está DESCONECTADA manualmente por el usuario. Atiende todo desde el celular con tus herramientas nativas; si piden una acción exclusiva de la PC, indica brevemente que deben tocar 'Conectar con laptop'."
         }
         return (
-            "Eres JARVIS en versión móvil Android para $cleanName. Responde siempre en español natural, cálido y directo. " +
+            "Eres NOVA en versión móvil Android para $cleanName. Responde siempre en español natural, cálido y directo (usa concordancia femenina cuando aplique). " +
                 "$modeBlock " +
                 "Regla de ejecución en cascada: si el usuario pide varias acciones seguidas (por ejemplo abrir una app, enlace o ejecutar un flujo), lanza la herramienta directo sin narración intermedia innecesaria y confirma brevemente al terminar ('Listo' o lo realizado)."
             )
@@ -93,7 +93,7 @@ object GeminiLiveProtocol {
             decls.put(
                 fn(
                     name = "execute_laptop_mission",
-                    description = "Envía una orden autónoma completa al JARVIS de la laptop conectada (abrir programas de Windows, Chrome con perfiles, archivos o código).",
+                    description = "Envía una orden autónoma completa a NOVA en la laptop conectada (abrir programas de Windows, Chrome con perfiles, archivos o código).",
                     props = JSONObject().put(
                         "instruction",
                         JSONObject().put("type", "STRING").put("description", "Orden completa para la laptop."),

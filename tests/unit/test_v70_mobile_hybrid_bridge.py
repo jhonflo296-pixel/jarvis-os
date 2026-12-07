@@ -96,3 +96,32 @@ def test_default_api_host_stays_loopback_unless_lan_bridge_opt_in(monkeypatch) -
     rc = jarvis_main.main(["--doctor", "--lan-bridge"])
     assert rc == 0
     assert seen_hosts == ["0.0.0.0"]
+
+
+def test_nova_identity_replaces_jarvis_in_prompts_and_desktop_ui() -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from jarvis.tools.visual_agent import is_jarvis_own_window
+    from jarvis.ui.desktop import JarvisMainWindow
+    from jarvis.voice.live_session import VOICE_LIVE_COMPACT_INSTRUCTION, VOICE_SYSTEM_INSTRUCTION
+
+    assert "Eres NOVA" in VOICE_LIVE_COMPACT_INSTRUCTION
+    assert "Eres NOVA v4.0" in VOICE_SYSTEM_INSTRUCTION
+    assert is_jarvis_own_window("NOVA v4.0 — Operador Digital Autónomo") is True
+    assert is_jarvis_own_window("NOVA — Orbe Compacto") is True
+
+    rt = build_runtime(Path(__file__).resolve().parents[2], offline=True)
+    app = QApplication.instance() or QApplication([])
+    try:
+        win = JarvisMainWindow(rt)
+        assert "NOVA v4.0" in win.windowTitle()
+        assert "NOVA" in win.btn_close_total.text()
+        assert "NOVA" in win.compact_orb.windowTitle()
+        assert "NOVA" in win.agent_cursor.windowTitle()
+        win.tray.hide()
+        win.compact_orb.close()
+        win.close()
+        app.processEvents()
+    finally:
+        rt.shutdown()

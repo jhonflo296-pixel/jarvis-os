@@ -790,10 +790,10 @@ class LocalHeuristicPlannerProvider:
         ):
             steps.append({
                 "step_id": f"{step_prefix}1",
-                "title": "Abrir perfil aislado Chrome de JARVIS para su cuenta independiente",
+                "title": "Abrir perfil aislado Chrome de NOVA para su cuenta independiente",
                 "tool_name": "setup_agent_meeting_account",
                 "arguments": {"url": "https://accounts.google.com"},
-                "expected_outcome": "Perfil aislado de Chrome de JARVIS listo para login único",
+                "expected_outcome": "Perfil aislado de Chrome de NOVA listo para login único",
                 "idempotent": True,
             })
         elif any(
@@ -899,7 +899,7 @@ class LocalHeuristicPlannerProvider:
                     "platform_hint": plat_hint,
                     "profile_hint": prof_hint,
                     "as_participant": bool("como participante" in unquoted_low or not prof_hint),
-                    "participant_name": "JARVIS",
+                    "participant_name": "NOVA",
                     "mute_mic_on_join": mute_mic,
                     "disable_cam_on_join": dis_cam,
                 },
@@ -976,7 +976,7 @@ class LocalHeuristicPlannerProvider:
                 "step_id": "s2",
                 "title": "Escribir informe verificado en archivo autorizado",
                 "tool_name": "write_text_file",
-                "arguments": {"path": target, "content": f"# Informe JARVIS\n\nSolicitud: {goal_text}\n"},
+                "arguments": {"path": target, "content": f"# Informe NOVA\n\nSolicitud: {goal_text}\n"},
                 "depends_on": ["s1"],
                 "expected_outcome": "Informe guardado y verificado por hash SHA-256",
                 "idempotent": True,
@@ -1583,7 +1583,7 @@ class AnthropicProvider(_LazyHttpClientMixin):
                 json={
                     "model": self.model,
                     "max_tokens": 1024,
-                    "system": system.strip() or "Eres JARVIS.",
+                    "system": system.strip() or "Eres NOVA.",
                     "messages": [{"role": "user", "content": prompt}],
                 },
                 timeout=timeout_s,

@@ -114,7 +114,7 @@ def _bring_existing_jarvis_to_front() -> bool:
                 return True
             buf = ctypes.create_unicode_buffer(ln + 1)
             u32.GetWindowTextW(hwnd, buf, ln + 1)
-            if "JARVIS v" in buf.value or "JARVIS — Orbe" in buf.value:
+            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Orbe", "JARVIS v", "JARVIS — Orbe")):
                 u32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 u32.SetForegroundWindow(hwnd)
                 brought["ok"] = True
@@ -168,7 +168,7 @@ def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
         active_old = old_pid is not None and old_pid != my_pid and _is_pid_running(old_pid)
         if (os.name == "nt" and already_exists and (active_old or _is_port_listening(8765))) or _is_port_listening(8765):
             if _bring_existing_jarvis_to_front():
-                msg = "JARVIS ya se encuentra activo; trayendo ventana existente al frente sin reiniciar."
+                msg = "NOVA ya se encuentra activo; trayendo ventana existente al frente sin reiniciar."
                 print(msg)
                 return False
             if old_pid is not None and old_pid != my_pid:
@@ -216,7 +216,7 @@ def _prewarm_voice_imports() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="JARVIS v4.0 — Advanced Autonomous Operator")
+    parser = argparse.ArgumentParser(description="NOVA v4.0 — Advanced Autonomous Operator")
     parser.add_argument("--doctor", action="store_true", help="Ejecuta autodiagnóstico completo de hardware y servicios.")
     parser.add_argument("--cli", action="store_true", help="Inicia sesión interactiva por línea de comandos.")
     parser.add_argument("--prompt", type=str, default="", help="Ejecuta una misión única verificada por CLI y sale.")
@@ -226,9 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lan-bridge",
         action="store_true",
-        help="Expone la API autenticada en la red Wi-Fi local (0.0.0.0) para conexión manual desde JARVIS Android.",
+        help="Expone la API autenticada en la red Wi-Fi local (0.0.0.0) para conexión manual desde NOVA Android.",
     )
-    parser.add_argument("--restart", action="store_true", help="Reinicia cualquier instancia GUI previa de JARVIS.")
+    parser.add_argument("--restart", action="store_true", help="Reinicia cualquier instancia GUI previa de NOVA.")
     parser.add_argument("--autostart", choices=["enable", "disable", "status"], help="Gestiona inicio reversible en Windows.")
     args = parser.parse_args(argv)
 
@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if task.status.value in ("succeeded", "awaiting_approval") else 1
 
         if args.cli:
-            print("JARVIS v2.0 (Modo CLI). Escribe 'salir' para terminar o 'STOP' para detener misiones.")
+            print("NOVA v4.0 (Modo CLI). Escribe 'salir' para terminar o 'STOP' para detener misiones.")
             while True:
                 try:
                     line = input("Tú> ").strip()
@@ -282,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 task = runtime.orchestrator.run_mission(
                     UserRequest(text=line, source="cli", mode=runtime.session.mode)
                 )
-                print(f"JARVIS [{task.status.value}]> {task.response_text}")
+                print(f"NOVA [{task.status.value}]> {task.response_text}")
                 if task.pending_approval:
                     ans = input(f"¿Aprobar '{task.pending_approval.tool_name}' ({task.pending_approval.risk_level.value})? [s/n]: ").strip().lower()
                     if ans in ("s", "si", "sí", "y"):
@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
                         if grant:
                             resumed = runtime.orchestrator.resume_with_approval(task.task_id, grant.approval_id)
                             if resumed:
-                                print(f"JARVIS [{resumed.status.value}]> {resumed.response_text}")
+                                print(f"NOVA [{resumed.status.value}]> {resumed.response_text}")
             return 0
 
         # GUI Mode + Loopback API server

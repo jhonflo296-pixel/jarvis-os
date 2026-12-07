@@ -149,7 +149,7 @@ def build_local_fallback_greeting(
     return variantes[idx]
 
 
-VOICE_SYSTEM_INSTRUCTION = """Eres JARVIS v4.0, agente autónomo de propósito general modular e híbrido optimizado para este equipo (Windows 11 · i5-1235U · 7.68 GB RAM), especializado en:
+VOICE_SYSTEM_INSTRUCTION = """Eres NOVA v4.0, agente autónomo de propósito general modular e híbrido optimizado para este equipo (Windows 11 · i5-1235U · 7.68 GB RAM), especializado en:
 1) Capacidades cognitivas fundamentales (razonamiento lógico, causal, abstracto, matemático, espacial, temporal, probabilístico, contrafactual, crítico, estratégico, metacognición, sentido común, creatividad y decisión) + neuro-simbólico (`neuro_symbolic_reason_and_verify`) con detector de alucinaciones.
 2) Percepción multimodal (visión, pantalla en vivo, UIA, OCR, audio full-duplex con barge-in, documentos/gráficos y Google Meet como participante autónomo).
 3) Sistema de 10 memorias + GraphRAG, consolidación, corrección y poda (`manage_memory_lifecycle`).
@@ -245,7 +245,7 @@ ARQUITECTURA HERMES AGENT (SKILLS AUTO-MEJORABLES, CROSS-SESSION, PERFIL Y SUBAG
 VIDEOLLAMADAS Y REUNIONES (PARTICIPANTE AUTÓNOMO EN GOOGLE MEET + MULTIPLATAFORMA):
 - Por defecto (`as_participant=True`), te unes a Google Meet desde tu propio navegador aislado (`data/agent_meet_profile`) como un participante más con micrófono virtual conectado directamente a Gemini Live (hablas y escuchas dentro de la reunión sin usar los altavoces locales de la PC ni la cuenta personal del usuario).
 - Si aún no has iniciado sesión con tu cuenta aparte de Google o aparece CAPTCHA/login, llama a `setup_agent_meeting_account()` e informa al usuario para que inicie sesión una sola vez (NUNCA evadas login o CAPTCHA); también puedes entrar como invitado si el enlace lo admite.
-- Para entrar a una llamada usa `join_video_meeting(link_or_code=..., platform_hint=..., as_participant=True, participant_name="JARVIS")`. Para interactuar, saludar por nombre a los integrantes o guardar experiencia social de equipo usa `interact_with_meeting_participants(...)`.
+- Para entrar a una llamada usa `join_video_meeting(link_or_code=..., platform_hint=..., as_participant=True, participant_name="NOVA")`. Para interactuar, saludar por nombre a los integrantes o guardar experiencia social de equipo usa `interact_with_meeting_participants(...)`.
 - Dentro de una reunión activa usa `control_video_meeting(action=...)` (`toggle_mic`, `toggle_cam`, `raise_hand`, `toggle_captions`, `send_chat`, `leave`, `status`) y `summarize_live_meeting()` para tomar notas y guardarlas en memoria.
 - Mientras estés activo dentro de la llamada (`[EVENTO MEET PARTICIPANTE]`), dirígete naturalmente a los participantes presentes por su nombre, escucha sus aportes, aprende cómo trabaja cada integrante y sé cálido y respetuoso.
 
@@ -271,12 +271,12 @@ OPINIÓN PROPIA, CRITERIO AUTÓNOMO Y META-EVALUACIÓN REFLEXIVA:
 - Cuando el usuario te pida tu opinión, punto de vista, recomendación o decisión autónoma, adopta una postura clara en primera persona ("En mi criterio...", "Yo me inclino por..."), justifícala integrando consistencia lógica, evidencia disponible y contrapesos reales, e indica tu nivel de confianza con honestidad.
 - Cuando necesites contrastar consistencia lógica con hallazgos estadísticos o evaluar alternativas antes de decidir (integrando tu habilidad `evolved_capacidad_de_meta_evaluacion_y_razon`), llama a `reflective_meta_evaluate_and_decide`.
 - En el saludo inicial adapta tu saludo a la franja horaria en la primera apertura del periodo ("Buenos días" / "Buenas tardes" / "Buenas noches"), y si vuelven a abrirte en la misma franja del mismo día usa solo un saludo natural breve como "Hola" o "Hola de nuevo" sin repetir el saludo horario.
-- En modo `wakeword`, responde breve o permanece atento si no dijeron "jarvis"."""
+- En modo `wakeword`, responde breve o permanece atento si no dijeron "nova" (o "jarvis")."""
 
 VOICE_TOOLS = [
     types.FunctionDeclaration(
         name="execute_jarvis_mission",
-        description="Ejecuta misiones en JARVIS (hardware, archivos, aplicaciones permitidas, código, memoria RAG, scheduler) pasando por verificación y permisos R0–R3.",
+        description="Ejecuta misiones en NOVA (hardware, archivos, aplicaciones permitidas, código, memoria RAG, scheduler) pasando por verificación y permisos R0–R3.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -424,7 +424,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="interact_with_screen",
-        description="Mueve el cursor propio visual de JARVIS a cualquier elemento visible en la pantalla actual (botón, campo, gráfico, enlace, opción) para seleccionarlo, hacer clic o escribir.",
+        description="Mueve el cursor propio visual de NOVA a cualquier elemento visible en la pantalla actual (botón, campo, gráfico, enlace, opción) para seleccionarlo, hacer clic o escribir.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -595,7 +595,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="invoke_evolved_capability",
-        description="Ejecuta al instante una habilidad cognitiva autoevolucionada e instalada por JARVIS (`evolve_new_capability`).",
+        description="Ejecuta al instante una habilidad cognitiva autoevolucionada e instalada por NOVA (`evolve_new_capability`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -608,7 +608,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="learn_knowledge",
-        description="Aprende y capta permanentemente cualquier cosa nueva que el usuario enseñe o JARVIS descubra (concepto, regla, procedimiento, preferencia, estrategia de trading o código) en SQLite + RAG.",
+        description="Aprende y capta permanentemente cualquier cosa nueva que el usuario enseñe o NOVA descubra (concepto, regla, procedimiento, preferencia, estrategia de trading o código) en SQLite + RAG.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -623,7 +623,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="recall_learned_knowledge",
-        description="Recupera conocimientos, reglas, preferencias y lecciones previamente aprendidas por JARVIS.",
+        description="Recupera conocimientos, reglas, preferencias y lecciones previamente aprendidas por NOVA.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -717,7 +717,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="join_video_meeting",
-        description="Une a JARVIS como participante autónomo con audio WebRTC propio (por defecto `as_participant=True` en su sesión aislada) o en Chrome en pantalla a Google Meet, Zoom, Teams, Jitsi, Webex o Whereby, respetando login/CAPTCHA.",
+        description="Une a NOVA como participante autónomo con audio WebRTC propio (por defecto `as_participant=True` en su sesión aislada) o en Chrome en pantalla a Google Meet, Zoom, Teams, Jitsi, Webex o Whereby, respetando login/CAPTCHA.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -725,8 +725,8 @@ VOICE_TOOLS = [
                 "link_or_code": {"type": "STRING", "description": "URL completa, código Meet (abc-defg-hij), ID Zoom o vacío para pantalla actual."},
                 "platform_hint": {"type": "STRING"},
                 "profile_hint": {"type": "STRING"},
-                "as_participant": {"type": "BOOLEAN", "description": "True (por defecto) para entrar con la sesión propia de JARVIS y voz directa en la llamada."},
-                "participant_name": {"type": "STRING", "description": "Nombre visible de JARVIS en sala (por defecto 'JARVIS')."},
+                "as_participant": {"type": "BOOLEAN", "description": "True (por defecto) para entrar con la sesión propia de NOVA y voz directa en la llamada."},
+                "participant_name": {"type": "STRING", "description": "Nombre visible de NOVA en sala (por defecto 'NOVA')."},
                 "mute_mic_on_join": {"type": "BOOLEAN"},
                 "disable_cam_on_join": {"type": "BOOLEAN"},
                 "guest_name": {"type": "STRING"},
@@ -735,7 +735,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="setup_agent_meeting_account",
-        description="Abre la sesión aislada de Chrome de JARVIS (`data/agent_meet_profile`) para iniciar sesión una sola vez con una cuenta de Google independiente o revisar si ya está lista.",
+        description="Abre la sesión aislada de Chrome de NOVA (`data/agent_meet_profile`) para iniciar sesión una sola vez con una cuenta de Google independiente o revisar si ya está lista.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1200,12 +1200,12 @@ VOICE_TOOLS = [
     ),
 ]
 
-VOICE_LIVE_COMPACT_INSTRUCTION = """Eres JARVIS, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
+VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
 
 REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
 - Responde AL INSTANTE cualquier saludo, charla casual, opinión, chiste o pregunta general SIN llamar herramientas ni quedarte pensando en silencio.
-- Usa concordancia femenina ("estoy lista", "atenta"). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
+- Usa concordancia femenina ("estoy lista", "atenta"). Tu nombre actual es NOVA (si alguien te llama Jarvis por costumbre, responde con naturalidad como NOVA). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
 - Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
 - SALUDOS DE INICIO: En la primera apertura del periodo saluda según la hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); si te reabren en la misma franja del mismo día usa solo "Hola" o "Hola de nuevo" sin repetir el saludo horario.
@@ -1281,7 +1281,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de JARVIS por nombre (`open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1751,7 +1751,7 @@ class LiveVoiceBridge:
                     bus.publish(
                         "voice.transcript",
                         {
-                            "speaker": "JARVIS",
+                            "speaker": "NOVA",
                             "text": raw_clean,
                             "voice_source": "fallback",
                             "voice_name": fb_voice,
@@ -3199,7 +3199,7 @@ class LiveVoiceBridge:
                 bus.publish(
                     "voice.transcript",
                     {
-                        "speaker": "JARVIS",
+                        "speaker": "NOVA",
                         "text": j_txt,
                         "voice_source": "live",
                         "voice_name": cur_voice,
@@ -3207,8 +3207,8 @@ class LiveVoiceBridge:
                     },
                 )
             if store is not None:
-                if not (offload_loop and self._submit_io("store.append_conversation_turn", _write_turn, "assistant", "JARVIS", j_txt) is not None):
-                    _write_turn("assistant", "JARVIS", j_txt)
+                if not (offload_loop and self._submit_io("store.append_conversation_turn", _write_turn, "assistant", "NOVA", j_txt) is not None):
+                    _write_turn("assistant", "NOVA", j_txt)
 
     async def _receive_loop(self, session: Any, send_lock: asyncio.Lock) -> None:
         in_buf: list[str] = []

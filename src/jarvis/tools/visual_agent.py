@@ -110,7 +110,19 @@ def parse_active_window_tab(raw_title: str) -> dict[str, str]:
 
 def is_jarvis_own_window(title: str) -> bool:
     low = (title or "").strip().lower()
-    return any(m in low for m in ("jarvis v", "jarvis — orbe", "jarvis — indicador", "jarvis — cursor"))
+    return any(
+        m in low
+        for m in (
+            "nova v",
+            "nova — orbe",
+            "nova — indicador",
+            "nova — cursor",
+            "jarvis v",
+            "jarvis — orbe",
+            "jarvis — indicador",
+            "jarvis — cursor",
+        )
+    )
 
 
 SOCIAL_PLATFORM_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
@@ -446,7 +458,7 @@ def synthesize_voice_note_file(
                                     "annotations": [
                                         {
                                             "type": "speech_metadata",
-                                            "speaker": "JARVIS",
+                                            "speaker": "NOVA",
                                             "style": style_clean,
                                         }
                                     ],
@@ -1553,7 +1565,7 @@ def register_visual_agent_tools(
     registry.register(
         ToolSpec(
             name="interact_with_screen",
-            description="Ubica visualmente botones, gráficos, campos o enlaces en cualquier pestaña/app y mueve el cursor propio de JARVIS para seleccionar, hacer clic o escribir.",
+            description="Ubica visualmente botones, gráficos, campos o enlaces en cualquier pestaña/app y mueve el cursor propio de NOVA para seleccionar, hacer clic o escribir.",
             risk_level=RiskLevel.R1,
             side_effects=["visual_gui_interaction"],
             reversible=True,

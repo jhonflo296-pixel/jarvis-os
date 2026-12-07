@@ -106,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         updateBridgeUi()
         appendLog(
             "Sistema",
-            "JARVIS móvil listo en modo SOLO CELULAR. Toca '🎙 Hablar con JARVIS' para voz en vivo o 'Conectar con laptop' cuando quieras controlar tu PC.",
+            "NOVA móvil listo en modo SOLO CELULAR. Toca '🎙 Hablar con NOVA' para voz en vivo o 'Conectar con laptop' cuando quieras controlar tu PC.",
         )
     }
 
@@ -119,7 +119,7 @@ class MainActivity : AppCompatActivity() {
         if (laptopBridge.isConnected()) {
             laptopBridge.disconnectManually()
             updateBridgeUi()
-            appendLog("Sistema", "Laptop desconectada manualmente. JARVIS continúa solo en tu celular.")
+            appendLog("Sistema", "Laptop desconectada manualmente. NOVA continúa solo en tu celular.")
             liveClient.reconnectIfVoiceActive()
             return
         }
@@ -231,7 +231,7 @@ class MainActivity : AppCompatActivity() {
         spinnerVoice.setSelection(idx)
 
         AlertDialog.Builder(this)
-            .setTitle("Configuración de JARVIS Móvil")
+            .setTitle("Configuración de NOVA Móvil")
             .setView(view)
             .setPositiveButton("Guardar") { _, _ ->
                 prefs.geminiApiKey = editApiKey.text.toString()

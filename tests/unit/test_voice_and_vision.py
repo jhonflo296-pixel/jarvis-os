@@ -522,7 +522,7 @@ def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path
     try:
         win = JarvisMainWindow(rt)
         assert hasattr(win, "_tray_menu") and win.tray.contextMenu() is win._tray_menu
-        assert "JARVIS v4.0" in win.tray.toolTip()
+        assert "NOVA v4.0" in win.tray.toolTip()
         action_texts = [a.text() for a in win._tray_menu.actions()]
         assert "Configurar Permisos y Visión" in action_texts
         assert hasattr(win, "voice_combo") and win.voice_combo.count() >= 6
@@ -546,6 +546,7 @@ def test_get_instant_active_tab_prefers_open_chrome_when_foreground_is_jarvis(
     from jarvis.tools.registry import InMemoryToolRegistry
     from jarvis.tools.visual_agent import is_jarvis_own_window, register_visual_agent_tools
 
+    assert is_jarvis_own_window("NOVA v4.0 — Operador Digital Autónomo") is True
     assert is_jarvis_own_window("JARVIS v4.0 — Operador Digital Autónomo") is True
     assert is_jarvis_own_window("YouTube - Google Chrome") is False
 

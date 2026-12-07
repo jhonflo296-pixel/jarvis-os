@@ -31,7 +31,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Voz de JARVIS"
+            android:text="Voz de NOVA"
             android:textColor="@color/jarvis_cyan"
             android:textSize="12sp"
             android:textStyle="bold" />

@@ -98,7 +98,7 @@ class MeetingJoinBody(BaseModel):
     platform_hint: str = ""
     profile_hint: str = ""
     as_participant: bool = True
-    participant_name: str = "JARVIS"
+    participant_name: str = "NOVA"
     mute_mic_on_join: bool | None = None
     disable_cam_on_join: bool = True
     auto_click_join: bool = True
@@ -387,7 +387,7 @@ def _discover_local_lan_ips() -> list[str]:
 
 
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
-    app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
+    app = FastAPI(title="NOVA v4.0 Local Control API", version="4.0.0")
     auth_dep = make_auth_dependency(runtime.api_token)
 
     @app.get("/v1/health", dependencies=[auth_dep])

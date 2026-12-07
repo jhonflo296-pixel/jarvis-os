@@ -26,7 +26,7 @@ class PhoneToolExecutor(
             "set_alarm" -> setAlarm(
                 hour = args.optInt("hour", -1),
                 minute = args.optInt("minute", 0),
-                label = args.optString("label", "Alarma JARVIS"),
+                label = args.optString("label", "Alarma NOVA"),
             )
             "open_whatsapp_chat" -> openWhatsAppChat(
                 phoneOrContact = args.optString("phone_or_contact"),
@@ -123,7 +123,7 @@ class PhoneToolExecutor(
             val intent = Intent(AlarmClock.ACTION_SET_ALARM)
                 .putExtra(AlarmClock.EXTRA_HOUR, hour)
                 .putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                .putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "JARVIS" })
+                .putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "NOVA" })
                 .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)

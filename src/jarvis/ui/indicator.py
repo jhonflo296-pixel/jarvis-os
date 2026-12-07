@@ -42,7 +42,7 @@ class DesktopIndicatorWidget(QWidget):
 
         width = int(os.environ.get("JARVIS_INDICATOR_WIDTH", "320") or 320)
 
-        self.setWindowTitle("JARVIS — Indicador de Escritorio")
+        self.setWindowTitle("NOVA — Indicador de Escritorio")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
@@ -68,7 +68,7 @@ class DesktopIndicatorWidget(QWidget):
         speaker = str(payload.get("speaker") or "")
         if speaker == "Tú":
             self._thinking_until = time.monotonic() + 12.0
-        elif speaker.upper().startswith("JARVIS"):
+        elif speaker.upper().startswith(("NOVA", "JARVIS")):
             self._thinking_until = 0.0
 
     def _on_thinking(self, _topic: str, payload: dict[str, Any]) -> None:

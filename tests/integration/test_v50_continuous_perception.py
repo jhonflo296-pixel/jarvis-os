@@ -218,7 +218,7 @@ def test_v50_criteria_h_i_k_and_voice_api_ui_integration(tmp_path: Path, monkeyp
         assert bool(win.compact_orb.windowFlags() & Qt.WindowType.Tool)
         orb_menu_texts = [a.text() for a in win.compact_orb._orb_menu.actions() if a.text()]
         assert "Abrir Centro de Mando" in orb_menu_texts
-        assert any("Cerrar JARVIS" in t for t in orb_menu_texts)
+        assert any("Cerrar NOVA" in t for t in orb_menu_texts)
         win.restore_from_compact()
         assert win.isVisible() is True
 

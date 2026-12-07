@@ -472,7 +472,7 @@ class ConversationDeduplicator:
     """Prevents repetitive greetings, confirmations, or duplicate spoken replies."""
 
     _GREETING_RE = re.compile(
-        r"^(?:hola|buenos d[ií]as|buenas tardes|buenas noches|qu[eé] tal|hey jarvis)\b",
+        r"^(?:hola|buenos d[ií]as|buenas tardes|buenas noches|qu[eé] tal|hey nova|oye nova|nova|hey jarvis)\b",
         flags=re.IGNORECASE,
     )
 

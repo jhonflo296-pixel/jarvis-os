@@ -86,7 +86,7 @@ class CompactOrbWidget(QWidget):
         self._drag_offset = None
         self._placed = False
 
-        self.setWindowTitle("JARVIS — Orbe Compacto")
+        self.setWindowTitle("NOVA — Orbe Compacto")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
@@ -114,7 +114,7 @@ class CompactOrbWidget(QWidget):
             act_stop.triggered.connect(on_stop)
         if callable(on_quit):
             menu.addSeparator()
-            act_quit = menu.addAction("⏻ Cerrar JARVIS por completo")
+            act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
             act_quit.triggered.connect(on_quit)
         self._orb_menu = menu
 
@@ -177,7 +177,7 @@ class CompactOrbWidget(QWidget):
                 p.drawLine(int(pts[i][0]), int(pts[i][1]), int(pts[i + 1][0]), int(pts[i + 1][1]))
 
         p.setPen(QColor("#e0f2fe"))
-        p.drawText(0, int(cy + 88), self.width(), 24, Qt.AlignmentFlag.AlignCenter, f"JARVIS · {self.runtime.session.mode.value.upper()}")
+        p.drawText(0, int(cy + 88), self.width(), 24, Qt.AlignmentFlag.AlignCenter, f"NOVA · {self.runtime.session.mode.value.upper()}")
         p.end()
 
 
@@ -189,7 +189,7 @@ class JarvisMainWindow(QMainWindow):
         self.runtime = runtime
         self._force_quit = False
         self._closing = False
-        self.setWindowTitle("JARVIS v4.0 — Operador Digital Autónomo")
+        self.setWindowTitle("NOVA v4.0 — Operador Digital Autónomo")
         self.setWindowIcon(_build_orb_icon())
         self.resize(1060, 720)
 
@@ -209,7 +209,7 @@ class JarvisMainWindow(QMainWindow):
 
         # Top operational governance & emergency bar
         top_bar = QHBoxLayout()
-        title_lbl = QLabel("◈ JARVIS v4.0")
+        title_lbl = QLabel("◈ NOVA v4.0")
         title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold;")
         top_bar.addWidget(title_lbl)
 
@@ -223,7 +223,7 @@ class JarvisMainWindow(QMainWindow):
 
         self.listen_combo = QComboBox()
         self.listen_combo.addItem("Voz: Continua", "continuous")
-        self.listen_combo.addItem("Palabra: JARVIS", "wakeword")
+        self.listen_combo.addItem("Palabra: NOVA", "wakeword")
         self.listen_combo.addItem("Push-to-Talk", "push_to_talk")
         self.listen_combo.currentIndexChanged.connect(self._on_listen_mode_changed)
         top_bar.addWidget(self.listen_combo)
@@ -270,7 +270,7 @@ class JarvisMainWindow(QMainWindow):
         top_bar.addWidget(self.btn_compact)
 
         self.btn_mobile = QPushButton("📱 Celular")
-        self.btn_mobile.setToolTip("Muestra los datos de enlace manual para conectar JARVIS Android a esta laptop.")
+        self.btn_mobile.setToolTip("Muestra los datos de enlace manual para conectar NOVA Android a esta laptop.")
         self.btn_mobile.clicked.connect(self._show_mobile_bridge_dialog)
         top_bar.addWidget(self.btn_mobile)
 
@@ -279,8 +279,8 @@ class JarvisMainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self._trigger_stop)
         top_bar.addWidget(self.btn_stop)
 
-        self.btn_close_total = QPushButton("⏻ CERRAR JARVIS")
-        self.btn_close_total.setToolTip("Detiene voz, percepción y cierra JARVIS por completo sin quedar en segundo plano.")
+        self.btn_close_total = QPushButton("⏻ CERRAR NOVA")
+        self.btn_close_total.setToolTip("Detiene voz, percepción y cierra NOVA por completo sin quedar en segundo plano.")
         self.btn_close_total.setStyleSheet("background: #450a0a; border: 1px solid #f87171; color: #fecaca; font-weight: bold;")
         self.btn_close_total.clicked.connect(self.close_cleanly)
         top_bar.addWidget(self.btn_close_total)
@@ -304,7 +304,7 @@ class JarvisMainWindow(QMainWindow):
 
         input_row = QHBoxLayout()
         self.prompt_input = QLineEdit()
-        self.prompt_input.setPlaceholderText("Escribe una orden o pregunta para JARVIS (ej. 'Estado del hardware' o 'Abre notepad')...")
+        self.prompt_input.setPlaceholderText("Escribe una orden o pregunta para NOVA (ej. 'Estado del hardware' o 'Abre notepad')...")
         self.prompt_input.returnPressed.connect(self._send_prompt)
         input_row.addWidget(self.prompt_input)
         btn_send = QPushButton("Ejecutar Misión")
@@ -356,7 +356,7 @@ class JarvisMainWindow(QMainWindow):
         self.learn_topic_in = QLineEdit()
         self.learn_topic_in.setPlaceholderText("Tema (ej. Regla Trading)")
         self.learn_text_in = QLineEdit()
-        self.learn_text_in.setPlaceholderText("Enséñale a JARVIS una nueva regla, dato o procedimiento...")
+        self.learn_text_in.setPlaceholderText("Enséñale a NOVA una nueva regla, dato o procedimiento...")
         b_learn_add = QPushButton("Aprender y Captar")
         b_learn_add.clicked.connect(self._learn_from_ui)
         b_deep_learn = QPushButton("Auto-Aprendizaje Profundo")
@@ -485,9 +485,9 @@ class JarvisMainWindow(QMainWindow):
         meet_bar = QHBoxLayout()
         self.meet_link_in = QLineEdit()
         self.meet_link_in.setPlaceholderText("Enlace o código Meet / Zoom / Teams / Jitsi (ej. abc-defg-hij)...")
-        b_meet_join = QPushButton("Unir JARVIS como Participante")
+        b_meet_join = QPushButton("Unir NOVA como Participante")
         b_meet_join.clicked.connect(self._join_meeting_from_ui)
-        b_meet_acct = QPushButton("Cuenta Propia JARVIS (Login)")
+        b_meet_acct = QPushButton("Cuenta Propia NOVA (Login)")
         b_meet_acct.clicked.connect(self._setup_agent_meet_account_from_ui)
         b_meet_mic = QPushButton("Alternar Mic")
         b_meet_mic.clicked.connect(self._toggle_meeting_mic_from_ui)
@@ -557,7 +557,7 @@ class JarvisMainWindow(QMainWindow):
             return
         self.chat_log.append("<i>— Conversación reciente restaurada de tu sesión anterior —</i>")
         for t in turns:
-            spk = str(t.get("speaker") or "JARVIS")
+            spk = str(t.get("speaker") or "NOVA")
             txt = str(t.get("content") or "").strip()
             if txt:
                 col = "#38bdf8" if spk == "Tú" else "#fbbf24"
@@ -567,16 +567,16 @@ class JarvisMainWindow(QMainWindow):
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
-        tray.setToolTip("JARVIS v4.0 — Agente Autónomo (Clic para abrir y configurar)")
+        tray.setToolTip("NOVA v4.0 — Agente Autónomo (Clic para abrir y configurar)")
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
         act_orb = menu.addAction("Modo Orbe 3D (Solo Orbe)")
         act_mute = menu.addAction("Silenciar / Activar Voz")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
-        act_cur = menu.addAction("Mostrar/Ocultar Cursor de JARVIS")
+        act_cur = menu.addAction("Mostrar/Ocultar Cursor de NOVA")
         act_stop = menu.addAction("STOP de Emergencia")
-        act_quit = menu.addAction("⏻ Cerrar JARVIS por completo")
+        act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
         act_show.triggered.connect(self.restore_from_compact)
         act_cfg.triggered.connect(self._open_permissions_tab)
         act_orb.triggered.connect(self.switch_to_compact)
@@ -616,10 +616,10 @@ class JarvisMainWindow(QMainWindow):
         state_line = (
             f"Puente Wi-Fi ACTIVO en 0.0.0.0:{port}"
             if lan_enabled
-            else f"Solo local ({self.runtime.config.api_host}:{port}). Para enlazar desde tu celular, abre con Iniciar_JARVIS_Puente_Movil.bat o main.py --lan-bridge."
+            else f"Solo local ({self.runtime.config.api_host}:{port}). Para enlazar desde tu celular, abre con Iniciar_NOVA_Puente_Movil.bat o main.py --lan-bridge."
         )
         dlg = QDialog(self)
-        dlg.setWindowTitle("Puente Manual para JARVIS Android")
+        dlg.setWindowTitle("Puente Manual para NOVA Android")
         dlg.setMinimumWidth(460)
         lay = QVBoxLayout(dlg)
         lbl_state = QLabel(state_line)
@@ -680,7 +680,7 @@ class JarvisMainWindow(QMainWindow):
                     self._apply_chat_task_result(item.get("task"))
                 elif item.get("kind") == "error":
                     self.chat_log.append(
-                        f"<b style='color:#f87171'>JARVIS [ERROR]:</b> {html.escape(str(item.get('error') or ''))}"
+                        f"<b style='color:#f87171'>NOVA [ERROR]:</b> {html.escape(str(item.get('error') or ''))}"
                     )
                 handled = True
         except queue.Empty:
@@ -697,7 +697,7 @@ class JarvisMainWindow(QMainWindow):
                     if lbl:
                         self.lbl_active_voice.setText(f"Voz activa: {lbl}")
                     continue
-                spk = str(ev.get("speaker") or "JARVIS")
+                spk = str(ev.get("speaker") or "NOVA")
                 txt = str(ev.get("text") or "").strip()
                 if txt:
                     col = "#38bdf8" if spk == "Tú" else ("#f59e0b" if ev.get("voice_source") == "fallback" else "#fbbf24")
@@ -1104,7 +1104,7 @@ class JarvisMainWindow(QMainWindow):
             return
         resp_text = str(getattr(task, "response_text", "") or "")
         status_val = task.status.value if hasattr(task.status, "value") else str(task.status)
-        self.chat_log.append(f"<b style='color:#fbbf24'>JARVIS [{status_val}]:</b> {html.escape(resp_text)}")
+        self.chat_log.append(f"<b style='color:#fbbf24'>NOVA [{status_val}]:</b> {html.escape(resp_text)}")
         if self.runtime.live_voice is not None and not self.runtime.voice.gate.muted:
             self.runtime.live_voice.say_text(resp_text)
         self._render_task_evidence(task)
@@ -1285,7 +1285,7 @@ class JarvisMainWindow(QMainWindow):
             arguments={
                 "link_or_code": link,
                 "as_participant": True,
-                "participant_name": "JARVIS",
+                "participant_name": "NOVA",
                 "mute_mic_on_join": False,
                 "disable_cam_on_join": True,
             },
@@ -1307,7 +1307,7 @@ class JarvisMainWindow(QMainWindow):
         )
         out = res.output if isinstance(res.output, dict) else {}
         self.chat_log.append(
-            f"<i>[Cuenta Propia JARVIS] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
+            f"<i>[Cuenta Propia NOVA] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
         )
 
     def _toggle_meeting_mic_from_ui(self) -> None:
@@ -1354,7 +1354,7 @@ class JarvisMainWindow(QMainWindow):
         if res.ok and out.get("ok"):
             axes = "\n".join(f"  • {k}: {v}/100" for k, v in (out.get("benchmark_axes") or {}).items())
             self.aud_view.setPlainText(
-                f"EVALUACIÓN COGNITIVA JARVIS v4.0\n"
+                f"EVALUACIÓN COGNITIVA NOVA v4.0\n"
                 f"Nivel: {out.get('evolution_level')} | Score Global: {out.get('overall_score')}/100\n"
                 f"Herramientas: {out.get('tools_registered')} | Roles Multiagente: {out.get('multiagent_roles')}\n\n"
                 f"Ejes Verificados:\n{axes}\n\n"
@@ -1367,7 +1367,7 @@ def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JARVIS.AutonomousAgent.v4")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NOVA.AutonomousAgent.v4")
         except Exception:
             pass
     app = QApplication.instance() or QApplication(sys.argv)

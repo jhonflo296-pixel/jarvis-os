@@ -93,9 +93,9 @@ def test_voice_timbre_persistence_on_reconnect_configurable_fallback_and_chat_ta
             transcript_events: list[dict[str, Any]] = []
             rt.event_bus.subscribe("voice.transcript", lambda _t, p: transcript_events.append(p))
             bridge._persist_voice_buffers(["Hola"], ["Estoy lista para ayudarte."])
-            jarvis_evts = [e for e in transcript_events if e.get("speaker") == "JARVIS"]
-            assert len(jarvis_evts) == 1
-            assert jarvis_evts[0]["voice_label"] == "Voz en vivo · Kore"
+            nova_evts = [e for e in transcript_events if e.get("speaker") == "NOVA"]
+            assert len(nova_evts) == 1
+            assert nova_evts[0]["voice_label"] == "Voz en vivo · Kore"
         finally:
             bridge.stop()
 

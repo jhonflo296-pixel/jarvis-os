@@ -91,7 +91,7 @@ $srcApk = Join-Path $AndroidDir "app\build\outputs\apk\debug\app-debug.apk"
 if (-not (Test-Path $srcApk)) {
     throw "APK no generado en $srcApk"
 }
-$outApk = Join-Path $DistDir "JARVIS-Mobile-Hybrid-debug.apk"
+$outApk = Join-Path $DistDir "NOVA-Mobile-Hybrid-debug.apk"
 Copy-Item -Path $srcApk -Destination $outApk -Force
 $sizeMb = [math]::Round((Get-Item $outApk).Length / 1MB, 2)
 Write-Host "[OK] APK generado: $outApk ($sizeMb MB)"

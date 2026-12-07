@@ -44,6 +44,7 @@ class HybridBridgeLogicTest {
         )
 
         val sysText = setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(sysText.contains("Eres NOVA"))
         assertTrue(sysText.contains("SOLO CELULAR"))
 
         val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")

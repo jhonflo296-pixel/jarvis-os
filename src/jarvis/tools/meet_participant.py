@@ -417,7 +417,7 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
 
     const wantCamOff = opts.disable_cam_on_join !== false;
     const wantMicMuted = Boolean(opts.mute_mic_on_join);
-    const participantName = (opts.participant_name || "JARVIS").trim();
+    const participantName = (opts.participant_name || "NOVA").trim();
 
     if (st.in_call) {
       return {
@@ -584,7 +584,7 @@ class MeetParticipantBridge:
         self._ws_url: str = ""
         self._current_url: str = ""
         self._platform: str = "google_meet"
-        self._participant_name: str = "JARVIS"
+        self._participant_name: str = "NOVA"
 
         self.is_active_in_call: bool = False
         self.waiting_host_admission: bool = False
@@ -859,7 +859,7 @@ class MeetParticipantBridge:
         url: str,
         *,
         platform: str = "google_meet",
-        participant_name: str = "JARVIS",
+        participant_name: str = "NOVA",
         mute_mic_on_join: bool = False,
         disable_cam_on_join: bool = True,
         lobby_wait_s: float = 3.5,
@@ -869,7 +869,7 @@ class MeetParticipantBridge:
         """Joins a meeting inside JARVIS's isolated Chrome session with full-duplex WebRTC audio active."""
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self._platform = platform or "google_meet"
-        self._participant_name = (participant_name or "JARVIS").strip()
+        self._participant_name = (participant_name or "NOVA").strip()
         if url:
             self._current_url = url
 
