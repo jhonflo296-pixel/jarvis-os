@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="jarvis_bg">#060D1A</color>
+    <color name="jarvis_surface">#0B192E</color>
+    <color name="jarvis_surface_alt">#0F294A</color>
+    <color name="jarvis_border">#1E3A5F</color>
+    <color name="jarvis_cyan">#38BDF8</color>
+    <color name="jarvis_cyan_dark">#0284C7</color>
+    <color name="jarvis_emerald">#10B981</color>
+    <color name="jarvis_amber">#FBBF24</color>
+    <color name="jarvis_red">#EF4444</color>
+    <color name="jarvis_text">#E2F1FF</color>
+    <color name="jarvis_muted">#94A3B8</color>
+</resources>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from typing import Any
 
@@ -351,6 +352,40 @@ class MeetingControlBody(BaseModel):
     grounding_override: dict[str, Any] | None = None
 
 
+def _discover_local_lan_ips() -> list[str]:
+    ips: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ip: str) -> None:
+        clean = (ip or "").strip()
+        if (
+            not clean
+            or clean.startswith("127.")
+            or clean.startswith("169.254.")
+            or clean == "0.0.0.0"
+            or clean in seen
+        ):
+            return
+        seen.add(clean)
+        ips.append(clean)
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            _add(str(sock.getsockname()[0]))
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(str(info[4][0]))
+    except OSError:
+        pass
+    return ips
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     app = FastAPI(title="JARVIS v2.1 Local Control API", version="2.1.0")
     auth_dep = make_auth_dependency(runtime.api_token)
@@ -361,6 +396,21 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             "status": "ok",
             "mode": runtime.session.mode.value,
             "offline_only": runtime.router.offline_only,
+        }
+
+    @app.get("/v1/mobile/bridge-info", dependencies=[auth_dep])
+    def mobile_bridge_info() -> dict[str, Any]:
+        lan_ips = _discover_local_lan_ips()
+        port = int(runtime.config.api_port)
+        return {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "lan_ips": lan_ips,
+            "api_host": runtime.config.api_host,
+            "api_port": port,
+            "lan_enabled": runtime.config.api_host in ("0.0.0.0", "::"),
+            "suggested_urls": [f"http://{ip}:{port}" for ip in lan_ips],
+            "mode": runtime.session.mode.value,
         }
 
     @app.get("/v1/telemetry", dependencies=[auth_dep])

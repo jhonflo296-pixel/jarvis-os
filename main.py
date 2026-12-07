@@ -223,6 +223,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compact", action="store_true", help="Inicia GUI en modo Orbe 3D compacto con bandeja.")
     parser.add_argument("--offline", action="store_true", help="Fuerza modo estrictamente local sin llamadas externas.")
     parser.add_argument("--no-api", action="store_true", help="Omite el servidor FastAPI loopback en modo GUI.")
+    parser.add_argument(
+        "--lan-bridge",
+        action="store_true",
+        help="Expone la API autenticada en la red Wi-Fi local (0.0.0.0) para conexión manual desde JARVIS Android.",
+    )
     parser.add_argument("--restart", action="store_true", help="Reinicia cualquier instancia GUI previa de JARVIS.")
     parser.add_argument("--autostart", choices=["enable", "disable", "status"], help="Gestiona inicio reversible en Windows.")
     args = parser.parse_args(argv)
@@ -241,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     from jarvis.core.contracts import UserRequest  # noqa: E402
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
+    if args.lan_bridge:
+        runtime.config.api_host = "0.0.0.0"
     try:
         if gui_mode and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             runtime.start_live_voice()

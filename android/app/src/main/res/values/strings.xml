@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS Móvil</string>
+    <string name="mode_phone_only">📱 SOLO CELULAR</string>
+    <string name="mode_hybrid_connected">💻 HÍBRIDO · LAPTOP CONECTADA</string>
+    <string name="bridge_subtitle_disconnected">Modo autónomo en tu celular — laptop desconectada</string>
+    <string name="btn_connect_laptop">Conectar con laptop</string>
+    <string name="btn_disconnect_laptop">Desconectar laptop</string>
+    <string name="btn_stop_laptop">■ STOP Laptop</string>
+    <string name="btn_talk_start">🎙 Hablar con JARVIS</string>
+    <string name="btn_talk_stop">⏹ Detener voz</string>
+    <string name="voice_state_idle">Voz en espera</string>
+    <string name="input_hint">Escribe una orden o pregunta para JARVIS…</string>
+    <string name="btn_send">Enviar</string>
+</resources>

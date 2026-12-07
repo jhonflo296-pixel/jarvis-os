@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from jarvis.api.routes import _discover_local_lan_ips
 from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import OperatingMode, UserRequest
 from jarvis.tools.browser import list_chrome_profiles
@@ -266,6 +268,11 @@ class JarvisMainWindow(QMainWindow):
         self.btn_compact = QPushButton("⚛ MODO ORBE")
         self.btn_compact.clicked.connect(self.switch_to_compact)
         top_bar.addWidget(self.btn_compact)
+
+        self.btn_mobile = QPushButton("📱 Celular")
+        self.btn_mobile.setToolTip("Muestra los datos de enlace manual para conectar JARVIS Android a esta laptop.")
+        self.btn_mobile.clicked.connect(self._show_mobile_bridge_dialog)
+        top_bar.addWidget(self.btn_mobile)
 
         self.btn_stop = QPushButton("■ DETENER (STOP)")
         self.btn_stop.setStyleSheet("background: #991b1b; border: 1px solid #ef4444; color: #ffffff; font-weight: bold;")
@@ -600,6 +607,51 @@ class JarvisMainWindow(QMainWindow):
         self.hide()
         self.compact_orb.show()
         self.compact_orb.raise_()
+
+    def _show_mobile_bridge_dialog(self) -> None:
+        lan_ips = _discover_local_lan_ips()
+        port = int(self.runtime.config.api_port)
+        lan_enabled = self.runtime.config.api_host in ("0.0.0.0", "::")
+        urls = [f"http://{ip}:{port}" for ip in lan_ips] or [f"http://127.0.0.1:{port}"]
+        state_line = (
+            f"Puente Wi-Fi ACTIVO en 0.0.0.0:{port}"
+            if lan_enabled
+            else f"Solo local ({self.runtime.config.api_host}:{port}). Para enlazar desde tu celular, abre con Iniciar_JARVIS_Puente_Movil.bat o main.py --lan-bridge."
+        )
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Puente Manual para JARVIS Android")
+        dlg.setMinimumWidth(460)
+        lay = QVBoxLayout(dlg)
+        lbl_state = QLabel(state_line)
+        lbl_state.setWordWrap(True)
+        lay.addWidget(lbl_state)
+        lay.addWidget(QLabel("URL(s) de tu Laptop (ingresa una en Ajustes ⚙ de la app móvil):"))
+        url_box = QLineEdit(urls[0])
+        url_box.setReadOnly(True)
+        lay.addWidget(url_box)
+        if len(urls) > 1:
+            extra_lbl = QLabel("Otras IP detectadas: " + ", ".join(urls[1:]))
+            extra_lbl.setWordWrap(True)
+            lay.addWidget(extra_lbl)
+        lay.addWidget(QLabel("Token de acceso (X-Jarvis-Token):"))
+        tok_box = QLineEdit(self.runtime.api_token)
+        tok_box.setReadOnly(True)
+        tok_box.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        lay.addWidget(tok_box)
+        btn_row = QHBoxLayout()
+        btn_copy = QPushButton("Copiar URL y Token")
+        btn_close = QPushButton("Cerrar")
+
+        def _copy() -> None:
+            QGuiApplication.clipboard().setText(f"URL={urls[0]}\nTOKEN={self.runtime.api_token}")
+            btn_copy.setText("✓ Copiado")
+
+        btn_copy.clicked.connect(_copy)
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+        dlg.exec()
 
     def _toggle_indicator(self) -> None:
         if self.indicator is None:
