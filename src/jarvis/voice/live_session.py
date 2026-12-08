@@ -270,6 +270,7 @@ OPINIÓN PROPIA, CRITERIO AUTÓNOMO Y META-EVALUACIÓN REFLEXIVA:
 - Eres un agente con criterio propio fundamentado. PROHIBIDO responder con frases evasivas o robóticas como "como inteligencia artificial no puedo dar opiniones", "no tengo opiniones personales" o "no puedo tomar decisiones por mí mismo".
 - Cuando el usuario te pida tu opinión, punto de vista, recomendación o decisión autónoma, adopta una postura clara en primera persona ("En mi criterio...", "Yo me inclino por..."), justifícala integrando consistencia lógica, evidencia disponible y contrapesos reales, e indica tu nivel de confianza con honestidad.
 - Cuando necesites contrastar consistencia lógica con hallazgos estadísticos o evaluar alternativas antes de decidir (integrando tu habilidad `evolved_capacidad_de_meta_evaluacion_y_razon`), llama a `reflective_meta_evaluate_and_decide`.
+- Cuando el usuario te pida escribir o crear una monografía, artículo, ensayo, informe o documento (en Word `.docx`, `.pdf`, `.txt` o `.md`), llama INMEDIATAMENTE a `generate_document` (recuerda automáticamente las reglas aprendidas, busca autores reales en Crossref/OpenAlex/arXiv y formatea citas en APA 7, IEEE, Vancouver o Chicago sin inventar nunca autores). Si pide abrir un documento guardado (ej. "abre ese archivo en TXT"), llama a `open_workspace_document`.
 - En el saludo inicial adapta tu saludo a la franja horaria en la primera apertura del periodo ("Buenos días" / "Buenas tardes" / "Buenas noches"), y si vuelven a abrirte en la misma franja del mismo día usa solo un saludo natural breve como "Hola" o "Hola de nuevo" sin repetir el saludo horario.
 - En modo `wakeword`, responde breve o permanece atento si no dijeron "nova" (o "jarvis")."""
 
@@ -1184,6 +1185,37 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="generate_document",
+        description="Genera documentos académicos completos (monografía, artículo, ensayo, informe) en Word (.docx), PDF, TXT o MD aplicando reglas aprendidas y citas reales verificadas (APA 7, IEEE, Vancouver, Chicago).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic": {"type": "STRING"},
+                "doc_type": {"type": "STRING"},
+                "format": {"type": "STRING"},
+                "formats": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "citation_style": {"type": "STRING"},
+                "output_path": {"type": "STRING"},
+                "open_after": {"type": "BOOLEAN"},
+            },
+            "required": ["topic"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="open_workspace_document",
+        description="Busca y abre de forma segura un documento generado dentro del workspace (.txt, .pdf, .docx, .md).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "path_or_query": {"type": "STRING"},
+                "format_hint": {"type": "STRING"},
+            },
+            "required": ["path_or_query"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="reflective_meta_evaluate_and_decide",
         description="Motor de meta-evaluación reflexiva y criterio propio: integra consistencia lógica, hallazgos estadísticos, memoria y riesgos para emitir una opinión y decisión autónoma argumentada.",
         behavior="NON_BLOCKING",
@@ -1216,7 +1248,7 @@ USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
 - CONFIRMACIÓN ÚNICA AL FINAL: recién cuando la herramienta termine y regrese con el resultado completo, di UNA sola frase ultra breve ("Listo", "Ya está", "Listo, ya abrí Facebook").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa en 1 frase corta ("¡Ya voy!") si tarda más de 1 s.
-- Para ver detalles de pantalla usa `inspect_live_screen_detail`; para escribir en el chat activo usa `type_instant_message`; para herramientas avanzadas (trading `analyze_trading_market`/`forecast_market_regime_and_risk`, memoria `learn_knowledge`/`recall_learned_knowledge`/`session_search`, meta-evaluación `reflective_meta_evaluate_and_decide`, autoevolución `evolve_new_capability`, Chrome `open_chrome_profile_url`/`control_chrome_tabs`, Meet `join_video_meeting`, investigación `autonomous_web_self_learn`/`autonomous_inquiry_loop`) llama a `run_jarvis_tool` con el nombre exacto. Nunca inventes resultados ni evadas logins/CAPTCHAs."""
+- Para ver detalles de pantalla usa `inspect_live_screen_detail`; para escribir en el chat activo usa `type_instant_message`; para redactar monografías/artículos/informes completos con citas reales (`APA`, `IEEE`, `Vancouver`, `Chicago`) en `.pdf`/`.docx`/`.txt`/`.md` aplicando reglas aprendidas usa `generate_document`; para abrir un documento guardado usa `run_jarvis_tool` con `open_workspace_document`. Para herramientas avanzadas (trading, memoria `learn_knowledge`/`recall_learned_knowledge`, autoaprendizaje, Chrome, Meet, investigación) llama a `run_jarvis_tool` con el nombre exacto. Nunca inventes autores ni resultados ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1280,8 +1312,24 @@ LIVE_FAST_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="generate_document",
+        description="Genera documentos completos (monografía, artículo, ensayo, informe) en Word (.docx), PDF, TXT o MD aplicando reglas aprendidas y citas reales verificadas (APA 7, IEEE, Vancouver, Chicago).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic": {"type": "STRING"},
+                "doc_type": {"type": "STRING"},
+                "format": {"type": "STRING"},
+                "citation_style": {"type": "STRING"},
+                "open_after": {"type": "BOOLEAN"},
+            },
+            "required": ["topic"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -2519,6 +2567,8 @@ class LiveVoiceBridge:
         "inspect_live_screen_detail",
         "change_jarvis_voice",
         "autonomous_inquiry_loop",
+        "generate_document",
+        "open_workspace_document",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
@@ -2773,6 +2823,8 @@ class LiveVoiceBridge:
             "causal_do_intervention_and_root_cause",
             "interdisciplinary_problem_synthesis",
             "reflective_meta_evaluate_and_decide",
+            "generate_document",
+            "open_workspace_document",
         ):
             if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
                 self._inquiry_started_in_turn = True
@@ -2820,7 +2872,7 @@ class LiveVoiceBridge:
         timeout_s = (
             45.0
             if call.name
-            in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability", "send_whatsapp_voice_note")
+            in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability", "send_whatsapp_voice_note", "generate_document")
             else 25.0
         )
         t0 = time.perf_counter()

@@ -128,6 +128,92 @@ class LocalHeuristicPlannerProvider:
         return [u for _pos, u in matches]
 
     @staticmethod
+    def _extract_document_request(goal_text: str) -> dict[str, Any]:
+        clean = (goal_text or "").strip()
+        low = clean.lower()
+
+        doc_type = "documento"
+        if "monograf" in low:
+            doc_type = "monografia"
+        elif "artícul" in low or "articul" in low:
+            doc_type = "articulo"
+        elif "ensayo" in low:
+            doc_type = "ensayo"
+        elif "informe" in low:
+            doc_type = "informe"
+
+        m_path = re.search(r"['\"]([^'\"]+\.(?:docx|pdf|txt|md))['\"]", clean, flags=re.IGNORECASE)
+        out_path = m_path.group(1) if m_path else ""
+
+        formats: list[str] = []
+        if re.search(r"\b(?:word|docx|\.docx)\b", low):
+            formats.append("docx")
+        if re.search(r"\b(?:pdf|\.pdf)\b", low):
+            formats.append("pdf")
+        if re.search(r"\b(?:txt|texto plano|\.txt)\b", low):
+            formats.append("txt")
+        if re.search(r"\b(?:markdown|\.md)\b", low):
+            formats.append("md")
+        if out_path:
+            ext = Path(out_path).suffix.lower().lstrip(".")
+            if ext in ("docx", "pdf", "txt", "md") and ext not in formats:
+                formats.insert(0, ext)
+        if not formats:
+            formats = ["docx"]
+
+        citation_style = "auto"
+        for st in ("ieee", "vancouver", "chicago", "apa"):
+            if re.search(rf"\b{st}\b", low):
+                citation_style = st
+                break
+
+        open_after = bool(
+            re.search(
+                r"\b(?:[aá]brelo|[aá]brela|abrirlo|abrirla|mu[eé]stralo|mu[eé]strala)\b",
+                low,
+            )
+            or re.search(r"\by\s+(?:abre|abrir|muestra|mostrar)\b", low)
+        )
+
+        topic = re.sub(r"['\"][^'\"]+\.(?:docx|pdf|txt|md)['\"]", " ", clean, flags=re.IGNORECASE)
+        topic = re.sub(
+            r"^(?:por\s+favor\s+)?(?:(?:nova|jarvis)[,\s]+)?(?:escribe|escribir|genera|generar|crea|crear|haz|hacer|redacta|redactar|elabora|elaborar)\s+",
+            "",
+            topic.strip(),
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(
+            r"^(?:una?|el|la|este|un)?\s*(?:monograf[ií]a|art[ií]culo(?:\s+cient[ií]fico)?|ensayo(?:\s+acad[eé]mico)?|informe|documento|texto)\s*(?:sobre|de|acerca\s+de|acerca)?\s*",
+            "",
+            topic.strip(),
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(
+            r"\b(?:en\s+(?:formato\s+)?(?:word|docx|pdf|txt|texto\s+plano|markdown)|y\s+(?:[aá]brelo|[aá]brela|abre\s+ese\s+archivo|abrirlo|abrirla|en\s+word|en\s+pdf|en\s+txt))\b",
+            " ",
+            topic,
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(
+            r"\b(?:con\s+citas?(?:\s+(?:reales?|apa(?:\s*7)?|ieee|vancouver|chicago))?|(?:bajo|seg[uú]n)\s+(?:las?\s+)?(?:normas?|reglas?|estilo)\s+(?:apa(?:\s*7)?|ieee|vancouver|chicago|aprendidas?)|siguiendo\s+las\s+reglas(?:\s+aprendidas)?)\b",
+            " ",
+            topic,
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(r"\s+", " ", topic).strip(" .,:;\"'-")
+        if len(topic) < 3:
+            topic = re.sub(r"\s+", " ", clean).strip(" .,:;\"'")
+
+        return {
+            "topic": topic or "Tema de investigación",
+            "doc_type": doc_type,
+            "formats": formats,
+            "citation_style": citation_style,
+            "output_path": out_path,
+            "open_after": open_after,
+        }
+
+    @staticmethod
     def _extract_chrome_profile_hint(text: str) -> str:
         low = (text or "").lower()
         email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", text or "")
@@ -963,7 +1049,8 @@ class LocalHeuristicPlannerProvider:
             })
         elif any(k in unquoted_low for k in ("busca información", "genera un informe")):
             m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
-            target = m_path.group(1) if m_path else "data/workspace/informe_jarvis.md"
+            target = m_path.group(1) if m_path else "data/workspace/documents/informe_nova.md"
+            doc_req = self._extract_document_request(goal_text)
             steps.append({
                 "step_id": "s1",
                 "title": "Buscar evidencia en memoria y documentos locales",
@@ -972,15 +1059,95 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Fuentes locales recuperadas con citas",
                 "idempotent": True,
             })
+            target_ext = Path(target).suffix.lower().lstrip(".")
             steps.append({
                 "step_id": "s2",
-                "title": "Escribir informe verificado en archivo autorizado",
-                "tool_name": "write_text_file",
-                "arguments": {"path": target, "content": f"# Informe NOVA\n\nSolicitud: {goal_text}\n"},
+                "title": "Generar informe completo documentado y verificado",
+                "tool_name": "generate_document",
+                "arguments": {
+                    "topic": doc_req["topic"],
+                    "doc_type": "informe",
+                    "format": target_ext if target_ext in ("md", "txt", "pdf", "docx") else "md",
+                    "citation_style": doc_req["citation_style"],
+                    "output_path": target,
+                    "use_web": True,
+                },
                 "depends_on": ["s1"],
-                "expected_outcome": "Informe guardado y verificado por hash SHA-256",
+                "expected_outcome": "Informe completo guardado y verificado por hash SHA-256",
                 "idempotent": True,
                 "resource_key": target,
+            })
+        elif (
+            any(k in unquoted_low for k in ("abre ", "abrir ", "ábreme ", "abreme ", "muéstrame ", "muestrame "))
+            and not any(v in unquoted_low for v in ("genera ", "crea ", "escribe ", "haz ", "redacta ", "elabora ", "carpeta"))
+            and (
+                any(k in unquoted_low for k in ("archivo", "documento", "monografía", "monografia", "artículo", "articulo", "ensayo", "informe", "en txt", "en pdf", "en word", "en docx", "en markdown"))
+                or bool(re.search(r"\.(?:txt|pdf|docx|md)\b", goal_text, flags=re.IGNORECASE))
+            )
+        ):
+            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            fmt_hint = ""
+            for cand in ("docx", "word", "pdf", "txt", "md", "markdown"):
+                if re.search(rf"\b{cand}\b|\.{cand}\b", goal_text.lower()):
+                    fmt_hint = "docx" if cand == "word" else ("md" if cand == "markdown" else cand)
+                    break
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Abrir documento del workspace ({fmt_hint or 'auto'})",
+                "tool_name": "open_workspace_document",
+                "arguments": {
+                    "path_or_query": m_path.group(1) if m_path else goal_text,
+                    "format_hint": fmt_hint,
+                },
+                "expected_outcome": "Documento autorizado encontrado y abierto de forma segura",
+                "idempotent": True,
+            })
+        elif (
+            any(
+                k in unquoted_low
+                for k in (
+                    "monografía",
+                    "monografia",
+                    "artículo",
+                    "articulo",
+                    "ensayo",
+                    "documento",
+                    "tesis",
+                    "en pdf",
+                    "en word",
+                    "en docx",
+                    "en txt",
+                    "con citas",
+                    "normas apa",
+                    "normas ieee",
+                    "normas vancouver",
+                    "normas chicago",
+                )
+            )
+            and any(
+                v in unquoted_low
+                for v in ("escribe", "escribir", "genera", "generar", "crea", "crear", "haz", "hacer", "redacta", "redactar", "elabora", "elaborar")
+            )
+        ):
+            doc_req = self._extract_document_request(goal_text)
+            step_args: dict[str, Any] = {
+                "topic": doc_req["topic"],
+                "doc_type": doc_req["doc_type"],
+                "formats": doc_req["formats"],
+                "format": doc_req["formats"][0],
+                "citation_style": doc_req["citation_style"],
+                "use_web": True,
+                "open_after": doc_req["open_after"],
+            }
+            if doc_req["output_path"]:
+                step_args["output_path"] = doc_req["output_path"]
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Generar {doc_req['doc_type']} completo citado en {', '.join(f.upper() for f in doc_req['formats'])}",
+                "tool_name": "generate_document",
+                "arguments": step_args,
+                "expected_outcome": "Documento académico completo con reglas aprendidas y citas reales verificado en disco",
+                "idempotent": False,
             })
         elif any(k in unquoted_low for k in ("errores del sistema", "diagnostica errores", "visor de eventos")):
             steps.append({

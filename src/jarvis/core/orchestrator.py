@@ -172,6 +172,18 @@ def _format_mission_results(task: TaskState) -> str:
             )
             if rm:
                 lines.append(f"Regresión sobre '{rm.get('target')}': R²={rm.get('r2_score')} | RMSE={rm.get('rmse')}")
+        elif "primary_path" in out and "citation_style" in out and "doc_type" in out:
+            fmts = ", ".join(str(f).upper() for f in (out.get("formats") or []))
+            opened_note = " | Abierto en pantalla" if out.get("opened") else ""
+            lines.append(
+                f"Documento [{out['doc_type']}] generado en {fmts or 'DOCX'}: '{out['primary_path']}' "
+                f"({out.get('word_count', 0)} palabras, {out.get('real_sources_count', 0)} fuentes reales en {str(out['citation_style']).upper()}, "
+                f"{out.get('applied_rules_count', 0)} reglas aprendidas{opened_note})"
+            )
+        elif "opened" in out and "extension" in out and "path" in out:
+            lines.append(
+                f"Documento {'verificado (dry-run)' if out.get('dry_run') else 'abierto'}: '{out['path']}' ({out['extension']})"
+            )
         elif "sources_analyzed" in out and "bibliography" in out:
             lines.append(
                 f"Investigación '{out.get('topic')}': {out['sources_analyzed']} fuentes | {len(out.get('key_findings') or [])} hallazgos | {len(out.get('equations_and_models') or [])} fórmulas"

@@ -47,6 +47,7 @@ from jarvis.security.sandbox import PathSandbox
 from jarvis.security.secrets import DPAPISecretStore
 from jarvis.tools.browser import register_browser_tools
 from jarvis.tools.coding import register_coding_tools
+from jarvis.tools.documents import register_document_tools
 from jarvis.tools.files import register_file_tools
 from jarvis.tools.hardware import (
     collect_fast_world_facts,
@@ -210,6 +211,13 @@ class JarvisRuntime:
             failure_threshold=int(cb_cfg.get("failure_threshold", 3)),
             cooldown_seconds=float(cb_cfg.get("cooldown_seconds", 30.0)),
             governor=self.governor,
+        )
+        register_document_tools(
+            self.registry,
+            sandbox=self.sandbox,
+            learning=self.learning,
+            retriever=self.rag_retriever,
+            router=self.router,
         )
 
         self.planner = CognitivePlanner(self.router, self.registry)

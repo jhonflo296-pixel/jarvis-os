@@ -352,6 +352,19 @@ class MeetingControlBody(BaseModel):
     grounding_override: dict[str, Any] | None = None
 
 
+class DocumentGenerateBody(BaseModel):
+    topic: str
+    doc_type: str = "monografia"
+    format: str = "docx"
+    formats: list[str] | None = None
+    citation_style: str = "auto"
+    output_path: str = ""
+    use_web: bool = True
+    open_after: bool = False
+    dry_run: bool = False
+    sources_override: list[dict[str, Any]] | None = None
+
+
 def _discover_local_lan_ips() -> list[str]:
     ips: list[str] = []
     seen: set[str] = set()
@@ -1163,6 +1176,22 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             step_id="s1",
             correlation_id="api",
             tool_name="reflective_meta_evaluate_and_decide",
+            arguments=body.model_dump(exclude_none=True),
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
+        if not res.ok or not out.get("ok"):
+            raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
+        return out
+
+    @app.post("/v1/documents/generate", dependencies=[auth_dep])
+    async def generate_document_endpoint(body: DocumentGenerateBody) -> dict[str, Any]:
+        res, _, _ = await asyncio.to_thread(
+            runtime.executor.execute_step,
+            task_id="api_generate_document",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="generate_document",
             arguments=body.model_dump(exclude_none=True),
             mode=OperatingMode.OPERATOR,
         )
