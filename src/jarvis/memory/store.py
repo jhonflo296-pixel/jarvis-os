@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.core.contracts import AuditEvent, MemoryRecord, TaskState, new_id
+from jarvis.memory.indexing import fold_accents, tokenize_normalized
 from jarvis.memory.migrations import run_migrations
 from jarvis.observability.logging import redact_dict, redact_secrets
 
@@ -124,40 +125,97 @@ class SQLiteMemoryStore:
         acl: str | None = None,
         limit: int = 20,
     ) -> list[MemoryRecord]:
-        sql = "SELECT * FROM memories WHERE (expires_at IS NULL OR expires_at > ?)"
-        params: list[Any] = [time.strftime("%Y-%m-%dT%H:%M:%S")]
+        base_sql = "SELECT * FROM memories WHERE (expires_at IS NULL OR expires_at > ?)"
+        base_params: list[Any] = [time.strftime("%Y-%m-%dT%H:%M:%S")]
         if layer:
-            sql += " AND layer = ?"
-            params.append(layer)
+            base_sql += " AND layer = ?"
+            base_params.append(layer)
         if project_id:
-            sql += " AND project_id = ?"
-            params.append(project_id)
+            base_sql += " AND project_id = ?"
+            base_params.append(project_id)
         if acl:
-            sql += " AND acl = ?"
-            params.append(acl)
-        if query.strip():
-            sql += " AND (LOWER(key) LIKE ? OR LOWER(content) LIKE ?)"
-            q = f"%{query.strip().lower()}%"
-            params.extend([q, q])
-        sql += " ORDER BY updated_at DESC LIMIT ?"
-        params.append(limit)
+            base_sql += " AND acl = ?"
+            base_params.append(acl)
 
+        q_clean = (query or "").strip()
+        if not q_clean:
+            with self._lock:
+                rows = self._conn.execute(
+                    base_sql + " ORDER BY updated_at DESC LIMIT ?",
+                    [*base_params, limit],
+                ).fetchall()
+            return [self._row_to_memory(r) for r in rows]
+
+        exact_q = f"%{q_clean.lower()}%"
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-        return [
-            MemoryRecord(
-                record_id=r["record_id"],
-                layer=r["layer"],
-                key=r["key"],
-                content=r["content"],
-                source=r["source"],
-                confidence=float(r["confidence"]),
-                is_fact=bool(r["is_fact"]),
-                project_id=r["project_id"],
-                acl=r["acl"],
+            exact_rows = self._conn.execute(
+                base_sql + " AND (LOWER(key) LIKE ? OR LOWER(content) LIKE ?) ORDER BY updated_at DESC LIMIT ?",
+                [*base_params, exact_q, exact_q, limit],
+            ).fetchall()
+            cand_rows = (
+                self._conn.execute(
+                    base_sql + " ORDER BY updated_at DESC LIMIT ?",
+                    [*base_params, max(200, limit * 10)],
+                ).fetchall()
+                if len(exact_rows) < limit
+                else exact_rows
             )
-            for r in rows
-        ]
+
+        q_folded = fold_accents(q_clean)
+        q_tokens = tokenize_normalized(q_clean, drop_stopwords=True)
+        q_tok_set = frozenset(q_tokens)
+        min_match_ratio = 0.5 if len(q_tok_set) >= 2 else 1.0
+
+        scored: list[tuple[float, int, Any]] = []
+        seen_ids: set[str] = set()
+        for rank_idx, r in enumerate(cand_rows):
+            rid = str(r["record_id"])
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            key_f = fold_accents(str(r["key"]))
+            content_f = fold_accents(str(r["content"]))
+            exact_key = key_f == q_folded
+            substr_key = q_folded in key_f
+            substr_content = q_folded in content_f
+
+            tok_ratio = 0.0
+            if q_tok_set:
+                doc_tokens = frozenset(tokenize_normalized(f"{r['key']} {r['content']}", drop_stopwords=True))
+                matched = len(q_tok_set & doc_tokens)
+                if matched == 0:
+                    matched = sum(1 for qt in q_tok_set if qt in key_f or qt in content_f)
+                tok_ratio = matched / float(len(q_tok_set))
+
+            if not (exact_key or substr_key or substr_content or tok_ratio >= min_match_ratio):
+                continue
+
+            score = (
+                (3.0 if exact_key else 0.0)
+                + (1.5 if substr_key else 0.0)
+                + (1.0 if substr_content else 0.0)
+                + tok_ratio * 1.4
+                + float(r["confidence"]) * 0.2
+                + (1.0 / (20.0 + rank_idx)) * 0.15
+            )
+            scored.append((score, -rank_idx, r))
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [self._row_to_memory(r) for _s, _o, r in scored[:limit]]
+
+    @staticmethod
+    def _row_to_memory(r: Any) -> MemoryRecord:
+        return MemoryRecord(
+            record_id=r["record_id"],
+            layer=r["layer"],
+            key=r["key"],
+            content=r["content"],
+            source=r["source"],
+            confidence=float(r["confidence"]),
+            is_fact=bool(r["is_fact"]),
+            project_id=r["project_id"],
+            acl=r["acl"],
+        )
 
     def delete_memory(self, record_id: str) -> bool:
         with self._lock:

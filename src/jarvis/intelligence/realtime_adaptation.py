@@ -301,7 +301,7 @@ class ResilienceGuard:
 
 
 class ProactiveAnticipationCoordinator:
-    """Rate-limited, non-intrusive wrapper over CognitiveReasoningEngine.anticipate_needs."""
+    """Rate-limited, Bayesian-ranked, non-intrusive wrapper over CognitiveReasoningEngine.anticipate_needs."""
 
     def __init__(self, *, event_bus: Any = None, cooldown_s: float = 45.0) -> None:
         self._engine = CognitiveReasoningEngine()
@@ -309,23 +309,49 @@ class ProactiveAnticipationCoordinator:
         self.cooldown_s = max(1.0, float(cooldown_s))
         self._lock = threading.RLock()
         self._last_emitted: dict[str, float] = {}
+        self._feedback_counts: dict[str, list[int]] = {}
         self._emitted_count: int = 0
         self._suppressed_count: int = 0
+
+    def record_proposal_feedback(self, proposal_id: str, accepted: bool) -> dict[str, Any]:
+        pid = (proposal_id or "").strip()
+        if not pid:
+            return {"ok": False, "error": "proposal_id requerido"}
+        with self._lock:
+            acc, total = self._feedback_counts.get(pid, [0, 0])
+            if accepted:
+                acc += 1
+            total += 1
+            self._feedback_counts[pid] = [acc, total]
+            posterior = round((acc + 2.0) / (total + 4.0), 3)
+            return {
+                "ok": True,
+                "proposal_id": pid,
+                "accepted": acc,
+                "total": total,
+                "bayesian_acceptance": posterior,
+            }
 
     def evaluate(
         self,
         context: dict[str, Any],
         *,
         cooldown_s: float | None = None,
+        min_relevance: float = 0.0,
     ) -> dict[str, Any]:
-        raw = self._engine.anticipate_needs(context or {})
-        eff_cooldown = self.cooldown_s if cooldown_s is None else max(0.5, float(cooldown_s))
+        with self._lock:
+            fb_snapshot = {k: (v[0], v[1]) for k, v in self._feedback_counts.items()}
+        raw = self._engine.anticipate_needs(context or {}, feedback_stats=fb_snapshot)
+        eff_cooldown = self.cooldown_s if cooldown_s is None else max(0.0, float(cooldown_s))
         now = time.monotonic()
         fresh: list[dict[str, Any]] = []
         suppressed = 0
 
         with self._lock:
             for prop in raw.get("proposals", []):
+                if float(prop.get("relevance_score", 1.0)) < float(min_relevance):
+                    suppressed += 1
+                    continue
                 sig = f"{prop.get('id', 'prop')}:{prop.get('recommended_tool', '')}"
                 last_ts = self._last_emitted.get(sig)
                 if last_ts is not None and (now - last_ts) < eff_cooldown:
@@ -374,6 +400,7 @@ class ProactiveAnticipationCoordinator:
                 "cooldown_s": self.cooldown_s,
                 "emitted_count": self._emitted_count,
                 "suppressed_count": self._suppressed_count,
+                "feedback_tracked": len(self._feedback_counts),
             }
 
 

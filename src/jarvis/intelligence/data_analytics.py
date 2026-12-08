@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -31,13 +32,16 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+_MISSING_STRINGS = frozenset({"", "nan", "none", "null", "na", "n/a", "-"})
+
+
 def _try_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         return float(val) if val == val else None
     s = str(val).strip()
-    if not s or s.lower() in ("nan", "none", "null", "na", "n/a", "-"):
+    if not s or s.lower() in _MISSING_STRINGS:
         return None
     s_clean = s.replace(",", "") if s.count(",") <= 1 and "." in s else s
     try:
@@ -47,11 +51,18 @@ def _try_float(val: Any) -> float | None:
         return None
 
 
-def _stream_rows(path: Path, *, max_rows: int = 250000, sqlite_table: str = "") -> tuple[list[str], list[dict[str, Any]], int]:
+def _stream_columns(
+    path: Path,
+    *,
+    max_rows: int = 250000,
+    sqlite_table: str = "",
+) -> tuple[list[str], dict[str, list[Any]], int, int]:
+    """Columnar streaming ingestion avoiding O(R*C) per-row dict overhead and O(R*C^2) column scans."""
     ext = path.suffix.lower()
-    rows: list[dict[str, Any]] = []
     cols: list[str] = []
+    col_data: dict[str, list[Any]] = {}
     total_seen = 0
+    n_rows = 0
 
     if ext in (".csv", ".tsv"):
         delim = "\t" if ext == ".tsv" else ","
@@ -63,26 +74,41 @@ def _stream_rows(path: Path, *, max_rows: int = 250000, sqlite_table: str = "") 
                     delim = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
                 except Exception:
                     delim = ","
-            reader = csv.DictReader(fh, delimiter=delim)
-            cols = list(reader.fieldnames or [])
-            for item in reader:
+            reader = csv.reader(fh, delimiter=delim)
+            header = next(reader, None)
+            if not header:
+                return [], {}, 0, 0
+            cols = [str(c).strip() if c is not None else f"col_{i}" for i, c in enumerate(header)]
+            buckets: list[list[Any]] = [[] for _ in cols]
+            n_cols = len(cols)
+            for row in reader:
                 total_seen += 1
-                if len(rows) < max_rows:
-                    rows.append(dict(item))
+                if n_rows < max_rows:
+                    rlen = len(row)
+                    for ci in range(n_cols):
+                        buckets[ci].append(row[ci] if ci < rlen else None)
+                    n_rows += 1
+            col_data = dict(zip(cols, buckets))
     elif ext in (".jsonl", ".ndjson"):
+        seen_cols: set[str] = set()
+        raw_objs: list[dict[str, Any]] = []
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
                     continue
                 total_seen += 1
-                if len(rows) < max_rows:
+                if len(raw_objs) < max_rows:
                     obj = json.loads(s)
                     if isinstance(obj, dict):
-                        rows.append(obj)
+                        raw_objs.append(obj)
                         for k in obj:
-                            if k not in cols:
-                                cols.append(str(k))
+                            ks = str(k)
+                            if ks not in seen_cols:
+                                seen_cols.add(ks)
+                                cols.append(ks)
+        n_rows = len(raw_objs)
+        col_data = {c: [obj.get(c) for obj in raw_objs] for c in cols}
     elif ext == ".json":
         loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(loaded, dict):
@@ -90,21 +116,26 @@ def _stream_rows(path: Path, *, max_rows: int = 250000, sqlite_table: str = "") 
                 if isinstance(loaded.get(k), list):
                     loaded = loaded[k]
                     break
+        seen_cols = set()
+        raw_objs = []
         if isinstance(loaded, list):
             for obj in loaded:
                 if isinstance(obj, dict):
                     total_seen += 1
-                    if len(rows) < max_rows:
-                        rows.append(obj)
+                    if len(raw_objs) < max_rows:
+                        raw_objs.append(obj)
                         for k in obj:
-                            if k not in cols:
-                                cols.append(str(k))
+                            ks = str(k)
+                            if ks not in seen_cols:
+                                seen_cols.add(ks)
+                                cols.append(ks)
+        n_rows = len(raw_objs)
+        col_data = {c: [obj.get(c) for obj in raw_objs] for c in cols}
     elif ext in (".db", ".sqlite", ".sqlite3"):
         conn = sqlite3.connect(str(path))
-        conn.row_factory = sqlite3.Row
         try:
             tables = [
-                str(r["name"])
+                str(r[0])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             ]
             if not tables:
@@ -114,15 +145,20 @@ def _stream_rows(path: Path, *, max_rows: int = 250000, sqlite_table: str = "") 
                 raise ValueError(f"Tabla SQLite inválida o no encontrada: {tbl}")
             cur = conn.execute(f'SELECT * FROM "{tbl}" LIMIT ?', (max_rows,))
             cols = [d[0] for d in cur.description or []]
+            buckets = [[] for _ in cols]
+            n_cols = len(cols)
             for r in cur:
                 total_seen += 1
-                rows.append(dict(r))
+                for ci in range(n_cols):
+                    buckets[ci].append(r[ci])
+                n_rows += 1
+            col_data = dict(zip(cols, buckets))
         finally:
             conn.close()
     else:
         raise ValueError(f"Formato no soportado para análisis tabular: '{ext}' (usa csv, tsv, json, jsonl o db/sqlite).")
 
-    return cols, rows, total_seen
+    return cols, col_data, n_rows, total_seen
 
 
 def analyze_dataset_core(
@@ -132,11 +168,14 @@ def analyze_dataset_core(
     sqlite_table: str = "",
     max_rows: int = 250000,
 ) -> dict[str, Any]:
-    """Vectorized large-scale dataset profiling, anomaly detection, correlation, trend & Ridge drivers."""
+    """Vectorized large-scale dataset profiling, anomaly detection, correlation, trend & GCV-Ridge drivers."""
     import numpy as np
 
-    cols, rows, total_seen = _stream_rows(path, max_rows=max(10, min(500000, int(max_rows))), sqlite_table=sqlite_table)
-    n_rows = len(rows)
+    cols, col_data, n_rows, total_seen = _stream_columns(
+        path,
+        max_rows=max(10, min(500000, int(max_rows))),
+        sqlite_table=sqlite_table,
+    )
     if n_rows == 0 or not cols:
         return {"ok": False, "error": "El conjunto de datos está vacío o sin columnas válidas."}
 
@@ -146,35 +185,95 @@ def analyze_dataset_core(
     outliers: dict[str, Any] = {}
 
     for col in cols:
-        vals_raw = [r.get(col) for r in rows]
-        parsed = [_try_float(v) for v in vals_raw]
-        valid_nums = [x for x in parsed if x is not None]
-        missing = sum(1 for v in vals_raw if v is None or str(v).strip() == "")
-        non_empty = max(1, n_rows - missing)
+        vals_raw = col_data[col]
+        # Fast probe on first 64 non-empty values to skip float parsing on pure categorical columns
+        probe_checked = 0
+        probe_num = 0
+        for v in vals_raw:
+            if v is None:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                probe_checked += 1
+                probe_num += 1
+            else:
+                sv = str(v).strip()
+                if not sv:
+                    continue
+                probe_checked += 1
+                if _try_float(sv) is not None:
+                    probe_num += 1
+            if probe_checked >= 64:
+                break
 
-        if len(valid_nums) / non_empty >= 0.75 and len(valid_nums) >= 3:
-            arr_full = np.array([x if x is not None else np.nan for x in parsed], dtype=np.float64)
-            valid = arr_full[~np.isnan(arr_full)]
-            med = float(np.median(valid))
-            arr_filled = np.where(np.isnan(arr_full), med, arr_full)
+        likely_numeric = probe_checked > 0 and (probe_num / probe_checked) >= 0.50
+        parsed_arr: Any = None
+        valid_count = 0
+        missing = 0
+
+        if likely_numeric:
+            try:
+                arr_fast = np.asarray(vals_raw, dtype=np.float64)
+                nan_fast = np.isnan(arr_fast)
+                missing = int(np.count_nonzero(nan_fast))
+                valid_count = int(n_rows - missing)
+                parsed_arr = arr_fast
+            except (ValueError, TypeError):
+                arr_full = np.full(n_rows, np.nan, dtype=np.float64)
+                for idx_r, v in enumerate(vals_raw):
+                    if v is None:
+                        missing += 1
+                        continue
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        fv = float(v)
+                        if fv == fv:
+                            arr_full[idx_r] = fv
+                            valid_count += 1
+                        continue
+                    sv = str(v).strip()
+                    if not sv:
+                        missing += 1
+                        continue
+                    fval = _try_float(sv)
+                    if fval is not None:
+                        arr_full[idx_r] = fval
+                        valid_count += 1
+                parsed_arr = arr_full
+        else:
+            missing = sum(1 for v in vals_raw if v is None or (not isinstance(v, (int, float)) and not str(v).strip()))
+
+        non_empty = max(1, n_rows - missing)
+        if likely_numeric and valid_count / non_empty >= 0.75 and valid_count >= 3:
+            nan_mask = np.isnan(parsed_arr)
+            valid = parsed_arr[~nan_mask]
+            p05, q25, med, q75, p95 = [float(x) for x in np.percentile(valid, [5, 25, 50, 75, 95])]
+            arr_filled = np.where(nan_mask, med, parsed_arr)
             numeric_cols[col] = arr_filled
 
             mean_v = float(np.mean(valid))
             std_v = float(np.std(valid, ddof=1)) if valid.size > 1 else 0.0
-            p05, q25, q75, p95 = [float(x) for x in np.percentile(valid, [5, 25, 75, 95])]
             iqr = q75 - q25
-            skew = float(np.mean(((valid - mean_v) / max(std_v, 1e-9)) ** 3)) if std_v > 1e-9 else 0.0
-            kurt = float(np.mean(((valid - mean_v) / max(std_v, 1e-9)) ** 4)) - 3.0 if std_v > 1e-9 else 0.0
+            if std_v > 1e-9:
+                z_valid = (valid - mean_v) / std_v
+                z2 = z_valid * z_valid
+                skew = float(np.mean(z2 * z_valid))
+                kurt = float(np.mean(z2 * z2)) - 3.0
+            else:
+                skew = 0.0
+                kurt = 0.0
 
-            # Structural half-split change & linear trend slope
+            # Structural half-split change & exact closed-form O(N) linear trend slope (no SVD polyfit)
             half = max(1, valid.size // 2)
             m1, m2 = float(np.mean(valid[:half])), float(np.mean(valid[half:]))
             shift_pct = round(((m2 - m1) / max(abs(m1), 1e-9)) * 100.0, 2)
-            idx = np.arange(valid.size, dtype=np.float64)
-            slope = float(np.polyfit(idx, valid, 1)[0]) if valid.size >= 4 else 0.0
+            nv = valid.size
+            if nv >= 4:
+                x_centered = np.arange(nv, dtype=np.float64) - (nv - 1) * 0.5
+                slope = float(np.dot(x_centered, valid - mean_v) / (nv * (nv * nv - 1) / 12.0))
+            else:
+                slope = 0.0
 
             numeric_stats[col] = {
-                "count": int(valid.size),
+                "count": int(nv),
                 "missing_pct": round((missing / n_rows) * 100.0, 2),
                 "mean": round(mean_v, 4),
                 "std": round(std_v, 4),
@@ -203,16 +302,15 @@ def analyze_dataset_core(
                     "sample_row_indices": [int(i) for i in anom_idx[:8]],
                 }
         else:
-            freq: dict[str, int] = {}
-            for v in vals_raw:
-                s = redact_secrets(str(v).strip())
-                if s:
-                    freq[s] = freq.get(s, 0) + 1
-            top = sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            # Count raw strings first, redact secrets ONLY on unique top values (O(U) instead of O(N))
+            raw_counts = Counter(
+                sv for v in vals_raw if v is not None and (sv := str(v).strip())
+            )
+            top_raw = raw_counts.most_common(5)
             categorical_stats[col] = {
-                "unique_count": len(freq),
+                "unique_count": len(raw_counts),
                 "missing_pct": round((missing / n_rows) * 100.0, 2),
-                "top_values": [{"value": k[:60], "count": cnt} for k, cnt in top],
+                "top_values": [{"value": redact_secrets(k)[:60], "count": cnt} for k, cnt in top_raw],
             }
 
     # Pearson Correlation Matrix across top 20 numeric columns
@@ -231,7 +329,7 @@ def analyze_dataset_core(
         pairs.sort(key=lambda x: x[0], reverse=True)
         top_correlations = [{"col_a": a, "col_b": b, "pearson_r": r} for _, a, b, r in pairs[:10]]
 
-    # Multivariate Standardized Ridge Driver Model
+    # Multivariate Standardized Ridge Driver Model with exact LOO-GCV alpha selection
     regression: dict[str, Any] = {}
     tgt = target_column.strip()
     if not tgt and len(num_names) >= 2:
@@ -242,22 +340,49 @@ def analyze_dataset_core(
             y_arr = numeric_cols[tgt]
             x_mat = np.column_stack([numeric_cols[nm] for nm in feat_names])
             x_mean = np.mean(x_mat, axis=0)
-            x_std = np.where(np.std(x_mat, axis=0) > 1e-9, np.std(x_mat, axis=0), 1.0)
+            raw_std = np.std(x_mat, axis=0)
+            x_std = np.where(raw_std > 1e-9, raw_std, 1.0)
             x_z = (x_mat - x_mean) / x_std
             y_mean = float(np.mean(y_arr))
             y_std = max(float(np.std(y_arr)), 1e-9)
             y_z = (y_arr - y_mean) / y_std
 
-            reg_mat = x_z.T @ x_z + np.eye(len(feat_names)) * 1e-2
-            beta = np.linalg.solve(reg_mat, x_z.T @ y_z)
-            pred_z = x_z @ beta
+            xtx = x_z.T @ x_z
+            xty = x_z.T @ y_z
+            eigvals, eigvecs = np.linalg.eigh(xtx)
+            eigvals = np.maximum(eigvals, 0.0)
+            ut_xty = eigvecs.T @ xty
+            y_norm_sq = float(np.dot(y_z, y_z))
+
+            best_alpha = 1e-2
+            best_gcv = float("inf")
+            best_beta = np.zeros(len(feat_names), dtype=np.float64)
+            n_f = float(max(2, n_rows))
+            for alpha in (1e-3, 1e-2, 1e-1, 1.0, 10.0):
+                denom = eigvals + alpha
+                w_eig = ut_xty / denom
+                beta_cand = eigvecs @ w_eig
+                # RSS_z = ||y_z||^2 - 2 beta^T xty + beta^T xtx beta
+                rss_z = max(
+                    0.0,
+                    y_norm_sq - 2.0 * float(np.dot(beta_cand, xty)) + float(np.dot(w_eig * w_eig, eigvals)),
+                )
+                df = float(np.sum(eigvals / denom))
+                gcv_den = max(1e-6, (1.0 - df / n_f) ** 2)
+                gcv = (rss_z / n_f) / gcv_den
+                if gcv < best_gcv:
+                    best_gcv = gcv
+                    best_alpha = alpha
+                    best_beta = beta_cand
+
+            pred_z = x_z @ best_beta
             pred_y = pred_z * y_std + y_mean
             ss_res = float(np.sum((y_arr - pred_y) ** 2))
             ss_tot = max(float(np.sum((y_arr - y_mean) ** 2)), 1e-9)
             r2 = round(max(-1.0, min(1.0, 1.0 - (ss_res / ss_tot))), 4)
             rmse = round(float(np.sqrt(ss_res / max(1, n_rows))), 4)
             weights = sorted(
-                [{"feature": nm, "standardized_weight": round(float(w), 4)} for nm, w in zip(feat_names, beta)],
+                [{"feature": nm, "standardized_weight": round(float(w), 4)} for nm, w in zip(feat_names, best_beta)],
                 key=lambda d: abs(d["standardized_weight"]),
                 reverse=True,
             )
@@ -265,6 +390,7 @@ def analyze_dataset_core(
                 "target": tgt,
                 "r2_score": r2,
                 "rmse": rmse,
+                "ridge_alpha": best_alpha,
                 "top_drivers": weights[:8],
             }
 

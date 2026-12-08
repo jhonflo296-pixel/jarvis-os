@@ -1,10 +1,12 @@
 """Cognitive Reasoning Engine: non-authorized anticipation, Monte Carlo simulation, creative alternatives, cross-domain transfer validation, and tool contract checks."""
 from __future__ import annotations
 
-import random
 from typing import Any
 
+import numpy as np
+
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.memory.indexing import fold_accents
 from jarvis.tools.registry import InMemoryToolRegistry
 
 _PYTHON_TYPES: dict[str, type | tuple[type, ...]] = {
@@ -26,55 +28,103 @@ _PYTHON_TYPES: dict[str, type | tuple[type, ...]] = {
 class CognitiveReasoningEngine:
     """Provides explicit scenario simulation, creative option comparison, knowledge transfer validation, and safe anticipation."""
 
-    def anticipate_needs(self, context: dict[str, Any]) -> dict[str, Any]:
+    def anticipate_needs(
+        self,
+        context: dict[str, Any],
+        *,
+        feedback_stats: dict[str, tuple[int, int]] | None = None,
+    ) -> dict[str, Any]:
         ctx = context or {}
-        app = str(ctx.get("active_app") or "").lower()
-        title = str(ctx.get("active_title") or "").lower()
-        goals = " ".join(str(g) for g in (ctx.get("recent_goals") or [])).lower()
+        app = fold_accents(str(ctx.get("active_app") or ""))
+        title = fold_accents(str(ctx.get("active_title") or ""))
+        goals = fold_accents(" ".join(str(g) for g in (ctx.get("recent_goals") or [])))
+        errors = fold_accents(" ".join(str(e) for e in (ctx.get("recent_errors") or [])))
         cpu_pct = float(ctx.get("cpu_pct") or 0.0)
         ram_pct = float(ctx.get("ram_pct") or 0.0)
+        fb = feedback_stats or {}
+
+        def _calibrated_score(prop_id: str, base_rel: float, base_conf: float) -> tuple[float, float]:
+            acc, total = fb.get(prop_id, (0, 0))
+            if total > 0:
+                # Beta-Binomial Bayesian posterior centered at prior 0.5 (alpha=2, beta=2)
+                posterior = (acc + 2.0) / (total + 4.0)
+                adj_rel = max(0.05, min(0.99, base_rel * (0.65 + 0.70 * posterior)))
+                adj_conf = max(0.20, min(0.99, base_conf * 0.6 + posterior * 0.4))
+                return round(adj_rel, 3), round(adj_conf, 3)
+            return round(max(0.05, min(0.99, base_rel)), 3), round(max(0.20, min(0.99, base_conf)), 3)
 
         proposals: list[dict[str, Any]] = []
         if cpu_pct >= 85.0 or ram_pct >= 88.0:
+            severity = max((cpu_pct - 80.0) / 20.0, (ram_pct - 83.0) / 17.0, 0.2)
+            rel, conf = _calibrated_score("prop_resource_relief", min(0.98, 0.80 + 0.18 * severity), 0.92)
             proposals.append({
                 "id": "prop_resource_relief",
                 "title": "Revisar procesos de alto consumo y activar perfil de baja carga",
                 "reason": f"Carga elevada detectada (CPU {cpu_pct:.1f}%, RAM {ram_pct:.1f}%).",
                 "priority": "alta",
+                "relevance_score": rel,
+                "confidence": conf,
                 "recommended_tool": "get_hardware_telemetry",
             })
-        if any(k in app or k in title for k in ("code", "pycharm", "terminal", "powershell", "git")):
+        if errors or any(k in title or k in goals for k in ("traceback", "error", "exception", "fallo")):
+            rel, conf = _calibrated_score("prop_error_diagnosis", 0.84, 0.86)
+            proposals.append({
+                "id": "prop_error_diagnosis",
+                "title": "Diagnosticar la causa raíz del fallo reciente y proponer corrección verificable",
+                "reason": "Se detectaron señales de error reciente en contexto.",
+                "priority": "alta",
+                "relevance_score": rel,
+                "confidence": conf,
+                "recommended_tool": "diagnose_system_errors",
+            })
+        if any(k in app or k in title or k in goals for k in ("code", "pycharm", "terminal", "powershell", "git", "codigo", "pytest")):
+            boost = 0.08 if ("pytest" in goals or "test" in title or "commit" in goals) else 0.0
+            rel, conf = _calibrated_score("prop_dev_tests", 0.72 + boost, 0.84)
             proposals.append({
                 "id": "prop_dev_tests",
                 "title": "Ejecutar verificación rápida de linter/tests antes de confirmar cambios",
                 "reason": "Contexto activo de programación detectado.",
                 "priority": "media",
+                "relevance_score": rel,
+                "confidence": conf,
                 "recommended_tool": "run_tests_or_check",
             })
-        if any(k in app or k in title for k in ("chrome", "edge", "firefox", "binance", "trading")):
+        if any(k in app or k in title or k in goals for k in ("chrome", "edge", "firefox", "binance", "trading", "analisis")):
+            boost = 0.07 if ("binance" in title or "trading" in title or "trading" in goals) else 0.0
+            rel, conf = _calibrated_score("prop_browser_audit", 0.68 + boost, 0.80)
             proposals.append({
                 "id": "prop_browser_audit",
                 "title": "Contrastar fuentes de la pestaña activa y resumir riesgos en modo solo lectura",
                 "reason": "Navegación o análisis web activo.",
                 "priority": "media",
+                "relevance_score": rel,
+                "confidence": conf,
                 "recommended_tool": "critical_cross_check_sources",
             })
-        if "meeting" in goals or "meet" in title or "zoom" in title:
+        if any(k in goals or k in title for k in ("meeting", "meet", "zoom", "reunion", "llamada")):
+            rel, conf = _calibrated_score("prop_meeting_notes", 0.74, 0.85)
             proposals.append({
                 "id": "prop_meeting_notes",
                 "title": "Preparar minuta estructurada y pendientes de la reunión",
                 "reason": "Actividad de reunión detectada en contexto.",
                 "priority": "media",
+                "relevance_score": rel,
+                "confidence": conf,
                 "recommended_tool": "meeting_notes_prepare",
             })
         if not proposals:
+            rel, conf = _calibrated_score("prop_daily_sync", 0.42, 0.70)
             proposals.append({
                 "id": "prop_daily_sync",
                 "title": "Sincronizar contexto visual y memoria reciente antes de la siguiente tarea",
                 "reason": "Sin alertas críticas; preparación preventiva estándar.",
                 "priority": "baja",
+                "relevance_score": rel,
+                "confidence": conf,
                 "recommended_tool": "perceive_world",
             })
+
+        proposals.sort(key=lambda p: (float(p.get("relevance_score", 0.0)), float(p.get("confidence", 0.0))), reverse=True)
 
         # Strictly enforce: anticipation NEVER equals authorization to execute.
         for p in proposals:
@@ -103,33 +153,32 @@ class CognitiveReasoningEngine:
         base_score = float(base.get("score", base.get("success_prob", 0.85) * 100.0))
         factors = [r for r in (risk_factors or []) if isinstance(r, dict)]
         n_trials = max(20, min(2000, int(trials)))
-        rng = random.Random(int(seed))
+        rng = np.random.default_rng(int(seed))
 
-        scores: list[float] = []
-        cost_deltas: list[float] = []
-        triggered_counts: dict[str, int] = {str(f.get("name") or f"risk_{i}"): 0 for i, f in enumerate(factors)}
+        sim_scores = base_score + rng.normal(0.0, 2.5, size=n_trials)
+        sim_costs = np.zeros(n_trials, dtype=np.float64)
+        triggered_rates: dict[str, float] = {}
 
-        for _ in range(n_trials):
-            sim_score = base_score + rng.gauss(0.0, 2.5)
-            sim_cost = 0.0
-            for i, f in enumerate(factors):
-                fname = str(f.get("name") or f"risk_{i}")
-                prob = max(0.0, min(1.0, float(f.get("probability", 0.15))))
-                impact_pct = float(f.get("impact_pct", -15.0))
-                cost_d = float(f.get("cost_delta", 0.0))
-                if rng.random() < prob:
-                    triggered_counts[fname] = triggered_counts.get(fname, 0) + 1
-                    sim_score += (base_score * impact_pct / 100.0)
-                    sim_cost += cost_d
-            scores.append(max(0.0, min(120.0, sim_score)))
-            cost_deltas.append(sim_cost)
+        if factors:
+            names = [str(f.get("name") or f"risk_{i}") for i, f in enumerate(factors)]
+            probs = np.array([max(0.0, min(1.0, float(f.get("probability", 0.15)))) for f in factors], dtype=np.float64)
+            impacts = np.array([base_score * float(f.get("impact_pct", -15.0)) / 100.0 for f in factors], dtype=np.float64)
+            cost_deltas = np.array([float(f.get("cost_delta", 0.0)) for f in factors], dtype=np.float64)
 
-        scores.sort()
-        p10 = round(scores[int(0.10 * (n_trials - 1))], 2)
-        p50 = round(scores[int(0.50 * (n_trials - 1))], 2)
-        p90 = round(scores[int(0.90 * (n_trials - 1))], 2)
-        exp_score = round(sum(scores) / n_trials, 2)
-        exp_cost = round(sum(cost_deltas) / n_trials, 2)
+            hits = rng.random(size=(n_trials, len(factors))) < probs
+            sim_scores = sim_scores + np.sum(hits * impacts, axis=1)
+            sim_costs = np.sum(hits * cost_deltas, axis=1)
+            hit_means = np.mean(hits, axis=0)
+            for fname, rate in zip(names, hit_means):
+                triggered_rates[fname] = round(float(rate), 3)
+
+        np.clip(sim_scores, 0.0, 120.0, out=sim_scores)
+        sim_scores.sort()
+        p10 = round(float(sim_scores[int(0.10 * (n_trials - 1))]), 2)
+        p50 = round(float(sim_scores[int(0.50 * (n_trials - 1))]), 2)
+        p90 = round(float(sim_scores[int(0.90 * (n_trials - 1))]), 2)
+        exp_score = round(float(np.mean(sim_scores)), 2)
+        exp_cost = round(float(np.mean(sim_costs)), 2)
         spread = round(p90 - p10, 2)
         risk_score = round(max(0.0, min(100.0, (100.0 - p10) * 0.65 + min(40.0, spread * 0.6))), 2)
 
@@ -152,7 +201,7 @@ class CognitiveReasoningEngine:
             "expected_cost_delta": exp_cost,
             "uncertainty_spread": spread,
             "risk_score_0_100": risk_score,
-            "risk_triggers": {k: round(v / n_trials, 3) for k, v in triggered_counts.items()},
+            "risk_triggers": triggered_rates,
             "recommendation": rec,
         }
 
