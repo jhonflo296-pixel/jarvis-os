@@ -1,6 +1,7 @@
 package com.jarvisos.mobile.config
 
 import android.content.Context
+import com.jarvisos.mobile.voice.PcmAudioProcessor
 
 /**
  * Local settings persisted on the phone.
@@ -20,6 +21,10 @@ class JarvisPrefs(context: Context) {
         get() = prefs.getString("voice_name", "Leda")?.trim().orEmpty().ifEmpty { "Leda" }
         set(value) = prefs.edit().putString("voice_name", value.trim().ifEmpty { "Leda" }).apply()
 
+    var voiceGain: Float
+        get() = PcmAudioProcessor.clampGain(prefs.getFloat("voice_gain", PcmAudioProcessor.DEFAULT_VOICE_GAIN))
+        set(value) = prefs.edit().putFloat("voice_gain", PcmAudioProcessor.clampGain(value)).apply()
+
     var userName: String
         get() = prefs.getString("user_name", "Richie")?.trim().orEmpty().ifEmpty { "Richie" }
         set(value) = prefs.edit().putString("user_name", value.trim().ifEmpty { "Richie" }).apply()
@@ -34,5 +39,10 @@ class JarvisPrefs(context: Context) {
 
     companion object {
         val VOICE_OPTIONS = listOf("Leda", "Kore", "Aoede", "Puck", "Fenrir")
+        val VOICE_GAIN_OPTIONS = listOf(
+            "Normal (1.0x)" to 1.0f,
+            "Alto (1.8x · Recomendado)" to 1.8f,
+            "Máximo (2.4x)" to 2.4f,
+        )
     }
 }

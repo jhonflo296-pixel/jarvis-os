@@ -1,8 +1,14 @@
 package com.jarvisos.mobile
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
@@ -18,17 +24,17 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.jarvisos.mobile.bridge.LaptopBridgeClient
 import com.jarvisos.mobile.config.JarvisPrefs
-import com.jarvisos.mobile.tools.PhoneToolExecutor
-import com.jarvisos.mobile.voice.GeminiLiveClient
+import com.jarvisos.mobile.service.NovaSessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var prefs: JarvisPrefs
-    private lateinit var laptopBridge: LaptopBridgeClient
-    private lateinit var phoneTools: PhoneToolExecutor
-    private lateinit var liveClient: GeminiLiveClient
+    private lateinit var controller: NovaSessionController
+    private val prefs: JarvisPrefs
+        get() = controller.prefs
+    private val laptopBridge: LaptopBridgeClient
+        get() = controller.laptopBridge
 
     private lateinit var txtModeBadge: TextView
     private lateinit var txtBridgeStatus: TextView
@@ -42,39 +48,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSend: Button
     private lateinit var btnSettings: Button
 
-    private val requestMicLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                liveClient.startVoiceSession(prefs.geminiApiKey, prefs.userName, prefs.voiceName)
+    private val requestPermsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val micGranted =
+                results[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            if (micGranted) {
+                controller.startBackgroundVoice(this)
             } else {
-                appendLog("Sistema", "Permiso de micrófono denegado. Puedes usar el chat de texto o activarlo en Ajustes.")
+                controller.appendChatLine(
+                    "Sistema",
+                    "Permiso de micrófono denegado. Puedes usar el chat de texto o activarlo en Ajustes.",
+                )
             }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
-        prefs = JarvisPrefs(this)
-        laptopBridge = LaptopBridgeClient()
-        phoneTools = PhoneToolExecutor(this, laptopBridge)
-        liveClient = GeminiLiveClient(
-            scope = lifecycleScope,
-            phoneTools = phoneTools,
-            laptopBridge = laptopBridge,
-            onStatusChange = { status ->
-                runOnUiThread { txtVoiceStatus.text = status }
-            },
-            onTranscript = { speaker, text ->
-                runOnUiThread { appendLog(speaker, text) }
-            },
-            onActiveChanged = { isActive ->
-                runOnUiThread {
-                    btnVoiceOrb.text = getString(if (isActive) R.string.btn_talk_stop else R.string.btn_talk_start)
-                    btnVoiceOrb.setBackgroundResource(if (isActive) R.drawable.bg_orb_active else R.drawable.bg_orb_idle)
-                }
-            },
-        )
+        controller = NovaSessionController.get(applicationContext)
 
         txtModeBadge = findViewById(R.id.txtModeBadge)
         txtBridgeStatus = findViewById(R.id.txtBridgeStatus)
@@ -102,25 +97,34 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        lifecycleScope.launch {
+            controller.voiceActive.collect { isActive ->
+                btnVoiceOrb.text = getString(if (isActive) R.string.btn_talk_stop else R.string.btn_talk_start)
+                btnVoiceOrb.setBackgroundResource(if (isActive) R.drawable.bg_orb_active else R.drawable.bg_orb_idle)
+            }
+        }
+        lifecycleScope.launch {
+            controller.voiceStatus.collect { status ->
+                txtVoiceStatus.text = status
+            }
+        }
+        lifecycleScope.launch {
+            controller.chatLines.collect { lines ->
+                txtChatLog.text = lines.joinToString("\n\n")
+                scrollChat.post { scrollChat.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+
         // Strict manual startup: ALWAYS begins in Solo Celular mode, never scanning LAN.
         updateBridgeUi()
-        appendLog(
-            "Sistema",
-            "NOVA móvil listo en modo SOLO CELULAR. Toca '🎙 Hablar con NOVA' para voz en vivo o 'Conectar con laptop' cuando quieras controlar tu PC.",
-        )
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        liveClient.stopVoiceSession()
     }
 
     private fun onToggleLaptopClicked() {
         if (laptopBridge.isConnected()) {
             laptopBridge.disconnectManually()
             updateBridgeUi()
-            appendLog("Sistema", "Laptop desconectada manualmente. NOVA continúa solo en tu celular.")
-            liveClient.reconnectIfVoiceActive()
+            controller.appendChatLine("Sistema", "Laptop desconectada manualmente. NOVA continúa solo en tu celular.")
+            controller.reconnectIfVoiceActive()
             return
         }
         if (prefs.laptopUrl.isEmpty() || prefs.laptopToken.isEmpty()) {
@@ -140,13 +144,13 @@ class MainActivity : AppCompatActivity() {
             btnToggleLaptop.isEnabled = true
             updateBridgeUi()
             res.onSuccess { health ->
-                appendLog(
+                controller.appendChatLine(
                     "Sistema",
                     "Puente híbrido conectado manualmente a ${health.baseUrl} (modo ${health.mode}).",
                 )
-                liveClient.reconnectIfVoiceActive()
+                controller.reconnectIfVoiceActive()
             }.onFailure {
-                appendLog("Sistema", laptopBridge.lastError.ifEmpty { "No se pudo conectar con la laptop." })
+                controller.appendChatLine("Sistema", laptopBridge.lastError.ifEmpty { "No se pudo conectar con la laptop." })
             }
         }
     }
@@ -156,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val stopped = laptopBridge.stopLaptop()
             withContext(Dispatchers.Main) {
-                appendLog(
+                controller.appendChatLine(
                     "Sistema",
                     if (stopped) "Señal STOP enviada a la laptop." else "No se pudo detener la laptop.",
                 )
@@ -165,30 +169,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onVoiceOrbClicked() {
-        if (liveClient.isActive()) {
-            liveClient.stopVoiceSession()
+        if (controller.voiceActive.value) {
+            controller.stopBackgroundVoice(this)
             return
         }
         if (prefs.geminiApiKey.isEmpty()) {
             showSettingsDialog(connectAfterSave = false)
-            appendLog("Sistema", "Ingresa tu Gemini API Key en Ajustes (⚙) para activar la voz en tu celular.")
+            controller.appendChatLine("Sistema", "Ingresa tu Gemini API Key en Ajustes (⚙) para activar la voz en tu celular.")
             return
         }
-        val hasMic =
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
-            requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        val missing = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) {
+            requestPermsLauncher.launch(missing.toTypedArray())
             return
         }
-        liveClient.startVoiceSession(prefs.geminiApiKey, prefs.userName, prefs.voiceName)
+        controller.startBackgroundVoice(this)
     }
 
     private fun submitTypedPrompt() {
         val text = editPrompt.text.toString().trim()
         if (text.isEmpty()) return
         editPrompt.setText("")
-        liveClient.sendTextCommand(prefs.geminiApiKey, text)
+        controller.sendText(text)
     }
 
     private fun updateBridgeUi() {
@@ -216,6 +227,8 @@ class MainActivity : AppCompatActivity() {
         val view = layoutInflater.inflate(R.layout.dialog_settings, null)
         val editApiKey = view.findViewById<EditText>(R.id.editApiKey)
         val spinnerVoice = view.findViewById<Spinner>(R.id.spinnerVoice)
+        val spinnerGain = view.findViewById<Spinner>(R.id.spinnerGain)
+        val btnBattery = view.findViewById<Button>(R.id.btnBatteryUnrestricted)
         val editUserName = view.findViewById<EditText>(R.id.editUserName)
         val editLaptopUrl = view.findViewById<EditText>(R.id.editLaptopUrl)
         val editLaptopToken = view.findViewById<EditText>(R.id.editLaptopToken)
@@ -225,10 +238,22 @@ class MainActivity : AppCompatActivity() {
         editLaptopUrl.setText(prefs.laptopUrl)
         editLaptopToken.setText(prefs.laptopToken)
 
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, JarvisPrefs.VOICE_OPTIONS)
-        spinnerVoice.adapter = adapter
-        val idx = JarvisPrefs.VOICE_OPTIONS.indexOf(prefs.voiceName).coerceAtLeast(0)
-        spinnerVoice.setSelection(idx)
+        val voiceAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, JarvisPrefs.VOICE_OPTIONS)
+        spinnerVoice.adapter = voiceAdapter
+        spinnerVoice.setSelection(JarvisPrefs.VOICE_OPTIONS.indexOf(prefs.voiceName).coerceAtLeast(0))
+
+        val gainLabels = JarvisPrefs.VOICE_GAIN_OPTIONS.map { it.first }
+        val gainAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, gainLabels)
+        spinnerGain.adapter = gainAdapter
+        val curGainIdx = JarvisPrefs.VOICE_GAIN_OPTIONS.indices
+            .minByOrNull { kotlin.math.abs(JarvisPrefs.VOICE_GAIN_OPTIONS[it].second - prefs.voiceGain) } ?: 1
+        spinnerGain.setSelection(curGainIdx)
+
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            btnBattery.text = "✓ Segundo plano sin restricciones activo"
+        }
+        btnBattery.setOnClickListener { openBatteryUnrestrictedSettings() }
 
         AlertDialog.Builder(this)
             .setTitle("Configuración de NOVA Móvil")
@@ -236,6 +261,10 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Guardar") { _, _ ->
                 prefs.geminiApiKey = editApiKey.text.toString()
                 prefs.voiceName = JarvisPrefs.VOICE_OPTIONS.getOrElse(spinnerVoice.selectedItemPosition) { "Leda" }
+                val selectedGain = JarvisPrefs.VOICE_GAIN_OPTIONS
+                    .getOrElse(spinnerGain.selectedItemPosition) { JarvisPrefs.VOICE_GAIN_OPTIONS[1] }
+                    .second
+                controller.updateGain(selectedGain)
                 prefs.userName = editUserName.text.toString()
                 prefs.laptopUrl = editLaptopUrl.text.toString()
                 prefs.laptopToken = editLaptopToken.text.toString()
@@ -247,12 +276,21 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun appendLog(speaker: String, message: String) {
-        val clean = message.trim()
-        if (clean.isEmpty()) return
-        val existing = txtChatLog.text?.toString().orEmpty()
-        val line = "[$speaker]: $clean"
-        txtChatLog.text = if (existing.isEmpty()) line else "$existing\n\n$line"
-        scrollChat.post { scrollChat.fullScroll(View.FOCUS_DOWN) }
+    private fun openBatteryUnrestrictedSettings() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val reqIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(reqIntent)
+                return
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Throwable) {
+        }
     }
 }

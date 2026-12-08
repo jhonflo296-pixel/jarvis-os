@@ -3,6 +3,7 @@ package com.jarvisos.mobile
 import com.jarvisos.mobile.bridge.BridgeState
 import com.jarvisos.mobile.bridge.LaptopBridgeClient
 import com.jarvisos.mobile.voice.GeminiLiveProtocol
+import com.jarvisos.mobile.voice.PcmAudioProcessor
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,5 +90,39 @@ class HybridBridgeLogicTest {
         assertEquals("call_123", fnResps.getJSONObject(0).getString("id"))
         assertEquals("open_android_app", fnResps.getJSONObject(0).getString("name"))
         assertTrue(fnResps.getJSONObject(0).getJSONObject("response").getJSONObject("result").getBoolean("ok"))
+    }
+
+    @Test
+    fun pcmAudioProcessorBoostsVolumeAndClampsWithoutOverflow() {
+        fun encodeSamples(vararg samples: Int): ByteArray {
+            val out = ByteArray(samples.size * 2)
+            samples.forEachIndexed { idx, s ->
+                out[idx * 2] = (s and 0xFF).toByte()
+                out[idx * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+
+        fun decodeSample(bytes: ByteArray, index: Int): Int {
+            val lo = bytes[index * 2].toInt() and 0xFF
+            val hi = bytes[index * 2 + 1].toInt()
+            return (hi shl 8) or lo
+        }
+
+        val input = encodeSamples(0, 3000, -3000, 30000, -30000)
+        val boosted = PcmAudioProcessor.applyGainPcm16(input, 1.8f)
+
+        assertEquals(0, decodeSample(boosted, 0))
+        assertTrue(decodeSample(boosted, 1) > 5000)
+        assertTrue(decodeSample(boosted, 2) < -5000)
+        assertTrue(decodeSample(boosted, 3) in 28000..32767)
+        assertTrue(decodeSample(boosted, 4) in -32767..-28000)
+    }
+
+    @Test
+    fun pcmAudioProcessorClampsGainBounds() {
+        assertEquals(PcmAudioProcessor.MIN_VOICE_GAIN, PcmAudioProcessor.clampGain(0.2f), 0.001f)
+        assertEquals(PcmAudioProcessor.MAX_VOICE_GAIN, PcmAudioProcessor.clampGain(9.0f), 0.001f)
+        assertEquals(1.8f, PcmAudioProcessor.clampGain(1.8f), 0.001f)
     }
 }

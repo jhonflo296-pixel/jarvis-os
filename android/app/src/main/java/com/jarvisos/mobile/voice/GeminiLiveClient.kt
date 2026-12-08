@@ -1,5 +1,6 @@
 package com.jarvisos.mobile.voice
 
+import android.content.Context
 import android.util.Base64
 import com.jarvisos.mobile.bridge.LaptopBridgeClient
 import com.jarvisos.mobile.tools.PhoneToolExecutor
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * or disconnects the laptop bridge.
  */
 class GeminiLiveClient(
+    context: Context,
     private val scope: CoroutineScope,
     private val phoneTools: PhoneToolExecutor,
     private val laptopBridge: LaptopBridgeClient,
@@ -41,7 +43,7 @@ class GeminiLiveClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
-    private val audioEngine = AudioEngine()
+    private val audioEngine = AudioEngine(context)
     private val greetingSpoken = AtomicBoolean(false)
     private val micStarted = AtomicBoolean(false)
 
@@ -66,7 +68,11 @@ class GeminiLiveClient(
 
     fun isActive(): Boolean = active
 
-    fun startVoiceSession(apiKey: String, user: String, voice: String) {
+    fun setVoiceGain(gain: Float) {
+        audioEngine.playbackGain = gain
+    }
+
+    fun startVoiceSession(apiKey: String, user: String, voice: String, gain: Float = audioEngine.playbackGain) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             onStatusChange("Configura tu Gemini API Key en Ajustes (⚙).")
@@ -74,6 +80,7 @@ class GeminiLiveClient(
             return
         }
         stopVoiceSession()
+        audioEngine.playbackGain = gain
         activeApiKey = cleanKey
         userName = user.trim().ifEmpty { "Richie" }
         voiceName = voice.trim().ifEmpty { "Leda" }
