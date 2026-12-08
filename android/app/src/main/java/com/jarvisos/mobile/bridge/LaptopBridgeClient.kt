@@ -1,10 +1,13 @@
 package com.jarvisos.mobile.bridge
 
+import com.jarvisos.mobile.memory.MemorySyncHelper
+import com.jarvisos.mobile.memory.MobileMemoryRecord
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 enum class BridgeState {
@@ -178,6 +181,50 @@ class LaptopBridgeClient(
                 .url("$activeUrl/v1/stop")
                 .addHeader("X-Jarvis-Token", activeToken)
                 .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                resp.isSuccessful
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun fetchLaptopMemories(query: String = ""): Result<List<MobileMemoryRecord>> {
+        if (state != BridgeState.CONNECTED || activeUrl.isEmpty() || activeToken.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("Laptop desconectada. Conéctala manualmente antes de sincronizar memoria."),
+            )
+        }
+        return try {
+            val encodedQ = URLEncoder.encode(query.trim(), "UTF-8")
+            val req = Request.Builder()
+                .url("$activeUrl/v1/memory?q=$encodedQ")
+                .addHeader("X-Jarvis-Token", activeToken)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("Error consultando memoria en laptop (HTTP ${resp.code})."))
+                }
+                Result.success(MemorySyncHelper.parseLaptopMemoryList(rawBody))
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
+        }
+    }
+
+    fun pushMemoryToLaptop(record: MobileMemoryRecord): Boolean {
+        if (state != BridgeState.CONNECTED || activeUrl.isEmpty() || activeToken.isEmpty()) {
+            return false
+        }
+        return try {
+            val payload = MemorySyncHelper.buildPushMemoryPayload(record)
+            val req = Request.Builder()
+                .url("$activeUrl/v1/memory")
+                .addHeader("X-Jarvis-Token", activeToken)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 resp.isSuccessful

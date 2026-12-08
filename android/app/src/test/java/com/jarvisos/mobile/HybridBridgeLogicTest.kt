@@ -2,6 +2,8 @@ package com.jarvisos.mobile
 
 import com.jarvisos.mobile.bridge.BridgeState
 import com.jarvisos.mobile.bridge.LaptopBridgeClient
+import com.jarvisos.mobile.memory.MemorySyncHelper
+import com.jarvisos.mobile.memory.MobileMemoryRecord
 import com.jarvisos.mobile.voice.GeminiLiveProtocol
 import com.jarvisos.mobile.voice.PcmAudioProcessor
 import org.json.JSONObject
@@ -124,5 +126,77 @@ class HybridBridgeLogicTest {
         assertEquals(PcmAudioProcessor.MIN_VOICE_GAIN, PcmAudioProcessor.clampGain(0.2f), 0.001f)
         assertEquals(PcmAudioProcessor.MAX_VOICE_GAIN, PcmAudioProcessor.clampGain(9.0f), 0.001f)
         assertEquals(1.8f, PcmAudioProcessor.clampGain(1.8f), 0.001f)
+    }
+
+    @Test
+    fun memorySyncHelperBuildsAndParsesLaptopPayloadsAndDedupes() {
+        val key = MemorySyncHelper.normalizeMemoryKey("Café favorito!", "")
+        assertEquals("cafe_favorito", key)
+
+        val payload = JSONObject(
+            MemorySyncHelper.buildPushMemoryPayload(
+                MobileMemoryRecord(key = key, content = "Le gusta espresso doble", layer = "preference"),
+            ),
+        )
+        assertEquals("preference", payload.getString("layer"))
+        assertEquals("cafe_favorito", payload.getString("key"))
+        assertEquals("Le gusta espresso doble", payload.getString("content"))
+
+        val parsed = MemorySyncHelper.parseLaptopMemoryList(
+            """
+            [
+              {"layer":"semantic","key":"user_name","content":"Richie"},
+              {"layer":"preference","key":"cafe_favorito","content":"Le gusta espresso doble"},
+              {"layer":"semantic","key":"proyecto_activo","content":"NOVA móvil"}
+            ]
+            """.trimIndent(),
+        )
+        assertEquals(3, parsed.size)
+
+        val deduped = MemorySyncHelper.dedupeIncomingMemories(
+            existingByKey = mapOf("user_name" to "Richie"),
+            incoming = parsed,
+        )
+        assertEquals(listOf("cafe_favorito", "proyecto_activo"), deduped.map { it.key })
+    }
+
+    @Test
+    fun memorySyncHelperFormatsPromptBlockWithMemoriesAndTurns() {
+        val block = MemorySyncHelper.formatMemoryPromptBlock(
+            memories = listOf(MobileMemoryRecord(key = "user_name", content = "Richie")),
+            recentTurns = listOf("Tú" to "Hola Nova", "NOVA · Celular" to "Hola Richie"),
+        )
+        assertTrue(block.contains("MEMORIA LOCAL PERMANENTE DEL CELULAR"))
+        assertTrue(block.contains("user_name: Richie"))
+        assertTrue(block.contains("HISTORIAL RECIENTE PERSISTENTE"))
+        assertTrue(block.contains("Tú: Hola Nova"))
+    }
+
+    @Test
+    fun liveSetupIncludesLocalMemoryToolsAndInjectedContext() {
+        val raw = GeminiLiveProtocol.buildSetupJson(
+            userName = "Richie",
+            voiceName = "Leda",
+            laptopConnected = false,
+            memoryContext = "MEMORIA LOCAL PERMANENTE DEL CELULAR:\n- horario: Revisa Bitcoin a las 8am",
+        )
+        val root = JSONObject(raw)
+        val setup = root.getJSONObject("setup")
+        val sysText = setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(sysText.contains("save_memory"))
+        assertTrue(sysText.contains("Revisa Bitcoin a las 8am"))
+
+        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val names = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }
+        assertTrue("save_memory" in names)
+        assertTrue("recall_memory" in names)
+    }
+
+    @Test
+    fun laptopBridgeBlocksMemorySyncWhenDisconnected() {
+        val bridge = LaptopBridgeClient()
+        assertFalse(bridge.pushMemoryToLaptop(MobileMemoryRecord(key = "k1", content = "v1")))
+        val fetchRes = bridge.fetchLaptopMemories()
+        assertTrue(fetchRes.isFailure)
     }
 }

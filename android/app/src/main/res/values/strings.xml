@@ -6,6 +6,7 @@
     <string name="bridge_subtitle_disconnected">Modo autónomo en tu celular — laptop desconectada</string>
     <string name="btn_connect_laptop">Conectar con laptop</string>
     <string name="btn_disconnect_laptop">Desconectar laptop</string>
+    <string name="btn_sync_memory">🔄 Sincronizar memoria</string>
     <string name="btn_stop_laptop">■ STOP Laptop</string>
     <string name="btn_talk_start">🎙 Hablar con NOVA</string>
     <string name="btn_talk_stop">⏹ Detener voz</string>

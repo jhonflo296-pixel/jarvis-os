@@ -36,6 +36,7 @@ class GeminiLiveClient(
     private val onStatusChange: (String) -> Unit,
     private val onTranscript: (speaker: String, text: String) -> Unit,
     private val onActiveChanged: (Boolean) -> Unit,
+    private val memoryContextProvider: () -> String = { "" },
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -103,6 +104,7 @@ class GeminiLiveClient(
                         userName = userName,
                         voiceName = voiceName,
                         laptopConnected = laptopBridge.isConnected(),
+                        memoryContext = memoryContextProvider(),
                     )
                     webSocket.send(setupJson)
                 }
@@ -180,7 +182,11 @@ class GeminiLiveClient(
             try {
                 val url =
                     "https://generativelanguage.googleapis.com/v1beta/models/${GeminiLiveProtocol.TEXT_MODEL}:generateContent"
-                val sysText = GeminiLiveProtocol.buildSystemInstruction(userName, laptopBridge.isConnected())
+                val sysText = GeminiLiveProtocol.buildSystemInstruction(
+                    userName,
+                    laptopBridge.isConnected(),
+                    memoryContextProvider(),
+                )
                 val bodyJson = JSONObject()
                     .put(
                         "systemInstruction",

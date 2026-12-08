@@ -14,6 +14,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -39,6 +40,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtModeBadge: TextView
     private lateinit var txtBridgeStatus: TextView
     private lateinit var btnToggleLaptop: Button
+    private lateinit var layoutBridgeActions: LinearLayout
+    private lateinit var btnSyncMemory: Button
     private lateinit var btnStopLaptop: Button
     private lateinit var btnVoiceOrb: Button
     private lateinit var txtVoiceStatus: TextView
@@ -74,6 +77,8 @@ class MainActivity : AppCompatActivity() {
         txtModeBadge = findViewById(R.id.txtModeBadge)
         txtBridgeStatus = findViewById(R.id.txtBridgeStatus)
         btnToggleLaptop = findViewById(R.id.btnToggleLaptop)
+        layoutBridgeActions = findViewById(R.id.layoutBridgeActions)
+        btnSyncMemory = findViewById(R.id.btnSyncMemory)
         btnStopLaptop = findViewById(R.id.btnStopLaptop)
         btnVoiceOrb = findViewById(R.id.btnVoiceOrb)
         txtVoiceStatus = findViewById(R.id.txtVoiceStatus)
@@ -85,6 +90,7 @@ class MainActivity : AppCompatActivity() {
 
         btnSettings.setOnClickListener { showSettingsDialog(connectAfterSave = false) }
         btnToggleLaptop.setOnClickListener { onToggleLaptopClicked() }
+        btnSyncMemory.setOnClickListener { onSyncMemoryClicked() }
         btnStopLaptop.setOnClickListener { onStopLaptopClicked() }
         btnVoiceOrb.setOnClickListener { onVoiceOrbClicked() }
         btnSend.setOnClickListener { submitTypedPrompt() }
@@ -146,11 +152,35 @@ class MainActivity : AppCompatActivity() {
             res.onSuccess { health ->
                 controller.appendChatLine(
                     "Sistema",
-                    "Puente híbrido conectado manualmente a ${health.baseUrl} (modo ${health.mode}).",
+                    "Puente híbrido conectado manualmente a ${health.baseUrl} (modo ${health.mode}). Si quieres compartir recuerdos, toca '🔄 Sincronizar memoria'.",
                 )
                 controller.reconnectIfVoiceActive()
             }.onFailure {
                 controller.appendChatLine("Sistema", laptopBridge.lastError.ifEmpty { "No se pudo conectar con la laptop." })
+            }
+        }
+    }
+
+    private fun onSyncMemoryClicked() {
+        if (!laptopBridge.isConnected()) {
+            controller.appendChatLine("Sistema", "Toca primero 'Conectar con laptop' para sincronizar memoria manualmente.")
+            return
+        }
+        btnSyncMemory.isEnabled = false
+        btnSyncMemory.text = "Sincronizando…"
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                controller.syncMemoryManuallyWithLaptop()
+            }
+            btnSyncMemory.isEnabled = true
+            btnSyncMemory.text = getString(R.string.btn_sync_memory)
+            res.onSuccess { summary ->
+                controller.appendChatLine("Sistema", summary)
+            }.onFailure { exc ->
+                controller.appendChatLine(
+                    "Sistema",
+                    "Error al sincronizar memoria: ${exc.message.orEmpty().take(120)}",
+                )
             }
         }
     }
@@ -203,12 +233,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBridgeUi() {
+        val memCount = try {
+            controller.memoryDb.countMemories()
+        } catch (_: Throwable) {
+            0
+        }
         if (laptopBridge.isConnected()) {
             txtModeBadge.text = getString(R.string.mode_hybrid_connected)
             txtModeBadge.setBackgroundResource(R.drawable.bg_pill_laptop)
-            txtBridgeStatus.text = "Conectado manualmente a ${laptopBridge.activeUrl}"
+            txtBridgeStatus.text = "Conectado manualmente a ${laptopBridge.activeUrl} · $memCount recuerdos locales"
             btnToggleLaptop.text = getString(R.string.btn_disconnect_laptop)
-            btnStopLaptop.visibility = View.VISIBLE
+            layoutBridgeActions.visibility = View.VISIBLE
         } else {
             txtModeBadge.text = getString(R.string.mode_phone_only)
             txtModeBadge.setBackgroundResource(R.drawable.bg_pill_phone)
@@ -216,10 +251,10 @@ class MainActivity : AppCompatActivity() {
                 if (laptopBridge.lastError.isNotEmpty()) {
                     laptopBridge.lastError
                 } else {
-                    getString(R.string.bridge_subtitle_disconnected)
+                    "Modo autónomo en tu celular ($memCount recuerdos locales) — laptop desconectada"
                 }
             btnToggleLaptop.text = getString(R.string.btn_connect_laptop)
-            btnStopLaptop.visibility = View.GONE
+            layoutBridgeActions.visibility = View.GONE
         }
     }
 
@@ -228,6 +263,7 @@ class MainActivity : AppCompatActivity() {
         val editApiKey = view.findViewById<EditText>(R.id.editApiKey)
         val spinnerVoice = view.findViewById<Spinner>(R.id.spinnerVoice)
         val spinnerGain = view.findViewById<Spinner>(R.id.spinnerGain)
+        val btnOverlay = view.findViewById<Button>(R.id.btnOverlayPermission)
         val btnBattery = view.findViewById<Button>(R.id.btnBatteryUnrestricted)
         val editUserName = view.findViewById<EditText>(R.id.editUserName)
         val editLaptopUrl = view.findViewById<EditText>(R.id.editLaptopUrl)
@@ -249,6 +285,11 @@ class MainActivity : AppCompatActivity() {
             .minByOrNull { kotlin.math.abs(JarvisPrefs.VOICE_GAIN_OPTIONS[it].second - prefs.voiceGain) } ?: 1
         spinnerGain.setSelection(curGainIdx)
 
+        if (Settings.canDrawOverlays(this)) {
+            btnOverlay.text = "✓ Mostrar sobre otras apps activo"
+        }
+        btnOverlay.setOnClickListener { openOverlayPermissionSettings() }
+
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (pm.isIgnoringBatteryOptimizations(packageName)) {
             btnBattery.text = "✓ Segundo plano sin restricciones activo"
@@ -268,12 +309,28 @@ class MainActivity : AppCompatActivity() {
                 prefs.userName = editUserName.text.toString()
                 prefs.laptopUrl = editLaptopUrl.text.toString()
                 prefs.laptopToken = editLaptopToken.text.toString()
+                updateBridgeUi()
                 if (connectAfterSave && prefs.laptopUrl.isNotEmpty() && prefs.laptopToken.isNotEmpty()) {
                     performManualLaptopConnect()
                 }
             }
             .setNegativeButton("Cancelar", null)
             .show()
+    }
+
+    private fun openOverlayPermissionSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun openBatteryUnrestrictedSettings() {

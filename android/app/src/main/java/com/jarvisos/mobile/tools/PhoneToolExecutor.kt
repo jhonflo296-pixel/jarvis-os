@@ -5,19 +5,24 @@ import android.content.Intent
 import android.net.Uri
 import android.os.BatteryManager
 import android.provider.AlarmClock
+import android.provider.Settings
 import com.jarvisos.mobile.bridge.LaptopBridgeClient
+import com.jarvisos.mobile.memory.NovaMemoryDb
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.time.LocalTime
 
 /**
- * Executes native Android device actions directly on the phone, completely
- * independent of the laptop, plus optional opt-in delegation when the user
- * has manually enabled the laptop bridge.
+ * Executes native Android device actions + local persistent memory operations,
+ * and checks `Settings.canDrawOverlays` so background app launches work reliably
+ * on Android 10–15 once the user grants "Mostrar sobre otras apps".
  */
 class PhoneToolExecutor(
     private val context: Context,
     private val laptopBridge: LaptopBridgeClient,
+    private val memoryDb: NovaMemoryDb,
 ) {
     fun execute(toolName: String, args: JSONObject): JSONObject {
         return when (toolName) {
@@ -33,6 +38,8 @@ class PhoneToolExecutor(
                 message = args.optString("message"),
             )
             "dial_number" -> dialNumber(args.optString("phone_number"))
+            "save_memory" -> saveMemory(args.optString("topic"), args.optString("content"))
+            "recall_memory" -> recallMemory(args.optString("query"))
             "device_status" -> deviceStatus()
             "execute_laptop_mission" -> executeLaptopMission(args.optString("instruction"))
             "stop_laptop" -> stopLaptop()
@@ -40,13 +47,51 @@ class PhoneToolExecutor(
         }
     }
 
+    private fun saveMemory(topic: String, content: String): JSONObject {
+        val cleanContent = content.trim()
+        if (cleanContent.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "Falta el contenido a guardar en memoria.")
+        }
+        val rec = memoryDb.upsertMemory(
+            key = topic,
+            content = cleanContent,
+            layer = "semantic",
+            source = "mobile",
+            synced = false,
+        )
+        return JSONObject()
+            .put("ok", true)
+            .put("key", rec.key)
+            .put("content", rec.content)
+            .put("total_memories", memoryDb.countMemories())
+    }
+
+    private fun recallMemory(query: String): JSONObject {
+        val items = memoryDb.queryMemories(query, limit = 12)
+        val arr = JSONArray()
+        for (m in items) {
+            arr.put(
+                JSONObject()
+                    .put("key", m.key)
+                    .put("content", m.content)
+                    .put("source", m.source),
+            )
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("count", items.size)
+            .put("memories", arr)
+    }
+
     private fun openAndroidApp(rawName: String): JSONObject {
-        val query = rawName.trim().lowercase()
+        val query = foldAccents(rawName).lowercase().trim()
         if (query.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "Indica el nombre de la aplicación.")
         }
+        val overlayOk = Settings.canDrawOverlays(context)
         val pm = context.packageManager
         val knownPackages = listOf(
+            "whatsapp business" to "com.whatsapp.w4b",
             "whatsapp" to "com.whatsapp",
             "chrome" to "com.android.chrome",
             "youtube" to "com.google.android.youtube",
@@ -59,42 +104,42 @@ class PhoneToolExecutor(
             "instagram" to "com.instagram.android",
             "tiktok" to "com.zhiliaoapp.musically",
             "camara" to "com.android.camera",
-            "cámara" to "com.android.camera",
             "calculadora" to "com.google.android.calculator",
             "reloj" to "com.google.android.deskclock",
             "ajustes" to "com.android.settings",
             "configuracion" to "com.android.settings",
-            "configuración" to "com.android.settings",
         )
         for ((alias, pkg) in knownPackages) {
             if (query.contains(alias)) {
                 val launch = pm.getLaunchIntentForPackage(pkg)
                 if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(launch)
-                    return JSONObject().put("ok", true).put("opened", pkg).put("app_name", rawName)
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    return startActivitySafely(launch, overlayOk)
+                        .put("opened", pkg)
+                        .put("app_name", rawName)
                 }
             }
         }
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = pm.queryIntentActivities(launcherIntent, 0)
         val match = resolved.firstOrNull { info ->
-            val label = info.loadLabel(pm).toString().lowercase()
+            val label = foldAccents(info.loadLabel(pm).toString()).lowercase()
             label == query || label.contains(query) || query.contains(label)
         }
         if (match != null) {
             val pkg = match.activityInfo.packageName
             val launch = pm.getLaunchIntentForPackage(pkg)
             if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-                return JSONObject()
-                    .put("ok", true)
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                return startActivitySafely(launch, overlayOk)
                     .put("opened", pkg)
                     .put("app_name", match.loadLabel(pm).toString())
             }
         }
-        return JSONObject().put("ok", false).put("error", "No encontré la aplicación '$rawName' en el celular.")
+        return JSONObject()
+            .put("ok", false)
+            .put("overlay_permission_granted", overlayOk)
+            .put("error", "No encontré la aplicación '$rawName' en el celular.")
     }
 
     private fun openUrl(rawUrl: String): JSONObject {
@@ -105,14 +150,10 @@ class PhoneToolExecutor(
         if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
             clean = "https://$clean"
         }
-        return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            JSONObject().put("ok", true).put("url", clean)
-        } catch (exc: Exception) {
-            JSONObject().put("ok", false).put("error", exc.message ?: "No se pudo abrir el enlace.")
-        }
+        val overlayOk = Settings.canDrawOverlays(context)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return startActivitySafely(intent, overlayOk).put("url", clean)
     }
 
     private fun setAlarm(hour: Int, minute: Int, label: String): JSONObject {
@@ -136,24 +177,19 @@ class PhoneToolExecutor(
     private fun openWhatsAppChat(phoneOrContact: String, message: String): JSONObject {
         val digits = phoneOrContact.filter { it.isDigit() }
         val encoded = URLEncoder.encode(message.trim(), "UTF-8")
-        return try {
-            val intent = if (digits.length >= 6) {
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits?text=$encoded"))
-            } else {
-                Intent(Intent.ACTION_SEND)
-                    .setType("text/plain")
-                    .setPackage("com.whatsapp")
-                    .putExtra(Intent.EXTRA_TEXT, message.trim())
-            }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            JSONObject()
-                .put("ok", true)
-                .put("target", phoneOrContact)
-                .put("note", "Se abrió WhatsApp en el celular para revisar/confirmar.")
-        } catch (exc: Exception) {
-            JSONObject().put("ok", false).put("error", exc.message ?: "No se pudo abrir WhatsApp.")
+        val overlayOk = Settings.canDrawOverlays(context)
+        val intent = if (digits.length >= 6) {
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits?text=$encoded"))
+        } else {
+            Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .setPackage("com.whatsapp")
+                .putExtra(Intent.EXTRA_TEXT, message.trim())
         }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return startActivitySafely(intent, overlayOk)
+            .put("target", phoneOrContact)
+            .put("note", "Se abrió WhatsApp en el celular para revisar/confirmar.")
     }
 
     private fun dialNumber(phoneNumber: String): JSONObject {
@@ -161,13 +197,38 @@ class PhoneToolExecutor(
         if (clean.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "Número telefónico vacío.")
         }
+        val overlayOk = Settings.canDrawOverlays(context)
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return startActivitySafely(intent, overlayOk).put("dialed", clean)
+    }
+
+    private fun startActivitySafely(intent: Intent, overlayOk: Boolean): JSONObject {
         return try {
-            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            JSONObject().put("ok", true).put("dialed", clean)
+            JSONObject()
+                .put("ok", true)
+                .put("overlay_permission_granted", overlayOk)
+                .apply {
+                    if (!overlayOk) {
+                        put(
+                            "hint",
+                            "Si estabas fuera de NOVA y no se abrió la app, activa 'Mostrar sobre otras apps' en Ajustes (⚙) de NOVA.",
+                        )
+                    }
+                }
         } catch (exc: Exception) {
-            JSONObject().put("ok", false).put("error", exc.message ?: "No se pudo abrir el marcador.")
+            JSONObject()
+                .put("ok", false)
+                .put("overlay_permission_granted", overlayOk)
+                .put(
+                    "error",
+                    if (!overlayOk) {
+                        "Android bloqueó abrir la app en segundo plano. Activa 'Mostrar sobre otras apps' en Ajustes (⚙) de NOVA."
+                    } else {
+                        exc.message ?: "No se pudo abrir la aplicación."
+                    },
+                )
         }
     }
 
@@ -179,6 +240,8 @@ class PhoneToolExecutor(
             .put("ok", true)
             .put("battery_percent", pct)
             .put("local_time", String.format("%02d:%02d", now.hour, now.minute))
+            .put("saved_memories_count", memoryDb.countMemories())
+            .put("overlay_permission_granted", Settings.canDrawOverlays(context))
             .put("laptop_connected", laptopBridge.isConnected())
             .put("laptop_url", laptopBridge.activeUrl)
     }
@@ -204,5 +267,10 @@ class PhoneToolExecutor(
         }
         val stopped = laptopBridge.stopLaptop()
         return JSONObject().put("ok", stopped)
+    }
+
+    private fun foldAccents(value: String): String {
+        return Normalizer.normalize(value, Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
     }
 }

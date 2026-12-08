@@ -14,17 +14,24 @@ object GeminiLiveProtocol {
     const val LIVE_WS_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-    fun buildSystemInstruction(userName: String, laptopConnected: Boolean): String {
+    fun buildSystemInstruction(
+        userName: String,
+        laptopConnected: Boolean,
+        memoryContext: String = "",
+    ): String {
         val cleanName = userName.trim().ifEmpty { "Richie" }
         val modeBlock = if (laptopConnected) {
             "MODO HÍBRIDO ACTIVO (CELULAR + LAPTOP CONECTADA): Puedes controlar el celular con herramientas locales Y también delegar tareas en la PC/laptop del usuario mediante `execute_laptop_mission` o detenerla con `stop_laptop`."
         } else {
             "MODO SOLO CELULAR (AUTÓNOMO): La laptop está DESCONECTADA manualmente por el usuario. Atiende todo desde el celular con tus herramientas nativas; si piden una acción exclusiva de la PC, indica brevemente que deben tocar 'Conectar con laptop'."
         }
+        val memBlock = if (memoryContext.isNotBlank()) "\n\n$memoryContext" else ""
         return (
             "Eres NOVA en versión móvil Android para $cleanName. Responde siempre en español natural, cálido y directo (usa concordancia femenina cuando aplique). " +
                 "$modeBlock " +
-                "Regla de ejecución en cascada: si el usuario pide varias acciones seguidas (por ejemplo abrir una app, enlace o ejecutar un flujo), lanza la herramienta directo sin narración intermedia innecesaria y confirma brevemente al terminar ('Listo' o lo realizado)."
+                "Memoria permanente local: cuando el usuario te enseñe un dato, regla, gusto o pida 'recuerda/aprende esto', llama de inmediato a `save_memory(topic=..., content=...)`. Cuando pregunte qué recuerdas o necesites contexto previo, llama a `recall_memory(query=...)`. " +
+                "Regla de ejecución en cascada: si el usuario pide varias acciones seguidas (por ejemplo abrir una app, enlace o ejecutar un flujo), lanza la herramienta directo sin narración intermedia innecesaria y confirma brevemente al terminar ('Listo' o lo realizado)." +
+                memBlock
             )
     }
 
@@ -83,8 +90,29 @@ object GeminiLiveProtocol {
         )
         decls.put(
             fn(
+                name = "save_memory",
+                description = "Guarda de forma permanente en la base local del celular una regla, preferencia, contacto, dato o aprendizaje.",
+                props = JSONObject()
+                    .put("topic", JSONObject().put("type", "STRING").put("description", "Tema o clave corta."))
+                    .put("content", JSONObject().put("type", "STRING").put("description", "Contenido exacto a recordar.")),
+                required = listOf("content"),
+            ),
+        )
+        decls.put(
+            fn(
+                name = "recall_memory",
+                description = "Busca conocimientos, reglas o datos guardados previamente en la memoria local del celular.",
+                props = JSONObject().put(
+                    "query",
+                    JSONObject().put("type", "STRING").put("description", "Palabra clave a buscar (vacío para recientes)."),
+                ),
+                required = emptyList(),
+            ),
+        )
+        decls.put(
+            fn(
                 name = "device_status",
-                description = "Consulta batería del celular, hora local y si la laptop está conectada manualmente.",
+                description = "Consulta batería del celular, hora local, cantidad de recuerdos locales y si tiene permiso para abrir apps en segundo plano.",
                 props = JSONObject(),
                 required = emptyList(),
             ),
@@ -117,6 +145,7 @@ object GeminiLiveProtocol {
         userName: String,
         voiceName: String,
         laptopConnected: Boolean,
+        memoryContext: String = "",
     ): String {
         val cleanVoice = voiceName.trim().ifEmpty { "Leda" }
         val speechConfig = JSONObject()
@@ -148,7 +177,12 @@ object GeminiLiveProtocol {
             .put("generationConfig", genConfig)
             .put(
                 "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", buildSystemInstruction(userName, laptopConnected)))),
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put("text", buildSystemInstruction(userName, laptopConnected, memoryContext)),
+                    ),
+                ),
             )
             .put(
                 "tools",
