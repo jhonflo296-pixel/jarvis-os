@@ -257,6 +257,14 @@ class JarvisMainWindow(QMainWindow):
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
 
+        cur_call_mode = str(getattr(runtime.voice, "call_audio_mode", "auto") or "auto").lower()
+        self.btn_call_audio = QPushButton(self._call_audio_label(cur_call_mode))
+        self.btn_call_audio.setToolTip(
+            "Escucha las voces de los demás participantes en llamadas de PC (Meet, Zoom, Teams, Discord, WhatsApp) vía WASAPI loopback sin eco propio."
+        )
+        self.btn_call_audio.clicked.connect(self._cycle_call_audio_mode)
+        top_bar.addWidget(self.btn_call_audio)
+
         self.btn_screen = QPushButton("👁 PANTALLA ON" if runtime.capture.screen_enabled else "👁 PANTALLA OFF")
         self.btn_screen.clicked.connect(self._toggle_screen)
         top_bar.addWidget(self.btn_screen)
@@ -1073,6 +1081,24 @@ class JarvisMainWindow(QMainWindow):
         for sp in tools:
             lines.append(f"  - [{sp.risk_level.value}] {sp.name}: {sp.description}")
         self.eco_view.setPlainText("\n".join(lines))
+
+    @staticmethod
+    def _call_audio_label(mode: str) -> str:
+        low = (mode or "auto").strip().lower()
+        if low == "on":
+            return "📞 LLAMADAS: SIEMPRE ON"
+        if low == "off":
+            return "📞 LLAMADAS: OFF"
+        return "📞 LLAMADAS: AUTO"
+
+    def _cycle_call_audio_mode(self) -> None:
+        order = ("auto", "on", "off")
+        cur = str(getattr(self.runtime.voice, "call_audio_mode", "auto") or "auto").lower()
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+        chosen = self.runtime.voice.set_call_audio_mode(nxt)
+        self.btn_call_audio.setText(self._call_audio_label(chosen))
+        if self.runtime.live_voice is not None:
+            self.runtime.live_voice._sync_loopback_state(force=True)
 
     def _toggle_mute(self) -> None:
         new_state = not self.runtime.voice.gate.muted

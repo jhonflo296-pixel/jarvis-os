@@ -247,6 +247,7 @@ class VoiceConfigUpdateBody(BaseModel):
     fallback_voice_name: str = ""
     turn_sensitivity: str = ""
     mood: str = ""
+    call_audio_mode: str = ""
 
 
 class CognitionAuditBody(BaseModel):
@@ -1076,6 +1077,10 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             runtime.voice.set_fallback_voice(body.fallback_voice_name.strip())
         if body.turn_sensitivity.strip():
             runtime.voice.set_turn_sensitivity(body.turn_sensitivity.strip())
+        if body.call_audio_mode.strip() and hasattr(runtime.voice, "set_call_audio_mode"):
+            runtime.voice.set_call_audio_mode(body.call_audio_mode.strip())
+            if runtime.live_voice is not None:
+                runtime.live_voice._sync_loopback_state(force=True)
         if body.mood.strip():
             runtime.voice.set_mood(body.mood.strip())
             ra = getattr(runtime, "realtime_adapter", None)

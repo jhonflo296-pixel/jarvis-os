@@ -20,6 +20,8 @@ from google.genai import types
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
 from jarvis.vision.capture import get_foreground_window_title
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
+from jarvis.voice.loopback import WindowsWasapiLoopbackCapture, detect_active_pc_call, mix_pcm16_frames
+from jarvis.voice.vad import AdaptiveVoiceGate
 
 if TYPE_CHECKING:
     from jarvis.app import JarvisRuntime
@@ -1405,6 +1407,27 @@ class LiveVoiceBridge:
         self._reconnecting_until: float = 0.0
         self._last_active_voice_label: str = ""
         self._http_client: httpx.Client | None = None
+        self._meet_gate = AdaptiveVoiceGate(
+            base_floor=25.0,
+            min_speech_rms=42.0,
+            barge_in_rms=520.0,
+            tail_seconds=0.05,
+            barge_in_frames_required=2,
+            hangover_seconds=0.35,
+            echo_coupling=0.0,
+        )
+        self._loopback_gate = AdaptiveVoiceGate(
+            base_floor=25.0,
+            min_speech_rms=42.0,
+            barge_in_rms=99999.0,
+            tail_seconds=0.45,
+            barge_in_frames_required=99,
+            hangover_seconds=0.35,
+            echo_coupling=0.0,
+        )
+        self._loopback = WindowsWasapiLoopbackCapture()
+        self._active_call_app: str = ""
+        self._last_call_probe_ts: float = 0.0
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
 
@@ -1624,6 +1647,10 @@ class LiveVoiceBridge:
         except Exception:
             pass
         self.interrupt_audio()
+        try:
+            self._loopback.stop()
+        except Exception:
+            pass
         try:
             bus = getattr(self.runtime, "event_bus", None)
             if bus is not None and self._meet_sub_id is not None:
@@ -2170,6 +2197,84 @@ class LiveVoiceBridge:
                         consecutive_failures += 1
                         await asyncio.sleep(delay)
 
+    def _sync_loopback_state(self, *, force: bool = False) -> bool:
+        """Starts or stops Windows WASAPI call-audio loopback based on mode ('auto'|'on'|'off') and open call apps."""
+        now = time.monotonic()
+        if not force and (now - self._last_call_probe_ts) < 1.5:
+            return self._loopback.running
+        self._last_call_probe_ts = now
+
+        bridge = self._meet_bridge()
+        if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
+            if self._loopback.running:
+                self._loopback.stop()
+            self._active_call_app = "Google Meet (puente WebRTC)"
+            return False
+
+        mode = str(getattr(self.runtime.voice, "call_audio_mode", "auto") or "auto").strip().lower()
+        if mode == "off":
+            if self._loopback.running:
+                self._loopback.stop()
+            self._active_call_app = ""
+            return False
+
+        if mode == "on":
+            if not self._loopback.running:
+                self._loopback.start()
+            self._active_call_app = self._active_call_app or "Audio PC (siempre activo)"
+            return self._loopback.running
+
+        tab_title = ""
+        tab_url = ""
+        perc = getattr(self.runtime, "perception", None)
+        if perc is not None and hasattr(perc, "context_store"):
+            try:
+                snap = perc.context_store.snapshot()
+                browser_ctx = snap.get("browser") or {}
+                tab_title = str(browser_ctx.get("active_tab_title") or "")
+                tab_url = str(browser_ctx.get("active_tab_url") or "")
+            except Exception:
+                pass
+        in_call, matched_app = detect_active_pc_call(active_tab_title=tab_title, active_tab_url=tab_url)
+        if in_call:
+            self._active_call_app = matched_app
+            if not self._loopback.running:
+                self._loopback.start()
+            return self._loopback.running
+        if self._loopback.running:
+            self._loopback.stop()
+        self._active_call_app = ""
+        return False
+
+    def _mix_loopback_into_mic_frame(
+        self,
+        mic_chunk: bytes,
+        *,
+        now: float | None = None,
+    ) -> tuple[bytes, bool]:
+        """
+        Mixes PC call remote-speaker audio (WASAPI loopback) into the single 16 kHz mic clock
+        while strictly suppressing NOVA's own local speaker playback to prevent self-echo loops.
+        """
+        if not self._loopback.running:
+            return mic_chunk, False
+        ts = now if now is not None else time.monotonic()
+        gate = self.runtime.voice.gate
+        if gate.is_speaking or (ts - float(gate.last_tts_ts or 0.0)) < 0.45:
+            # Discard loopback buffer during NOVA's own local speaker output so NOVA never hears herself
+            self._loopback.clear()
+            return mic_chunk, False
+        lb_raw = self._loopback.pop_frame_nowait()
+        if not lb_raw:
+            return mic_chunk, False
+        lb_filtered, lb_speech, _ = self._loopback_gate.process_frame(lb_raw, now=ts)
+        if not lb_speech:
+            return mic_chunk, False
+        self._last_user_audio_ts = ts
+        if self._pending_user_speech_since is not None:
+            self._pending_user_speech_since = ts
+        return mix_pcm16_frames(mic_chunk, lb_filtered), True
+
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
         loop = asyncio.get_running_loop()
         audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
@@ -2261,7 +2366,11 @@ class LiveVoiceBridge:
                         chunk = await audio_in_q.get()
                         bridge = self._meet_bridge()
                         if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
+                            if self._loopback.running:
+                                self._loopback.stop()
                             continue
+                        self._sync_loopback_state()
+                        chunk, _lb_used = self._mix_loopback_into_mic_frame(chunk)
                         try:
                             async with send_lock:
                                 await session.send_realtime_input(
@@ -2273,8 +2382,10 @@ class LiveVoiceBridge:
                             ws_err = exc
                             raise
             except asyncio.CancelledError:
+                self._loopback.stop()
                 raise
             except Exception as exc:
+                self._loopback.stop()
                 if ws_err is not None:
                     raise ws_err
                 if mic_latency == "low":
@@ -2285,28 +2396,43 @@ class LiveVoiceBridge:
                 await asyncio.sleep(1.0)
 
     async def _stream_meet_audio(self, session: Any, send_lock: asyncio.Lock) -> None:
-        """Streams remote participant audio captured inside JARVIS's Google Meet tab straight to Gemini Live."""
+        """Streams remote participant audio captured inside NOVA's Google Meet tab straight to Gemini Live."""
+        silent_frame = b"\x00" * (320 * 2)
+        trailing_silence = 0
         while self.running:
             bridge = self._meet_bridge()
             if bridge is None or not bridge.is_active_in_call:
+                trailing_silence = 0
                 await asyncio.sleep(0.15)
                 continue
-            chunk = await asyncio.to_thread(bridge.pop_remote_pcm16k, 0.05)
+            chunk = await asyncio.to_thread(bridge.pop_remote_pcm16k, 0.04)
             if not chunk:
+                if trailing_silence > 0:
+                    trailing_silence -= 1
+                    async with send_lock:
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=silent_frame, mime_type="audio/pcm;rate=16000")
+                        )
                 continue
-            filtered, speech, barge_in = self.runtime.voice.gate.process_frame(chunk)
+            filtered, speech, barge_in = self._meet_gate.process_frame(chunk)
             if barge_in:
                 self.interrupt_audio(suppress_old_turn_s=1.40)
-            if not speech:
-                continue
-            now_sp = time.monotonic()
-            self._last_user_audio_ts = now_sp
-            if self._pending_user_speech_since is not None:
-                self._pending_user_speech_since = now_sp
-            async with send_lock:
-                await session.send_realtime_input(
-                    audio=types.Blob(data=filtered, mime_type="audio/pcm;rate=16000")
-                )
+            if speech:
+                trailing_silence = 42  # ~840 ms trailing silence so Gemini Live VAD detects end-of-turn cleanly
+                now_sp = time.monotonic()
+                self._last_user_audio_ts = now_sp
+                if self._pending_user_speech_since is not None:
+                    self._pending_user_speech_since = now_sp
+                async with send_lock:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=filtered, mime_type="audio/pcm;rate=16000")
+                    )
+            elif trailing_silence > 0:
+                trailing_silence -= 1
+                async with send_lock:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=silent_frame, mime_type="audio/pcm;rate=16000")
+                    )
 
     async def _stall_watchdog(self, _session: Any, _send_lock: asyncio.Lock) -> None:
         """Detects silent stalls, stuck unanswered turns, and performs seamless idle rotation for all-day availability."""

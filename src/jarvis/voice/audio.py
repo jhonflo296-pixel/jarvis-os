@@ -225,11 +225,13 @@ class VoiceSubsystem:
         turn_sensitivity: str = "balanced",
         mood: str = "natural_expresiva",
         fallback_voice_name: str = "Microsoft Sabina Desktop",
+        call_audio_mode: str = "auto",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
+        self.call_audio_mode = self._normalize_call_audio_mode(call_audio_mode)  # auto | on | off
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -252,6 +254,8 @@ class VoiceSubsystem:
                     self.speech_pitch = str(saved["speech_pitch"])
                 if (saved or {}).get("turn_sensitivity"):
                     loaded_sens = str(saved["turn_sensitivity"])
+                if (saved or {}).get("call_audio_mode"):
+                    self.call_audio_mode = self._normalize_call_audio_mode(str(saved["call_audio_mode"]))
             except Exception:
                 pass
         self.voice_name = initial_voice
@@ -298,6 +302,7 @@ class VoiceSubsystem:
                             "speech_rate": self.speech_rate,
                             "speech_pitch": self.speech_pitch,
                             "turn_sensitivity": self.turn_detector.sensitivity,
+                            "call_audio_mode": self.call_audio_mode,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -404,11 +409,26 @@ class VoiceSubsystem:
             self.listen_mode = norm
         return self.listen_mode
 
+    @staticmethod
+    def _normalize_call_audio_mode(mode: str) -> str:
+        raw = (mode or "auto").strip().lower()
+        if raw in ("on", "always", "siempre", "true", "activo", "activar"):
+            return "on"
+        if raw in ("off", "false", "desactivar", "inactivo", "apagado"):
+            return "off"
+        return "auto"
+
+    def set_call_audio_mode(self, mode: str) -> str:
+        self.call_audio_mode = self._normalize_call_audio_mode(mode)
+        self._save_voice_prefs()
+        return self.call_audio_mode
+
     def status(self) -> dict[str, Any]:
         out_snap = self.output_coordinator.snapshot()
         return {
             "audio_hardware_available": self.devices.get("available", False),
             "listen_mode": self.listen_mode,
+            "call_audio_mode": self.call_audio_mode,
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
             "fallback_voice_name": self.fallback_voice_name,

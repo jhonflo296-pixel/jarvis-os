@@ -32,6 +32,8 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
   window.__jarvisLastRosterHash = "";
   window.__jarvisRemoteAudioNodes = new WeakSet();
   window.__jarvisAttachedTracks = new WeakSet();
+  window.__jarvisPeerConns = [];
+  window.__jarvisHiddenSinks = [];
 
   const _emit = (payload) => {
     try {
@@ -232,7 +234,7 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
           sumSq += iv * iv;
         }
         const rms = Math.sqrt(sumSq / Math.max(1, n));
-        if (rms < 20.0) return;
+        if (rms < 10.0) return;
         const u8 = new Uint8Array(ab);
         let bin = "";
         for (let i = 0; i < u8.length; i++) {
@@ -266,6 +268,26 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
       window.__jarvisAttachedTracks.add(track);
       const { ctx, mixer } = _ensureInGraph();
       const ms = new MediaStream([track]);
+      // Chromium bug workaround: remote WebRTC MediaStreamAudioSourceNode stays silent
+      // unless the stream is also attached to a muted playing <audio> element.
+      try {
+        const sink = document.createElement("audio");
+        sink.muted = true;
+        sink.autoplay = true;
+        sink.srcObject = ms;
+        sink.style.display = "none";
+        if (document.body) {
+          document.body.appendChild(sink);
+        }
+        sink.play().catch(() => {});
+        window.__jarvisHiddenSinks.push(sink);
+        track.addEventListener("ended", () => {
+          try {
+            sink.srcObject = null;
+            if (sink.parentNode) sink.parentNode.removeChild(sink);
+          } catch (_e) {}
+        });
+      } catch (_e) {}
       const src = ctx.createMediaStreamSource(ms);
       src.connect(mixer);
       window.__jarvisRemoteTracksCount = (window.__jarvisRemoteTracksCount || 0) + 1;
@@ -281,6 +303,7 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
     window.RTCPeerConnection = function (...args) {
       const pc = new OrigPC(...args);
       try {
+        window.__jarvisPeerConns.push(pc);
         pc.addEventListener("track", (ev) => {
           if (ev && ev.track && ev.track.kind === "audio") {
             _attachRemoteTrack(ev.track);
@@ -363,6 +386,22 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
       captionText = ((lastCap.innerText || lastCap.textContent || "") + "").trim().slice(-280);
     }
 
+    // Resume suspended WebAudio context and attach any remote receiver tracks from active RTCPeerConnections
+    if (window.__jarvisInCtx && window.__jarvisInCtx.state === "suspended") {
+      window.__jarvisInCtx.resume().catch(() => {});
+    }
+    for (const pc of window.__jarvisPeerConns || []) {
+      try {
+        if (pc && typeof pc.getReceivers === "function") {
+          for (const rcv of pc.getReceivers()) {
+            if (rcv && rcv.track && rcv.track.kind === "audio" && rcv.track.readyState === "live") {
+              _attachRemoteTrack(rcv.track);
+            }
+          }
+        }
+      } catch (_e) {}
+    }
+
     // Also inspect any newly created <audio>/<video> media elements for remote WebRTC audio
     for (const el of document.querySelectorAll("audio, video")) {
       try {
@@ -371,8 +410,7 @@ JARVIS_WEBRTC_BRIDGE_JS = r"""
           for (const tr of tracks) {
             _attachRemoteTrack(tr);
           }
-          el.muted = false;
-          el.volume = 0.001; // Silence local Chrome playback so PC speakers don't echo
+          el.muted = true; // Silence local Chrome playback while MediaStreamTrack feeds WebAudio cleanly
           window.__jarvisRemoteAudioNodes.add(el);
         }
       } catch (_e) {}
@@ -886,14 +924,14 @@ class MeetParticipantBridge:
             }
         else:
             target = url or "https://meet.google.com"
-            port = self._ensure_browser(target)
-            ws_url = self._resolve_page_ws_url(port, target)
+            # Launch on about:blank first so RTCPeerConnection hook is installed BEFORE Meet loads
+            port = self._ensure_browser("about:blank")
+            ws_url = self._resolve_page_ws_url(port, "")
             self._start_cdp_worker(ws_url)
             self._inject_bridge()
-            if url:
-                self._cdp_call("Page.navigate", {"url": target})
-                time.sleep(max(1.5, min(5.0, float(lobby_wait_s))))
-                self._inject_bridge()
+            self._cdp_call("Page.navigate", {"url": target})
+            time.sleep(max(1.5, min(5.0, float(lobby_wait_s))))
+            self._inject_bridge()
             opts_json = json.dumps({
                 "participant_name": self._participant_name,
                 "mute_mic_on_join": bool(mute_mic_on_join),
