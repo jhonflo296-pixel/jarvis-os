@@ -112,7 +112,7 @@ def test_human_articulated_rig_expressions_spring_hair_and_gravity_drips() -> No
     assert float(np.mean(np.abs(bottom_a.astype(np.float32) - bottom_b.astype(np.float32)))) > 0.2
 
 
-def test_eyeball_only_gaze_zero_brow_distortion_and_hand_to_cheek_finger_rig(tmp_path: Path) -> None:
+def test_eyeball_only_gaze_continuous_arms_and_ten_finger_rig() -> None:
     eng = LivingHologramEngine()
     assert eng.has_image is True
 
@@ -175,24 +175,23 @@ def test_eyeball_only_gaze_zero_brow_distortion_and_hand_to_cheek_finger_rig(tmp
     assert abs(eng._head_yaw) > 2.5 and abs(eng._head_nod) > 0.8 and abs(eng._hair_swing) > 0.015
     assert _roi_diff(f_gaze_r, f_turn, 0.14 * IMAGE_AREA_H / eng.height, 0.34 * IMAGE_AREA_H / eng.height, 0.36, 0.64) > 2.0
 
-    # 3. Independent hand-to-cheek thinking pose ("a ver, déjame pensar")
+    # 3. Anti-severed-arm / anti-floating-hand test during thinking, greeting, and speaking
     trig = eng.notify_transcript("A ver, déjame pensar un momento", speaker="NOVA", now_t=5.2)
-    assert trig == "thinking_cheek"
+    assert trig == "thinking_poise"
     for k in range(1, 24):
         f_think = eng.render_frame(5.2 + k * 0.033, state="thinking", force_blink=0.0)
-    assert eng._rh_detach > 0.6
-    assert 0.54 <= eng._rh_pos_x <= 0.72 and 0.28 <= eng._rh_pos_y <= 0.44
-    cheek_diff = _roi_diff(
-        f_gaze_r,
-        f_think,
-        0.24 * IMAGE_AREA_H / eng.height,
-        0.41 * IMAGE_AREA_H / eng.height,
-        0.55,
-        0.72,
-    )
-    assert cheek_diff > 4.0
+    assert abs(eng._rh_lift) > 2.0
 
-    # 4. Individual 5-finger articulation varies dynamically during expressive speech
+    cy0, cy1 = int(0.26 * IMAGE_AREA_H), int(0.42 * IMAGE_AREA_H)
+    cx0, cx1 = int(0.64 * eng.width), int(0.74 * eng.width)
+    wy0, wy1 = int(0.73 * IMAGE_AREA_H), int(0.82 * IMAGE_AREA_H)
+    wx0, wx1 = int(0.76 * eng.width), int(0.84 * eng.width)
+    # Empty space beside right cheek MUST remain cleanly transparent (never a floating severed hand)
+    assert float(f_think[cy0:cy1, cx0:cx1, 3].mean()) < 12.0
+    # Right wrist cuff stays unbroken and opaque (never a dark arm cutoff)
+    assert float(f_think[wy0:wy1, wx0:wx1, 3].mean()) > 120.0
+
+    # 4. Individual 10-finger articulation + wrist continuity during expressive speech & greeting
     assert len(eng._lh_fingers) == 5 and len(eng._rh_fingers) == 5
     f_sp_a = eng.render_frame(
         6.10,
@@ -204,6 +203,8 @@ def test_eyeball_only_gaze_zero_brow_distortion_and_hand_to_cheek_finger_rig(tmp
         force_head_pitch_px=0.0,
         force_gesture="explain_open",
     )
+    assert float(f_sp_a[cy0:cy1, cx0:cx1, 3].mean()) < 12.0
+    assert float(f_sp_a[wy0:wy1, wx0:wx1, 3].mean()) > 120.0
     angles_a = list(eng._rh_fingers)
     for k in range(1, 10):
         f_sp_b = eng.render_frame(
@@ -216,9 +217,11 @@ def test_eyeball_only_gaze_zero_brow_distortion_and_hand_to_cheek_finger_rig(tmp
             force_head_pitch_px=0.0,
             force_gesture="point_idea",
         )
+    assert float(f_sp_b[cy0:cy1, cx0:cx1, 3].mean()) < 12.0
+    assert float(f_sp_b[wy0:wy1, wx0:wx1, 3].mean()) > 120.0
     angles_b = list(eng._rh_fingers)
     assert any(abs(a - b) > 0.03 for a, b in zip(angles_a, angles_b))
-    assert _roi_diff(f_sp_a, f_sp_b, 0.40 * IMAGE_AREA_H / eng.height, 0.75 * IMAGE_AREA_H / eng.height, 0.65, 0.96) > 1.0
+    assert _roi_diff(f_sp_a, f_sp_b, 0.45 * IMAGE_AREA_H / eng.height, 0.78 * IMAGE_AREA_H / eng.height, 0.72, 0.99) > 1.0
 
 
 def test_low_latency_voice_defaults_and_compatibility() -> None:
@@ -274,9 +277,9 @@ def test_voice_gate_output_level_and_desktop_hologram_widget(tmp_path: Path) -> 
             assert any("Tamaño del holograma" in t for t in menu_texts)
 
             rt.event_bus.publish("voice.transcript", {"speaker": "NOVA", "text": "A ver, déjame pensar bien esto"})
-            assert win.compact_orb.engine._semantic_gesture == "thinking_cheek"
+            assert win.compact_orb.engine._semantic_gesture == "thinking_poise"
             rt.event_bus.publish("voice.transcript", {"speaker": "NOVA", "text": "Hola buenos días, ¿en qué avanzamos?"})
-            assert win.compact_orb.engine._semantic_gesture == "greet_wave"
+            assert win.compact_orb.engine._semantic_gesture == "greet_open"
             win.restore_from_compact()
         finally:
             win._voice_timer.stop()

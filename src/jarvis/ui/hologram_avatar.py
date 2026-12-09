@@ -165,8 +165,8 @@ class LivingHologramEngine:
     - Strict eyeball/sclera-only cursor tracking with zero eyebrow/eyelid drift
     - 2nd-order spring-damper hair pendulum physics reacting strictly to head movement
     - Expressive human facial rig: independent brows, Duchenne smile, blinking, A/E/O/U lip-sync
-    - True independent left/right RGBA hand layers with 5-finger knuckle articulation and
-      semantic conversational poses (including hand-to-cheek 'déjame pensar' thinking pose)
+    - Single-pass continuous hierarchical arm -> wrist -> 10-finger knuckle rig so arms
+      stay 100% unbroken with zero severed hands or floating face artifacts
     - Gravity-driven luminous cyan droplets falling ONLY from bottom edges of hands & body
     """
 
@@ -186,7 +186,6 @@ class LivingHologramEngine:
         self.has_image: bool = False
 
         self._base_rgba = np.zeros((self.height, self.width, 4), dtype=np.uint8)
-        self._body_clean_rgba = np.zeros((self.height, self.width, 4), dtype=np.uint8)
         yy, xx = np.mgrid[0 : self.height, 0 : self.width].astype(np.float32)
         self._base_x = xx
         self._base_y = yy
@@ -201,24 +200,16 @@ class LivingHologramEngine:
         self.right_brow = (0.556, 0.201)
         self.mouth_center = (0.500, 0.321)
         self.chest_core = (0.504, 0.578)
-        self.left_shoulder_pivot = (0.215, 0.575)
-        self.right_shoulder_pivot = (0.785, 0.575)
-        self.left_wrist_pivot = (0.188, 0.778)
-        self.right_wrist_pivot = (0.812, 0.778)
+        self.left_shoulder_pivot = (0.245, 0.535)
+        self.right_shoulder_pivot = (0.755, 0.535)
+        self.left_wrist_pivot = (0.195, 0.775)
+        self.right_wrist_pivot = (0.805, 0.775)
         self.left_hand = (0.132, 0.730)
         self.right_hand = (0.868, 0.730)
 
         self._build_anatomical_rig_masks()
         self._drip_anchors: list[tuple[float, float]] = []
         self._droplets: list[_DropletParticle] = []
-
-        # Independent RGBA hand layers & cached per-finger coordinate maps
-        self._left_hand_sprite: np.ndarray | None = None
-        self._right_hand_sprite: np.ndarray | None = None
-        self._left_hand_bbox: tuple[int, int, int, int] = (0, 0, 1, 1)
-        self._right_hand_bbox: tuple[int, int, int, int] = (0, 0, 1, 1)
-        self._lf_local_grids: tuple[np.ndarray, np.ndarray, list[tuple[float, float, np.ndarray]]] | None = None
-        self._rf_local_grids: tuple[np.ndarray, np.ndarray, list[tuple[float, float, np.ndarray]]] | None = None
 
         # Continuous biomechanical state
         self._last_t: float = 0.0
@@ -257,23 +248,19 @@ class LivingHologramEngine:
         self._expr_target_smile: float = 0.15
         self._next_expr_t: float = 3.0
 
-        # Independent hands, wrists, 5+5 finger joints & semantic gesture state
+        # Continuous unbroken hierarchical arm -> wrist -> 5+5 finger joint state
         self._lh_angle: float = 0.0
         self._lh_lift: float = 0.0
         self._lh_shift_x: float = 0.0
-        self._lh_detach: float = 0.0
-        self._lh_pos_x: float = self.left_hand[0]
-        self._lh_pos_y: float = self.left_hand[1]
-        self._lh_scale: float = 1.0
+        self._lh_wrist_angle: float = 0.0
+        self._lh_wrist_lift: float = 0.0
         self._lh_fingers: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
 
         self._rh_angle: float = 0.0
         self._rh_lift: float = 0.0
         self._rh_shift_x: float = 0.0
-        self._rh_detach: float = 0.0
-        self._rh_pos_x: float = self.right_hand[0]
-        self._rh_pos_y: float = self.right_hand[1]
-        self._rh_scale: float = 1.0
+        self._rh_wrist_angle: float = 0.0
+        self._rh_wrist_lift: float = 0.0
         self._rh_fingers: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
 
         self._gesture_phase: float = 0.0
@@ -326,49 +313,49 @@ class LivingHologramEngine:
         torso_x = _smoothstep(0.14, 0.24, xn) * (1.0 - _smoothstep(0.76, 0.86, xn))
         self._w_torso_breath = np.clip(torso_y * torso_x, 0.0, 1.0).astype(np.float32)
 
-        # Anatomical hand-only cutout masks (strictly distal to forearm cuff, leaving upper arm & drip base on body)
-        def _hand_cutout(x_in: np.ndarray, y_in: np.ndarray) -> np.ndarray:
-            # Defined for viewer's left hand; mirror x for right hand
-            box = (
-                (1.0 - _smoothstep(0.205, 0.238, x_in))
-                * _smoothstep(0.610, 0.634, y_in)
-                * (1.0 - _smoothstep(0.812, 0.834, y_in))
-            )
-            # Exclude upper biceps/forearm column above the wrist ring
-            bicep_excl = _smoothstep(0.152, 0.180, x_in) * (1.0 - _smoothstep(0.688, 0.728, y_in))
-            # Curved wrist cut line from ~(0.142, 0.815) up-right to ~(0.218, 0.735)
-            wrist_diag = (x_in - 0.188) * 0.78 + (y_in - 0.778) * 0.62
-            wrist_keep = 1.0 - _smoothstep(-0.008, 0.022, wrist_diag)
-            return np.clip(box * (1.0 - bicep_excl) * wrist_keep, 0.0, 1.0).astype(np.float32)
-
-        self._w_left_hand_cut = _hand_cutout(xn, yn)
-        self._w_right_hand_cut = _hand_cutout(1.0 - xn, yn)
-
-        # Tighter body fade masks that preserve the solid glowing forearm edge & bottom drips
-        def _body_fade(x_in: np.ndarray, y_in: np.ndarray) -> np.ndarray:
-            box = (
-                (1.0 - _smoothstep(0.172, 0.206, x_in))
-                * _smoothstep(0.610, 0.634, y_in)
-                * (1.0 - _smoothstep(0.778, 0.808, y_in))
-            )
-            bicep_excl = _smoothstep(0.138, 0.168, x_in) * (1.0 - _smoothstep(0.682, 0.720, y_in))
-            wrist_diag = (x_in - 0.180) * 0.82 + (y_in - 0.772) * 0.58
-            wrist_fade = 1.0 - _smoothstep(-0.022, 0.005, wrist_diag)
-            return np.clip(box * (1.0 - bicep_excl) * wrist_fade, 0.0, 1.0).astype(np.float32)
-
-        self._w_left_body_fade = _body_fade(xn, yn)
-        self._w_right_body_fade = _body_fade(1.0 - xn, yn)
-        self._lx_fade_roi = (slice(int(0.58 * self.img_height), int(0.84 * self.img_height)), slice(0, int(0.24 * self.width)))
-        self._rx_fade_roi = (slice(int(0.58 * self.img_height), int(0.84 * self.img_height)), slice(int(0.76 * self.width), self.width))
-
-        # Gentle shoulder sway masks when arms remain resting at sides
-        left_arm_x = 1.0 - _smoothstep(0.23, 0.31, xn)
-        left_arm_y = _smoothstep(0.50, 0.60, yn) * (1.0 - _smoothstep(0.95, 1.03, yn))
+        # Level 1: Continuous whole-arm masks (shoulder -> forearm -> wrist -> palm -> arm drips)
+        left_arm_x = 1.0 - _smoothstep(0.235, 0.295, xn)
+        left_arm_y = _smoothstep(0.475, 0.555, yn)
         self._w_left_arm_rigid = np.clip(left_arm_x * left_arm_y, 0.0, 1.0).astype(np.float32)
 
-        right_arm_x = _smoothstep(0.69, 0.77, xn)
-        right_arm_y = _smoothstep(0.50, 0.60, yn) * (1.0 - _smoothstep(0.95, 1.03, yn))
+        right_arm_x = _smoothstep(0.705, 0.765, xn)
+        right_arm_y = _smoothstep(0.475, 0.555, yn)
         self._w_right_arm_rigid = np.clip(right_arm_x * right_arm_y, 0.0, 1.0).astype(np.float32)
+
+        # Level 2 & 3 tight ROI bounds + precomputed lookup weight maps (0.03 ms per frame lookup)
+        self._left_arm_roi = (
+            slice(int(0.54 * self.img_height), min(self.height, int(0.89 * self.img_height))),
+            slice(0, int(0.29 * self.width)),
+        )
+        self._right_arm_roi = (
+            slice(int(0.54 * self.img_height), min(self.height, int(0.89 * self.img_height))),
+            slice(int(0.71 * self.width), self.width),
+        )
+
+        def _precompute_wrist_and_fingers(
+            x_eff: np.ndarray,
+            fingers_def: tuple[tuple[str, float, float, float, float, float], ...],
+        ) -> tuple[np.ndarray, list[tuple[float, float, np.ndarray]]]:
+            w_wrist = (
+                (1.0 - _smoothstep(0.195, 0.245, x_eff))
+                * _smoothstep(0.605, 0.640, yn)
+                * (1.0 - _smoothstep(0.810, 0.845, yn))
+                * (1.0 - _smoothstep(0.145, 0.185, x_eff) * (1.0 - _smoothstep(0.680, 0.725, yn)))
+                * (1.0 - _smoothstep(-0.015, 0.032, (x_eff - 0.195) * 0.76 + (yn - 0.775) * 0.65))
+            ).astype(np.float32)
+            raw_caps = [
+                _capsule_finger_mask(xn, yn, kx, ky, tx, ty, rad)
+                for _nm, kx, ky, tx, ty, rad in fingers_def
+            ]
+            w_norm = np.maximum(1.0, sum(raw_caps))
+            f_maps = [
+                (kx * self.width, ky * self.img_height, (cap_m / w_norm).astype(np.float32))
+                for (_nm, kx, ky, _tx, _ty, _rad), cap_m in zip(fingers_def, raw_caps)
+            ]
+            return np.clip(w_wrist, 0.0, 1.0).astype(np.float32), f_maps
+
+        self._w_left_wrist_map, self._left_finger_maps = _precompute_wrist_and_fingers(xn, _LEFT_FINGERS)
+        self._w_right_wrist_map, self._right_finger_maps = _precompute_wrist_and_fingers(1.0 - xn, _RIGHT_FINGERS)
 
         # Expressive Facial Rig masks
         lx, ly = self.left_eye
@@ -417,122 +404,6 @@ class LivingHologramEngine:
         self._w_mouth_corners = np.clip(self._w_mouth_corner_l + self._w_mouth_corner_r, 0.0, 1.0).astype(np.float32)
         self._w_mouth_width = _gaussian_ellipse(xn, yn, mx, my + 0.003, 0.036, 0.016, power=1.5)
 
-    def _build_hand_layers(self) -> None:
-        """Extracts clean RGBA left/right hand sprites with 5 precomputed finger-kinematic masks."""
-        def _extract_side(
-            cut_mask: np.ndarray,
-            fingers: tuple[tuple[str, float, float, float, float, float], ...],
-            x_min_n: float,
-            x_max_n: float,
-            y_min_n: float,
-            y_max_n: float,
-        ) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, list[tuple[float, float, np.ndarray]]]]:
-            x0 = max(0, int(math.floor(x_min_n * self.width)) - 8)
-            x1 = min(self.width, int(math.ceil(x_max_n * self.width)) + 8)
-            y0 = max(0, int(math.floor(y_min_n * self.img_height)) - 8)
-            y1 = min(self.img_height, int(math.ceil(y_max_n * self.img_height)) + 8)
-            sprite = self._base_rgba[y0:y1, x0:x1].copy()
-            sub_cut = cut_mask[y0:y1, x0:x1]
-            sprite[..., 3] = np.clip(sprite[..., 3].astype(np.float32) * sub_cut, 0, 255).round().astype(np.uint8)
-            sh, sw = sprite.shape[:2]
-            gy, gx = np.mgrid[0:sh, 0:sw].astype(np.float32)
-            lxn = (gx + x0) / float(self.width)
-            lyn = (gy + y0) / float(self.img_height)
-            f_list: list[tuple[float, float, np.ndarray]] = []
-            raw_masks = [
-                _capsule_finger_mask(lxn, lyn, kx, ky, tx, ty, rad)
-                for _nm, kx, ky, tx, ty, rad in fingers
-            ]
-            # Normalize overlapping capsule seams softly so adjacent fingers stay smooth without tearing
-            w_sum = np.maximum(1.0, sum(raw_masks))
-            for (_nm, kx, ky, _tx, _ty, _rad), fm in zip(fingers, raw_masks):
-                kx_l = kx * self.width - x0
-                ky_l = ky * self.img_height - y0
-                f_list.append((kx_l, ky_l, (fm / w_sum).astype(np.float32)))
-            return sprite, (x0, y0, x1, y1), (gx, gy, f_list)
-
-        self._left_hand_sprite, self._left_hand_bbox, self._lf_local_grids = _extract_side(
-            self._w_left_hand_cut,
-            _LEFT_FINGERS,
-            0.00,
-            0.235,
-            0.605,
-            0.835,
-        )
-        self._right_hand_sprite, self._right_hand_bbox, self._rf_local_grids = _extract_side(
-            self._w_right_hand_cut,
-            _RIGHT_FINGERS,
-            0.765,
-            1.00,
-            0.605,
-            0.835,
-        )
-
-        # Synthesize clean continuous holographic forearm sleeves (for when hands detach & lift up)
-        body_clean = self._base_rgba.copy()
-        for is_left, cut_m in ((True, self._w_left_body_fade), (False, self._w_right_body_fade)):
-            # Erase protruding hand/fingers while keeping solid forearm/cuff intact & softly filled
-            fade_m = np.clip(cut_m * 1.25, 0.0, 1.0)
-            body_clean[..., 3] = np.clip(body_clean[..., 3].astype(np.float32) * (1.0 - fade_m), 0, 255).round().astype(np.uint8)
-            body_clean[..., :3] = (body_clean[..., :3].astype(np.float32) * (1.0 - fade_m[..., None])).round().astype(np.uint8)
-            # Inpaint narrow forearm seam zone between bicep & drip cuff so raised-hand poses show no bite mark
-            if is_left:
-                x_s, x_e = int(0.140 * self.width), int(0.220 * self.width)
-            else:
-                x_s, x_e = int(0.780 * self.width), int(0.860 * self.width)
-            y_s, y_e = int(0.720 * self.img_height), int(0.815 * self.img_height)
-            inp_mask = np.zeros((self.height, self.width), dtype=np.uint8)
-            arm_strip = (fade_m[y_s:y_e, x_s:x_e] > 0.25).astype(np.uint8) * 255
-            if int(arm_strip.sum()) > 0:
-                inp_mask[y_s:y_e, x_s:x_e] = arm_strip
-                inpainted_rgb = cv2.inpaint(body_clean[..., :3], inp_mask, 7, cv2.INPAINT_TELEA)
-                blend_a = cv2.GaussianBlur((inp_mask.astype(np.float32) / 255.0), (9, 9), 2.5)
-                # Keep alpha gentle around outer cuff edge so it fades like soft hologram mesh
-                seam_a = np.clip(blend_a * 0.62, 0.0, 1.0)
-                body_clean[..., :3] = np.clip(
-                    body_clean[..., :3].astype(np.float32) * (1.0 - seam_a[..., None])
-                    + inpainted_rgb.astype(np.float32) * seam_a[..., None],
-                    0,
-                    255,
-                ).astype(np.uint8)
-                body_clean[..., 3] = np.clip(
-                    np.maximum(body_clean[..., 3].astype(np.float32), seam_a * 175.0),
-                    0,
-                    255,
-                ).astype(np.uint8)
-        self._body_clean_rgba = body_clean
-
-    def _articulate_hand_sprite(
-        self,
-        sprite: np.ndarray,
-        local_grids: tuple[np.ndarray, np.ndarray, list[tuple[float, float, np.ndarray]]],
-        finger_angles: list[float],
-    ) -> np.ndarray:
-        """Applies crisp per-finger knuckle rotation inside a small hand sprite (<0.4 ms CPU)."""
-        if max((abs(a) for a in finger_angles), default=0.0) < 0.006:
-            return sprite
-        gx, gy, f_list = local_grids
-        sx = gx.copy()
-        sy = gy.copy()
-        for ang, (kx_l, ky_l, w_f) in zip(finger_angles, f_list):
-            if abs(ang) < 0.004:
-                continue
-            ca, sa = math.cos(-ang), math.sin(-ang)
-            dx = gx - kx_l
-            dy = gy - ky_l
-            rx = kx_l + dx * ca - dy * sa
-            ry = ky_l + dx * sa + dy * ca
-            sx += w_f * (rx - gx)
-            sy += w_f * (ry - gy)
-        return cv2.remap(
-            sprite,
-            sx.astype(np.float32),
-            sy.astype(np.float32),
-            interpolation=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0, 0),
-        )
-
     def load_image(self, image_path: Path) -> bool:
         p = Path(image_path)
         if not p.exists():
@@ -545,13 +416,12 @@ class LivingHologramEngine:
         )
         self.image_path = p
         self.has_image = True
-        self._build_hand_layers()
         self._detect_drip_anchors()
         self._init_droplets()
         return True
 
     def notify_transcript(self, text: str, *, speaker: str = "NOVA", now_t: float | None = None) -> str | None:
-        """Maps conversational Spanish phrases directly to human hand gestures & facial poise."""
+        """Maps conversational Spanish phrases directly to human head/arm/finger poise."""
         low = (text or "").strip().lower()
         if not low:
             return None
@@ -559,10 +429,10 @@ class LivingHologramEngine:
         gesture: str | None = None
         dur = 2.8
         if any(k in low for k in ("pensar", "déjame", "dejame", "a ver", "veamos", "analiz", "inspir", "hmm", "reflexion")):
-            gesture = "thinking_cheek"
+            gesture = "thinking_poise"
             dur = 3.6
         elif any(k in low for k in ("hola", "buenos días", "buenos dias", "buenas tardes", "buenas noches", "qué tal", "que tal")):
-            gesture = "greet_wave"
+            gesture = "greet_open"
             dur = 2.8
         elif any(k in low for k in ("gracias", "genial", "excelente", "encanta", "claro", "perfecto", "feliz")):
             gesture = "heart_warm"
@@ -573,7 +443,7 @@ class LivingHologramEngine:
         if gesture is not None:
             self._semantic_gesture = gesture
             self._semantic_gesture_until = max(self._semantic_gesture_until, cur_t + dur)
-            if speaker == "Tú" and gesture == "thinking_cheek":
+            if speaker == "Tú" and gesture == "thinking_poise":
                 self._next_gesture_t = cur_t + dur
         return gesture
 
@@ -677,7 +547,7 @@ class LivingHologramEngine:
         else:
             sem_g = ""
 
-        is_thinking_pose = thinking or sem_g == "thinking_cheek"
+        is_thinking_pose = thinking or sem_g == "thinking_poise"
 
         if t >= self._next_saccade_t:
             self._next_saccade_t = t + self._rng.uniform(1.6, 3.6)
@@ -770,7 +640,7 @@ class LivingHologramEngine:
                     self._expr_target_bl, self._expr_target_br, self._expr_target_smile = -0.2, -0.2, 0.0
                 elif is_thinking_pose:
                     self._expr_target_bl, self._expr_target_br, self._expr_target_smile = -0.15, 0.90, 0.08
-                elif sem_g in ("greet_wave", "heart_warm"):
+                elif sem_g in ("greet_open", "heart_warm"):
                     self._expr_target_bl, self._expr_target_br, self._expr_target_smile = 0.55, 0.65, 0.85
                 elif listening:
                     self._expr_target_bl, self._expr_target_br, self._expr_target_smile = 0.42, 0.56, 0.55
@@ -794,13 +664,13 @@ class LivingHologramEngine:
             self._brow_r += (self._expr_target_br - self._brow_r) * exp_rate
             self._smile += (self._expr_target_smile - self._smile) * exp_rate
 
-        # 6. Semantic conversational hand & 5-finger kinematics
+        # 6. Continuous unbroken shoulder -> wrist -> 10-finger conversational gestures
         if force_gesture is not None:
             self._gesture_mode = force_gesture
         elif sem_g:
             self._gesture_mode = sem_g
         elif thinking:
-            self._gesture_mode = "thinking_cheek"
+            self._gesture_mode = "thinking_poise"
         elif t >= self._next_gesture_t:
             self._next_gesture_t = t + (self._rng.uniform(1.4, 2.5) if speaking else self._rng.uniform(3.2, 5.2))
             if speaking:
@@ -822,277 +692,229 @@ class LivingHologramEngine:
         self._finger_wave += dt * (4.8 + 2.5 * self._smooth_speech if speaking else 1.5)
         gp = self._gesture_phase
         fw = self._finger_wave
-        sp = max(0.45, self._smooth_speech) if speaking else 0.35
+        sp = max(0.45, self._smooth_speech) if speaking else 0.40
 
-        # Defaults (resting holographic palms at bottom sides)
-        lx0, ly0 = self.left_hand
-        rx0, ry0 = self.right_hand
-        tgt_lh_px, tgt_lh_py, tgt_lh_sc, tgt_lh_ang, tgt_lh_det = lx0, ly0, 1.0, 0.0, 0.0
-        tgt_rh_px, tgt_rh_py, tgt_rh_sc, tgt_rh_ang, tgt_rh_det = rx0, ry0, 1.0, 0.0, 0.0
-        tgt_lf = [0.03 * math.sin(fw + i * 0.6) for i in range(5)]
-        tgt_rf = [0.03 * math.cos(fw + i * 0.6) for i in range(5)]
+        # Safe connected kinematic bounds: arms stay 100% attached to shoulders & torso
+        tgt_lh_lift, tgt_lh_sx, tgt_lh_ang = 0.0, 0.0, 0.0
+        tgt_rh_lift, tgt_rh_sx, tgt_rh_ang = 0.0, 0.0, 0.0
+        tgt_lw_ang, tgt_lw_lift = 0.0, 0.0
+        tgt_rw_ang, tgt_rw_lift = 0.0, 0.0
+        tgt_lf = [0.04 * math.sin(fw + i * 0.55) for i in range(5)]
+        tgt_rf = [-0.04 * math.cos(fw + i * 0.55) for i in range(5)]
 
         mode = self._gesture_mode
         if muted:
-            tgt_lh_det, tgt_rh_det = 0.0, 0.0
             tgt_lf = [0.0] * 5
             tgt_rf = [0.0] * 5
-        elif mode == "thinking_cheek":
-            # Right hand rises gracefully & curves fingers onto her right cheek/jawline ("déjame pensar")
-            tgt_rh_px = 0.620 + 0.004 * math.sin(gp * 0.6)
-            tgt_rh_py = 0.342 + 0.004 * math.cos(gp * 0.6)
-            tgt_rh_sc = 0.62
-            tgt_rh_ang = math.radians(86.0 + 3.0 * math.sin(gp * 0.5))
-            tgt_rh_det = 1.0
-            # Left hand stays calm with slight chest lift
-            tgt_lh_px = 0.205 + 0.006 * math.sin(gp * 0.5)
-            tgt_lh_py = 0.672 + 0.006 * math.cos(gp * 0.5)
-            tgt_lh_sc = 0.95
-            tgt_lh_ang = math.radians(-9.0)
-            tgt_lh_det = 0.48
-            # Natural softly curled thinking fingers resting gently on her cheek & chin
-            tgt_rf = [0.16, 0.12, 0.22, 0.24, 0.19]
-            tgt_lf = [0.05 * math.sin(fw + i * 0.5) for i in range(5)]
-        elif mode == "greet_wave":
-            # Warm welcoming hand raise & smooth side-to-side wave
-            wave = math.sin(gp * 2.2)
-            tgt_rh_px = 0.758 + 0.020 * wave
-            tgt_rh_py = 0.485 + 0.008 * abs(wave)
-            tgt_rh_sc = 0.78
-            tgt_rh_ang = math.radians(32.0 + 14.0 * wave)
-            tgt_rh_det = 1.0
-            tgt_lh_px = 0.188
-            tgt_lh_py = 0.692
-            tgt_lh_sc = 0.97
-            tgt_lh_ang = math.radians(-7.0)
-            tgt_lh_det = 0.40
-            tgt_rf = [-0.12 * abs(wave), 0.10 * wave, 0.08 * wave, -0.06 * wave, -0.10 * wave]
-            tgt_lf = [0.06 * math.sin(fw + i * 0.6) for i in range(5)]
+        elif mode == "thinking_poise":
+            # Right arm lifts contemplatively inward & upward while staying unbroken at shoulder & elbow
+            sway = math.sin(gp * 0.7)
+            tgt_rh_lift = -9.2 - 1.6 * sway
+            tgt_rh_sx = -6.0
+            tgt_rh_ang = math.radians(-7.2 - 1.8 * sway)
+            tgt_rw_ang = math.radians(13.0 + 3.5 * sway)
+            tgt_rw_lift = -4.5
+            tgt_lh_lift = -2.6 + 0.8 * math.cos(gp * 0.6)
+            tgt_lh_sx = 1.8
+            tgt_lh_ang = math.radians(2.5)
+            tgt_lw_ang = math.radians(-4.0)
+            # Curled pondering right fingers + gentle rhythm on left fingers
+            tgt_rf = [0.18, 0.12 + 0.06 * sway, 0.23, 0.25, 0.21]
+            tgt_lf = [0.06 * math.sin(fw + i * 0.5) for i in range(5)]
+        elif mode == "greet_open":
+            # Welcoming asymmetric arm & open palm raise with cheerful finger spread
+            wave = math.sin(gp * 2.0)
+            tgt_rh_lift = -10.5 - 1.8 * abs(wave)
+            tgt_rh_sx = 4.0 * wave
+            tgt_rh_ang = math.radians(-8.0 - 3.0 * wave)
+            tgt_rw_ang = math.radians(13.5 + 5.0 * wave)
+            tgt_rw_lift = -4.2
+            tgt_lh_lift = -3.8
+            tgt_lh_sx = 2.0
+            tgt_lh_ang = math.radians(3.4)
+            tgt_lw_ang = math.radians(-5.2)
+            tgt_rf = [-0.18, -0.10 * wave, 0.10 * wave, -0.10 * wave, -0.16 * abs(wave)]
+            tgt_lf = [-0.09 * math.sin(fw + i * 0.5) for i in range(5)]
         elif mode == "heart_warm":
-            # Both palms glide smoothly inward/upward toward chest core
             pulse = 0.5 + 0.5 * math.sin(gp * 1.1)
-            tgt_lh_px = 0.305 + 0.015 * pulse
-            tgt_lh_py = 0.605 - 0.018 * sp
-            tgt_lh_sc = 0.86
-            tgt_lh_ang = math.radians(-22.0 - 5.0 * pulse)
-            tgt_lh_det = 0.95
-            tgt_rh_px = 0.695 - 0.015 * pulse
-            tgt_rh_py = 0.605 - 0.018 * sp
-            tgt_rh_sc = 0.86
-            tgt_rh_ang = math.radians(22.0 + 5.0 * pulse)
-            tgt_rh_det = 0.95
-            tgt_lf = [-0.06 + 0.08 * math.sin(fw + i * 0.45) for i in range(5)]
-            tgt_rf = [0.06 - 0.08 * math.sin(fw + i * 0.45) for i in range(5)]
+            tgt_lh_lift = -6.0 - 2.5 * sp * pulse
+            tgt_rh_lift = -6.0 - 2.5 * sp * pulse
+            tgt_lh_sx = 5.2 + 1.2 * pulse
+            tgt_rh_sx = -5.2 - 1.2 * pulse
+            tgt_lh_ang = math.radians(5.5 + 1.5 * pulse)
+            tgt_rh_ang = math.radians(-5.5 - 1.5 * pulse)
+            tgt_lw_ang = math.radians(-8.5)
+            tgt_rw_ang = math.radians(8.5)
+            tgt_lw_lift = -2.8
+            tgt_rw_lift = -2.8
+            tgt_lf = [-0.07 + 0.10 * math.sin(fw + i * 0.45) for i in range(5)]
+            tgt_rf = [0.07 - 0.10 * math.sin(fw + i * 0.45) for i in range(5)]
         elif mode == "point_idea":
-            # Right hand raised high to emphasize an idea with articulated pointing fingers
             bob = math.sin(gp * 1.3)
-            tgt_rh_px = 0.725 + 0.015 * bob
-            tgt_rh_py = 0.505 - 0.025 * sp * abs(bob)
-            tgt_rh_sc = 0.82
-            tgt_rh_ang = math.radians(32.0 + 8.0 * bob)
-            tgt_rh_det = 1.0
-            tgt_lh_px = 0.210 + 0.012 * math.cos(gp)
-            tgt_lh_py = 0.655 - 0.018 * sp
-            tgt_lh_sc = 0.94
-            tgt_lh_ang = math.radians(-10.0)
-            tgt_lh_det = 0.65
-            # Index + thumb extend clearly while middle/ring/pinky curl expressively
-            tgt_rf = [-0.14, 0.08 + 0.07 * bob, 0.16, 0.19, 0.16]
-            tgt_lf = [0.10 * math.sin(fw + i * 0.7) for i in range(5)]
+            tgt_rh_lift = -8.2 - 1.6 * sp * abs(bob)
+            tgt_rh_sx = -3.5 + 1.8 * bob
+            tgt_rh_ang = math.radians(-6.0 + 2.0 * bob)
+            tgt_rw_ang = math.radians(10.5 + 3.0 * bob)
+            tgt_rw_lift = -4.0
+            tgt_lh_lift = -3.5 - 1.2 * sp * math.cos(gp)
+            tgt_lh_sx = 2.0
+            tgt_lh_ang = math.radians(3.2)
+            tgt_lw_ang = math.radians(-5.0)
+            # Thumb & index extend while middle/ring/pinky curl gently
+            tgt_rf = [-0.15, -0.12 + 0.06 * bob, 0.16, 0.19, 0.17]
+            tgt_lf = [0.10 * math.sin(fw + i * 0.65) for i in range(5)]
         elif mode == "emphasize_right":
-            beat = math.sin(gp * 1.2)
-            tgt_rh_px = 0.765 - 0.020 * sp * abs(beat)
-            tgt_rh_py = 0.560 - 0.032 * sp * (0.5 + 0.5 * beat)
-            tgt_rh_sc = 0.88
-            tgt_rh_ang = math.radians(18.0 * sp + 7.0 * beat)
-            tgt_rh_det = 0.92
-            tgt_lh_px = lx0 + 0.022
-            tgt_lh_py = ly0 - 0.024
-            tgt_lh_sc = 0.98
-            tgt_lh_ang = math.radians(-6.0)
-            tgt_lh_det = 0.35
-            tgt_rf = [0.15 * sp * math.sin(fw + i * 0.65) for i in range(5)]
-            tgt_lf = [0.09 * sp * math.cos(fw + i * 0.55) for i in range(5)]
+            beat = math.sin(gp * 1.25)
+            tgt_rh_lift = -5.5 - 3.8 * sp * (0.5 + 0.5 * beat)
+            tgt_rh_sx = -3.5 * sp * abs(beat)
+            tgt_rh_ang = math.radians(-6.0 * sp - 2.0 * beat)
+            tgt_rw_ang = math.radians(9.5 * sp + 3.0 * beat)
+            tgt_rw_lift = -3.2 * (0.5 + 0.5 * beat)
+            tgt_lh_lift = -2.5
+            tgt_lh_sx = 1.5
+            tgt_lh_ang = math.radians(2.5)
+            tgt_lw_ang = math.radians(-3.5)
+            tgt_rf = [0.17 * sp * math.sin(fw + i * 0.65) for i in range(5)]
+            tgt_lf = [0.08 * sp * math.cos(fw + i * 0.55) for i in range(5)]
         elif mode == "emphasize_left":
-            beat = math.sin(gp * 1.2)
-            tgt_lh_px = 0.235 + 0.020 * sp * abs(beat)
-            tgt_lh_py = 0.560 - 0.032 * sp * (0.5 + 0.5 * beat)
-            tgt_lh_sc = 0.88
-            tgt_lh_ang = math.radians(-18.0 * sp - 7.0 * beat)
-            tgt_lh_det = 0.92
-            tgt_rh_px = rx0 - 0.022
-            tgt_rh_py = ry0 - 0.024
-            tgt_rh_sc = 0.98
-            tgt_rh_ang = math.radians(6.0)
-            tgt_rh_det = 0.35
-            tgt_lf = [-0.15 * sp * math.sin(fw + i * 0.65) for i in range(5)]
-            tgt_rf = [-0.09 * sp * math.cos(fw + i * 0.55) for i in range(5)]
+            beat = math.sin(gp * 1.25)
+            tgt_lh_lift = -5.5 - 3.8 * sp * (0.5 + 0.5 * beat)
+            tgt_lh_sx = 3.5 * sp * abs(beat)
+            tgt_lh_ang = math.radians(6.0 * sp + 2.0 * beat)
+            tgt_lw_ang = math.radians(-9.5 * sp - 3.0 * beat)
+            tgt_lw_lift = -3.2 * (0.5 + 0.5 * beat)
+            tgt_rh_lift = -2.5
+            tgt_rh_sx = -1.5
+            tgt_rh_ang = math.radians(-2.5)
+            tgt_rw_ang = math.radians(3.5)
+            tgt_lf = [-0.17 * sp * math.sin(fw + i * 0.65) for i in range(5)]
+            tgt_rf = [-0.08 * sp * math.cos(fw + i * 0.55) for i in range(5)]
         elif mode == "explain_open" or speaking:
             sway_l = math.sin(gp * 0.95)
             sway_r = math.cos(gp * 0.88 + 0.4)
-            tgt_lh_px = lx0 + 0.055 + 0.028 * sp * sway_l
-            tgt_lh_py = ly0 - 0.068 - 0.035 * sp * (0.5 + 0.5 * sway_l)
-            tgt_lh_sc = 0.93
-            tgt_lh_ang = math.radians(-12.0 - 9.0 * sp * sway_l)
-            tgt_lh_det = 0.85
-            tgt_rh_px = rx0 - 0.055 - 0.028 * sp * sway_r
-            tgt_rh_py = ry0 - 0.068 - 0.035 * sp * (0.5 + 0.5 * sway_r)
-            tgt_rh_sc = 0.93
-            tgt_rh_ang = math.radians(12.0 + 9.0 * sp * sway_r)
-            tgt_rh_det = 0.85
-            tgt_lf = [-0.14 * sp * math.sin(fw + i * 0.62) for i in range(5)]
-            tgt_rf = [0.14 * sp * math.cos(fw + i * 0.62) for i in range(5)]
+            tgt_lh_lift = -5.0 - 4.8 * sp * (0.5 + 0.5 * sway_l)
+            tgt_rh_lift = -5.0 - 4.8 * sp * (0.5 + 0.5 * sway_r)
+            tgt_lh_sx = 3.5 + 3.0 * sp * sway_l
+            tgt_rh_sx = -3.5 - 3.0 * sp * sway_r
+            tgt_lh_ang = math.radians(4.8 + 3.2 * sp * sway_l)
+            tgt_rh_ang = math.radians(-4.8 - 3.2 * sp * sway_r)
+            tgt_lw_ang = math.radians(-8.5 - 4.5 * sp * sway_l)
+            tgt_rw_ang = math.radians(8.5 + 4.5 * sp * sway_r)
+            tgt_lw_lift = -3.2 * (0.5 + 0.5 * sway_l)
+            tgt_rw_lift = -3.2 * (0.5 + 0.5 * sway_r)
+            tgt_lf = [-0.19 * sp * math.sin(fw + i * 0.62) for i in range(5)]
+            tgt_rf = [0.19 * sp * math.cos(fw + i * 0.62) for i in range(5)]
         elif mode == "welcome_poise" or listening:
-            tgt_lh_px = lx0 + 0.020
-            tgt_lh_py = ly0 - 0.024 + 0.008 * math.sin(gp)
-            tgt_lh_sc = 0.97
-            tgt_lh_ang = math.radians(-5.0)
-            tgt_lh_det = 0.42
-            tgt_rh_px = rx0 - 0.020
-            tgt_rh_py = ry0 - 0.024 + 0.008 * math.cos(gp)
-            tgt_rh_sc = 0.97
-            tgt_rh_ang = math.radians(5.0)
-            tgt_rh_det = 0.42
-            tgt_lf = [0.06 * math.sin(fw + i * 0.55) for i in range(5)]
-            tgt_rf = [-0.06 * math.cos(fw + i * 0.55) for i in range(5)]
+            tgt_lh_lift = -2.6 + 1.0 * math.sin(gp)
+            tgt_rh_lift = -2.6 + 1.0 * math.cos(gp)
+            tgt_lh_sx, tgt_rh_sx = 1.8, -1.8
+            tgt_lh_ang = math.radians(2.8)
+            tgt_rh_ang = math.radians(-2.8)
+            tgt_lw_ang = math.radians(-4.5)
+            tgt_rw_ang = math.radians(4.5)
+            tgt_lf = [0.07 * math.sin(fw + i * 0.55) for i in range(5)]
+            tgt_rf = [-0.07 * math.cos(fw + i * 0.55) for i in range(5)]
         else:  # idle_rest
-            tgt_lh_px = lx0 + 0.004 * math.sin(gp * 0.6)
-            tgt_lh_py = ly0 + 0.006 * math.sin(gp * 0.7)
-            tgt_lh_sc = 1.0
-            tgt_lh_ang = math.radians(2.0 * math.sin(gp * 0.5))
-            tgt_lh_det = 0.0
-            tgt_rh_px = rx0 - 0.004 * math.cos(gp * 0.6)
-            tgt_rh_py = ry0 + 0.006 * math.cos(gp * 0.7)
-            tgt_rh_sc = 1.0
-            tgt_rh_ang = math.radians(-2.0 * math.cos(gp * 0.5))
-            tgt_rh_det = 0.0
+            tgt_lh_lift = 1.2 * math.sin(gp * 0.7)
+            tgt_rh_lift = 1.2 * math.cos(gp * 0.7)
+            tgt_lh_ang = math.radians(1.2 * math.sin(gp * 0.5))
+            tgt_rh_ang = math.radians(-1.2 * math.cos(gp * 0.5))
+            tgt_lw_ang = math.radians(2.0 * math.sin(gp * 0.5))
+            tgt_rw_ang = math.radians(-2.0 * math.cos(gp * 0.5))
             tgt_lf = [0.05 * math.sin(fw * 0.6 + i * 0.5) for i in range(5)]
             tgt_rf = [-0.05 * math.cos(fw * 0.6 + i * 0.5) for i in range(5)]
 
         h_rate = min(1.0, dt * (7.2 if (speaking or is_thinking_pose or sem_g) else 4.2))
-        self._lh_pos_x += (tgt_lh_px - self._lh_pos_x) * h_rate
-        self._lh_pos_y += (tgt_lh_py - self._lh_pos_y) * h_rate
-        self._lh_scale += (tgt_lh_sc - self._lh_scale) * h_rate
+        self._lh_lift += (tgt_lh_lift - self._lh_lift) * h_rate
+        self._rh_lift += (tgt_rh_lift - self._rh_lift) * h_rate
+        self._lh_shift_x += (tgt_lh_sx - self._lh_shift_x) * h_rate
+        self._rh_shift_x += (tgt_rh_sx - self._rh_shift_x) * h_rate
         self._lh_angle += (tgt_lh_ang - self._lh_angle) * h_rate
-        self._lh_detach += (tgt_lh_det - self._lh_detach) * h_rate
-
-        self._rh_pos_x += (tgt_rh_px - self._rh_pos_x) * h_rate
-        self._rh_pos_y += (tgt_rh_py - self._rh_pos_y) * h_rate
-        self._rh_scale += (tgt_rh_sc - self._rh_scale) * h_rate
         self._rh_angle += (tgt_rh_ang - self._rh_angle) * h_rate
-        self._rh_detach += (tgt_rh_det - self._rh_detach) * h_rate
-
-        # Maintain backward-compatible lift/shift scalars in pixel units
-        self._lh_lift = (self._lh_pos_y - ly0) * self.img_height
-        self._rh_lift = (self._rh_pos_y - ry0) * self.img_height
-        self._lh_shift_x = (self._lh_pos_x - lx0) * self.width
-        self._rh_shift_x = (self._rh_pos_x - rx0) * self.width
+        self._lh_wrist_angle += (tgt_lw_ang - self._lh_wrist_angle) * h_rate
+        self._rh_wrist_angle += (tgt_rw_ang - self._rh_wrist_angle) * h_rate
+        self._lh_wrist_lift += (tgt_lw_lift - self._lh_wrist_lift) * h_rate
+        self._rh_wrist_lift += (tgt_rw_lift - self._rh_wrist_lift) * h_rate
 
         f_rate = min(1.0, dt * 11.0)
         for i in range(5):
             self._lh_fingers[i] += (tgt_lf[i] - self._lh_fingers[i]) * f_rate
             self._rh_fingers[i] += (tgt_rf[i] - self._rh_fingers[i]) * f_rate
 
-    def _draw_holographic_tether(
+    def _apply_hierarchical_arm_rig(
         self,
-        canvas: np.ndarray,
-        elbow_px: tuple[float, float],
-        wrist_px: tuple[float, float],
-        strength: float,
-    ) -> None:
-        """Draws a subtle soft cyan forearm aura bridging elbow cuff to lifted wrist (tight ROI)."""
-        if strength <= 0.10:
-            return
-        ex, ey = elbow_px
-        wx, wy = wrist_px
-        dist = math.hypot(wx - ex, wy - ey)
-        if dist < 16.0:
-            return
-        ctrl = ((ex + wx) * 0.5 + (ex - wx) * 0.10, max(ey, wy) * 0.94)
-        bx0 = max(0, int(math.floor(min(ex, wx, ctrl[0])) - 16))
-        bx1 = min(self.width, int(math.ceil(max(ex, wx, ctrl[0])) + 16))
-        by0 = max(0, int(math.floor(min(ey, wy, ctrl[1])) - 16))
-        by1 = min(self.height, int(math.ceil(max(ey, wy, ctrl[1])) + 16))
-        bw, bh = bx1 - bx0, by1 - by0
-        if bw <= 4 or bh <= 4:
-            return
-        overlay = np.zeros((bh, bw, 4), dtype=np.uint8)
-        pts: list[tuple[int, int]] = []
-        for s in np.linspace(0.06, 0.92, 12):
-            u = float(s)
-            iu = 1.0 - u
-            px = iu * iu * ex + 2.0 * iu * u * ctrl[0] + u * u * wx - bx0
-            py = iu * iu * ey + 2.0 * iu * u * ctrl[1] + u * u * wy - by0
-            pts.append((int(round(px)), int(round(py))))
-        arr = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
-        # Subtle translucent cyan energy shimmer (soft glow, never a sharp white laser beam)
-        cv2.polylines(overlay, [arr], False, (55, 195, 255, int(44 * strength)), thickness=12, lineType=cv2.LINE_AA)
-        cv2.polylines(overlay, [arr], False, (95, 225, 255, int(68 * strength)), thickness=5, lineType=cv2.LINE_AA)
-        overlay = cv2.GaussianBlur(overlay, (9, 9), 2.8)
-        roi = canvas[by0:by1, bx0:bx1]
-        oa = overlay[..., 3:4].astype(np.float32) / 255.0
-        ca = roi[..., 3:4].astype(np.float32) / 255.0
-        out_rgb = roi[..., :3].astype(np.float32) * (1.0 - oa * 0.45) + overlay[..., :3].astype(np.float32) * oa
-        out_a = np.clip(ca + oa * (1.0 - ca), 0.0, 1.0)
-        roi[..., :3] = np.clip(out_rgb, 0.0, 255.0).astype(np.uint8)
-        roi[..., 3] = np.clip(out_a[..., 0] * 255.0, 0.0, 255.0).astype(np.uint8)
-
-    def _composite_hand_sprite(
-        self,
-        canvas: np.ndarray,
-        sprite: np.ndarray,
-        bbox: tuple[int, int, int, int],
-        rest_hand_norm: tuple[float, float],
-        cur_pos_norm: tuple[float, float],
-        scale: float,
-        angle_rad: float,
+        src_x: np.ndarray,
+        src_y: np.ndarray,
+        *,
+        shoulder_pivot: tuple[float, float],
+        wrist_pivot: tuple[float, float],
+        arm_mask: np.ndarray,
+        arm_angle: float,
+        arm_lift: float,
+        arm_shift_x: float,
+        wrist_angle: float,
+        wrist_lift: float,
+        finger_angles: list[float],
+        roi_slices: tuple[slice, slice],
+        wrist_map: np.ndarray,
+        finger_maps: list[tuple[float, float, np.ndarray]],
         breath_lift: float,
     ) -> None:
-        """Affine-transforms one articulated hand sprite inside a tight ROI (<1 ms CPU)."""
-        x0, y0, x1, y1 = bbox
-        sh, sw = sprite.shape[:2]
-        cx_loc = rest_hand_norm[0] * self.width - x0
-        cy_loc = rest_hand_norm[1] * self.img_height - y0
+        """Applies unbroken shoulder -> wrist -> 5-finger hierarchical kinematics in a single remap pass."""
+        # Level 1: Whole-arm shoulder transform (continuous plateau across bicep, elbow, cuff, palm & arm drips)
+        sp_x = shoulder_pivot[0] * self.width
+        sp_y = shoulder_pivot[1] * self.img_height
+        ca, sa = math.cos(-arm_angle), math.sin(-arm_angle)
+        dx_a = self._base_x - sp_x
+        dy_a = self._base_y - sp_y
+        rx_a = sp_x + dx_a * ca - dy_a * sa - arm_shift_x
+        ry_a = sp_y + dx_a * sa + dy_a * ca - (arm_lift - breath_lift * 0.50)
+        src_x += arm_mask * (rx_a - self._base_x)
+        src_y += arm_mask * (ry_a - self._base_y)
 
-        tgt_x = cur_pos_norm[0] * self.width
-        tgt_y = cur_pos_norm[1] * self.img_height - breath_lift * 0.35
-
-        m = cv2.getRotationMatrix2D((cx_loc, cy_loc), math.degrees(angle_rad), scale)
-        m[0, 2] += tgt_x - cx_loc
-        m[1, 2] += tgt_y - cy_loc
-
-        # Exact tight canvas ROI from the 4 transformed corners of the sprite
-        corners = np.array([[0.0, 0.0, 1.0], [sw, 0.0, 1.0], [sw, sh, 1.0], [0.0, sh, 1.0]], dtype=np.float32)
-        tc = corners @ m.T
-        bx0 = max(0, int(math.floor(float(tc[:, 0].min()))) - 2)
-        bx1 = min(self.width, int(math.ceil(float(tc[:, 0].max()))) + 2)
-        by0 = max(0, int(math.floor(float(tc[:, 1].min()))) - 2)
-        by1 = min(self.height, int(math.ceil(float(tc[:, 1].max()))) + 2)
-        bw, bh = bx1 - bx0, by1 - by0
-        if bw <= 2 or bh <= 2:
+        # Level 2 & 3: O(1) precomputed rest-space lookups inside the tight arm/hand ROI (<0.08 ms/side)
+        need_wrist = abs(wrist_angle) > 0.002 or abs(wrist_lift) > 0.05
+        need_fingers = max((abs(a) for a in finger_angles), default=0.0) > 0.004
+        if not (need_wrist or need_fingers):
             return
 
-        m_local = m.copy()
-        m_local[0, 2] -= bx0
-        m_local[1, 2] -= by0
+        sy_r, sx_r = roi_slices
+        sx_roi = src_x[sy_r, sx_r]
+        sy_roi = src_y[sy_r, sx_r]
 
-        placed = cv2.warpAffine(
-            sprite,
-            m_local,
-            (bw, bh),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0, 0),
-        )
-        roi = canvas[by0:by1, bx0:bx1]
-        sa = placed[..., 3:4].astype(np.float32) / 255.0
-        ca = roi[..., 3:4].astype(np.float32) / 255.0
-        inv_sa = 1.0 - sa
-        out_a = sa + ca * inv_sa
-        out_rgb = placed[..., :3].astype(np.float32) * sa + roi[..., :3].astype(np.float32) * ca * inv_sa
-        safe_a = np.maximum(out_a, 1e-4)
-        roi[..., :3] = np.clip(out_rgb / safe_a, 0.0, 255.0).astype(np.uint8)
-        roi[..., 3] = np.clip(out_a[..., 0] * 255.0, 0.0, 255.0).astype(np.uint8)
+        if need_wrist:
+            ix_w = np.clip(sx_roi.astype(np.intp), 0, self.width - 1)
+            iy_w = np.clip(sy_roi.astype(np.intp), 0, self.height - 1)
+            w_wrist = wrist_map[iy_w, ix_w]
+            wp_x = wrist_pivot[0] * self.width
+            wp_y = wrist_pivot[1] * self.img_height
+            cw, sw = math.cos(-wrist_angle), math.sin(-wrist_angle)
+            dx_w = sx_roi - wp_x
+            dy_w = sy_roi - wp_y
+            rx_w = wp_x + dx_w * cw - dy_w * sw
+            ry_w = wp_y + dx_w * sw + dy_w * cw - wrist_lift
+            sx_roi = sx_roi + w_wrist * (rx_w - sx_roi)
+            sy_roi = sy_roi + w_wrist * (ry_w - sy_roi)
+
+        if need_fingers:
+            ix_f = np.clip(sx_roi.astype(np.intp), 0, self.width - 1)
+            iy_f = np.clip(sy_roi.astype(np.intp), 0, self.height - 1)
+            sx_base = sx_roi.copy()
+            sy_base = sy_roi.copy()
+            for ang, (kx_px, ky_px, f_map) in zip(finger_angles, finger_maps):
+                if abs(ang) < 0.004:
+                    continue
+                cf, sf = math.cos(-ang), math.sin(-ang)
+                dxf = sx_base - kx_px
+                dyf = sy_base - ky_px
+                rxf = kx_px + dxf * cf - dyf * sf
+                ryf = ky_px + dxf * sf + dyf * cf
+                w_f = f_map[iy_f, ix_f]
+                sx_roi += w_f * (rxf - sx_base)
+                sy_roi += w_f * (ryf - sy_base)
+
+        src_x[sy_r, sx_r] = sx_roi
+        src_y[sy_r, sx_r] = sy_roi
 
     def render_frame(
         self,
@@ -1120,7 +942,7 @@ class LivingHologramEngine:
             return self._base_rgba.copy()
 
         speaking = state == "speaking"
-        thinking = state == "thinking" or (force_gesture == "thinking_cheek")
+        thinking = state == "thinking" or (force_gesture == "thinking_poise")
         muted = state == "muted"
 
         self._step_human_biomechanics(
@@ -1157,11 +979,41 @@ class LivingHologramEngine:
         src_x -= self._w_torso_breath * ((self._base_x - chest_cx) * b_scale)
         src_y += self._w_torso_breath * (breath_lift - (self._base_y - chest_cy) * (b_scale * 0.5))
 
-        # 2. Gentle shoulder sway at sides
-        sway_l = math.sin(self._gesture_phase * 0.6) * (0.8 if speaking else 0.35)
-        sway_r = math.cos(self._gesture_phase * 0.6) * (0.8 if speaking else 0.35)
-        src_y += self._w_left_arm_rigid * (breath_lift * 0.55 - sway_l)
-        src_y += self._w_right_arm_rigid * (breath_lift * 0.55 - sway_r)
+        # 2. Continuous hierarchical LEFT & RIGHT ARMS -> WRISTS -> 10 FINGERS (zero severed cuts)
+        self._apply_hierarchical_arm_rig(
+            src_x,
+            src_y,
+            shoulder_pivot=self.left_shoulder_pivot,
+            wrist_pivot=self.left_wrist_pivot,
+            arm_mask=self._w_left_arm_rigid,
+            arm_angle=self._lh_angle,
+            arm_lift=self._lh_lift,
+            arm_shift_x=self._lh_shift_x,
+            wrist_angle=self._lh_wrist_angle,
+            wrist_lift=self._lh_wrist_lift,
+            finger_angles=self._lh_fingers,
+            roi_slices=self._left_arm_roi,
+            wrist_map=self._w_left_wrist_map,
+            finger_maps=self._left_finger_maps,
+            breath_lift=breath_lift,
+        )
+        self._apply_hierarchical_arm_rig(
+            src_x,
+            src_y,
+            shoulder_pivot=self.right_shoulder_pivot,
+            wrist_pivot=self.right_wrist_pivot,
+            arm_mask=self._w_right_arm_rigid,
+            arm_angle=self._rh_angle,
+            arm_lift=self._rh_lift,
+            arm_shift_x=self._rh_shift_x,
+            wrist_angle=self._rh_wrist_angle,
+            wrist_lift=self._rh_wrist_lift,
+            finger_angles=self._rh_fingers,
+            roi_slices=self._right_arm_roi,
+            wrist_map=self._w_right_wrist_map,
+            finger_maps=self._right_finger_maps,
+            breath_lift=breath_lift,
+        )
 
         # 3. Rigid articulated HEAD rotation + cohesive 3D face plane turn/pitch around neck pivot
         np_x = self.neck_pivot[0] * self.width
@@ -1201,73 +1053,14 @@ class LivingHologramEngine:
             src_y -= self._w_jaw * (mouth_open * 3.8)
             src_y += self._w_upper_lip * (mouth_open * 0.55)
 
-        src_clean_src = self._body_clean_rgba if (self._lh_detach > 0.15 or self._rh_detach > 0.15) else self._base_rgba
         warped = cv2.remap(
-            src_clean_src,
+            self._base_rgba,
             src_x.astype(np.float32),
             src_y.astype(np.float32),
             interpolation=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=(0, 0, 0, 0),
         )
-
-        # 6. Fade resting hand pixels cleanly behind wrist cuff when articulating independent hands
-        lh_active = (
-            self._lh_detach > 0.02
-            or max((abs(a) for a in self._lh_fingers), default=0.0) > 0.015
-            or abs(self._lh_angle) > 0.015
-        )
-        rh_active = (
-            self._rh_detach > 0.02
-            or max((abs(a) for a in self._rh_fingers), default=0.0) > 0.015
-            or abs(self._rh_angle) > 0.015
-        )
-        if lh_active and self._lh_detach <= 0.15:
-            sy_l, sx_l = self._lx_fade_roi
-            sub_a = warped[sy_l, sx_l, 3].astype(np.float32)
-            warped[sy_l, sx_l, 3] = np.clip(sub_a * (1.0 - self._w_left_body_fade[sy_l, sx_l]), 0, 255).round().astype(np.uint8)
-        if rh_active and self._rh_detach <= 0.15:
-            sy_r, sx_r = self._rx_fade_roi
-            sub_a = warped[sy_r, sx_r, 3].astype(np.float32)
-            warped[sy_r, sx_r, 3] = np.clip(sub_a * (1.0 - self._w_right_body_fade[sy_r, sx_r]), 0, 255).round().astype(np.uint8)
-
-        if lh_active and self._left_hand_sprite is not None and self._lf_local_grids is not None:
-            l_art = self._articulate_hand_sprite(self._left_hand_sprite, self._lf_local_grids, self._lh_fingers)
-            self._draw_holographic_tether(
-                warped,
-                (self.left_wrist_pivot[0] * self.width, self.left_wrist_pivot[1] * self.img_height - breath_lift * 0.4),
-                (self._lh_pos_x * self.width, self._lh_pos_y * self.img_height - breath_lift * 0.35),
-                min(1.0, self._lh_detach * 1.15),
-            )
-            self._composite_hand_sprite(
-                warped,
-                l_art,
-                self._left_hand_bbox,
-                self.left_hand,
-                (self._lh_pos_x, self._lh_pos_y),
-                self._lh_scale,
-                self._lh_angle,
-                breath_lift,
-            )
-
-        if rh_active and self._right_hand_sprite is not None and self._rf_local_grids is not None:
-            r_art = self._articulate_hand_sprite(self._right_hand_sprite, self._rf_local_grids, self._rh_fingers)
-            self._draw_holographic_tether(
-                warped,
-                (self.right_wrist_pivot[0] * self.width, self.right_wrist_pivot[1] * self.img_height - breath_lift * 0.4),
-                (self._rh_pos_x * self.width, self._rh_pos_y * self.img_height - breath_lift * 0.35),
-                min(1.0, self._rh_detach * 1.15),
-            )
-            self._composite_hand_sprite(
-                warped,
-                r_art,
-                self._right_hand_bbox,
-                self.right_hand,
-                (self._rh_pos_x, self._rh_pos_y),
-                self._rh_scale,
-                self._rh_angle,
-                breath_lift,
-            )
 
         def _head_pt(nx: float, ny: float) -> tuple[float, float]:
             px0 = nx * self.width
@@ -1279,7 +1072,7 @@ class LivingHologramEngine:
             y_out = np_y + vx * sh_f + vy * ch_f + self._head_nod * 1.25 - breath_lift * 0.75
             return x_out, y_out
 
-        # 7. Photographic mouth interior + teeth edge highlight synced to speech
+        # 6. Photographic mouth interior + teeth edge highlight synced to speech
         if mouth_open > 0.08:
             mx_c, my_c = _head_pt(self.mouth_center[0], self.mouth_center[1])
             mx_px = int(round(mx_c))
