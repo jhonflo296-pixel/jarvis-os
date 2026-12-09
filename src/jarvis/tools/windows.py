@@ -31,6 +31,13 @@ APP_ALIASES: dict[str, str] = {
     "mspaint": "mspaint.exe",
     "code": "code",
     "wt": "wt.exe",
+    "terminal": "wt.exe",
+    "taskmgr": "taskmgr.exe",
+    "administrador de tareas": "taskmgr.exe",
+    "control": "control.exe",
+    "panel de control": "control.exe",
+    "cmd": "cmd.exe",
+    "powershell": "powershell.exe",
 }
 
 
@@ -107,12 +114,30 @@ def register_windows_tools(
         if not dynamically_allowed and exe_name not in allowed_set and raw not in allowed_set:
             raise PermissionError(f"Aplicación no incluida en lista permitida: {raw}")
 
-        # Launch safely with shell=False and reduced non-privileged arguments
-        proc = subprocess.Popen(
-            [target],
-            shell=False,
-            creationflags=CREATE_NO_WINDOW if exe_name in ("powershell.exe",) else 0,
-        )
+        # Launch safely with shell=False; fall back to Win32 ShellExecute on elevation-gated utilities (e.g. taskmgr.exe)
+        try:
+            proc = subprocess.Popen(
+                [target],
+                shell=False,
+                creationflags=CREATE_NO_WINDOW if exe_name in ("powershell.exe",) else 0,
+            )
+        except OSError as exc:
+            if os.name == "nt" and (getattr(exc, "winerror", None) == 740 or exe_name == "taskmgr.exe"):
+                os.startfile(target)
+                time.sleep(0.35)
+                found_pid = 0
+                for p in psutil.process_iter(["pid", "name"]):
+                    if (p.info.get("name") or "").lower() == exe_name:
+                        found_pid = int(p.info["pid"])
+                        break
+                return {
+                    "app": raw,
+                    "executable": target,
+                    "pid": found_pid,
+                    "pid_alive": found_pid > 0,
+                    "launched_via_shell": True,
+                }
+            raise
         if cancel_token:
             cancel_token.register_pid(proc.pid)
         time.sleep(0.25)

@@ -1232,6 +1232,29 @@ VOICE_TOOLS = [
             "required": ["topic_or_question"],
         },
     ),
+    types.FunctionDeclaration(
+        name="evaluate_laptop_health",
+        description="Evalúa salud y rendimiento real de la laptop (CPU, RAM, disco, barra de tareas, apps en segundo plano e inicio).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {"include_startup": {"type": "BOOLEAN"}, "top_limit": {"type": "INTEGER"}},
+        },
+    ),
+    types.FunctionDeclaration(
+        name="manage_background_apps",
+        description="Lista apps en segundo plano o inicio, lee barra de tareas, abre paneles Windows (taskmgr, taskbar, control_panel) o cierra/desactiva apps no críticas.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING"},
+                "target": {"type": "STRING"},
+                "dry_run": {"type": "BOOLEAN"},
+            },
+            "required": ["action"],
+        },
+    ),
 ]
 
 VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
@@ -1244,13 +1267,15 @@ REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
 - SALUDOS DE INICIO: En la primera apertura del periodo saluda según la hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); si te reabren en la misma franja del mismo día usa solo "Hola" o "Hola de nuevo" sin repetir el saludo horario.
 
+CONTROL TOTAL DE PC WINDOWS 11:
+- Tienes control completo autorizado del sistema mediante `control_laptop_system`: evalúa consumo y salud de la laptop (`evaluate_laptop`), inspecciona barra de tareas (`taskbar_state`), abre Administrador de tareas, barra de tareas o Configuración (`open_panel`), y lista o detén apps no críticas en segundo plano o inicio (`list_background`, `close_app`, `disable_startup`). NUNCA digas que careces de capacidad para estas tareas; solo procesos críticos del kernel (`csrss`, `lsass`) están protegidos contra cierre.
+
 USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
-- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos, hardware, código o análisis generales usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con toda la orden completa.
-- EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. PROHIBIDO decir "estoy abriendo Google", "ya abrí Chrome, ahora voy a abrir Facebook" ni relatos intermedios.
-- CONFIRMACIÓN ÚNICA AL FINAL: recién cuando la herramienta termine y regrese con el resultado completo, di UNA sola frase ultra breve ("Listo", "Ya está", "Listo, ya abrí Facebook").
+- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos o análisis usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con toda la orden completa.
+- EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
-- Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa en 1 frase corta ("¡Ya voy!") si tarda más de 1 s.
-- Para ver detalles de pantalla usa `inspect_live_screen_detail`; para escribir en el chat activo usa `type_instant_message`; para redactar monografías/artículos/informes completos con citas reales (`APA`, `IEEE`, `Vancouver`, `Chicago`) en `.pdf`/`.docx`/`.txt`/`.md` aplicando reglas aprendidas usa `generate_document`; para abrir un documento guardado usa `run_jarvis_tool` con `open_workspace_document`. Para herramientas avanzadas (trading, memoria `learn_knowledge`/`recall_learned_knowledge`, autoaprendizaje, Chrome, Meet, investigación) llama a `run_jarvis_tool` con el nombre exacto. Nunca inventes autores ni resultados ni evadas logins/CAPTCHAs."""
+- Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
+- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para monografías/artículos/informes con citas reales y `run_jarvis_tool` para herramientas avanzadas. Nunca inventes autores ni resultados ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1327,6 +1352,32 @@ LIVE_FAST_TOOLS = [
                 "open_after": {"type": "BOOLEAN"},
             },
             "required": ["topic"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="control_laptop_system",
+        description="Evalúa laptop, lee barra de tareas, abre paneles (`taskmgr`, `taskbar`, `settings`) o cierra/desactiva apps no críticas.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "enum": [
+                        "evaluate_laptop",
+                        "list_background",
+                        "list_startup",
+                        "taskbar_state",
+                        "open_panel",
+                        "close_app",
+                        "disable_startup",
+                        "enable_startup",
+                        "hotkey",
+                    ],
+                },
+                "target": {"type": "STRING"},
+            },
+            "required": ["action"],
         },
     ),
     types.FunctionDeclaration(
@@ -2733,6 +2784,9 @@ class LiveVoiceBridge:
         "autonomous_inquiry_loop",
         "generate_document",
         "open_workspace_document",
+        "control_laptop_system",
+        "evaluate_laptop_health",
+        "manage_background_apps",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
@@ -2917,6 +2971,26 @@ class LiveVoiceBridge:
                 mode=OperatingMode.OPERATOR,
             )
             return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
+        if name == "control_laptop_system":
+            act = str(args.get("action") or "evaluate_laptop").strip().lower()
+            tgt = str(args.get("target") or "").strip()
+            dry_run = bool(args.get("dry_run", False))
+            mapped_tool = "evaluate_laptop_health" if act == "evaluate_laptop" else "manage_background_apps"
+            mapped_args = {"include_startup": True} if act == "evaluate_laptop" else {"action": act, "target": tgt, "dry_run": dry_run}
+            sys_res, _, _ = await asyncio.to_thread(
+                self.runtime.executor.execute_step,
+                task_id=f"voice_sys_{act}",
+                step_id="s_sys",
+                correlation_id="voice",
+                tool_name=mapped_tool,
+                arguments=mapped_args,
+                mode=OperatingMode.OPERATOR,
+            )
+            return sys_res.output if isinstance(sys_res.output, dict) else {
+                "ok": sys_res.ok,
+                "output": sys_res.output,
+                "error": sys_res.error.message if sys_res.error else "",
+            }
         if name in ("get_hardware_telemetry", "realtime_behavior_adaptation"):
             # Fast-path síncrono en memoria (sin salto de threadpool) manteniendo Policy + Audit en executor.
             fast_res, _, _ = self.runtime.executor.execute_step(
@@ -2989,6 +3063,10 @@ class LiveVoiceBridge:
             "reflective_meta_evaluate_and_decide",
             "generate_document",
             "open_workspace_document",
+            "evaluate_laptop_health",
+            "manage_background_apps",
+            "keyboard_mouse_action",
+            "open_application",
         ):
             if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
                 self._inquiry_started_in_turn = True

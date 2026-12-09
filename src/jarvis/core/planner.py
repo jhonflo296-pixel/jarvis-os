@@ -97,6 +97,11 @@ class CognitivePlanner:
                 "pausar percepción", "pausar percepcion", "reanudar observación", "reanudar observacion",
                 "reanudar percepción", "reanudar percepcion", "android", "adb", "portapapeles",
                 "clipboard",
+                "evalúa", "evalua", "laptop", "mi pc", "computadora", "consumo", "rendimiento",
+                "segundo plano", "barra de tareas", "administrador de tareas", "task manager",
+                "desactiva", "desactivar", "cierra ", "cerrar ", "inicio automático", "inicio automatico",
+                "arranque", "configuración", "configuracion", "panel de control", "batería", "bateria",
+                "ajustes", "monitor de recursos",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

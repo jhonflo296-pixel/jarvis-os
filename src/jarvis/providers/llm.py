@@ -1236,6 +1236,126 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Contenido actual del portapapeles",
                 "idempotent": True,
             })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "evalúa mi laptop",
+                "evalua mi laptop",
+                "evalúa la laptop",
+                "evalua la laptop",
+                "evalúa mi pc",
+                "evalua mi pc",
+                "qué está haciendo mi laptop",
+                "que esta haciendo mi laptop",
+                "qué hace mi laptop",
+                "que hace mi laptop",
+                "ver el consumo",
+                "consumo de mi",
+                "qué consume",
+                "que consume",
+                "rendimiento de mi",
+                "estado de mi laptop",
+                "cómo está mi laptop",
+                "como esta mi laptop",
+            )
+        ):
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Evaluar salud, rendimiento, consumo y apps de la laptop",
+                "tool_name": "evaluate_laptop_health",
+                "arguments": {"include_startup": True},
+                "expected_outcome": "Diagnóstico completo de CPU, RAM, disco, barra de tareas, segundo plano e inicio",
+                "idempotent": True,
+            })
+        elif any(
+            v in unquoted_low
+            for v in ("desactiva ", "desactivar ", "inhabilita ", "inhabilitar ", "detén ", "deten ", "detener ", "cierra ", "cerrar ")
+        ) and (
+            any(k in unquoted_low for k in ("segundo plano", "inicio", "arranque", "aplicaci", "proceso", "app"))
+            or bool(re.search(r"\b(?:cierra|cerrar|det[eé]n|detener|desactiva|desactivar)\s+(?:el\s+|la\s+)?[a-z0-9_.\-]{2,}", unquoted_low))
+        ) and "pestaña" not in unquoted_low and "pestana" not in unquoted_low:
+            m_trg = re.search(
+                r"\b(?:desactiva|desactivar|inhabilita|inhabilitar|det[eé]n|detener|cierra|cerrar)\s+(?:el\s+|la\s+|la\s+app\s+|el\s+proceso\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,35}?)(?=\s+(?:del\s+inicio|en\s+segundo\s+plano|en\s+el\s+inicio|de\s+segundo\s+plano|$))",
+                goal_text,
+                flags=re.IGNORECASE,
+            )
+            tgt = (m_trg.group(1).strip(" .,:;\"'") if m_trg else "").strip()
+            act = "disable_startup" if any(k in unquoted_low for k in ("inicio", "arranque")) else "close_app"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"{'Desactivar al inicio' if act == 'disable_startup' else 'Cerrar proceso/app no crítica'} ({tgt or 'objetivo'})",
+                "tool_name": "manage_background_apps",
+                "arguments": {"action": act, "target": tgt},
+                "expected_outcome": "Aplicación en segundo plano/inicio gestionada de forma segura",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in ("segundo plano", "aplicaciones de inicio", "programas de inicio", "apps de inicio", "apps al inicio")
+        ):
+            bg_act = "list_startup" if any(k in unquoted_low for k in ("inicio", "arranque")) else "list_background"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Listar apps ({'de inicio' if bg_act == 'list_startup' else 'en segundo plano'})",
+                "tool_name": "manage_background_apps",
+                "arguments": {"action": bg_act},
+                "expected_outcome": "Lista real de procesos y consumo en RAM/CPU",
+                "idempotent": True,
+            })
+        elif any(k in unquoted_low for k in ("barra de tareas", "taskbar")):
+            is_open_tb = any(v in unquoted_low for v in ("abre", "abrir", "configura", "ajustes"))
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": "Abrir ajustes de barra de tareas" if is_open_tb else "Inspeccionar estado de la barra de tareas",
+                "tool_name": "manage_background_apps",
+                "arguments": {"action": "open_panel" if is_open_tb else "taskbar_state", "target": "taskbar" if is_open_tb else ""},
+                "expected_outcome": "Estado real o panel de configuración de la barra de tareas",
+                "idempotent": True,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "administrador de tareas",
+                "gestor de tareas",
+                "task manager",
+                "taskmgr",
+                "panel de control",
+                "monitor de recursos",
+                "configuración de windows",
+                "configuracion de windows",
+                "administrador de dispositivos",
+                "información del sistema",
+                "informacion del sistema",
+            )
+        ):
+            panel_q = next(
+                (
+                    k
+                    for k in (
+                        "administrador de tareas",
+                        "gestor de tareas",
+                        "task manager",
+                        "taskmgr",
+                        "panel de control",
+                        "monitor de recursos",
+                        "configuración de windows",
+                        "configuracion de windows",
+                        "administrador de dispositivos",
+                        "información del sistema",
+                        "informacion del sistema",
+                    )
+                    if k in unquoted_low
+                ),
+                "administrador de tareas",
+            )
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Abrir utilidad de Windows ({panel_q})",
+                "tool_name": "manage_background_apps",
+                "arguments": {"action": "open_panel", "target": panel_q},
+                "expected_outcome": "Panel o utilidad de Windows abierta en escritorio",
+                "idempotent": False,
+            })
         elif any(k in unquoted_low for k in ("hardware", "cpu", "ram", "disco", "estado del sistema", "espacio")):
             steps.append({
                 "step_id": "s1",
@@ -1393,7 +1513,7 @@ class LocalHeuristicPlannerProvider:
                 ):
                     return steps
                 m_app = re.search(
-                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta\s+|carpeta\s+|el\s+directorio\s+|directorio\s+|la\s+app\s+|la\s+aplicaci[oó]n\s+|el\s+programa\s+|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
+                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+)?|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
                     goal_text,
                     flags=re.IGNORECASE,
                 )

@@ -228,6 +228,29 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "excel": ("excel",),
     "explorador": ("explorador", "file explorer", "explorer"),
     "explorer": ("explorador", "file explorer", "explorer"),
+    "administrador de tareas": ("administrador de tareas", "task manager", "taskmgr"),
+    "task manager": ("task manager", "administrador de tareas", "taskmgr"),
+    "taskmgr": ("administrador de tareas", "task manager", "taskmgr"),
+    "barra de tareas": ("barra de tareas", "taskbar", "configuración"),
+    "taskbar": ("taskbar", "barra de tareas", "configuración"),
+    "configuracion": ("configuración", "settings"),
+    "configuración": ("configuración", "settings"),
+    "ajustes": ("configuración", "settings"),
+    "panel de control": ("panel de control", "control panel"),
+    "control panel": ("control panel", "panel de control"),
+    "monitor de recursos": ("monitor de recursos", "resource monitor"),
+    "aplicaciones de inicio": ("aplicaciones de inicio", "configuración"),
+    "servicios": ("servicios", "services"),
+    "administrador de dispositivos": ("administrador de dispositivos", "device manager"),
+    "visor de eventos": ("visor de eventos", "event viewer"),
+    "informacion del sistema": ("información del sistema", "system information"),
+    "información del sistema": ("información del sistema", "system information"),
+    "recortes": ("recortes", "snipping tool"),
+    "terminal": ("windows terminal", "terminal", "powershell"),
+    "powershell": ("powershell", "windows powershell"),
+    "cmd": ("símbolo del sistema", "command prompt", "cmd.exe"),
+    "paint": ("paint", "mspaint"),
+    "mspaint": ("paint", "mspaint"),
 }
 
 _BROWSER_OR_CHAT_TOKENS = (
@@ -322,6 +345,13 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
             str(Path(prog_files_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
             str(Path(prog_files) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
         ),
+        "taskmgr": ("C:\\Windows\\System32\\Taskmgr.exe",),
+        "administrador de tareas": ("C:\\Windows\\System32\\Taskmgr.exe",),
+        "panel de control": ("C:\\Windows\\System32\\control.exe",),
+        "cmd": ("C:\\Windows\\System32\\cmd.exe",),
+        "powershell": ("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",),
+        "paint": ("C:\\Windows\\System32\\mspaint.exe",),
+        "mspaint": ("C:\\Windows\\System32\\mspaint.exe",),
     }
     for cand in known_exes.get(norm, ()):
         if cand and Path(cand).is_file():
@@ -501,7 +531,7 @@ def register_advanced_windows_tools(
         if not raw_req:
             raise ValueError("Debes indicar el nombre de la aplicación o carpeta a abrir o enfocar.")
         app_name = re.sub(
-            r"^(?:la\s+carpeta\s+|carpeta\s+|el\s+directorio\s+|directorio\s+|mi\s+carpeta\s+|mis\s+)",
+            r"^(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+|ventana\s+|panel\s+)?|mi\s+(?:carpeta\s+|app\s+)?|mis\s+)",
             "",
             raw_req,
             flags=re.IGNORECASE,
@@ -581,6 +611,20 @@ def register_advanced_windows_tools(
                 "hwnd": hwnd,
                 "dry_run": dry_run,
             }
+
+        from jarvis.tools.system_control import launch_system_panel, resolve_system_panel
+
+        if resolve_system_panel(app_name) is not None:
+            panel_res = launch_system_panel(app_name, dry_run=dry_run)
+            if panel_res.get("ok"):
+                return {
+                    "ok": True,
+                    "mode": "launched_system_panel",
+                    "app": str(panel_res.get("label") or app_name),
+                    "panel": panel_res.get("panel"),
+                    "target": panel_res.get("target"),
+                    "dry_run": dry_run,
+                }
 
         target = _resolve_installed_app_launch_target(app_name) if win_override is None else None
         if target is not None:

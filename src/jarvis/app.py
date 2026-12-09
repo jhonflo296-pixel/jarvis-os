@@ -57,6 +57,7 @@ from jarvis.tools.hardware import (
 from jarvis.tools.meet_participant import MeetParticipantBridge
 from jarvis.tools.meetings import register_meeting_tools
 from jarvis.tools.registry import InMemoryToolRegistry
+from jarvis.tools.system_control import register_system_control_tools
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
 from jarvis.tools.visual_agent import register_visual_agent_tools
 from jarvis.tools.windows import register_windows_tools
@@ -175,6 +176,11 @@ class JarvisRuntime:
             logger=self.logger,
         )
         register_perception_tools(self.registry, supervisor=self.perception)
+        register_system_control_tools(
+            self.registry,
+            protected_processes=config.protected_processes,
+            perception=self.perception,
+        )
         register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
         register_trading_tools(self.registry, paper_engine=self.paper_trading)
 
