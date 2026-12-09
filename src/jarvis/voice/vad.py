@@ -46,8 +46,9 @@ class AdaptiveVoiceGate:
         self.is_speaking = False
         self.last_tts_ts = 0.0
         self.muted = False
-        # Telemetría ligera para el indicador de escritorio (0.0 - 1.0)
+        # Telemetría ligera para el indicador de escritorio y lip-sync del holograma (0.0 - 1.0)
         self.level = 0.0
+        self.output_level = 0.0
         self.last_user_ts = 0.0
         self.last_frame_ts = 0.0
         self._hp_x = 0.0
@@ -67,6 +68,8 @@ class AdaptiveVoiceGate:
             return
         ts = now if now is not None else time.monotonic()
         ref_rms = rms_int16(pcm16)
+        new_out_lvl = min(1.0, ref_rms / 3800.0)
+        self.output_level = max(new_out_lvl, self.output_level * 0.55)
         if self._echo_ref_ts <= 0.0 or (ts - self._echo_ref_ts) >= 0.35 or ref_rms > self._echo_ref_rms:
             # Fast attack on playback onset / louder speaker peaks; slower decay on tails
             self._echo_ref_rms = ref_rms
@@ -110,6 +113,7 @@ class AdaptiveVoiceGate:
             "echo_suppressed_frames": self._echo_suppressed_frames,
             "preroll_frames_buffered": len(self._preroll),
             "is_speaking": self.is_speaking,
+            "output_level": round(self.output_level, 3),
             "muted": self.muted,
         }
 

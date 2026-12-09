@@ -53,12 +53,15 @@ def handle_autostart(action: str) -> int:
         pyw = Path(sys.executable).with_name("pythonw.exe")
         exe = str(pyw if pyw.exists() else sys.executable)
         script = str(REPO_ROOT / "main.py")
+        ico_path = REPO_ROOT / "assets" / "nova_hologram.ico"
+        icon_line = f"$s.IconLocation='{str(ico_path).replace(chr(39), chr(39)*2)},0'; " if ico_path.exists() else ""
         ps = (
             f"$w=New-Object -ComObject WScript.Shell; "
             f"$s=$w.CreateShortcut('{str(STARTUP_LNK).replace(chr(39), chr(39)*2)}'); "
             f"$s.TargetPath='{exe.replace(chr(39), chr(39)*2)}'; "
             f"$s.Arguments='\"{script}\" --compact'; "
             f"$s.WorkingDirectory='{str(REPO_ROOT)}'; "
+            f"{icon_line}"
             f"$s.Save()"
         )
         subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, check=False)
@@ -114,7 +117,7 @@ def _bring_existing_jarvis_to_front() -> bool:
                 return True
             buf = ctypes.create_unicode_buffer(ln + 1)
             u32.GetWindowTextW(hwnd, buf, ln + 1)
-            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Orbe", "JARVIS v", "JARVIS — Orbe")):
+            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Holograma", "NOVA — Orbe", "JARVIS v", "JARVIS — Orbe")):
                 u32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 u32.SetForegroundWindow(hwnd)
                 brought["ok"] = True

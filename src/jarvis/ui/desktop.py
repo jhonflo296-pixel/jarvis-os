@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import html
-import math
 import os
 import queue
 import sys
@@ -13,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,140 +44,16 @@ from jarvis.tools.trading import (
     scan_market_opportunities,
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
+from jarvis.ui.hologram_avatar import LivingHologramWidget, build_hologram_window_icon
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
 def _build_orb_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(QPen(QColor("#38bdf8"), 4))
-    p.setBrush(QColor("#041024"))
-    p.drawEllipse(6, 6, 52, 52)
-    p.setPen(QPen(QColor("#fbbf24"), 3))
-    p.drawEllipse(18, 18, 28, 28)
-    p.end()
-    return QIcon(pm)
+    return build_hologram_window_icon()
 
 
-class CompactOrbWidget(QWidget):
-    """Frameless floating 3D holographic orb (draggable compact mode, NO heavy GPU usage)."""
-
-    def __init__(
-        self,
-        runtime: JarvisRuntime,
-        on_expand: Any,
-        parent: QWidget | None = None,
-        *,
-        on_quit: Any = None,
-        on_open_permissions: Any = None,
-        on_toggle_mute: Any = None,
-        on_toggle_pause: Any = None,
-        on_stop: Any = None,
-    ) -> None:
-        super().__init__(parent)
-        self.runtime = runtime
-        self.on_expand = on_expand
-        self.on_quit = on_quit
-        self.phase = 0.0
-        self._drag_offset = None
-        self._placed = False
-
-        self.setWindowTitle("NOVA — Orbe Compacto")
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.resize(240, 240)
-
-        menu = QMenu(self)
-        act_open = menu.addAction("Abrir Centro de Mando")
-        act_open.triggered.connect(self.on_expand)
-        if callable(on_toggle_mute):
-            act_mute = menu.addAction("Silenciar / Activar Voz")
-            act_mute.triggered.connect(on_toggle_mute)
-        if callable(on_open_permissions):
-            act_perm = menu.addAction("Configurar Permisos y Visión")
-            act_perm.triggered.connect(on_open_permissions)
-        if callable(on_toggle_pause):
-            act_pause = menu.addAction("Pausar / Reanudar Percepción")
-            act_pause.triggered.connect(on_toggle_pause)
-        if callable(on_stop):
-            act_stop = menu.addAction("■ Detener Acción (STOP)")
-            act_stop.triggered.connect(on_stop)
-        if callable(on_quit):
-            menu.addSeparator()
-            act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
-            act_quit.triggered.connect(on_quit)
-        self._orb_menu = menu
-
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start(45)
-
-    def showEvent(self, event) -> None:  # noqa: N802 - API de Qt
-        if not self._placed:
-            scr = self.screen() or QGuiApplication.primaryScreen()
-            if scr is not None:
-                geo = scr.availableGeometry()
-                self.move(max(geo.left(), geo.right() - self.width() - 28), max(geo.top(), geo.bottom() - self.height() - 48))
-            self._placed = True
-        super().showEvent(event)
-
-    def _tick(self) -> None:
-        self.phase += 0.06
-        self.update()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.pos()
-        elif event.button() == Qt.MouseButton.RightButton:
-            self._orb_menu.popup(event.globalPosition().toPoint())
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-
-    def mouseDoubleClickEvent(self, _event) -> None:
-        self.on_expand()
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-
-        # Subtle floating dark core
-        p.setPen(QPen(QColor(56, 189, 248, 90), 1.5))
-        p.setBrush(QColor(4, 15, 32, 210))
-        p.drawEllipse(int(cx - 46), int(cy - 46), 92, 92)
-
-        # 3D projected wireframe latitude/longitude rings
-        r = 76.0
-        for ring_idx in range(3):
-            tilt = self.phase * (0.7 + ring_idx * 0.25)
-            col = QColor("#38bdf8") if ring_idx % 2 == 0 else QColor("#fbbf24")
-            p.setPen(QPen(col, 2.0))
-            pts = []
-            for k in range(42):
-                a = (k / 41.0) * math.tau + tilt
-                rx = math.cos(a) * r
-                ry = math.sin(a) * r * (0.45 if ring_idx != 1 else 0.78)
-                ang = ring_idx * 1.05 + self.phase * 0.3
-                px = cx + rx * math.cos(ang) - ry * math.sin(ang)
-                py = cy + rx * math.sin(ang) + ry * math.cos(ang)
-                pts.append((px, py))
-            for i in range(len(pts) - 1):
-                p.drawLine(int(pts[i][0]), int(pts[i][1]), int(pts[i + 1][0]), int(pts[i + 1][1]))
-
-        p.setPen(QColor("#e0f2fe"))
-        p.drawText(0, int(cy + 88), self.width(), 24, Qt.AlignmentFlag.AlignCenter, f"NOVA · {self.runtime.session.mode.value.upper()}")
-        p.end()
+CompactOrbWidget = LivingHologramWidget
 
 
 class JarvisMainWindow(QMainWindow):
@@ -273,7 +148,8 @@ class JarvisMainWindow(QMainWindow):
         self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
         top_bar.addWidget(self.btn_perc_pause)
 
-        self.btn_compact = QPushButton("⚛ MODO ORBE")
+        self.btn_compact = QPushButton("✨ HOLOGRAMA VIVO")
+        self.btn_compact.setToolTip("Muestra a NOVA como holograma femenino vivo y animado en tu escritorio.")
         self.btn_compact.clicked.connect(self.switch_to_compact)
         top_bar.addWidget(self.btn_compact)
 
@@ -579,7 +455,7 @@ class JarvisMainWindow(QMainWindow):
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
-        act_orb = menu.addAction("Modo Orbe 3D (Solo Orbe)")
+        act_orb = menu.addAction("Modo Holograma Vivo")
         act_mute = menu.addAction("Silenciar / Activar Voz")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_cur = menu.addAction("Mostrar/Ocultar Cursor de NOVA")

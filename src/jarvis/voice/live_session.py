@@ -1697,6 +1697,8 @@ class LiveVoiceBridge:
             bridge.push_agent_pcm24k(data)
             voice.gate.is_speaking = True
             voice.gate.last_tts_ts = time.monotonic()
+            if hasattr(voice.gate, "feed_playback_reference"):
+                voice.gate.feed_playback_reference(data)
             return
         with self._buf_lock:
             self._audio_buf.extend(data)
@@ -1746,6 +1748,8 @@ class LiveVoiceBridge:
 
             if (time.monotonic() - float(self.runtime.voice.gate.last_tts_ts or 0.0)) > 0.10:
                 self.runtime.voice.gate.is_speaking = False
+                if hasattr(self.runtime.voice.gate, "output_level"):
+                    self.runtime.voice.gate.output_level = 0.0
                 if hasattr(self.runtime.voice, "cognitive_state"):
                     self.runtime.voice.cognitive_state.update(speaking=False)
             return b"\x00" * num_bytes
@@ -1770,6 +1774,8 @@ class LiveVoiceBridge:
             self._prebuffering = True
             self._active_prebuffer_bytes = self._prebuffer_bytes
         self.runtime.voice.gate.is_speaking = False
+        if hasattr(self.runtime.voice.gate, "output_level"):
+            self.runtime.voice.gate.output_level = 0.0
         self.runtime.voice.gate.last_tts_ts = 0.0
         if suppress_old_turn_s > 0.0:
             self._suppress_playback_until = time.monotonic() + float(suppress_old_turn_s)
