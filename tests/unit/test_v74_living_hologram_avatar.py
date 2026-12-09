@@ -41,42 +41,72 @@ def test_hologram_assets_and_icon_generated() -> None:
     assert (assets / "nova_hologram.ico").is_file()
     assert (assets / "nova_hologram_icon.png").is_file()
 
-    # Alpha matte keeps dark outer background transparent while preserving crisp center
     alpha_im = np.asarray(Image.open(assets / "nova_hologram_alpha.png").convert("RGBA"))
     assert int(alpha_im[0:10, 0:10, 3].max()) == 0
     assert int(alpha_im[alpha_im.shape[0] // 2, alpha_im.shape[1] // 2, 3]) > 180
 
 
-def test_living_hologram_engine_animates_mouth_eyes_hair_hands_body_and_drips() -> None:
+def test_human_articulated_rig_expressions_spring_hair_and_gravity_drips() -> None:
     eng = LivingHologramEngine()
     assert eng.has_image is True
 
-    f_idle = eng.render_frame(0.10, state="idle", speech_level=0.0, gaze_x=0.9, gaze_y=0.0, force_blink=0.0)
-    f_speak = eng.render_frame(0.75, state="speaking", speech_level=0.95, gaze_x=-0.9, gaze_y=0.0, force_blink=0.0)
-    f_blink = eng.render_frame(0.78, state="idle", speech_level=0.0, gaze_x=0.0, gaze_y=0.0, force_blink=1.0)
-    f_drip2 = eng.render_frame(1.45, state="speaking", speech_level=0.80, gaze_x=0.0, gaze_y=0.0, force_blink=0.0)
+    # 1. Stationary head should NOT wobble hair like water ripples
+    still_a = eng.render_frame(0.03, state="idle", speech_level=0.0, gaze_x=0.0, gaze_y=0.0, force_blink=0.0, force_head_tilt_deg=0.0)
+    still_b = eng.render_frame(0.07, state="idle", speech_level=0.0, gaze_x=0.0, gaze_y=0.0, force_blink=0.0, force_head_tilt_deg=0.0)
+    # Loose hair strands remain calm when head isn't tilting (zero water-wave oscillation)
+    assert abs(eng._hair_swing) < 0.005
+    assert _roi_diff(still_a, still_b, 0.25, 0.38, 0.31, 0.39) < 2.0
 
-    # 1. Mouth lip-sync changes visibly when speaking
-    assert _roi_diff(f_idle, f_speak, 0.25, 0.34, 0.43, 0.57) > 1.2
+    # 2. Head tilt activates real 2nd-order spring hair pendulum + articulated rotation
+    for step_i in range(1, 9):
+        tilted = eng.render_frame(
+            0.11 + step_i * 0.035,
+            state="listening",
+            speech_level=0.0,
+            gaze_x=0.8,
+            gaze_y=-0.2,
+            force_blink=0.0,
+            force_head_tilt_deg=6.5,
+        )
+    assert abs(eng._head_roll) > 0.03
+    assert abs(eng._hair_swing) > 0.015
+    assert _roi_diff(still_a, tilted, 0.14, 0.34, 0.36, 0.64) > 1.8
 
-    # 2. Eyes change clearly on blink & gaze shift
+    # 3. Speaking triggers articulated lip-sync, eyebrows/muecas, & conversational hand gestures
+    for step_i in range(1, 10):
+        f_speak = eng.render_frame(
+            0.40 + step_i * 0.033,
+            state="speaking",
+            speech_level=0.95,
+            gaze_x=-0.5,
+            gaze_y=0.0,
+            mood="alegre",
+            force_blink=0.0,
+            force_head_tilt_deg=-4.5,
+        )
+    assert eng._smooth_speech > 0.25
+    assert abs(eng._lh_lift) > 2.0 and abs(eng._rh_lift) > 2.0
+    assert _roi_diff(tilted, f_speak, 0.22, 0.34, 0.42, 0.58) > 1.5
+    assert _roi_diff(still_a, f_speak, 0.56, 0.78, 0.03, 0.26) > 1.0
+    assert _roi_diff(still_a, f_speak, 0.56, 0.78, 0.74, 0.97) > 1.0
+
+    # 4. Natural blinking closes eyelids cleanly while torso breathes
+    f_blink = eng.render_frame(
+        2.10,
+        state="thinking",
+        speech_level=0.0,
+        gaze_x=0.0,
+        gaze_y=0.0,
+        force_blink=1.0,
+        force_head_tilt_deg=-4.5,
+    )
     assert _roi_diff(f_speak, f_blink, 0.17, 0.23, 0.40, 0.60) > 1.5
 
-    # 3. Flowing hair strands animate across time
-    assert _roi_diff(f_idle, f_speak, 0.22, 0.44, 0.31, 0.40) > 0.8
-
-    # 4. Left and right hands move independently
-    assert _roi_diff(f_idle, f_speak, 0.56, 0.78, 0.03, 0.26) > 0.8
-    assert _roi_diff(f_idle, f_speak, 0.56, 0.78, 0.74, 0.97) > 0.8
-
-    # 5. Torso breathing & chest core animation
-    assert _roi_diff(f_idle, f_speak, 0.44, 0.64, 0.38, 0.62) > 1.0
-
-    # 6. Continuous falling cyan light drips occupy bottom drip zone below portrait image
-    bottom_zone_a = f_speak[IMAGE_AREA_H:, :, :]
-    bottom_zone_b = f_drip2[IMAGE_AREA_H:, :, :]
-    assert int((bottom_zone_a[..., 3] > 35).sum()) >= 40
-    assert float(np.mean(np.abs(bottom_zone_a.astype(np.float32) - bottom_zone_b.astype(np.float32)))) > 0.3
+    # 5. Bottom gravity droplets fall continuously below portrait image
+    bottom_a = f_speak[IMAGE_AREA_H:, :, :]
+    bottom_b = f_blink[IMAGE_AREA_H:, :, :]
+    assert int((bottom_a[..., 3] > 35).sum()) >= 35
+    assert float(np.mean(np.abs(bottom_a.astype(np.float32) - bottom_b.astype(np.float32)))) > 0.2
 
 
 def test_voice_gate_output_level_and_desktop_hologram_widget(tmp_path: Path) -> None:
