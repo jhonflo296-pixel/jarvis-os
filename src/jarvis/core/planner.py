@@ -102,6 +102,11 @@ class CognitivePlanner:
                 "desactiva", "desactivar", "cierra ", "cerrar ", "inicio automático", "inicio automatico",
                 "arranque", "configuración", "configuracion", "panel de control", "batería", "bateria",
                 "ajustes", "monitor de recursos",
+                "google flow", "flow.google", "scenebuilder", "ingredients to video", "frames to video",
+                "video de anime", "videos de anime", "video anime", "videos anime", "corto de anime",
+                "corto anime", "guion anime", "guión anime", "storyboard anime", "veo 3", "veo3",
+                "extiende el video", "extender el video", "extiende la escena", "extender la escena",
+                "extiende el clip", "extender el clip",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

@@ -237,6 +237,22 @@ def _format_mission_results(task: TaskState) -> str:
             )
         elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
             lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
+        elif "project_slug" in out and "total_shots" in out and "storyboard_path" in out:
+            st_lbl = out.get("mode") or out.get("status") or "listo"
+            lines.append(
+                f"Google Flow Anime [{out['project_slug']}]: {out.get('total_shots')} planos ({out.get('duration_seconds')}s, {out.get('style_label')}) | estado={st_lbl}. Guion: '{out['storyboard_path']}'."
+            )
+            cv = out.get("creative_vision") or {}
+            if cv.get("premisa_es"):
+                lines.append(f"Visión creativa: {str(cv['premisa_es'])[:200]}")
+        elif "action" in out and "page_state" in out and ("paused_for_user" in out or "target_xy" in out or "render_in_progress" in out):
+            note = out.get("reason") or out.get("thought") or out.get("element_label") or "ok"
+            lines.append(f"Google Flow Chrome [{out['action']}] (estado={out['page_state']}): {str(note)[:180]}")
+        elif "active_worker" in out and "project" in out:
+            pj = out.get("project") or {}
+            lines.append(
+                f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')})"
+            )
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
                 f"Acción visual en {out.get('element_label') or out.get('symbol') or 'pantalla'} {out['target_xy']}: {out.get('thought') or 'completada'}"

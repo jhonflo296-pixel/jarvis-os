@@ -49,6 +49,7 @@ from jarvis.tools.browser import register_browser_tools
 from jarvis.tools.coding import register_coding_tools
 from jarvis.tools.documents import register_document_tools
 from jarvis.tools.files import register_file_tools
+from jarvis.tools.google_flow_anime import register_google_flow_tools
 from jarvis.tools.hardware import (
     collect_fast_world_facts,
     collect_real_hardware_telemetry,
@@ -254,6 +255,17 @@ class JarvisRuntime:
         )
         register_hermes_tools(self.registry, engine=self.hermes)
         register_batch_tools(self.registry, executor=self.executor)
+        self.google_flow_manager = register_google_flow_tools(
+            self.registry,
+            sandbox=self.sandbox,
+            capture_service=self.capture,
+            secrets=self.secrets,
+            router=self.router,
+            hermes=self.hermes,
+            learning=self.learning,
+            event_bus=self.event_bus,
+            cancel_token=self.cancel_token,
+        )
 
         def _facts() -> list[WorldFact]:
             hw = collect_fast_world_facts()
@@ -378,6 +390,11 @@ class JarvisRuntime:
             return False
         if not self.voice.devices.get("available"):
             return False
+        if getattr(self, "google_flow_manager", None) is not None:
+            try:
+                self.google_flow_manager.shutdown()
+            except Exception:
+                pass
         if self.live_voice is not None:
             return True
         from jarvis.voice.live_session import LiveVoiceBridge
@@ -391,6 +408,11 @@ class JarvisRuntime:
         return True
 
     def shutdown(self) -> None:
+        if getattr(self, "google_flow_manager", None) is not None:
+            try:
+                self.google_flow_manager.shutdown()
+            except Exception:
+                pass
         if self.live_voice is not None:
             try:
                 self.live_voice.stop()

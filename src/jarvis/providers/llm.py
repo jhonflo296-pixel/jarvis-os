@@ -15,6 +15,7 @@ import httpx
 from jarvis.core.interfaces import SecretStore
 from jarvis.memory.learning import parse_learning_instruction
 from jarvis.observability.metrics import MetricsRegistry
+from jarvis.tools.google_flow_anime import parse_anime_request_params
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -63,6 +64,7 @@ class LocalHeuristicPlannerProvider:
     _NON_SPLIT_PREFIXES = (
         "aprende", "capta", "captura", "recuerda siempre", "guarda esta regla",
         "ten en cuenta", "crea una skill", "crea skill", "mejora la skill", "parcha la skill",
+        "genera un video", "crea un video", "haz un video", "produce un video",
     )
     _WEB_SITE_PATTERNS: tuple[tuple[str, str], ...] = (
         ("tradingview", "https://www.tradingview.com/chart/"),
@@ -92,6 +94,8 @@ class LocalHeuristicPlannerProvider:
         ("google finance", "https://www.google.com/finance/"),
         ("yahoo finance", "https://finance.yahoo.com/"),
         ("investing", "https://www.investing.com/"),
+        ("google flow", "https://labs.google/fx/tools/flow"),
+        ("flow.google", "https://flow.google"),
         ("google.com", "https://www.google.com"),
     )
 
@@ -991,6 +995,139 @@ class LocalHeuristicPlannerProvider:
                 },
                 "expected_outcome": "Antesala configurada e ingreso iniciado en la videollamada",
                 "idempotent": False,
+            })
+        elif (
+            any(k in unquoted_low for k in ("google flow", "flow.google", "scenebuilder", "proyecto anime", "video de anime", "video anime"))
+            and any(
+                k in unquoted_low
+                for k in (
+                    "progreso",
+                    "cómo va",
+                    "como va",
+                    "estado del proyecto",
+                    "pausa",
+                    "detén el proyecto",
+                    "deten el proyecto",
+                    "reanuda",
+                    "continúa el proyecto",
+                    "continua el proyecto",
+                    "edita el plano",
+                    "cambia el plano",
+                    "lista proyectos",
+                    "instala habilidad",
+                    "habilidad experta",
+                    "manual de google flow",
+                )
+            )
+        ):
+            p_act = "status"
+            extra_args: dict[str, Any] = {}
+            if any(k in unquoted_low for k in ("pausa", "detén", "deten", "cancela")):
+                p_act = "pause"
+            elif any(k in unquoted_low for k in ("reanuda", "continúa", "continua")):
+                p_act = "resume"
+            elif any(k in unquoted_low for k in ("instala habilidad", "habilidad experta")):
+                p_act = "install_skill"
+            elif "manual" in unquoted_low:
+                p_act = "playbook"
+            elif "lista" in unquoted_low:
+                p_act = "list"
+            elif any(k in unquoted_low for k in ("edita el plano", "cambia el plano")):
+                p_act = "edit_shot"
+                m_sh = re.search(r"plano\s*(\d+)", unquoted_low)
+                extra_args["shot_number"] = int(m_sh.group(1)) if m_sh else 1
+                extra_args["new_direction"] = goal_text
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Gestionar proyecto anime en Google Flow ({p_act})",
+                "tool_name": "google_flow_project_control",
+                "arguments": {"action": p_act, **extra_args},
+                "expected_outcome": "Estado o actualización del proyecto anime persistido",
+                "idempotent": p_act in ("status", "list", "playbook"),
+            })
+        elif (
+            any(
+                k in unquoted_low
+                for k in (
+                    "video de anime",
+                    "videos de anime",
+                    "video anime",
+                    "videos anime",
+                    "corto de anime",
+                    "corto anime",
+                    "animación anime",
+                    "animacion anime",
+                    "guion anime",
+                    "guión anime",
+                    "storyboard anime",
+                )
+            )
+            or (
+                any(k in unquoted_low for k in ("google flow", "flow.google", "veo 3", "veo3"))
+                and any(v in unquoted_low for v in ("genera", "crea", "haz", "produce", "dirige", "automatiza", "piensa"))
+                and "video" in unquoted_low
+            )
+        ):
+            parsed_gf = parse_anime_request_params(goal_text)
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Dirigir anime en Google Flow ({parsed_gf['duration_seconds']}s, {parsed_gf['style']})",
+                "tool_name": "produce_anime_video_google_flow",
+                "arguments": parsed_gf,
+                "expected_outcome": "Guion creativo multi-acto guardado y dirección/automatización en Google Flow ejecutada",
+                "idempotent": False,
+            })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "google flow",
+                "flow.google",
+                "scenebuilder",
+                "ingredients to video",
+                "frames to video",
+                "jump to",
+                "extiende el video",
+                "extender el video",
+                "extiende la escena",
+                "extender la escena",
+                "extiende el clip",
+                "extender el clip",
+            )
+        ):
+            gf_act = "inspect_state"
+            gf_val = ""
+            if any(k in unquoted_low for k in ("extiende", "extender", "alarga")):
+                gf_act = "extend_clip"
+            elif "jump to" in unquoted_low or "salta a" in unquoted_low:
+                gf_act = "jump_to_scene"
+            elif "scenebuilder" in unquoted_low or "línea de tiempo" in unquoted_low or "linea de tiempo" in unquoted_low:
+                gf_act = "open_scenebuilder"
+            elif "ingredients" in unquoted_low:
+                gf_act, gf_val = "select_mode", "Ingredients to Video"
+            elif "frames to video" in unquoted_low:
+                gf_act, gf_val = "select_mode", "Frames to Video"
+            elif "text to video" in unquoted_low:
+                gf_act, gf_val = "select_mode", "Text to Video"
+            elif "add to scene" in unquoted_low or "añade a la escena" in unquoted_low or "agrega a la escena" in unquoted_low:
+                gf_act = "add_to_scene"
+            elif "nuevo proyecto" in unquoted_low or "new project" in unquoted_low:
+                gf_act = "new_project"
+            elif any(k in unquoted_low for k in ("exporta", "descarga")):
+                gf_act = "download_or_export"
+            elif any(k in unquoted_low for k in ("configura", "16:9", "9:16", "veo 3", "veo3")):
+                gf_act = "configure_settings"
+                gf_val = "9:16" if "9:16" in unquoted_low else "16:9"
+            elif any(k in unquoted_low for k in ("revisa", "inspecciona", "cómo está", "como esta", "qué ves")):
+                gf_act = "inspect_state"
+            elif any(k in unquoted_low for k in ("abre ", "abrir ", "entra ", "ve a ")):
+                gf_act = "open_studio"
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Operar Google Flow en Chrome ({gf_act})",
+                "tool_name": "google_flow_chrome_action",
+                "arguments": {"action": gf_act, "value": gf_val, "profile_hint": self._extract_chrome_profile_hint(goal_text)},
+                "expected_outcome": f"Acción '{gf_act}' ejecutada sobre Google Flow en Chrome",
+                "idempotent": gf_act == "inspect_state",
             })
         elif any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
             steps.append({

@@ -59,6 +59,11 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "notion": "https://www.notion.so",
     "drive": "https://drive.google.com",
     "maps": "https://maps.google.com",
+    "google flow": "https://labs.google/fx/tools/flow",
+    "flow google": "https://labs.google/fx/tools/flow",
+    "labs flow": "https://labs.google/fx/tools/flow",
+    "veo flow": "https://labs.google/fx/tools/flow",
+    "flow.google": "https://flow.google",
 }
 
 DEFAULT_PROFILE_ALIASES: dict[str, str] = {
