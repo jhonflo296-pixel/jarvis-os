@@ -16,6 +16,9 @@ from jarvis.ui.hologram_avatar import (
     build_hologram_window_icon,
     default_hologram_assets_dir,
 )
+from jarvis.voice.audio import VoiceSubsystem
+from jarvis.voice.live_session import LiveVoiceBridge
+from jarvis.voice.speech_engine import SemanticTurnDetector
 from jarvis.voice.vad import AdaptiveVoiceGate
 
 
@@ -109,6 +112,132 @@ def test_human_articulated_rig_expressions_spring_hair_and_gravity_drips() -> No
     assert float(np.mean(np.abs(bottom_a.astype(np.float32) - bottom_b.astype(np.float32)))) > 0.2
 
 
+def test_eyeball_only_gaze_zero_brow_distortion_and_hand_to_cheek_finger_rig(tmp_path: Path) -> None:
+    eng = LivingHologramEngine()
+    assert eng.has_image is True
+
+    # 1. Eyeball-only cursor tracking MUST leave eyebrows completely stationary on equal breath phase
+    f_gaze_l = eng.render_frame(
+        0.10,
+        state="idle",
+        gaze_x=-1.0,
+        gaze_y=0.0,
+        force_blink=0.0,
+        force_head_tilt_deg=0.0,
+        force_head_yaw_px=0.0,
+        force_head_pitch_px=0.0,
+        force_expression=(0.0, 0.0, 0.0),
+        force_gesture="idle_rest",
+    )
+    for k in range(1, 14):
+        eng.render_frame(
+            0.10 + k * 0.03,
+            state="idle",
+            gaze_x=1.0,
+            gaze_y=0.0,
+            force_blink=0.0,
+            force_head_tilt_deg=0.0,
+            force_head_yaw_px=0.0,
+            force_head_pitch_px=0.0,
+            force_expression=(0.0, 0.0, 0.0),
+            force_gesture="idle_rest",
+        )
+    f_gaze_r = eng.render_frame(
+        0.10 + 4.2,
+        state="idle",
+        gaze_x=1.0,
+        gaze_y=0.0,
+        force_blink=0.0,
+        force_head_tilt_deg=0.0,
+        force_head_yaw_px=0.0,
+        force_head_pitch_px=0.0,
+        force_expression=(0.0, 0.0, 0.0),
+        force_gesture="idle_rest",
+    )
+    brow_y0 = 0.185 * IMAGE_AREA_H / eng.height
+    brow_y1 = 0.214 * IMAGE_AREA_H / eng.height
+    scl_y0 = 0.2205 * IMAGE_AREA_H / eng.height
+    scl_y1 = 0.2330 * IMAGE_AREA_H / eng.height
+    assert _roi_diff(f_gaze_l, f_gaze_r, brow_y0, brow_y1, 0.39, 0.61) < 0.05
+    assert _roi_diff(f_gaze_l, f_gaze_r, scl_y0, scl_y1, 0.39, 0.61) > 1.5
+
+    # 2. Multi-direction head rotation (yaw + pitch + roll) moves face cohesively with spring hair lag
+    for k in range(1, 12):
+        f_turn = eng.render_frame(
+            4.5 + k * 0.035,
+            state="listening",
+            gaze_x=-0.4,
+            force_blink=0.0,
+            force_head_tilt_deg=6.5,
+            force_head_yaw_px=-5.0,
+            force_head_pitch_px=-2.0,
+        )
+    assert abs(eng._head_yaw) > 2.5 and abs(eng._head_nod) > 0.8 and abs(eng._hair_swing) > 0.015
+    assert _roi_diff(f_gaze_r, f_turn, 0.14 * IMAGE_AREA_H / eng.height, 0.34 * IMAGE_AREA_H / eng.height, 0.36, 0.64) > 2.0
+
+    # 3. Independent hand-to-cheek thinking pose ("a ver, déjame pensar")
+    trig = eng.notify_transcript("A ver, déjame pensar un momento", speaker="NOVA", now_t=5.2)
+    assert trig == "thinking_cheek"
+    for k in range(1, 24):
+        f_think = eng.render_frame(5.2 + k * 0.033, state="thinking", force_blink=0.0)
+    assert eng._rh_detach > 0.6
+    assert 0.54 <= eng._rh_pos_x <= 0.72 and 0.28 <= eng._rh_pos_y <= 0.44
+    cheek_diff = _roi_diff(
+        f_gaze_r,
+        f_think,
+        0.24 * IMAGE_AREA_H / eng.height,
+        0.41 * IMAGE_AREA_H / eng.height,
+        0.55,
+        0.72,
+    )
+    assert cheek_diff > 4.0
+
+    # 4. Individual 5-finger articulation varies dynamically during expressive speech
+    assert len(eng._lh_fingers) == 5 and len(eng._rh_fingers) == 5
+    f_sp_a = eng.render_frame(
+        6.10,
+        state="speaking",
+        speech_level=0.9,
+        force_blink=0.0,
+        force_head_tilt_deg=0.0,
+        force_head_yaw_px=0.0,
+        force_head_pitch_px=0.0,
+        force_gesture="explain_open",
+    )
+    angles_a = list(eng._rh_fingers)
+    for k in range(1, 10):
+        f_sp_b = eng.render_frame(
+            6.10 + k * 0.045,
+            state="speaking",
+            speech_level=0.95,
+            force_blink=0.0,
+            force_head_tilt_deg=0.0,
+            force_head_yaw_px=0.0,
+            force_head_pitch_px=0.0,
+            force_gesture="point_idea",
+        )
+    angles_b = list(eng._rh_fingers)
+    assert any(abs(a - b) > 0.03 for a, b in zip(angles_a, angles_b))
+    assert _roi_diff(f_sp_a, f_sp_b, 0.40 * IMAGE_AREA_H / eng.height, 0.75 * IMAGE_AREA_H / eng.height, 0.65, 0.96) > 1.0
+
+
+def test_low_latency_voice_defaults_and_compatibility() -> None:
+    vs = VoiceSubsystem(language="es")
+    assert vs.turn_detector.sensitivity == "high"
+    vad_fast = vs.turn_detector.live_vad_parameters()
+    assert vad_fast["end_sensitivity"] == "HIGH"
+    assert vad_fast["silence_duration_ms"] <= 300
+    assert vs.gate.hangover_seconds == 0.30
+    assert vs.gate.min_speech_rms <= 45.0
+    assert LiveVoiceBridge.BARGE_IN_SUPPRESS_SECONDS <= 0.40
+
+    # Preserve balanced profile contract for deliberate thinking pauses
+    vad_bal = SemanticTurnDetector(sensitivity="balanced").live_vad_parameters()
+    assert vad_bal["end_sensitivity"] == "LOW"
+    assert vad_bal["silence_duration_ms"] >= 520
+    assert vad_bal["prefix_padding_ms"] >= 200
+
+
 def test_voice_gate_output_level_and_desktop_hologram_widget(tmp_path: Path) -> None:
     gate = AdaptiveVoiceGate()
     assert gate.output_level == 0.0
@@ -143,6 +272,11 @@ def test_voice_gate_output_level_and_desktop_hologram_widget(tmp_path: Path) -> 
             assert "Abrir Centro de Mando" in menu_texts
             assert "Cambiar imagen de holograma..." in menu_texts
             assert any("Tamaño del holograma" in t for t in menu_texts)
+
+            rt.event_bus.publish("voice.transcript", {"speaker": "NOVA", "text": "A ver, déjame pensar bien esto"})
+            assert win.compact_orb.engine._semantic_gesture == "thinking_cheek"
+            rt.event_bus.publish("voice.transcript", {"speaker": "NOVA", "text": "Hola buenos días, ¿en qué avanzamos?"})
+            assert win.compact_orb.engine._semantic_gesture == "greet_wave"
             win.restore_from_compact()
         finally:
             win._voice_timer.stop()

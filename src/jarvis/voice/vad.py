@@ -203,7 +203,7 @@ class AdaptiveVoiceGate:
         if rms < self.ambient_floor * 1.35:
             self.ambient_floor = max(22.0, min(170.0, self.ambient_floor * 0.94 + rms * 0.06))
 
-        thresh = max(self.min_speech_rms, self.ambient_floor * 1.38)
+        thresh = max(self.min_speech_rms, self.ambient_floor * 1.25)
         if rms >= thresh:
             self.last_user_ts = ts
             self._speech_active = True

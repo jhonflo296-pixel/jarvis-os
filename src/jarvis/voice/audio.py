@@ -222,7 +222,7 @@ class VoiceSubsystem:
         pronunciation_path: Path | None = None,
         speech_rate: str = "+0%",
         speech_pitch: str = "+0Hz",
-        turn_sensitivity: str = "balanced",
+        turn_sensitivity: str = "high",
         mood: str = "natural_expresiva",
         fallback_voice_name: str = "Microsoft Sabina Desktop",
         call_audio_mode: str = "auto",
@@ -239,7 +239,7 @@ class VoiceSubsystem:
         self.speech_pitch = str(speech_pitch or "+0Hz")
         initial_voice = _VOICE_CANONICAL_MAP.get(str(voice_name or "Kore").strip().lower(), "Kore")
         initial_fallback = str(fallback_voice_name or "Microsoft Sabina Desktop").strip() or "Microsoft Sabina Desktop"
-        loaded_sens = str(turn_sensitivity or "balanced")
+        loaded_sens = str(turn_sensitivity or "high")
         if self._prefs_path is not None and self._prefs_path.exists():
             try:
                 saved = json.loads(self._prefs_path.read_text(encoding="utf-8"))
@@ -273,8 +273,8 @@ class VoiceSubsystem:
         self.comprehension = SpanishTurnComprehensionEngine()
         self.command_ledger = ActiveCommandLedger()
         self.gate = AdaptiveVoiceGate(
-            base_floor=48.0,
-            min_speech_rms=60.0,
+            base_floor=34.0,
+            min_speech_rms=42.0,
             barge_in_rms=360.0,
             tail_seconds=0.18,
             barge_in_frames_required=2,

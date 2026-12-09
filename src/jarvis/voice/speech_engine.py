@@ -305,7 +305,7 @@ class SemanticTurnDetector:
         "cuando", "aunque", "mientras", "um", "uh", "and", "but", "because", "so",
     )
     _SENSITIVITY_WAIT_MS: dict[str, tuple[float, float]] = {
-        "high": (420.0, 1450.0),
+        "high": (300.0, 1250.0),
         "balanced": (720.0, 1950.0),
         "low": (1080.0, 2500.0),
     }
@@ -315,7 +315,7 @@ class SemanticTurnDetector:
         if self.sensitivity == "low":
             return {"end_sensitivity": "LOW", "silence_duration_ms": 1050, "prefix_padding_ms": 180}
         if self.sensitivity == "high":
-            return {"end_sensitivity": "HIGH", "silence_duration_ms": 420, "prefix_padding_ms": 120}
+            return {"end_sensitivity": "HIGH", "silence_duration_ms": 280, "prefix_padding_ms": 140}
         return {"end_sensitivity": "LOW", "silence_duration_ms": 520, "prefix_padding_ms": 220}
 
     def __init__(self, *, sensitivity: str = "balanced") -> None:

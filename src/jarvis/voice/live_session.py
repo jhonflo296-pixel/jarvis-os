@@ -1238,7 +1238,7 @@ VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, �
 
 REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
-- Responde AL INSTANTE cualquier saludo, charla casual, opinión, chiste o pregunta general SIN llamar herramientas ni quedarte pensando en silencio.
+- Responde EN EL ACTO al terminar de hablar el usuario, sin silencios ni vacilaciones, ante cualquier saludo, charla casual, opinión, chiste o pregunta general SIN llamar herramientas ni quedarte pensando en silencio.
 - Usa concordancia femenina ("estoy lista", "atenta"). Tu nombre actual es NOVA (si alguien te llama Jarvis por costumbre, responde con naturalidad como NOVA). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
 - Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
@@ -1351,6 +1351,8 @@ class LiveVoiceBridge:
     plus local SAPI TTS fallback for offline responses.
     """
 
+    BARGE_IN_SUPPRESS_SECONDS: float = 0.35
+
     def __init__(
         self,
         runtime: JarvisRuntime,
@@ -1428,6 +1430,7 @@ class LiveVoiceBridge:
         self._loopback = WindowsWasapiLoopbackCapture()
         self._active_call_app: str = ""
         self._last_call_probe_ts: float = 0.0
+        self._call_probe_inflight: bool = False
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
 
@@ -1938,7 +1941,7 @@ class LiveVoiceBridge:
                     samplerate=24000,
                     channels=1,
                     dtype="int16",
-                    blocksize=960,
+                    blocksize=480,
                     latency=pref_latency,
                     callback=out_cb,
                 ):
@@ -2252,6 +2255,28 @@ class LiveVoiceBridge:
         self._active_call_app = ""
         return False
 
+    def _schedule_loopback_sync(self) -> None:
+        """Runs periodic WASAPI call probing in a background worker so 20 ms mic frames never block."""
+        now = time.monotonic()
+        if self._call_probe_inflight or (now - self._last_call_probe_ts) < 2.0:
+            return
+        pool = getattr(self, "_io_pool", None)
+        if pool is None:
+            self._sync_loopback_state()
+            return
+        self._call_probe_inflight = True
+
+        def _probe() -> None:
+            try:
+                self._sync_loopback_state()
+            finally:
+                self._call_probe_inflight = False
+
+        try:
+            pool.submit(_probe)
+        except Exception:
+            self._call_probe_inflight = False
+
     def _mix_loopback_into_mic_frame(
         self,
         mic_chunk: bytes,
@@ -2318,7 +2343,7 @@ class LiveVoiceBridge:
                 self._greeting_pending_since is None
                 or (time.monotonic() - self._greeting_pending_since) >= 0.45
             ):
-                self.interrupt_audio(suppress_old_turn_s=1.40)
+                self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
                 ledger = getattr(self.runtime.voice, "command_ledger", None)
                 if ledger is not None:
                     ledger.mark_interrupted_on_barge_in()
@@ -2343,7 +2368,7 @@ class LiveVoiceBridge:
                                         audio_in_q.get_nowait()
                                     except Exception:
                                         break
-                            for pf in frames_pre[-16:]:
+                            for pf in frames_pre[-8:]:
                                 _enqueue(pf, False)
                             _enqueue(cur_f, False)
 
@@ -2352,6 +2377,8 @@ class LiveVoiceBridge:
                         return
                 mic_was_speech["active"] = True
             else:
+                if mic_was_speech["active"]:
+                    self._last_user_turn_end_ts = time.monotonic()
                 mic_was_speech["active"] = False
             out_chunk = filtered if speech else silent_frame
             loop.call_soon_threadsafe(_enqueue, out_chunk, barge_in)
@@ -2375,7 +2402,7 @@ class LiveVoiceBridge:
                             if self._loopback.running:
                                 self._loopback.stop()
                             continue
-                        self._sync_loopback_state()
+                        self._schedule_loopback_sync()
                         chunk, _lb_used = self._mix_loopback_into_mic_frame(chunk)
                         try:
                             async with send_lock:
@@ -2422,7 +2449,7 @@ class LiveVoiceBridge:
                 continue
             filtered, speech, barge_in = self._meet_gate.process_frame(chunk)
             if barge_in:
-                self.interrupt_audio(suppress_old_turn_s=1.40)
+                self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
             if speech:
                 trailing_silence = 42  # ~840 ms trailing silence so Gemini Live VAD detects end-of-turn cleanly
                 now_sp = time.monotonic()
@@ -2620,12 +2647,17 @@ class LiveVoiceBridge:
                         pass
                 continue
 
-            if self._pending_user_speech_since is not None:
+            if (
+                self._pending_user_speech_since is not None
+                or self._model_turn_active
+                or self._model_thinking
+                or (now - self._last_user_audio_ts) < 3.0
+            ):
                 continue
-            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 1.5:
+            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 3.5:
                 continue
             last_periodic_ts = now
-            await _capture_and_send_frame(768, 432, 52, only_if_changed=True)
+            await _capture_and_send_frame(640, 360, 44, only_if_changed=True)
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
@@ -3471,6 +3503,8 @@ class LiveVoiceBridge:
                         if sc.input_transcription and sc.input_transcription.text:
                             in_buf.append(sc.input_transcription.text)
                             now_in = time.monotonic()
+                            if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
+                                self._suppress_playback_until = 0.0
                             self._pending_user_speech_since = now_in
                             if self._first_unanswered_speech_ts is None:
                                 self._first_unanswered_speech_ts = now_in
