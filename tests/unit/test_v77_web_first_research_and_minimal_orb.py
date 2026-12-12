@@ -53,11 +53,25 @@ class _FakeSearchHttpClient:
                 return _FakeHttpResp(200, text="<html><body>Please verify you are human captcha</body></html>")
             ddg_html = (
                 '<html><body>'
-                '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fgemini4">Gemini 4 Official Release</a>'
+                '<a rel="nofollow" class="result__a" href="https://duckduckgo.com/y.js?ad_domain=spam.test">Sponsored Ad Link</a>'
+                '<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fgemini4">Gemini 4 Official Release</a>'
                 '<a class="result__snippet">Google Gemini 4 documentation and SDK reference.</a>'
                 '</body></html>'
             )
             return _FakeHttpResp(200, text=ddg_html)
+        if "news.google.com" in url:
+            rss_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<rss version="2.0"><channel>'
+                '<item>'
+                '<title>Google Flow y Veo 3 llegan a creadores - Tech News</title>'
+                '<link>https://news.google.com/rss/articles/flow-veo3</link>'
+                '<pubDate>Sat, 12 Dec 2026 12:00:00 GMT</pubDate>'
+                '<source>Tech News</source>'
+                '</item>'
+                '</channel></rss>'
+            )
+            return _FakeHttpResp(200, text=rss_xml)
         if "wikipedia.org" in url:
             return _FakeHttpResp(
                 200,
@@ -73,18 +87,22 @@ class _FakeSearchHttpClient:
 
 
 def test_fast_http_web_search_parses_results_and_respects_captcha() -> None:
-    res = _web_search_fast_http("Gemini 4", max_results=5, http_client=_FakeSearchHttpClient())
+    res = _web_search_fast_http("Gemini 4", max_results=6, http_client=_FakeSearchHttpClient())
     assert res["ok"] is True
     assert res["engine"] == "fast_http"
-    assert res["count"] >= 2
+    assert res["count"] >= 3
+    assert all("y.js" not in r["url"] for r in res["results"])
     assert res["results"][0]["url"] == "https://example.com/gemini4"
+    assert any(r.get("source") == "google_news" for r in res["results"])
     assert any("wikipedia.org" in r["url"] for r in res["results"])
 
-    # Mock CAPTCHA without Wikipedia results -> cleanly reports blocked_by_captcha
+    # Mock CAPTCHA without News/Wikipedia results -> cleanly reports blocked_by_captcha
     class _CaptchaOnly:
         def get(self, url: str, timeout: float = 4.5) -> _FakeHttpResp:  # noqa: ARG002
             if "duckduckgo.com" in url:
                 return _FakeHttpResp(200, text="captcha verify you are human")
+            if "news.google.com" in url:
+                return _FakeHttpResp(200, text="<rss><channel></channel></rss>")
             return _FakeHttpResp(200, json_data={"query": {"search": []}})
 
     blk = _web_search_fast_http("algo", max_results=4, http_client=_CaptchaOnly())
@@ -218,14 +236,16 @@ async def test_live_voice_google_search_tools_and_minimal_orb_throttling(
     rt = build_runtime(_isolated_repo(tmp_path, "v77_voice"), offline=True)
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
     try:
-        tools = bridge._build_live_tools()
-        assert any(getattr(t, "google_search", None) is not None for t in tools)
-        assert any(getattr(t, "function_declarations", None) is not None for t in tools)
+        # Default disables native GoogleSearch to prevent 1011 quota failures on standard tiers
+        default_tools = bridge._build_live_tools()
+        assert not any(getattr(t, "google_search", None) is not None for t in default_tools)
+        assert any(getattr(t, "function_declarations", None) is not None for t in default_tools)
 
-        bridge._enable_google_search_grounding = False
-        fallback_tools = bridge._build_live_tools()
-        assert not any(getattr(t, "google_search", None) is not None for t in fallback_tools)
-        assert any(getattr(t, "function_declarations", None) is not None for t in fallback_tools)
+        # Opt-in enables native GoogleSearch alongside function declarations
+        bridge._enable_google_search_grounding = True
+        search_tools = bridge._build_live_tools()
+        assert any(getattr(t, "google_search", None) is not None for t in search_tools)
+        assert any(getattr(t, "function_declarations", None) is not None for t in search_tools)
 
         import jarvis.tools.browser as br_mod
 
@@ -245,6 +265,19 @@ async def test_live_voice_google_search_tools_and_minimal_orb_throttling(
             {"tool_name": "web_search", "arguments": {"query": "Google Flow", "max_results": 3}},
         )
         assert ws_out["ok"] is True and ws_out["engine"] == "fast_http"
+
+        # Flat top-level `query` emitted by Gemini Live when `arguments` is omitted or empty
+        ws_flat = await bridge._run_voice_tool_body(
+            "run_jarvis_tool",
+            {"tool_name": "web_search", "query": "Google Flow Veo 3", "arguments": {}},
+        )
+        assert ws_flat["ok"] is True and ws_flat["query"] == "Google Flow Veo 3"
+
+        ws_json = await bridge._run_voice_tool_body(
+            "run_jarvis_tool",
+            {"tool_name": "web_search", "arguments_json": '{"query": "Gemini 3.8 Live"}'},
+        )
+        assert ws_json["ok"] is True and ws_json["query"] == "Gemini 3.8 Live"
     finally:
         bridge.stop()
 

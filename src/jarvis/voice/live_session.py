@@ -1302,7 +1302,7 @@ VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, �
 REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
 - Responde EN EL ACTO al terminar de hablar el usuario, sin silencios ni vacilaciones, ante saludos, charla casual, chistes u opinión personal SIN llamar herramientas.
-- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica, de actualidad o sobre si algo existe, INVESTIGA PRIMERO con Google Search o `run_jarvis_tool(tool_name="web_search")` antes de responder; PROHIBIDO decir "eso no existe" de memoria y luego disculparte sin buscar primero en la web.
+- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica, de actualidad, productos, modelos o si algo existe, llama INMEDIATAMENTE a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; PROHIBIDO decir "eso no existe" de memoria y luego disculparte sin buscar primero en la web.
 - Usa concordancia femenina ("estoy lista", "atenta"). Tu nombre actual es NOVA (si alguien te llama Jarvis por costumbre, responde con naturalidad como NOVA). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
 - Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
@@ -1429,6 +1429,8 @@ LIVE_FAST_TOOLS = [
             "type": "OBJECT",
             "properties": {
                 "tool_name": {"type": "STRING"},
+                "query": {"type": "STRING", "description": "Consulta web, tema o parámetro principal (obligatorio para web_search)."},
+                "arguments_json": {"type": "STRING", "description": "JSON opcional con argumentos adicionales."},
                 "arguments": {"type": "OBJECT"},
             },
             "required": ["tool_name"],
@@ -1501,7 +1503,8 @@ class LiveVoiceBridge:
         self._reconnecting_until: float = 0.0
         self._last_active_voice_label: str = ""
         self._http_client: httpx.Client | None = None
-        self._enable_google_search_grounding: bool = True
+        # Native GoogleSearch in Gemini Live requires a paid search quota; default off so voice never hits 1011 quota errors
+        self._enable_google_search_grounding: bool = os.environ.get("NOVA_LIVE_NATIVE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2291,10 +2294,10 @@ class LiveVoiceBridge:
                 if (
                     self._enable_google_search_grounding
                     and not connected
-                    and any(tok in err_low for tok in ("google_search", "search", "tool", "invalid argument", "not supported"))
+                    and any(tok in err_low for tok in ("google_search", "search", "tool", "invalid argument", "not supported", "quota", "billing", "1011", "429"))
                 ):
                     if logger is not None:
-                        logger.warning("Google Search nativo no soportado en esta sesión Live; reconectando con web_search tool")
+                        logger.warning("Google Search nativo rechazado o sin cuota en esta sesión Live; reconectando con web_search tool")
                     self._enable_google_search_grounding = False
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
@@ -2878,7 +2881,38 @@ class LiveVoiceBridge:
             target = str(args.get("tool_name") or "").strip()
             if not target or target == "run_jarvis_tool":
                 return {"ok": False, "error": "Falta especificar 'tool_name' válido."}
-            sub_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            raw_sub = args.get("arguments")
+            if isinstance(raw_sub, dict):
+                sub_args: dict[str, Any] = dict(raw_sub)
+            elif isinstance(raw_sub, str) and raw_sub.strip():
+                try:
+                    parsed_sub = json.loads(raw_sub)
+                    sub_args = dict(parsed_sub) if isinstance(parsed_sub, dict) else {}
+                except Exception:
+                    sub_args = {}
+            else:
+                sub_args = {}
+            raw_json = args.get("arguments_json")
+            if isinstance(raw_json, str) and raw_json.strip():
+                try:
+                    parsed_json = json.loads(raw_json)
+                    if isinstance(parsed_json, dict):
+                        for k, v in parsed_json.items():
+                            sub_args.setdefault(k, v)
+                except Exception:
+                    pass
+            for extra_k, extra_v in args.items():
+                if extra_k not in ("tool_name", "arguments", "arguments_json") and extra_v not in (None, ""):
+                    sub_args.setdefault(extra_k, extra_v)
+            if target == "web_search" and not str(sub_args.get("query") or "").strip():
+                fallback_q = str(
+                    sub_args.get("topic")
+                    or sub_args.get("q")
+                    or sub_args.get("instruction")
+                    or ""
+                ).strip()
+                if fallback_q:
+                    sub_args["query"] = fallback_q
             res_sub = await self._run_voice_tool_body(target, sub_args)
             if isinstance(res_sub, dict) and str(res_sub.get("error") or "").startswith("Herramienta no reconocida:"):
                 registry = getattr(self.runtime, "registry", None)

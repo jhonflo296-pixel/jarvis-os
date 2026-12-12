@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -287,7 +288,7 @@ def _web_search_fast_http(
         return {"ok": False, "query": "", "count": 0, "results": [], "error": "Consulta vacía."}
 
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": "NOVA-Assistant/4.0 (local-research-agent) httpx",
         "Accept-Language": "es-419,es;q=0.9,en;q=0.8",
     }
     own_client = http_client is None
@@ -302,8 +303,13 @@ def _web_search_fast_http(
                 return [], True
             if int(getattr(resp, "status_code", 0) or 0) != 200 or not text:
                 return [], False
-            links = re.findall(
-                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+            anchors = re.findall(
+                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*>(.*?)</a>',
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            raw_anchor_tags = re.findall(
+                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*>',
                 text,
                 flags=re.IGNORECASE | re.DOTALL,
             )
@@ -313,15 +319,49 @@ def _web_search_fast_http(
                 flags=re.IGNORECASE | re.DOTALL,
             )
             items: list[dict[str, str]] = []
-            for idx, (href, raw_title) in enumerate(links[:max_results]):
-                resolved_url = _clean_ddg_href(href)
+            for idx, tag in enumerate(raw_anchor_tags):
+                m_href = re.search(r'href=["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+                if not m_href:
+                    continue
+                resolved_url = _clean_ddg_href(m_href.group(1))
+                low_u = resolved_url.lower()
+                if not resolved_url.startswith(("http://", "https://")) or "duckduckgo.com/y.js" in low_u or "bing.com/aclick" in low_u:
+                    continue
+                raw_title = anchors[idx] if idx < len(anchors) else ""
                 title = _strip_html_tags(raw_title)
                 snip = _strip_html_tags(snippets[idx]) if idx < len(snippets) else ""
-                if title and resolved_url.startswith(("http://", "https://")):
+                if title:
                     items.append({"title": title, "url": resolved_url, "snippet": snip, "source": "duckduckgo"})
+                    if len(items) >= max_results:
+                        break
             return items, False
         except Exception:
             return [], False
+
+    def _query_gnews() -> list[dict[str, str]]:
+        rss_url = (
+            "https://news.google.com/rss/search?q="
+            + urllib.parse.quote_plus(q_clean)
+            + "&hl=es-419&gl=PE&ceid=PE:es-419"
+        )
+        try:
+            resp = client.get(rss_url, timeout=timeout_s)
+            text = str(getattr(resp, "text", "") or "")
+            if int(getattr(resp, "status_code", 0) or 0) != 200 or "<item>" not in text:
+                return []
+            root = ET.fromstring(text)
+            out_n: list[dict[str, str]] = []
+            for item_el in root.findall(".//item")[:4]:
+                title = _strip_html_tags(item_el.findtext("title") or "")
+                link = (item_el.findtext("link") or "").strip()
+                desc = _strip_html_tags(item_el.findtext("description") or "")
+                pub = (item_el.findtext("pubDate") or "").strip()
+                if title and link.startswith(("http://", "https://")):
+                    snip = f"{desc[:180]} ({pub})" if pub and desc else (desc[:180] or pub)
+                    out_n.append({"title": title, "url": link, "snippet": snip, "source": "google_news"})
+            return out_n
+        except Exception:
+            return []
 
     def _query_wiki(lang: str) -> list[dict[str, str]]:
         api_url = (
@@ -347,11 +387,13 @@ def _web_search_fast_http(
             return []
 
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             f_ddg = pool.submit(_query_ddg)
+            f_gn = pool.submit(_query_gnews)
             f_es = pool.submit(_query_wiki, "es")
             f_en = pool.submit(_query_wiki, "en")
             ddg_items, blocked = f_ddg.result()
+            gn_items = f_gn.result()
             es_items = f_es.result()
             en_items = f_en.result()
     finally:
@@ -361,12 +403,12 @@ def _web_search_fast_http(
             except Exception:
                 pass
 
-    if blocked and not es_items and not en_items:
+    if blocked and not gn_items and not es_items and not en_items:
         return {"ok": False, "blocked_by_captcha": True, "query": q_clean, "count": 0, "results": [], "engine": "fast_http"}
 
     combined: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    for item in [*ddg_items, *es_items, *en_items]:
+    for item in [*ddg_items, *gn_items, *es_items, *en_items]:
         u_key = item["url"].rstrip("/").lower()
         if u_key in seen_urls:
             continue
