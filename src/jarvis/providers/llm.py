@@ -1673,6 +1673,34 @@ class LocalHeuristicPlannerProvider:
                         "expected_outcome": "Proceso iniciado y verificado por PID real",
                         "idempotent": False,
                     })
+        elif any(
+            k in unquoted_low
+            for k in (
+                "busca en la web",
+                "busca en internet",
+                "buscar en la web",
+                "buscar en internet",
+                "investiga en la web",
+                "investiga en internet",
+                "revisa en la web",
+                "verifica en internet",
+                "averigua en internet",
+            )
+        ):
+            clean_q = re.sub(
+                r"^(?:por\s+favor\s+)?(?:(?:nova|jarvis)[,\s]+)?(?:busca|buscar|investiga|investigar|revisa|revisar|verifica|verificar|averigua|averiguar)\s+(?:en\s+(?:la\s+)?(?:web|internet)\s+)?(?:sobre|acerca\s+de|si\s+existe)?\s*",
+                "",
+                goal_text.strip(),
+                flags=re.IGNORECASE,
+            ).strip(" ?¿¡!.,")
+            steps.append({
+                "step_id": f"{step_prefix}1",
+                "title": f"Investigar en la web ({(clean_q or goal_text)[:36]})",
+                "tool_name": "web_search",
+                "arguments": {"query": clean_q or goal_text, "max_results": 6},
+                "expected_outcome": "Resultados web en vivo con fuentes verificadas",
+                "idempotent": True,
+            })
         elif any(k in unquoted_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe", "rag")):
             steps.append({
                 "step_id": f"{step_prefix}1",
@@ -1800,10 +1828,11 @@ class _LazyHttpClientMixin:
 
 
 class GeminiProvider(_LazyHttpClientMixin):
-    """Google Gemini API provider using the Interactions API (`v1/interactions`)."""
+    """Google Gemini API provider using the Interactions API (`v1/interactions`, with optional Google Search grounding)."""
 
     name = "gemini"
     kind = "cloud"
+    supports_web_search = True
 
     def __init__(
         self,
@@ -1830,6 +1859,7 @@ class GeminiProvider(_LazyHttpClientMixin):
         system: str = "",
         json_schema: dict[str, Any] | None = None,
         timeout_s: float = 12.0,
+        enable_web_search: bool = False,
     ) -> dict[str, Any]:
         api_key = self._secrets.get_secret("GEMINI_API_KEY")
         if not api_key:
@@ -1837,18 +1867,35 @@ class GeminiProvider(_LazyHttpClientMixin):
 
         t0 = time.perf_counter()
         full_text = f"{system.strip()}\n\n{prompt}" if system.strip() else prompt
-        payload: dict[str, Any] = {
+        base_payload: dict[str, Any] = {
             "model": self.model,
             "store": False,
             "input": [{"type": "user_input", "content": [{"type": "text", "text": full_text}]}],
         }
+        use_search = bool(enable_web_search and json_schema is None)
         try:
-            resp = self._http.post(
-                f"{self.api_base}/v1/interactions",
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=payload,
-                timeout=timeout_s,
-            )
+            if use_search:
+                grounded_payload = {**base_payload, "tools": [{"type": "google_search"}]}
+                resp = self._http.post(
+                    f"{self.api_base}/v1beta/interactions",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=grounded_payload,
+                    timeout=timeout_s,
+                )
+                if resp.status_code != 200:
+                    resp = self._http.post(
+                        f"{self.api_base}/v1/interactions",
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=base_payload,
+                        timeout=timeout_s,
+                    )
+            else:
+                resp = self._http.post(
+                    f"{self.api_base}/v1/interactions",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=base_payload,
+                    timeout=timeout_s,
+                )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if self._metrics:
                 self._metrics.record_latency("llm.gemini", elapsed_ms)
@@ -1857,11 +1904,22 @@ class GeminiProvider(_LazyHttpClientMixin):
 
             data = resp.json()
             out_txt = ""
+            citations: list[dict[str, str]] = []
+            seen_cit_urls: set[str] = set()
+            used_search_step = False
             for step in data.get("steps") or []:
+                if step.get("type") in ("google_search_call", "google_search_result"):
+                    used_search_step = True
                 if step.get("type") == "model_output":
                     for c in step.get("content") or []:
                         if c.get("type") == "text":
                             out_txt += c.get("text", "")
+                            for ann in c.get("annotations") or []:
+                                if isinstance(ann, dict) and ann.get("url"):
+                                    u = str(ann["url"]).strip()
+                                    if u and u not in seen_cit_urls:
+                                        seen_cit_urls.add(u)
+                                        citations.append({"title": str(ann.get("title") or u), "url": u})
 
             parsed_json = None
             if json_schema is not None and out_txt:
@@ -1879,6 +1937,8 @@ class GeminiProvider(_LazyHttpClientMixin):
                 "latency_ms": round(elapsed_ms, 2),
                 "text": out_txt.strip(),
                 "json": parsed_json,
+                "citations": citations,
+                "web_grounded": bool(citations or used_search_step),
                 "tokens": 0,
             }
         except Exception as exc:

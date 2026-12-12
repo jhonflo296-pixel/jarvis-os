@@ -107,6 +107,9 @@ class CognitivePlanner:
                 "corto anime", "guion anime", "guión anime", "storyboard anime", "veo 3", "veo3",
                 "extiende el video", "extender el video", "extiende la escena", "extender la escena",
                 "extiende el clip", "extender el clip",
+                "busca en la web", "busca en internet", "buscar en la web", "buscar en internet",
+                "investiga en la web", "investiga en internet", "revisa en la web",
+                "verifica en internet", "averigua en internet",
             )
         )
         return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)

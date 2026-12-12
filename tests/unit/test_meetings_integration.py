@@ -169,6 +169,7 @@ def test_meeting_controls_summarize_api_ui_and_fast_path(tmp_path: Path, monkeyp
             assert rc.ok and rc.verified and rc.output["meeting_action"] == act
 
         # 2. Summarize live meeting & verify note saved into ContinuousLearningEngine
+        monkeypatch.setattr(rt.capture, "capture_stream_jpeg", lambda *_a, **_kw: {"ok": False})
         rt.capture.capture_screen = lambda with_local_ocr=True: {  # type: ignore[method-assign]
             "ok": True,
             "window_title": "Meet - abc-defg-hij - Google Chrome",

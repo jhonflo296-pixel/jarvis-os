@@ -20,6 +20,95 @@ from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, SessionState
 from jarvis.execution.executor import SafeToolExecutor, reconcile_interrupted_tasks
 from jarvis.execution.verification import summarize_step_evidence
+from jarvis.security.sandbox import PromptInjectionGuard
+from jarvis.tools.browser import _web_search_fast_http
+
+_FACT_VERIFY_TRIGGERS = (
+    "qué es",
+    "que es",
+    "quién es",
+    "quien es",
+    "quién fue",
+    "quien fue",
+    "existe",
+    "existen",
+    "cuál es",
+    "cual es",
+    "cuáles son",
+    "cuales son",
+    "cómo funciona",
+    "como funciona",
+    "cuándo ",
+    "cuando ",
+    "dónde ",
+    "donde ",
+    "último",
+    "ultima",
+    "última",
+    "actual",
+    "reciente",
+    "noticia",
+    "noticias",
+    "versión",
+    "version",
+    "precio",
+    "lanzó",
+    "lanzo",
+    "sacó",
+    "saco",
+    "salió",
+    "salio",
+    "investiga",
+    "averigua",
+    "verifica",
+    "revisa",
+    "comprueba",
+    "confirma",
+    "qué sabes de",
+    "que sabes de",
+    "sabes algo de",
+    "2025",
+    "2026",
+)
+
+
+def _should_verify_question_online(text: str) -> bool:
+    """Returns True for factual/informational queries that should be web-grounded before answering."""
+    clean = (text or "").strip().lower()
+    if not clean:
+        return False
+    casual_exact = {
+        "hola",
+        "buenos dias",
+        "buenos días",
+        "buenas tardes",
+        "buenas noches",
+        "gracias",
+        "muchas gracias",
+        "ok",
+        "okay",
+        "vale",
+        "listo",
+        "chao",
+        "adios",
+        "adiós",
+        "como estas",
+        "cómo estás",
+        "que tal",
+        "qué tal",
+        "jaja",
+        "jajaja",
+    }
+    stripped = clean.strip("¿?¡!.,;: ")
+    if stripped in casual_exact:
+        return False
+    if any(tok in clean for tok in _FACT_VERIFY_TRIGGERS):
+        return True
+    if ("?" in clean or "¿" in clean) and len(stripped.split()) >= 3:
+        if any(c in stripped for c in ("como estas", "cómo estás", "que tal", "qué tal", "me escuchas")):
+            return False
+        return True
+    return False
 
 
 def _format_mission_results(task: TaskState) -> str:
@@ -252,6 +341,11 @@ def _format_mission_results(task: TaskState) -> str:
             pj = out.get("project") or {}
             lines.append(
                 f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')})"
+            )
+        elif "results" in out and "query" in out and isinstance(out.get("results"), list):
+            top = (out.get("results") or [{}])[0] if out.get("results") else {}
+            lines.append(
+                f"Web [{out.get('count', 0)} resultados para '{out.get('query')}']: {top.get('title', 'sin resultados')} — {str(top.get('snippet') or '')[:140]}"
             )
         elif "target_xy" in out and ("thought" in out or "element_label" in out):
             lines.append(
@@ -548,22 +642,47 @@ class MissionOrchestrator:
             return task
 
         if not task.plan.steps or not intent.requires_tools and len(task.plan.steps) == 0:
-            # Pure conversational turn with human-like world comprehension + persistent continuity
+            # Pure conversational turn with human-like world comprehension + web-first factual verification
             wm_ctx = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_hints)) if wm_hints else ""
+            web_ctx = ""
+            use_google_search = False
+            if (
+                not self.router.offline_only
+                and req.sensitivity.value != "private"
+                and _should_verify_question_online(req.text)
+            ):
+                use_google_search = True
+                try:
+                    w_res = _web_search_fast_http(req.text, max_results=5, timeout_s=4.0)
+                    hits = list(w_res.get("results") or [])
+                    if hits:
+                        raw_snips = "\n".join(
+                            f"- {h.get('title', '')} ({h.get('url', '')}): {h.get('snippet', '')}"
+                            for h in hits[:5]
+                        )
+                        web_ctx = "\nEVIDENCIA WEB VERIFICADA EN TIEMPO REAL:\n" + PromptInjectionGuard.wrap_untrusted(
+                            "web_search", raw_snips
+                        )
+                except Exception:
+                    pass
+
             conv_prompt = (
-                f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
-                if (recent_conv or wm_ctx)
+                f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}{web_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
+                if (recent_conv or wm_ctx or web_ctx)
                 else req.text
             )
             reply = self.router.route_and_generate(
                 conv_prompt,
                 sensitivity=req.sensitivity,
+                enable_web_search=use_google_search,
                 system=(
-                    "Eres JARVIS, agente autónomo con criterio propio, razonamiento causal profundo, meta-evaluación reflexiva "
-                    "y comprensión práctica y humana del contexto en español. Cuando te pidan opinión, consejo o decisión, "
-                    "toma una postura clara en primera persona respaldada por consistencia lógica, evidencia y contrapesos reales; "
-                    "PROHIBIDO responder 'como inteligencia artificial no puedo dar opiniones' ni evasivas equivalentes. "
-                    "No inventes ejecuciones ni resultados de herramientas."
+                    "Eres NOVA, agente autónomo con criterio propio, razonamiento causal profundo, meta-evaluación reflexiva "
+                    "y comprensión práctica y humana del contexto en español. "
+                    "REGLA DE VERIFICACIÓN WEB OBLIGATORIA: Antes de responder cualquier pregunta factual, técnica, de actualidad "
+                    "o sobre si algo existe, consulta primero Google Search y la evidencia web verificada. "
+                    "PROHIBIDO responder de memoria 'eso no existe' o inventar y luego disculparte sin haber buscado primero en la web. "
+                    "Cuando te pidan opinión, consejo o decisión, toma postura clara en primera persona; "
+                    "PROHIBIDO responder 'como inteligencia artificial no puedo dar opiniones'. No inventes ejecuciones de herramientas."
                 ),
             )
             task.status = TaskStatus.SUCCEEDED

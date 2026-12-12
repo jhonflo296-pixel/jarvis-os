@@ -53,7 +53,7 @@ def handle_autostart(action: str) -> int:
         pyw = Path(sys.executable).with_name("pythonw.exe")
         exe = str(pyw if pyw.exists() else sys.executable)
         script = str(REPO_ROOT / "main.py")
-        ico_path = REPO_ROOT / "assets" / "nova_hologram.ico"
+        ico_path = REPO_ROOT / "assets" / "nova_orb_icon.ico"
         icon_line = f"$s.IconLocation='{str(ico_path).replace(chr(39), chr(39)*2)},0'; " if ico_path.exists() else ""
         ps = (
             f"$w=New-Object -ComObject WScript.Shell; "

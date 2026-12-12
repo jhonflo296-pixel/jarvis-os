@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
+import html
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import httpx
 import psutil
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
@@ -252,6 +256,135 @@ def _analyze_page_playwright(url: str, *, html_override: str | None = None, head
             browser.close()
 
 
+def _clean_ddg_href(raw_href: str) -> str:
+    clean = html.unescape((raw_href or "").strip())
+    if not clean:
+        return ""
+    if clean.startswith("//"):
+        clean = "https:" + clean
+    parsed = urllib.parse.urlparse(clean)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "uddg" in qs and qs["uddg"]:
+        return urllib.parse.unquote(qs["uddg"][0])
+    return clean
+
+
+def _strip_html_tags(raw: str) -> str:
+    no_tags = re.sub(r"<[^>]+>", " ", raw or "")
+    return re.sub(r"\s+", " ", html.unescape(no_tags)).strip()
+
+
+def _web_search_fast_http(
+    query: str,
+    max_results: int = 6,
+    *,
+    timeout_s: float = 4.5,
+    http_client: Any = None,
+) -> dict[str, Any]:
+    """Fast zero-browser HTTP web search querying DuckDuckGo HTML and Wikipedia concurrently."""
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return {"ok": False, "query": "", "count": 0, "results": [], "error": "Consulta vacía."}
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "es-419,es;q=0.9,en;q=0.8",
+    }
+    own_client = http_client is None
+    client = http_client or httpx.Client(timeout=timeout_s, follow_redirects=True, headers=headers)
+
+    def _query_ddg() -> tuple[list[dict[str, str]], bool]:
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(q_clean)
+        try:
+            resp = client.get(url, timeout=timeout_s)
+            text = str(getattr(resp, "text", "") or "")
+            if any(m in text.lower() for m in _CAPTCHA_MARKERS):
+                return [], True
+            if int(getattr(resp, "status_code", 0) or 0) != 200 or not text:
+                return [], False
+            links = re.findall(
+                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            snippets = re.findall(
+                r'<(?:a|div|span)[^>]*class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</(?:a|div|span)>',
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            items: list[dict[str, str]] = []
+            for idx, (href, raw_title) in enumerate(links[:max_results]):
+                resolved_url = _clean_ddg_href(href)
+                title = _strip_html_tags(raw_title)
+                snip = _strip_html_tags(snippets[idx]) if idx < len(snippets) else ""
+                if title and resolved_url.startswith(("http://", "https://")):
+                    items.append({"title": title, "url": resolved_url, "snippet": snip, "source": "duckduckgo"})
+            return items, False
+        except Exception:
+            return [], False
+
+    def _query_wiki(lang: str) -> list[dict[str, str]]:
+        api_url = (
+            f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1"
+            f"&srlimit=3&srsearch={urllib.parse.quote_plus(q_clean)}"
+        )
+        try:
+            resp = client.get(api_url, timeout=timeout_s)
+            if int(getattr(resp, "status_code", 0) or 0) != 200:
+                return []
+            payload = resp.json()
+            hits = (payload.get("query") or {}).get("search") or []
+            out_w: list[dict[str, str]] = []
+            for h in hits[:3]:
+                title = str(h.get("title") or "").strip()
+                if not title:
+                    continue
+                page_url = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+                snip = _strip_html_tags(str(h.get("snippet") or ""))
+                out_w.append({"title": f"{title} (Wikipedia)", "url": page_url, "snippet": snip, "source": f"wikipedia_{lang}"})
+            return out_w
+        except Exception:
+            return []
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_ddg = pool.submit(_query_ddg)
+            f_es = pool.submit(_query_wiki, "es")
+            f_en = pool.submit(_query_wiki, "en")
+            ddg_items, blocked = f_ddg.result()
+            es_items = f_es.result()
+            en_items = f_en.result()
+    finally:
+        if own_client:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    if blocked and not es_items and not en_items:
+        return {"ok": False, "blocked_by_captcha": True, "query": q_clean, "count": 0, "results": [], "engine": "fast_http"}
+
+    combined: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for item in [*ddg_items, *es_items, *en_items]:
+        u_key = item["url"].rstrip("/").lower()
+        if u_key in seen_urls:
+            continue
+        seen_urls.add(u_key)
+        combined.append(item)
+        if len(combined) >= max_results:
+            break
+
+    return {
+        "ok": len(combined) > 0,
+        "query": q_clean,
+        "count": len(combined),
+        "results": combined,
+        "blocked_by_captcha": blocked,
+        "engine": "fast_http",
+    }
+
+
 def _web_search_playwright(query: str, max_results: int = 6) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
@@ -409,10 +542,12 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         )
 
     def web_search_handler(args: dict[str, Any]) -> dict[str, Any]:
-        return _web_search_playwright(
-            str(args.get("query") or ""),
-            max_results=int(args.get("max_results") or 6),
-        )
+        q = str(args.get("query") or "").strip()
+        lim = int(args.get("max_results") or 6)
+        fast_res = _web_search_fast_http(q, max_results=lim)
+        if fast_res.get("ok") or fast_res.get("blocked_by_captcha") or not bool(args.get("use_playwright_fallback", False)):
+            return fast_res
+        return _web_search_playwright(q, max_results=lim)
 
     def verify_web_search(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -487,10 +622,10 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
     registry.register(
         ToolSpec(
             name="web_search",
-            description="Realiza búsqueda real en Internet mediante Playwright + Chrome devolviendo resultados verificables.",
+            description="Realiza búsqueda rápida en Internet en vivo (DuckDuckGo + Wikipedia sin abrir Chrome) devolviendo resultados verificables.",
             risk_level=RiskLevel.R0,
             verification_strategy="playwright_search_results",
-            parameters_schema={"query": "string", "max_results": "integer"},
+            parameters_schema={"query": "string", "max_results": "integer", "use_playwright_fallback": "boolean"},
         ),
         web_search_handler,
         verify_web_search,

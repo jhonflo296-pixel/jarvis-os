@@ -1301,7 +1301,8 @@ VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, �
 
 REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
-- Responde EN EL ACTO al terminar de hablar el usuario, sin silencios ni vacilaciones, ante cualquier saludo, charla casual, opinión, chiste o pregunta general SIN llamar herramientas ni quedarte pensando en silencio.
+- Responde EN EL ACTO al terminar de hablar el usuario, sin silencios ni vacilaciones, ante saludos, charla casual, chistes u opinión personal SIN llamar herramientas.
+- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica, de actualidad o sobre si algo existe, INVESTIGA PRIMERO con Google Search o `run_jarvis_tool(tool_name="web_search")` antes de responder; PROHIBIDO decir "eso no existe" de memoria y luego disculparte sin buscar primero en la web.
 - Usa concordancia femenina ("estoy lista", "atenta"). Tu nombre actual es NOVA (si alguien te llama Jarvis por costumbre, responde con naturalidad como NOVA). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
 - Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
 - OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
@@ -1422,7 +1423,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1500,6 +1501,7 @@ class LiveVoiceBridge:
         self._reconnecting_until: float = 0.0
         self._last_active_voice_label: str = ""
         self._http_client: httpx.Client | None = None
+        self._enable_google_search_grounding: bool = True
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2052,6 +2054,14 @@ class LiveVoiceBridge:
                     pref_latency = "high"
                 time.sleep(0.25)
 
+    def _build_live_tools(self) -> list[Any]:
+        """Builds Gemini Live tool config with native Google Search grounding alongside function declarations."""
+        tools: list[Any] = []
+        if self._enable_google_search_grounding and hasattr(types, "GoogleSearch"):
+            tools.append(types.Tool(google_search=types.GoogleSearch()))
+        tools.append(types.Tool(function_declarations=LIVE_FAST_TOOLS))
+        return tools
+
     def _run_asyncio_loop(self) -> None:
         asyncio.run(self._live_forever())
 
@@ -2151,7 +2161,7 @@ class LiveVoiceBridge:
                     ),
                     "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                     "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
-                    "tools": [types.Tool(function_declarations=LIVE_FAST_TOOLS)],
+                    "tools": self._build_live_tools(),
                     "context_window_compression": types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow()
                     ),
@@ -2275,6 +2285,17 @@ class LiveVoiceBridge:
                     if logger is not None:
                         logger.warning("Modelo extended-thinking no disponible; cambiando a gemini-3.8-live")
                     self.model = "gemini-3.8-live"
+                    self._resume_handle = None
+                    self._save_persisted_resume_handle(None)
+                    continue
+                if (
+                    self._enable_google_search_grounding
+                    and not connected
+                    and any(tok in err_low for tok in ("google_search", "search", "tool", "invalid argument", "not supported"))
+                ):
+                    if logger is not None:
+                        logger.warning("Google Search nativo no soportado en esta sesión Live; reconectando con web_search tool")
+                    self._enable_google_search_grounding = False
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
                     continue
@@ -2830,6 +2851,7 @@ class LiveVoiceBridge:
         "produce_anime_video_google_flow",
         "google_flow_chrome_action",
         "google_flow_project_control",
+        "web_search",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
@@ -3111,6 +3133,7 @@ class LiveVoiceBridge:
             "produce_anime_video_google_flow",
             "google_flow_chrome_action",
             "google_flow_project_control",
+            "web_search",
             "keyboard_mouse_action",
             "open_application",
         ):

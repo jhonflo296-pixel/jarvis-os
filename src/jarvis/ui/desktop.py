@@ -44,16 +44,16 @@ from jarvis.tools.trading import (
     scan_market_opportunities,
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
-from jarvis.ui.hologram_avatar import LivingHologramWidget, build_hologram_window_icon
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
+from jarvis.ui.minimal_orb import MinimalistOrbWidget, build_minimal_orb_icon
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
 def _build_orb_icon() -> QIcon:
-    return build_hologram_window_icon()
+    return build_minimal_orb_icon()
 
 
-CompactOrbWidget = LivingHologramWidget
+CompactOrbWidget = MinimalistOrbWidget
 
 
 class JarvisMainWindow(QMainWindow):
@@ -148,8 +148,8 @@ class JarvisMainWindow(QMainWindow):
         self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
         top_bar.addWidget(self.btn_perc_pause)
 
-        self.btn_compact = QPushButton("✨ HOLOGRAMA VIVO")
-        self.btn_compact.setToolTip("Muestra a NOVA como holograma femenino vivo y animado en tu escritorio.")
+        self.btn_compact = QPushButton("◉ ORBE LIGERO")
+        self.btn_compact.setToolTip("Muestra a NOVA como orbe minimalista ligero en tu escritorio sin consumir recursos.")
         self.btn_compact.clicked.connect(self.switch_to_compact)
         top_bar.addWidget(self.btn_compact)
 
@@ -455,7 +455,7 @@ class JarvisMainWindow(QMainWindow):
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
-        act_orb = menu.addAction("Modo Holograma Vivo")
+        act_orb = menu.addAction("Modo Orbe Ligero")
         act_mute = menu.addAction("Silenciar / Activar Voz")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_cur = menu.addAction("Mostrar/Ocultar Cursor de NOVA")

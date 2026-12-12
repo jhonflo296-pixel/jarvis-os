@@ -112,6 +112,7 @@ class ModelRouter:
         system: str = "",
         json_schema: dict[str, Any] | None = None,
         max_retries_per_provider: int = 2,
+        enable_web_search: bool = False,
     ) -> dict[str, Any]:
         candidates = self._eligible_candidates(sensitivity)
         errors: list[str] = []
@@ -120,7 +121,10 @@ class ModelRouter:
             prov = self.providers[name]
             attempts = 1 if prov.kind == "local" else max_retries_per_provider
             for attempt in range(attempts):
-                res = prov.generate(prompt, system=system, json_schema=json_schema)
+                if enable_web_search and bool(getattr(prov, "supports_web_search", False)):
+                    res = prov.generate(prompt, system=system, json_schema=json_schema, enable_web_search=True)
+                else:
+                    res = prov.generate(prompt, system=system, json_schema=json_schema)
                 if res.get("ok"):
                     self._record_success(name)
                     if self.governor is not None:

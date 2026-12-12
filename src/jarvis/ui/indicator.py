@@ -28,8 +28,8 @@ class DesktopIndicatorWidget(QWidget):
     transparente al ratón (click-through): nunca estorba a las aplicaciones.
     """
 
-    SEGMENTS = 64
-    TICK_MS = 33
+    SEGMENTS = 40
+    TICK_MS = 50
 
     def __init__(self, runtime: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -39,6 +39,7 @@ class DesktopIndicatorWidget(QWidget):
         self._margin = 6
         self._thinking_until = 0.0
         self._active_thinking = False
+        self._idle_skip_counter = 0
 
         width = int(os.environ.get("JARVIS_INDICATOR_WIDTH", "320") or 320)
 
@@ -98,7 +99,17 @@ class DesktopIndicatorWidget(QWidget):
 
     # ------------------------------------------------------------------ dibujo
     def _tick(self) -> None:
-        self._phase += 0.16
+        if not self.isVisible():
+            return
+        state, _ = self._read_state()
+        if state in ("idle", "muted"):
+            self._idle_skip_counter = (self._idle_skip_counter + 1) % 3
+            if self._idle_skip_counter != 0:
+                return
+            self._phase += 0.18
+        else:
+            self._idle_skip_counter = 0
+            self._phase += 0.22
         self.update()
 
     def _screen_rect(self) -> QRect:
