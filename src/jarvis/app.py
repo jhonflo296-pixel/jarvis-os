@@ -342,6 +342,8 @@ class JarvisRuntime:
             offline_only=config.offline_only,
             realtime_adapter=self.realtime_adapter,
         )
+        self.self_improver = getattr(self.inquiry_engine, "self_improver", None)
+        self.orchestrator.self_improver = self.self_improver
         self.reconcile_report = self.orchestrator.startup_reconcile(self.store.load_tasks())
 
     def _ensure_api_token(self) -> str:

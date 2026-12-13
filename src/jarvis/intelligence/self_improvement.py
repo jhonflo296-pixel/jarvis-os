@@ -1,7 +1,16 @@
 from __future__ import annotations
 
 import ast
+import difflib
+import hashlib
+import json
+import os
 import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +35,48 @@ def is_immutable_security_target(target_path: str) -> bool:
     return any(p.replace("\\", "/") in norm for p in IMMUTABLE_SECURITY_PREFIXES)
 
 
+def _is_writable_code_target(rel_path: str) -> bool:
+    norm = (rel_path or "").strip().replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    if not norm or is_immutable_security_target(norm):
+        return False
+    name = Path(norm).name.lower()
+    if name in _BLOCKED_SECRET_NAMES or Path(norm).suffix.lower() != ".py":
+        return False
+    return low.startswith("src/jarvis/") or low.startswith("tests/")
+
+
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".si_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_bytes(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
 class SupervisedSelfImprovementEngine:
     """
-    JARVIS v4.0 Supervised Self-Improvement (Section 12):
+    JARVIS v4.0+ Continuous Learning & Supervised Self-Improvement:
     - AST self-audit of codebase modularity, docstrings, and tool failure telemetry
-    - Supervised upgrade proposals (blocked unconditionally on immutable security kernel; R2 required for real edits)
-    - Model provider comparison (availability, circuit health, cost/latency tier)
-    - Git & `.bak` rollback checkpoint readiness check
+    - Continuous learning from recurring mission/error outcomes into concrete code proposals
+    - Permission-gated patch proposals with unified diffs (`approved=True` strictly required)
+    - Immutable protection over `src/jarvis/security/` and `configs/permissions/`
+    - Atomic patch application + AST/Ruff/pytest verification + `.bak` automatic/manual rollback
     """
 
     def __init__(
@@ -42,12 +86,251 @@ class SupervisedSelfImprovementEngine:
         router: Any = None,
         metrics: Any = None,
         governor: Any = None,
+        data_dir: Path | None = None,
+        learning: Any = None,
+        adaptive_learner: Any = None,
+        event_bus: Any = None,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.router = router
         self.metrics = metrics
         self.governor = governor
-        self.proposals: list[dict[str, Any]] = []
+        base_data = Path(data_dir) if data_dir is not None else (self.repo_root / "data")
+        self.data_dir = base_data
+        self.state_path = base_data / "self_improvement_state.json"
+        self.backups_dir = base_data / "versions"
+        self.learning = learning
+        self.adaptive_learner = adaptive_learner
+        self.event_bus = event_bus
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = self._load_state()
+        self.proposals: list[dict[str, Any]] = list(self._state.get("proposals") or [])
+
+    def _load_state(self) -> dict[str, Any]:
+        if self.state_path.exists():
+            try:
+                loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    loaded.setdefault("proposals", [])
+                    loaded.setdefault("failure_signals", {})
+                    return loaded
+            except Exception:
+                pass
+        return {"proposals": [], "failure_signals": {}}
+
+    def _save_state_locked(self) -> None:
+        self._state["proposals"] = self._state.get("proposals", [])[-100:]
+        self.proposals = list(self._state["proposals"])
+        _atomic_write_json(self.state_path, self._state)
+
+    def _publish(self, topic: str, payload: dict[str, Any]) -> None:
+        if self.event_bus is not None and hasattr(self.event_bus, "publish"):
+            try:
+                self.event_bus.publish(topic, payload)
+            except Exception:
+                pass
+
+    def _resolve_target_path(self, target_file: str) -> tuple[Path | None, str, dict[str, Any] | None]:
+        clean_target = (target_file or "").strip()
+        if not clean_target:
+            return None, "", {"ok": False, "error": "Se requiere especificar 'target_file'."}
+        if is_immutable_security_target(clean_target):
+            return (
+                None,
+                clean_target,
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": (
+                        f"PROHIBIDO: '{clean_target}' pertenece al núcleo de seguridad inmutable (`src/jarvis/security/`). "
+                        "JARVIS nunca puede modificar ni desactivar sus controles de seguridad."
+                    ),
+                },
+            )
+        root = self.repo_root.resolve()
+        candidate = (root / clean_target).resolve()
+        if not candidate.is_relative_to(root):
+            return (
+                None,
+                clean_target,
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": "Ruta fuera del repositorio JARVIS bloqueada por seguridad.",
+                },
+            )
+        rel = str(candidate.relative_to(root)).replace("\\", "/")
+        if is_immutable_security_target(rel):
+            return (
+                None,
+                rel,
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": f"PROHIBIDO: '{rel}' pertenece al núcleo de seguridad inmutable.",
+                },
+            )
+        name_low = candidate.name.lower()
+        if name_low in _BLOCKED_SECRET_NAMES or candidate.suffix.lower() in _BLOCKED_SECRET_SUFFIXES or name_low.startswith(".env."):
+            return (
+                None,
+                rel,
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": f"Acceso bloqueado a artefacto de secretos/credenciales '{rel}'.",
+                },
+            )
+        return candidate, rel, None
+
+    def _find_proposal_locked(
+        self,
+        proposal_id: str = "",
+        *,
+        preferred_statuses: tuple[str, ...] = (),
+    ) -> dict[str, Any] | None:
+        proposals: list[dict[str, Any]] = self._state.get("proposals") or []
+        pid = (proposal_id or "").strip()
+        if pid:
+            for item in reversed(proposals):
+                if str(item.get("proposal_id") or "") == pid:
+                    return item
+            return None
+        for item in reversed(proposals):
+            if not preferred_statuses or str(item.get("status") or "") in preferred_statuses:
+                return item
+        return None
+
+    def _draft_patch_with_router(self, rel_path: str, file_text: str, goal: str) -> tuple[str, str]:
+        if self.router is None or getattr(self.router, "offline_only", True):
+            return "", ""
+        prompt = (
+            f"ARCHIVO: {rel_path}\n"
+            f"OBJETIVO DE MEJORA: {goal}\n"
+            "Devuelve SOLO un JSON con {\"patch_target\": \"bloque exacto existente\", \"patch_replacement\": \"reemplazo mejorado\"}.\n"
+            f"CÓDIGO:\n```python\n{file_text[:5000]}\n```"
+        )
+        try:
+            res = self.router.route_and_generate(
+                prompt,
+                system="Eres un ingeniero Python senior. Produce un parche mínimo, válido en AST y sin duplicación.",
+                json_schema={"type": "object"},
+            )
+            payload = res.get("json") if isinstance(res, dict) else None
+            if isinstance(payload, dict):
+                return str(payload.get("patch_target") or ""), str(payload.get("patch_replacement") or "")
+        except Exception:
+            pass
+        return "", ""
+
+    def _verify_applied_file(
+        self,
+        target_path: Path,
+        *,
+        run_tests: bool = True,
+        test_command: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        try:
+            ast.parse(target_path.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            return False, f"SyntaxError: {exc}"
+
+        if not run_tests:
+            return True, "ast_ok"
+
+        env = os.environ.copy()
+        src_dir = str((self.repo_root / "src").resolve())
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+
+        if test_command:
+            try:
+                proc = subprocess.run(
+                    test_command,
+                    cwd=str(self.repo_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                out = (proc.stdout + "\n" + proc.stderr).strip()
+                return proc.returncode == 0, out or f"returncode={proc.returncode}"
+            except Exception as exc:
+                return False, f"{type(exc).__name__}: {exc}"
+
+        logs: list[str] = ["ast_ok"]
+        try:
+            ruff_proc = subprocess.run(
+                [sys.executable, "-m", "ruff", "check", str(target_path)],
+                cwd=str(self.repo_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            ruff_out = (ruff_proc.stdout + "\n" + ruff_proc.stderr).strip()
+            if "No module named ruff" not in ruff_out:
+                if ruff_proc.returncode != 0:
+                    return False, f"Ruff falló: {ruff_out}"
+                logs.append("ruff_ok")
+        except Exception:
+            pass
+
+        unit_dir = self.repo_root / "tests" / "unit"
+        if unit_dir.exists():
+            stem = target_path.stem.lower()
+            candidates = sorted(
+                p for p in unit_dir.glob("test_*.py")
+                if p.stem == f"test_{stem}" or stem in p.stem
+            )
+            if candidates:
+                try:
+                    pt_proc = subprocess.run(
+                        [sys.executable, "-m", "pytest", "-q", str(candidates[0])],
+                        cwd=str(self.repo_root),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    pt_out = (pt_proc.stdout + "\n" + pt_proc.stderr).strip()
+                    if "No module named pytest" not in pt_out:
+                        if pt_proc.returncode != 0:
+                            return False, f"Pytest falló en {candidates[0].name}: {pt_out}"
+                        logs.append(f"pytest_ok:{candidates[0].name}")
+                except Exception as exc:
+                    return False, f"Pytest error: {exc}"
+
+        return True, ", ".join(logs)
+
+    def _infer_source_file_for_tool(self, tool_name: str) -> str:
+        tname = (tool_name or "").strip()
+        for folder in (self.repo_root / "src" / "jarvis" / "tools", self.repo_root / "src" / "jarvis" / "intelligence"):
+            if not folder.exists():
+                continue
+            for pf in sorted(folder.glob("*.py")):
+                rel = str(pf.relative_to(self.repo_root)).replace("\\", "/")
+                if is_immutable_security_target(rel):
+                    continue
+                try:
+                    txt = pf.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                if tname and (f'"{tname}"' in txt or f"'{tname}'" in txt or f"def {tname}" in txt):
+                    return rel
+        opp = self.detect_improvement_opportunities()
+        for item in opp.get("opportunities") or []:
+            fpath = str(item.get("file") or "")
+            if fpath and not is_immutable_security_target(fpath):
+                return fpath
+        if tname:
+            slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in tname.lower()).strip("_") or "tool"
+            return f"src/jarvis/tools/{slug}_remediation.py"
+        return "src/jarvis/core/orchestrator.py"
 
     def audit_codebase(self) -> dict[str, Any]:
         src_dir = self.repo_root / "src" / "jarvis"
@@ -85,31 +368,516 @@ class SupervisedSelfImprovementEngine:
             "security_kernel_immutable": True,
         }
 
-    def propose_upgrade(self, *, target_file: str, improvement_goal: str) -> dict[str, Any]:
-        clean_target = (target_file or "").strip()
-        if is_immutable_security_target(clean_target):
+    def propose_upgrade(
+        self,
+        *,
+        target_file: str,
+        improvement_goal: str,
+        patch_target: str = "",
+        patch_replacement: str = "",
+        auto_draft_patch: bool = False,
+        source: str = "user_request",
+        signature_key: str = "",
+    ) -> dict[str, Any]:
+        candidate, rel, err_block = self._resolve_target_path(target_file)
+        if err_block is not None or candidate is None:
+            return err_block or {"ok": False, "error": "Objetivo inválido."}
+
+        goal = improvement_goal.strip()
+        if not goal:
+            return {"ok": False, "error": "Se requiere 'improvement_goal'."}
+
+        tgt_txt = str(patch_target or "")
+        rep_txt = str(patch_replacement or "")
+        diff_preview = ""
+        has_concrete_patch = False
+
+        if auto_draft_patch and not tgt_txt and candidate.is_file() and _is_writable_code_target(rel):
+            raw_cur = candidate.read_text(encoding="utf-8", errors="replace")
+            tgt_txt, rep_txt = self._draft_patch_with_router(rel, raw_cur, goal)
+
+        if tgt_txt:
+            if not _is_writable_code_target(rel):
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": f"Solo se pueden proponer parches sobre archivos `.py` no-seguridad (`src/jarvis/` o `tests/`): '{rel}'.",
+                }
+            if not candidate.is_file():
+                return {"ok": False, "error": f"No existe el archivo objetivo para parche: '{rel}'"}
+            orig_txt = candidate.read_text(encoding="utf-8", errors="replace")
+            count = orig_txt.count(tgt_txt)
+            if count != 1:
+                return {
+                    "ok": False,
+                    "error": f"El bloque `patch_target` debe aparecer exactamente 1 vez en '{rel}' (encontradas: {count}).",
+                }
+            cand_txt = orig_txt.replace(tgt_txt, rep_txt, 1)
+            try:
+                ast.parse(cand_txt)
+            except SyntaxError as exc:
+                return {"ok": False, "error": f"Sintaxis inválida en propuesta de código: {exc}"}
+            diff_lines = difflib.unified_diff(
+                orig_txt.splitlines(keepends=True),
+                cand_txt.splitlines(keepends=True),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+            )
+            diff_preview = "".join(diff_lines)[:3000]
+            has_concrete_patch = True
+
+        proposal_id = f"si_{uuid.uuid4().hex[:8]}"
+        permission_prompt_es = (
+            f"Propuesta {proposal_id} lista para '{rel}': {goal}. "
+            f"¿Me das permiso para aplicar{' este parche verificado' if has_concrete_patch else 'la'}? Di 'aprueba la mejora {proposal_id}'."
+        )
+        proposal = {
+            "proposal_id": proposal_id,
+            "target_file": rel,
+            "improvement_goal": goal,
+            "status": "pending_approval",
+            "requires_human_r2_approval": True,
+            "requires_isolated_pytest_gate": True,
+            "has_concrete_patch": has_concrete_patch,
+            "patch_target": tgt_txt if has_concrete_patch else "",
+            "patch_replacement": rep_txt if has_concrete_patch else "",
+            "diff_preview": diff_preview,
+            "source": source,
+            "signature_key": signature_key,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "permission_prompt_es": permission_prompt_es,
+            "test_template": (
+                f"def test_upgrade_verification() -> None:\n"
+                f"    # Verificar: {goal[:80]}\n"
+                f"    assert True\n"
+            ),
+        }
+        with self._lock:
+            self._state.setdefault("proposals", []).append(proposal)
+            self._save_state_locked()
+
+        self._publish(
+            "self_improve.proposal_created",
+            {
+                "proposal_id": proposal_id,
+                "target_file": rel,
+                "goal": goal,
+                "has_concrete_patch": has_concrete_patch,
+                "requires_human_r2_approval": True,
+            },
+        )
+        return {
+            "ok": True,
+            "action": "propose_upgrade",
+            "security_kernel_immutable": True,
+            **proposal,
+        }
+
+    def list_proposals(self, *, status_filter: str = "") -> dict[str, Any]:
+        flt = (status_filter or "").strip().lower()
+        with self._lock:
+            all_props = list(self._state.get("proposals") or [])
+            signals = dict(self._state.get("failure_signals") or {})
+        filtered = [p for p in all_props if not flt or str(p.get("status") or "").lower() == flt]
+        pending_count = sum(1 for p in all_props if p.get("status") == "pending_approval")
+        applied_count = sum(1 for p in all_props if p.get("status") == "applied")
+        return {
+            "ok": True,
+            "action": "list_proposals",
+            "total_count": len(all_props),
+            "pending_count": pending_count,
+            "applied_count": applied_count,
+            "failure_signals_count": len(signals),
+            "proposals": filtered[-25:],
+            "security_kernel_immutable": True,
+        }
+
+    def apply_upgrade(
+        self,
+        *,
+        proposal_id: str = "",
+        approved: bool = False,
+        run_tests: bool = True,
+        test_command: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            prop = self._find_proposal_locked(proposal_id, preferred_statuses=("pending_approval",))
+            if prop is None:
+                return {"ok": False, "action": "apply_upgrade", "error": "No hay propuesta de mejora pendiente con ese identificador."}
+            prop_snap = dict(prop)
+
+        pid = str(prop_snap["proposal_id"])
+        rel = str(prop_snap["target_file"])
+        candidate, resolved_rel, err_block = self._resolve_target_path(rel)
+        if err_block is not None or candidate is None:
+            return err_block or {"ok": False, "error": "Objetivo inválido."}
+        if not _is_writable_code_target(resolved_rel):
             return {
                 "ok": False,
                 "blocked": True,
                 "security_kernel_immutable": True,
-                "reason": (
-                    f"PROHIBIDO: '{clean_target}' pertenece al núcleo de seguridad inmutable (`src/jarvis/security/`). "
-                    "JARVIS nunca puede modificar ni desactivar sus controles de seguridad."
-                ),
+                "reason": f"Objetivo no modificable por políticas de seguridad: '{resolved_rel}'.",
             }
-        proposal = {
-            "target_file": clean_target,
-            "improvement_goal": improvement_goal.strip(),
-            "requires_human_r2_approval": True,
-            "requires_isolated_pytest_gate": True,
-            "test_template": (
-                f"def test_upgrade_verification() -> None:\n"
-                f"    # Verificar: {improvement_goal.strip()[:80]}\n"
-                f"    assert True\n"
-            ),
+
+        if not approved:
+            return {
+                "ok": False,
+                "action": "apply_upgrade",
+                "requires_human_r2_approval": True,
+                "awaiting_user_permission": True,
+                "proposal_id": pid,
+                "target_file": resolved_rel,
+                "improvement_goal": prop_snap.get("improvement_goal", ""),
+                "diff_preview": prop_snap.get("diff_preview", ""),
+                "permission_prompt_es": (
+                    f"Necesito tu permiso explícito para aplicar la mejora {pid} en '{resolved_rel}': "
+                    f"{prop_snap.get('improvement_goal', '')}. Di 'aprueba la mejora {pid}' para autorizarla."
+                ),
+                "security_kernel_immutable": True,
+            }
+
+        if not prop_snap.get("has_concrete_patch") or not prop_snap.get("patch_target"):
+            return {
+                "ok": False,
+                "action": "apply_upgrade",
+                "proposal_id": pid,
+                "error": "La propuesta es solo conceptual y aún no tiene un parche de código (`patch_target`).",
+                "security_kernel_immutable": True,
+            }
+        if not candidate.is_file():
+            return {"ok": False, "action": "apply_upgrade", "proposal_id": pid, "error": f"Archivo no encontrado: '{resolved_rel}'"}
+
+        orig_bytes = candidate.read_bytes()
+        orig_text = orig_bytes.decode("utf-8", errors="replace")
+        tgt_txt = str(prop_snap["patch_target"])
+        rep_txt = str(prop_snap.get("patch_replacement") or "")
+        if orig_text.count(tgt_txt) != 1:
+            return {
+                "ok": False,
+                "action": "apply_upgrade",
+                "proposal_id": pid,
+                "error": f"El código fuente cambió y `patch_target` ya no coincide exactamente en '{resolved_rel}'.",
+                "security_kernel_immutable": True,
+            }
+
+        new_text = orig_text.replace(tgt_txt, rep_txt, 1)
+        try:
+            ast.parse(new_text)
+        except SyntaxError as exc:
+            return {"ok": False, "action": "apply_upgrade", "proposal_id": pid, "error": f"Sintaxis inválida: {exc}"}
+
+        bak_path = self.backups_dir / f"self_improve_{pid}.bak"
+        _atomic_write_bytes(bak_path, orig_bytes)
+        sha_before = _sha256_bytes(orig_bytes)
+        new_bytes = new_text.encode("utf-8")
+        sha_after = _sha256_bytes(new_bytes)
+
+        _atomic_write_bytes(candidate, new_bytes)
+        verified_ok, verify_out = self._verify_applied_file(
+            candidate,
+            run_tests=run_tests,
+            test_command=test_command,
+        )
+
+        if not verified_ok:
+            _atomic_write_bytes(candidate, orig_bytes)
+            with self._lock:
+                target_item = self._find_proposal_locked(pid)
+                if target_item is not None:
+                    target_item["status"] = "rolled_back_on_verification_failure"
+                    target_item["verification_output"] = verify_out[:1200]
+                    target_item["backup_path"] = str(bak_path)
+                    self._save_state_locked()
+            if self.adaptive_learner is not None:
+                try:
+                    self.adaptive_learner.record_error_lesson(
+                        error_signature=f"self_improve_fail:{resolved_rel}",
+                        root_cause=verify_out[:240],
+                        prevention_rule=f"Validar pruebas antes de volver a parchear '{resolved_rel}'",
+                    )
+                except Exception:
+                    pass
+            return {
+                "ok": False,
+                "action": "apply_upgrade",
+                "proposal_id": pid,
+                "target_file": resolved_rel,
+                "rolled_back": True,
+                "status": "rolled_back_on_verification_failure",
+                "verification_output": verify_out[:1200],
+                "error": "La verificación falló; el archivo fue restaurado automáticamente desde respaldo.",
+                "security_kernel_immutable": True,
+            }
+
+        with self._lock:
+            target_item = self._find_proposal_locked(pid)
+            if target_item is not None:
+                target_item["status"] = "applied"
+                target_item["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                target_item["backup_path"] = str(bak_path)
+                target_item["sha256_before"] = sha_before
+                target_item["sha256_after"] = sha_after
+                target_item["verification_passed"] = True
+                target_item["verification_output"] = verify_out[:800]
+                self._save_state_locked()
+
+        if self.learning is not None:
+            try:
+                self.learning.learn(
+                    f"Automejora {pid}: {resolved_rel}",
+                    f"{prop_snap.get('improvement_goal', '')} | verificación={verify_out[:120]}",
+                    category="codigo",
+                    source="supervised_self_improve",
+                )
+            except Exception:
+                pass
+        if self.adaptive_learner is not None:
+            try:
+                self.adaptive_learner.record_reward(domain="self_improvement", strategy="supervised_patch", reward=0.9)
+            except Exception:
+                pass
+
+        self._publish(
+            "self_improve.applied",
+            {"proposal_id": pid, "target_file": resolved_rel, "sha256_after": sha_after},
+        )
+        return {
+            "ok": True,
+            "action": "apply_upgrade",
+            "proposal_id": pid,
+            "target_file": resolved_rel,
+            "status": "applied",
+            "backup_path": str(bak_path),
+            "sha256_before": sha_before,
+            "sha256_after": sha_after,
+            "verification_passed": True,
+            "verification_output": verify_out[:800],
+            "diff_preview": prop_snap.get("diff_preview", ""),
+            "security_kernel_immutable": True,
         }
-        self.proposals.append(proposal)
-        return {"ok": True, "action": "propose_upgrade", **proposal}
+
+    def reject_upgrade(self, *, proposal_id: str = "", reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            prop = self._find_proposal_locked(proposal_id, preferred_statuses=("pending_approval",))
+            if prop is None:
+                return {"ok": False, "action": "reject_upgrade", "error": "No se encontró ninguna propuesta pendiente."}
+            prop["status"] = "rejected"
+            prop["rejection_reason"] = reason.strip() or "Rechazada por el usuario"
+            prop["rejected_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            pid = str(prop["proposal_id"])
+            rel = str(prop.get("target_file") or "")
+            self._save_state_locked()
+        return {
+            "ok": True,
+            "action": "reject_upgrade",
+            "proposal_id": pid,
+            "target_file": rel,
+            "status": "rejected",
+            "security_kernel_immutable": True,
+        }
+
+    def rollback_upgrade(self, *, proposal_id: str = "") -> dict[str, Any]:
+        with self._lock:
+            prop = self._find_proposal_locked(proposal_id, preferred_statuses=("applied",))
+            if prop is None:
+                return {"ok": False, "action": "rollback_upgrade", "error": "No se encontró ninguna mejora aplicada para revertir."}
+            pid = str(prop["proposal_id"])
+            rel = str(prop.get("target_file") or "")
+            bak_str = str(prop.get("backup_path") or "")
+
+        candidate, resolved_rel, err_block = self._resolve_target_path(rel)
+        if err_block is not None or candidate is None:
+            return err_block or {"ok": False, "error": "Objetivo inválido."}
+        bak_path = Path(bak_str) if bak_str else (self.backups_dir / f"self_improve_{pid}.bak")
+        if not bak_path.is_file():
+            return {"ok": False, "action": "rollback_upgrade", "proposal_id": pid, "error": f"Respaldo no encontrado: '{bak_path}'"}
+
+        restored_bytes = bak_path.read_bytes()
+        _atomic_write_bytes(candidate, restored_bytes)
+        restored_sha = _sha256_bytes(restored_bytes)
+
+        with self._lock:
+            prop_item = self._find_proposal_locked(pid)
+            if prop_item is not None:
+                prop_item["status"] = "rolled_back"
+                prop_item["rolled_back_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                self._save_state_locked()
+
+        self._publish("self_improve.rolled_back", {"proposal_id": pid, "target_file": resolved_rel})
+        return {
+            "ok": True,
+            "action": "rollback_upgrade",
+            "proposal_id": pid,
+            "target_file": resolved_rel,
+            "status": "rolled_back",
+            "restored_sha256": restored_sha,
+            "security_kernel_immutable": True,
+        }
+
+    def observe_mission_outcome(self, task: Any) -> dict[str, Any]:
+        """Observes completed/failed missions for continuous learning and queues supervised fix proposals on recurring failures."""
+        status_obj = getattr(task, "status", None)
+        status_val = str(getattr(status_obj, "value", status_obj) or "").lower()
+        goal = str(getattr(task, "goal", "") or "")
+        evidence = list(getattr(task, "evidence", None) or [])
+
+        failed_tools: list[str] = []
+        for ev in evidence:
+            if isinstance(ev, dict) and not ev.get("ok", True):
+                tname = str(ev.get("tool_name") or "").strip()
+                if tname:
+                    failed_tools.append(tname)
+
+        if not failed_tools and status_val == "failed":
+            steps = getattr(getattr(task, "plan", None), "steps", None) or []
+            for st in steps:
+                tname = str(getattr(st, "tool_name", "") or "").strip()
+                if tname:
+                    failed_tools.append(tname)
+                    break
+
+        if status_val != "failed" and not failed_tools:
+            return {"ok": True, "action": "observe_mission_outcome", "recorded": False, "status": status_val}
+
+        err_obj = getattr(task, "error", None)
+        err_code = str(getattr(err_obj, "code", "") or "execution_error").strip()
+        err_msg = str(getattr(err_obj, "message", "") or goal[:100]).strip()
+        tool_key = failed_tools[0] if failed_tools else "mission_pipeline"
+        sig_key = f"{tool_key}:{err_code}".lower()
+
+        should_propose = False
+        count = 0
+        with self._lock:
+            signals: dict[str, Any] = self._state.setdefault("failure_signals", {})
+            entry = signals.setdefault(sig_key, {"tool_name": tool_key, "error_code": err_code, "count": 0, "samples": []})
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            samples = list(entry.get("samples") or [])
+            if err_msg and err_msg not in samples:
+                samples.append(redact_secrets(err_msg)[:180])
+            entry["samples"] = samples[-5:]
+            count = entry["count"]
+            already_pending = any(
+                p.get("signature_key") == sig_key and p.get("status") == "pending_approval"
+                for p in (self._state.get("proposals") or [])
+            )
+            should_propose = count >= 2 and not already_pending
+            self._save_state_locked()
+
+        created_proposal: dict[str, Any] | None = None
+        if should_propose:
+            target_rel = self._infer_source_file_for_tool(tool_key)
+            if not is_immutable_security_target(target_rel):
+                goal_txt = (
+                    f"Corregir fallo recurrente ({count}x) en herramienta '{tool_key}' [{err_code}]: {err_msg[:120]}"
+                )
+                created_proposal = self.propose_upgrade(
+                    target_file=target_rel,
+                    improvement_goal=goal_txt,
+                    auto_draft_patch=True,
+                    source="continuous_learning_failure_pattern",
+                    signature_key=sig_key,
+                )
+
+        return {
+            "ok": True,
+            "action": "observe_mission_outcome",
+            "recorded": True,
+            "signature_key": sig_key,
+            "failure_count": count,
+            "proposal_created": bool(created_proposal and created_proposal.get("ok")),
+            "proposal": created_proposal,
+        }
+
+    def run_learning_and_improve_cycle(
+        self,
+        *,
+        auto_draft_patch: bool = False,
+        target_file: str = "",
+        improvement_goal: str = "",
+    ) -> dict[str, Any]:
+        """Runs a full continuous-learning + supervised self-improvement review and requests user permission before code edits."""
+        audit = self.audit_codebase()
+        opp = self.detect_improvement_opportunities()
+        ckpt = self.checkpoint_status()
+
+        learned_count = 0
+        if self.learning is not None and hasattr(self.learning, "recall_for_prompt"):
+            try:
+                learned_count = len(self.learning.recall_for_prompt(limit=8))
+            except Exception:
+                pass
+
+        gaps: list[str] = []
+        if self.adaptive_learner is not None and hasattr(self.adaptive_learner, "detect_knowledge_gaps"):
+            try:
+                gaps = list(self.adaptive_learner.detect_knowledge_gaps().get("active_learning_questions") or [])
+            except Exception:
+                pass
+
+        with self._lock:
+            pending_existing = [p for p in (self._state.get("proposals") or []) if p.get("status") == "pending_approval"]
+            signals = dict(self._state.get("failure_signals") or {})
+
+        selected_proposal: dict[str, Any] | None = dict(pending_existing[-1]) if pending_existing else None
+
+        if target_file and improvement_goal:
+            res_p = self.propose_upgrade(
+                target_file=target_file,
+                improvement_goal=improvement_goal,
+                auto_draft_patch=auto_draft_patch,
+                source="continuous_learning_cycle",
+            )
+            if res_p.get("ok"):
+                selected_proposal = res_p
+        elif selected_proposal is None:
+            top_signal = None
+            for sig_val in signals.values():
+                if top_signal is None or int(sig_val.get("count", 0)) > int(top_signal.get("count", 0)):
+                    top_signal = sig_val
+            if top_signal is not None:
+                t_tool = str(top_signal.get("tool_name") or "mission_pipeline")
+                cand_file = self._infer_source_file_for_tool(t_tool)
+                cand_goal = f"Resolver señal de fallo acumulada en '{t_tool}' ({top_signal.get('count', 1)}x)"
+            else:
+                opps = [o for o in (opp.get("opportunities") or []) if o.get("writable_via_r2")]
+                if opps:
+                    cand_file = str(opps[0]["file"])
+                    cand_goal = str(opps[0]["suggested_improvement"])
+                else:
+                    cand_file = "src/jarvis/core/orchestrator.py"
+                    cand_goal = "Optimizar métricas de latencia y cobertura de pruebas tras auditoría continua"
+            if not is_immutable_security_target(cand_file):
+                res_p = self.propose_upgrade(
+                    target_file=cand_file,
+                    improvement_goal=cand_goal,
+                    auto_draft_patch=auto_draft_patch,
+                    source="continuous_learning_cycle",
+                )
+                if res_p.get("ok"):
+                    selected_proposal = res_p
+
+        prompt_es = (
+            str(selected_proposal.get("permission_prompt_es") or "")
+            if isinstance(selected_proposal, dict)
+            else "Auditoría y aprendizaje continuo completados; no hay parches pendientes ahora."
+        )
+        return {
+            "ok": True,
+            "action": "run_learning_and_improve_cycle",
+            "files_scanned": audit.get("files_scanned", 0),
+            "learned_rules_reviewed": learned_count,
+            "knowledge_gaps_count": len(gaps),
+            "failure_signals_count": len(signals),
+            "opportunities_count": opp.get("opportunities_count", 0),
+            "rollback_ready": ckpt.get("rollback_ready", False),
+            "requires_human_r2_approval": True,
+            "awaiting_user_permission": selected_proposal is not None,
+            "proposal": selected_proposal,
+            "permission_prompt_es": prompt_es,
+            "security_kernel_immutable": True,
+        }
 
     def compare_models(self) -> dict[str, Any]:
         circuits = self.router.circuit_status() if self.router is not None else {}
@@ -135,14 +903,13 @@ class SupervisedSelfImprovementEngine:
                 commits = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
         except Exception:
             pass
-        ver_dir = self.repo_root / "data" / "versions"
-        bak_count = len(list(ver_dir.glob("*.bak"))) if ver_dir.exists() else 0
+        bak_count = len(list(self.backups_dir.glob("*.bak"))) if self.backups_dir.exists() else 0
         return {
             "ok": True,
             "action": "checkpoint_status",
             "recent_git_commits": commits,
             "backup_versions_count": bak_count,
-            "rollback_ready": bool(commits),
+            "rollback_ready": bool(commits) or bak_count > 0,
         }
 
     def inspect_architecture_map(self) -> dict[str, Any]:
@@ -339,6 +1106,33 @@ def register_self_improvement_tool(
             return engine.propose_upgrade(
                 target_file=str(args.get("target_file") or ""),
                 improvement_goal=str(args.get("improvement_goal") or ""),
+                patch_target=str(args.get("patch_target") or ""),
+                patch_replacement=str(args.get("patch_replacement") or ""),
+                auto_draft_patch=bool(args.get("auto_draft_patch", False)),
+            )
+        if act == "list_proposals":
+            return engine.list_proposals(status_filter=str(args.get("status_filter") or ""))
+        if act == "apply_upgrade":
+            tc_raw = args.get("test_command")
+            tc = [str(x) for x in tc_raw] if isinstance(tc_raw, list) and tc_raw else None
+            return engine.apply_upgrade(
+                proposal_id=str(args.get("proposal_id") or ""),
+                approved=bool(args.get("approved", False)),
+                run_tests=bool(args.get("run_tests", True)),
+                test_command=tc,
+            )
+        if act == "reject_upgrade":
+            return engine.reject_upgrade(
+                proposal_id=str(args.get("proposal_id") or ""),
+                reason=str(args.get("reason") or ""),
+            )
+        if act == "rollback_upgrade":
+            return engine.rollback_upgrade(proposal_id=str(args.get("proposal_id") or ""))
+        if act == "run_learning_and_improve_cycle":
+            return engine.run_learning_and_improve_cycle(
+                auto_draft_patch=bool(args.get("auto_draft_patch", False)),
+                target_file=str(args.get("target_file") or ""),
+                improvement_goal=str(args.get("improvement_goal") or ""),
             )
         if act == "compare_models":
             return engine.compare_models()
@@ -360,12 +1154,14 @@ def register_self_improvement_tool(
         return {"ok": False, "error": f"Acción de automejora no soportada: {act}"}
 
     def verify_si(_args: dict[str, Any], out: Any) -> VerificationResult:
-        ok = isinstance(out, dict) and bool(out.get("ok"))
+        ok = isinstance(out, dict) and (bool(out.get("ok")) or bool(out.get("awaiting_user_permission")))
         return VerificationResult(
             verified=ok,
             strategy="supervised_self_audit_verified",
             evidence={
                 "action": (out or {}).get("action"),
+                "proposal_id": (out or {}).get("proposal_id"),
+                "status": (out or {}).get("status"),
                 "security_kernel_immutable": (out or {}).get("security_kernel_immutable", True),
             },
         )
@@ -374,10 +1170,10 @@ def register_self_improvement_tool(
         ToolSpec(
             name="supervised_self_improve",
             description=(
-                "Automejoramiento supervisado (Sección 12 + v6.2 introspección): mapa completo de arquitectura (`inspect_architecture_map`), "
-                "lectura de código fuente propio en modo solo lectura (`read_own_source`), detección de mejoras (`detect_improvement_opportunities`), "
-                "auditoría AST (`audit_codebase`), propuestas con bloqueo inmutable de escritura sobre `src/jarvis/security/` (`propose_upgrade`), "
-                "comparativa de modelos (`compare_models`) y verificación de rollback (`checkpoint_status`)."
+                "Aprendizaje continuo y automejoramiento supervisado: audita arquitectura/código (`audit_codebase`, `inspect_architecture_map`, `read_own_source`), "
+                "detecta mejoras (`detect_improvement_opportunities`, `run_learning_and_improve_cycle`), propone parches con diff (`propose_upgrade`, `list_proposals`) "
+                "y pide permiso explícito antes de aplicar cambios con verificación + rollback (`apply_upgrade`, `reject_upgrade`, `rollback_upgrade`). "
+                "El núcleo `src/jarvis/security/` es inmutable."
             ),
             risk_level=RiskLevel.R1,
             side_effects=["code_inspection"],
@@ -386,6 +1182,14 @@ def register_self_improvement_tool(
                 "action": "string",
                 "target_file": "string",
                 "improvement_goal": "string",
+                "proposal_id": "string",
+                "approved": "boolean",
+                "patch_target": "string",
+                "patch_replacement": "string",
+                "auto_draft_patch": "boolean",
+                "run_tests": "boolean",
+                "reason": "string",
+                "status_filter": "string",
                 "start_line": "integer",
                 "max_lines": "integer",
             },

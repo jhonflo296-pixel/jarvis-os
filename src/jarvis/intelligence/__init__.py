@@ -94,6 +94,10 @@ def register_intelligence_suite(
         router=router,
         metrics=metrics,
         governor=governor,
+        data_dir=world_model.data_dir,
+        learning=learning,
+        adaptive_learner=adaptive_learner,
+        event_bus=event_bus,
     )
     register_self_improvement_tool(registry, engine=si_engine)
     register_cognitive_eval_tool(
@@ -142,6 +146,7 @@ def register_intelligence_suite(
         data_dir=world_model.data_dir,
     )
     register_autonomous_inquiry_tool(registry, engine=inquiry_engine)
+    inquiry_engine.self_improver = si_engine  # type: ignore[attr-defined]
     return inquiry_engine
 
 

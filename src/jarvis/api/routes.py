@@ -343,6 +343,14 @@ class SelfImproveBody(BaseModel):
     action: str = "audit_codebase"
     target_file: str = ""
     improvement_goal: str = ""
+    proposal_id: str = ""
+    approved: bool = False
+    patch_target: str = ""
+    patch_replacement: str = ""
+    auto_draft_patch: bool = False
+    run_tests: bool = True
+    reason: str = ""
+    status_filter: str = ""
 
 
 class MeetingControlBody(BaseModel):
@@ -968,9 +976,21 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
             mode=OperatingMode.OPERATOR,
         )
         out = res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
-        if not res.ok or not out.get("ok"):
+        if not out.get("awaiting_user_permission") and (not res.ok or not out.get("ok")):
             raise HTTPException(status_code=400, detail=res.error.message if res.error else str(out))
         return out
+
+    @app.get("/v1/system/self-improve/proposals", dependencies=[auth_dep])
+    def system_self_improve_proposals(status_filter: str = "") -> dict[str, Any]:
+        res, _, _ = runtime.executor.execute_step(
+            task_id="api_self_improve_list",
+            step_id="s1",
+            correlation_id="api",
+            tool_name="supervised_self_improve",
+            arguments={"action": "list_proposals", "status_filter": status_filter},
+            mode=OperatingMode.OPERATOR,
+        )
+        return res.output if isinstance(res.output, dict) else {"ok": res.ok, "output": res.output}
 
     @app.get("/v1/system/architecture", dependencies=[auth_dep])
     def system_architecture() -> dict[str, Any]:

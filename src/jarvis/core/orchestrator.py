@@ -299,9 +299,26 @@ def _format_mission_results(task: TaskState) -> str:
                 f"Madurez Cognitiva: {out['evolution_level']} | Score={out.get('overall_score')}/100 ({out.get('tools_registered')} herramientas, {out.get('multiagent_roles')} roles)"
             )
         elif "security_kernel_immutable" in out and "action" in out:
-            lines.append(
-                f"Automejora Supervisada [{out['action']}]: ok={out.get('ok')} (núcleo seguridad inmutable={out['security_kernel_immutable']})"
-            )
+            act = str(out.get("action") or "")
+            if out.get("awaiting_user_permission") and out.get("permission_prompt_es"):
+                lines.append(str(out["permission_prompt_es"]))
+            elif act == "propose_upgrade" and out.get("proposal_id"):
+                lines.append(
+                    f"Propuesta {out['proposal_id']} lista para '{out.get('target_file')}'. "
+                    f"{out.get('permission_prompt_es') or 'Requiere tu aprobación explícita.'}"
+                )
+            elif act == "apply_upgrade" and out.get("ok"):
+                lines.append(
+                    f"Mejora {out.get('proposal_id')} aplicada y verificada en '{out.get('target_file')}' (respaldo guardado)."
+                )
+            elif act == "rollback_upgrade" and out.get("ok"):
+                lines.append(
+                    f"Mejora {out.get('proposal_id')} revertida en '{out.get('target_file')}'."
+                )
+            else:
+                lines.append(
+                    f"Automejora Supervisada [{act}]: ok={out.get('ok')} (núcleo seguridad inmutable={out['security_kernel_immutable']})"
+                )
         elif "graph_rag" in out and "semantic_episodic_procedural_hits" in out:
             gr = out["graph_rag"]
             lines.append(
@@ -383,6 +400,7 @@ class MissionOrchestrator:
         governor: Any = None,
         adaptive_learner: Any = None,
         voice: Any = None,
+        self_improver: Any = None,
     ) -> None:
         self.session = session
         self.router = router
@@ -398,6 +416,7 @@ class MissionOrchestrator:
         self.governor = governor
         self.adaptive_learner = adaptive_learner
         self.voice = voice
+        self.self_improver = self_improver
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
@@ -417,7 +436,7 @@ class MissionOrchestrator:
             pass
 
     def _schedule_post_mission(self, task: TaskState) -> None:
-        if self.learning is None and self.hermes is None:
+        if self.learning is None and self.hermes is None and self.self_improver is None:
             return
         snap = task.model_copy(deep=True)
 
@@ -448,6 +467,11 @@ class MissionOrchestrator:
                             root_cause=str(snap.error.message or "")[:140],
                             prevention_rule=f"Verificar prerequisitos o usar degradación local ante '{snap.goal[:40]}'",
                         )
+                except Exception:
+                    pass
+            if self.self_improver is not None:
+                try:
+                    self.self_improver.observe_mission_outcome(snap)
                 except Exception:
                     pass
 

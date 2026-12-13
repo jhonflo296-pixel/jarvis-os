@@ -674,15 +674,63 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Puntuación por benchmark y nivel L01-L07 medidos",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("audita tu código", "audita tu codigo", "automejora supervisada", "compara modelos")):
-            si_act = "compare_models" if "compara modelos" in unquoted_low else "audit_codebase"
+        elif any(
+            k in non_url_low
+            for k in (
+                "audita tu código",
+                "audita tu codigo",
+                "automejora supervisada",
+                "automejoramiento supervisado",
+                "aprendizaje continuo",
+                "automejórate",
+                "automejorate",
+                "ciclo de automejora",
+                "compara modelos",
+                "aprueba la mejora",
+                "aplica la mejora",
+                "autoriza la mejora",
+                "autorizo la mejora",
+                "rechaza la mejora",
+                "cancela la mejora",
+                "revierte la mejora",
+                "rollback de mejora",
+                "propuestas de mejora",
+                "mejoras pendientes",
+            )
+        ):
+            m_pid = re.search(r"\b(si_[a-f0-9]{6,12})\b", unquoted_low)
+            pid_arg = m_pid.group(1) if m_pid else ""
+            if any(k in non_url_low for k in ("aprueba la mejora", "aplica la mejora", "autoriza la mejora", "autorizo la mejora")):
+                si_act = "apply_upgrade"
+                si_args: dict[str, Any] = {"action": "apply_upgrade", "proposal_id": pid_arg, "approved": True}
+            elif any(k in non_url_low for k in ("rechaza la mejora", "cancela la mejora")):
+                si_act = "reject_upgrade"
+                si_args = {"action": "reject_upgrade", "proposal_id": pid_arg}
+            elif any(k in non_url_low for k in ("revierte la mejora", "rollback de mejora")):
+                si_act = "rollback_upgrade"
+                si_args = {"action": "rollback_upgrade", "proposal_id": pid_arg}
+            elif any(k in non_url_low for k in ("propuestas de mejora", "mejoras pendientes")):
+                si_act = "list_proposals"
+                si_args = {"action": "list_proposals"}
+            elif "compara modelos" in non_url_low:
+                si_act = "compare_models"
+                si_args = {"action": "compare_models"}
+            elif any(
+                k in non_url_low
+                for k in ("aprendizaje continuo", "automejórate", "automejorate", "automejoramiento supervisado", "ciclo de automejora")
+            ):
+                si_act = "run_learning_and_improve_cycle"
+                si_args = {"action": "run_learning_and_improve_cycle"}
+            else:
+                si_act = "audit_codebase"
+                si_args = {"action": "audit_codebase"}
             steps.append({
                 "step_id": f"{step_prefix}1",
                 "title": f"Automejora supervisada ({si_act})",
                 "tool_name": "supervised_self_improve",
-                "arguments": {"action": si_act},
-                "expected_outcome": "Auditoría AST o comparativa sin tocar núcleo de seguridad",
-                "idempotent": True,
+                "arguments": si_args,
+                "expected_outcome": "Aprendizaje continuo o parche supervisado con permiso humano y seguridad inmutable",
+                "idempotent": si_act in ("audit_codebase", "compare_models", "list_proposals"),
             })
         elif any(k in unquoted_low for k in ("graphrag", "consolida memoria", "corrige memoria", "poda memoria", "memoria prospectiva")):
             m_act = "consolidate" if "consolida" in unquoted_low else ("prune_stale" if "poda" in unquoted_low else ("prospective_status" if "prospectiva" in unquoted_low else "graph_query"))

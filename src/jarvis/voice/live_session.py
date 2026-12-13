@@ -951,7 +951,7 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="supervised_self_improve",
-        description="Inspección completa solo lectura de arquitectura/código propio (`inspect_architecture_map`, `read_own_source`, `detect_improvement_opportunities`), auditoría AST, propuestas con protección de escritura en seguridad, modelos y rollback.",
+        description="Aprendizaje continuo y automejora supervisada (`run_learning_and_improve_cycle`, `audit_codebase`, `propose_upgrade`, `list_proposals`, `apply_upgrade`, `reject_upgrade`, `rollback_upgrade`, `inspect_architecture_map`, `read_own_source`), pidiendo siempre permiso al usuario antes de editar código.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -959,6 +959,12 @@ VOICE_TOOLS = [
                 "action": {"type": "STRING"},
                 "target_file": {"type": "STRING"},
                 "improvement_goal": {"type": "STRING"},
+                "proposal_id": {"type": "STRING"},
+                "approved": {"type": "BOOLEAN"},
+                "patch_target": {"type": "STRING"},
+                "patch_replacement": {"type": "STRING"},
+                "auto_draft_patch": {"type": "BOOLEAN"},
+                "reason": {"type": "STRING"},
                 "start_line": {"type": "INTEGER"},
                 "max_lines": {"type": "INTEGER"},
             },
@@ -1317,7 +1323,7 @@ USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
 - EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
-- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para monografías/artículos/informes con citas reales y `run_jarvis_tool` para herramientas avanzadas (incluida dirección creativa y edición de videos anime en Google Flow Chrome). Nunca inventes autores ni resultados ni evadas logins/CAPTCHAs."""
+- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos con citas reales y `run_jarvis_tool` para herramientas avanzadas (Google Flow Chrome y `supervised_self_improve`, pidiendo siempre permiso al usuario antes de modificar código). Nunca inventes datos ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1424,7 +1430,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `supervised_self_improve`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -2860,6 +2866,7 @@ class LiveVoiceBridge:
         "google_flow_chrome_action",
         "google_flow_project_control",
         "web_search",
+        "supervised_self_improve",
     }
 
     _ASYNC_NARRATED_RESEARCH_TOOLS = {
