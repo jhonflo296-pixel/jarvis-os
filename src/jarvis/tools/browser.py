@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -94,6 +95,27 @@ DEFAULT_PROFILE_ALIASES: dict[str, str] = {
 }
 
 _CAPTCHA_MARKERS = ("captcha", "recaptcha", "turnstile", "verify you are human", "hcaptcha")
+
+_BROWSER_OPEN_LOCK = threading.Lock()
+_RECENT_BROWSER_OPENS: dict[tuple[str, str], tuple[float, int]] = {}
+_BROWSER_OPEN_DEDUP_WINDOW_S: float = 6.0
+
+
+def clear_recent_browser_opens() -> None:
+    """Clears the recent URL open deduplication cache (for isolated tests)."""
+    with _BROWSER_OPEN_LOCK:
+        _RECENT_BROWSER_OPENS.clear()
+
+
+def _normalize_browser_dedupe_url(url: str) -> str:
+    p = urllib.parse.urlparse((url or "").strip())
+    scheme = (p.scheme or "https").lower()
+    netloc = (p.netloc or "").lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = (p.path or "").rstrip("/")
+    query = f"?{p.query}" if p.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
 
 
 def list_chrome_profiles() -> dict[str, dict[str, str]]:
@@ -534,6 +556,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         query = str(args.get("query") or "").strip()
         profile_dir = str(args.get("profile_directory") or "").strip()
         profile_hint = str(args.get("profile_hint") or "").strip()
+        force_reopen = bool(args.get("force_reopen", False))
 
         resolved_label = profile_dir or "default"
         if not profile_dir and profile_hint:
@@ -548,11 +571,34 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         if not CHROME_EXE.exists():
             raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
 
-        cmd = [str(CHROME_EXE)]
-        if profile_dir:
-            cmd.append(f"--profile-directory={profile_dir}")
-        cmd.append(target_url)
-        proc = subprocess.Popen(cmd, shell=False)
+        dedupe_key = (_normalize_browser_dedupe_url(target_url), (profile_dir or "default").lower())
+        with _BROWSER_OPEN_LOCK:
+            now = time.monotonic()
+            stale_before = now - max(30.0, _BROWSER_OPEN_DEDUP_WINDOW_S * 3)
+            for k in [k for k, (ts, _pid) in _RECENT_BROWSER_OPENS.items() if ts < stale_before]:
+                _RECENT_BROWSER_OPENS.pop(k, None)
+            prev = _RECENT_BROWSER_OPENS.get(dedupe_key)
+            if not force_reopen and prev is not None and (now - prev[0]) < _BROWSER_OPEN_DEDUP_WINDOW_S:
+                prev_ts, prev_pid = prev
+                focused = focus_chrome_foreground()
+                return {
+                    "opened": target_url,
+                    "profile_directory": profile_dir or "default",
+                    "profile_label": resolved_label,
+                    "pid": prev_pid,
+                    "focused": focused,
+                    "deduplicated": True,
+                    "already_opened_ago_s": round(now - prev_ts, 2),
+                    "note": "Sitio ya abierto hace unos segundos; se evitó abrir una segunda ventana/pestaña duplicada.",
+                }
+
+            cmd = [str(CHROME_EXE)]
+            if profile_dir:
+                cmd.append(f"--profile-directory={profile_dir}")
+            cmd.append(target_url)
+            proc = subprocess.Popen(cmd, shell=False)
+            _RECENT_BROWSER_OPENS[dedupe_key] = (time.monotonic(), proc.pid)
+
         time.sleep(0.15)
         focused = focus_chrome_foreground()
         return {
@@ -561,6 +607,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             "profile_label": resolved_label,
             "pid": proc.pid,
             "focused": focused,
+            "deduplicated": False,
         }
 
     def verify_browser_open(_args: dict[str, Any], out: Any) -> VerificationResult:

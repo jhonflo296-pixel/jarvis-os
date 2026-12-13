@@ -422,6 +422,8 @@ class LocalHeuristicPlannerProvider:
     def _plan_single_clause(self, goal_text: str, *, step_prefix: str = "s") -> list[dict[str, Any]]:
         # Strip quoted paths/literals before keyword matching so path names (e.g. pytest temp dirs) never hijack intent
         unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", goal_text).lower()
+        non_url_low = re.sub(r"https?://\S+|\bwww\.\S+", " ", unquoted_low)
+        non_url_low = self._BARE_DOMAIN_RE.sub(" ", non_url_low)
         steps: list[dict[str, Any]] = []
 
         # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
@@ -781,7 +783,7 @@ class LocalHeuristicPlannerProvider:
         ):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if token.lower() in unquoted_low:
+                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
                     sym = token
                     break
             steps.append({
@@ -1235,7 +1237,7 @@ class LocalHeuristicPlannerProvider:
         elif any(k in unquoted_low for k in ("simula una estrategia", "backtest", "paper trading", "simular trading")):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if token.lower() in unquoted_low:
+                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
                     sym = token
                     break
             steps.append({
@@ -1426,7 +1428,9 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Percepción continua reanudada",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("dispositivo android", "emulador android", "estado android", "adb")):
+        elif any(k in non_url_low for k in ("dispositivo android", "emulador android", "estado android")) or bool(
+            re.search(r"\badb\b", non_url_low)
+        ):
             steps.append({
                 "step_id": "s1",
                 "title": "Inspeccionar dispositivos o emuladores Android vía ADB",
@@ -1564,7 +1568,10 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Panel o utilidad de Windows abierta en escritorio",
                 "idempotent": False,
             })
-        elif any(k in unquoted_low for k in ("hardware", "cpu", "ram", "disco", "estado del sistema", "espacio")):
+        elif any(
+            k in non_url_low
+            for k in ("hardware", "estado del sistema", "espacio en disco", "espacio libre", "espacio")
+        ) or bool(re.search(r"\b(?:cpu|ram|disco)\b", non_url_low)):
             steps.append({
                 "step_id": "s1",
                 "title": "Consultar telemetría real de hardware",
@@ -1573,7 +1580,7 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Lectura real de CPU, RAM, disco y sensores disponibles",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("proyecto", "compila", "pruebas", "pytest", "ruff")):
+        elif any(k in non_url_low for k in ("proyecto", "compila", "pruebas", "pytest", "ruff")):
             steps.append({
                 "step_id": "s1",
                 "title": "Inspeccionar código y ejecutar diagnóstico del proyecto",
@@ -1585,7 +1592,7 @@ class LocalHeuristicPlannerProvider:
         elif any(k in unquoted_low for k in ("qué podría pasar", "que podria pasar", "predicción", "prediccion", "escenarios futuros", "simula escenarios")):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
-                if token.lower() in unquoted_low:
+                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
                     sym = token
                     break
             steps.append({
@@ -1599,7 +1606,7 @@ class LocalHeuristicPlannerProvider:
         elif any(k in unquoted_low for k in ("cambia el gráfico", "cambia gráfico", "cambiar gráfico", "cambia el grafico", "cambia grafico", "cambiar grafico")):
             sym = "TSLA"
             for token in ("tesla", "apple", "nvidia", "amazon", "microsoft", "google", "meta", "bitcoin", "btc", "eth", "sol", "oro", "gold", "nvda", "aapl", "tsla", "msft"):
-                if token in unquoted_low:
+                if re.search(rf"\b{re.escape(token)}\b", non_url_low):
                     sym = token
                     break
             steps.append({
@@ -1643,7 +1650,9 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Ranking cuantitativo multi-activo y asignación recomendada",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("deuda", "flujo de caja", "escenario financiero", "negocio", "préstamo", "prestamo", "van ", "tir ")):
+        elif any(
+            k in non_url_low for k in ("deuda", "flujo de caja", "escenario financiero", "negocio", "préstamo", "prestamo")
+        ) or bool(re.search(r"\b(?:van|tir)\b", non_url_low)):
             steps.append({
                 "step_id": "s1",
                 "title": "Evaluar escenario financiero integral (VAN, TIR y deuda)",
@@ -1696,11 +1705,11 @@ class LocalHeuristicPlannerProvider:
                     "idempotent": False,
                 })
         elif any(k in unquoted_low for k in ("analiza ", "cotización", "cotizacion", "precio de")) or bool(
-            re.search(r"\b(?:btc|eth|rsi|macd)\b", unquoted_low)
+            re.search(r"\b(?:btc|eth|rsi|macd)\b", non_url_low)
         ):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", unquoted_low):
+                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
                     sym = token
                     break
             steps.append({
@@ -1714,7 +1723,7 @@ class LocalHeuristicPlannerProvider:
         elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ", "enfoca ")):
             app_name = ""
             for candidate in ("notepad", "bloc de notas", "calc", "calculadora", "chrome", "edge", "explorer", "explorador", "code", "comet"):
-                if candidate in unquoted_low:
+                if candidate in non_url_low:
                     app_name = candidate
                     break
             if app_name:
@@ -1785,7 +1794,9 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Resultados web en vivo con fuentes verificadas",
                 "idempotent": True,
             })
-        elif any(k in unquoted_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe", "rag")):
+        elif any(k in non_url_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe")) or bool(
+            re.search(r"\brag\b", non_url_low)
+        ):
             steps.append({
                 "step_id": f"{step_prefix}1",
                 "title": "Buscar evidencia en memoria y documentos indexados",

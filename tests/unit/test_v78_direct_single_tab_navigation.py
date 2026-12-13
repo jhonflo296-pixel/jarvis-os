@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +28,23 @@ def _isolated_repo(tmp_path: Path, name: str = "jarvis_v78") -> Path:
     return tmp_repo
 
 
+def _setup_mock_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"")
+    spawned_cmds: list[list[str]] = []
+    browser_mod.clear_recent_browser_opens()
+    monkeypatch.setattr(browser_mod, "CHROME_EXE", fake_chrome)
+    monkeypatch.setattr(browser_mod, "focus_chrome_foreground", lambda: True)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(browser_mod.psutil, "pid_exists", lambda pid: pid == 42424)
+    monkeypatch.setattr(
+        browser_mod.subprocess,
+        "Popen",
+        lambda cmd, shell=False: spawned_cmds.append(list(cmd)) or SimpleNamespace(pid=42424),
+    )
+    return spawned_cmds
+
+
 @pytest.mark.parametrize(
     ("goal", "expected_url", "expected_profile"),
     [
@@ -37,6 +55,11 @@ def _isolated_repo(tmp_path: Path, name: str = "jarvis_v78") -> Path:
         ("Abre Google Chrome y entra en la página web de OpenRouter", "https://openrouter.ai", ""),
         ("Abre Google Chrome y entra directamente a Together AI", "https://www.together.ai", ""),
         ("Abre Google Chrome en mi perfil chanchito y entra en la página web neal.fun", "https://neal.fun", "chanchito"),
+        ("Abre https://www.instagram.com en Chrome", "https://www.instagram.com", ""),
+        ("Abre https://discord.com en Chrome", "https://discord.com", ""),
+        ("Abre https://web.telegram.org en Chrome", "https://web.telegram.org", ""),
+        ("Abre https://github.com/mi-proyecto en Chrome", "https://github.com/mi-proyecto", ""),
+        ("Abre https://www.icloud.com en Chrome", "https://www.icloud.com", ""),
     ],
 )
 def test_planner_opens_requested_websites_directly_in_one_step(
@@ -51,6 +74,14 @@ def test_planner_opens_requested_websites_directly_in_one_step(
     assert steps[0]["tool_name"] == "open_browser_url"
     assert steps[0]["arguments"]["url"] == expected_url
     assert steps[0]["arguments"]["profile_hint"] == expected_profile
+
+
+def test_real_hardware_query_still_routes_to_telemetry() -> None:
+    planner = LocalHeuristicPlannerProvider()
+    steps, complete = planner._plan_clauses("Consulta el uso de CPU y RAM")
+    assert complete is True
+    assert len(steps) == 1
+    assert steps[0]["tool_name"] == "get_hardware_telemetry"
 
 
 def test_unresolved_site_intent_defers_instead_of_opening_blank_google(tmp_path: Path) -> None:
@@ -103,19 +134,7 @@ async def test_live_voice_open_chrome_profile_url_accepts_query_and_prompt_invar
     assert "EJECUCIÓN SILENCIOSA" in VOICE_LIVE_COMPACT_INSTRUCTION
     assert "CONFIRMACIÓN ÚNICA AL FINAL" in VOICE_LIVE_COMPACT_INSTRUCTION
 
-    fake_chrome = tmp_path / "chrome.exe"
-    fake_chrome.write_bytes(b"")
-    spawned_cmds: list[list[str]] = []
-
-    monkeypatch.setattr(browser_mod, "CHROME_EXE", fake_chrome)
-    monkeypatch.setattr(browser_mod, "focus_chrome_foreground", lambda: True)
-    monkeypatch.setattr(browser_mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(browser_mod.psutil, "pid_exists", lambda pid: pid == 42424)
-    monkeypatch.setattr(
-        browser_mod.subprocess,
-        "Popen",
-        lambda cmd, shell=False: spawned_cmds.append(list(cmd)) or SimpleNamespace(pid=42424),
-    )
+    spawned_cmds = _setup_mock_chrome(tmp_path, monkeypatch)
 
     rt = build_runtime(_isolated_repo(tmp_path, "v78_voice"), offline=True)
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
@@ -130,6 +149,81 @@ async def test_live_voice_open_chrome_profile_url_accepts_query_and_prompt_invar
         assert len(spawned_cmds) == 1
         assert spawned_cmds[0][-1] == "https://together.ai"
     finally:
+        browser_mod.clear_recent_browser_opens()
+        bridge.stop()
+        rt.shutdown()
+
+
+def test_open_browser_url_deduplicates_rapid_duplicate_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned_cmds = _setup_mock_chrome(tmp_path, monkeypatch)
+    reg = InMemoryToolRegistry()
+    browser_mod.register_browser_tools(reg)
+    spec = reg.get("open_browser_url")
+    assert spec is not None
+    try:
+        res1 = spec.handler({"url": "https://www.icloud.com", "profile_hint": ""})
+        assert res1["deduplicated"] is False
+        assert len(spawned_cmds) == 1
+
+        # Rapid duplicate call with equivalent URL (without www + trailing slash) must NOT spawn Chrome again
+        res2 = spec.handler({"url": "https://icloud.com/", "profile_hint": ""})
+        assert res2["deduplicated"] is True
+        assert len(spawned_cmds) == 1
+        assert spec.verifier({"url": "https://icloud.com/", "profile_hint": ""}, res2).verified is True
+
+        # Different URL immediately opens cleanly
+        res3 = spec.handler({"url": "https://chatgpt.com", "profile_hint": ""})
+        assert res3["deduplicated"] is False
+        assert len(spawned_cmds) == 2
+
+        # Explicit force_reopen bypasses deduplication when intentionally requested
+        res4 = spec.handler({"url": "https://www.icloud.com", "profile_hint": "", "force_reopen": True})
+        assert res4["deduplicated"] is False
+        assert len(spawned_cmds) == 3
+
+        browser_mod.clear_recent_browser_opens()
+        res5 = spec.handler({"url": "https://www.icloud.com", "profile_hint": ""})
+        assert res5["deduplicated"] is False
+        assert len(spawned_cmds) == 4
+    finally:
+        browser_mod.clear_recent_browser_opens()
+
+
+@pytest.mark.asyncio
+async def test_live_voice_execute_jarvis_mission_dedup_screen_suppress_and_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned_cmds = _setup_mock_chrome(tmp_path, monkeypatch)
+    rt = build_runtime(_isolated_repo(tmp_path, "v78_mission_dedup"), offline=True)
+    bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
+    try:
+        assert bridge._suppress_screen_until == 0.0
+        res1 = await bridge._run_voice_tool_body(
+            "execute_jarvis_mission",
+            {"instruction": "Abre https://chatgpt.com en Chrome"},
+        )
+        assert res1["ok"] is True
+        assert res1["status"] == "succeeded"
+        assert res1["already_done_do_not_repeat"] is True
+        assert "Sitio web abierto en Chrome: https://chatgpt.com" in res1["response"]
+        assert bridge._suppress_screen_until > time.monotonic()
+        assert len(spawned_cmds) == 1
+
+        # Second identical call emitted ~1s later by live model returns cached success with 0 extra Chrome opens
+        res2 = await bridge._run_voice_tool_body(
+            "execute_jarvis_mission",
+            {"instruction": "  abre   https://chatgpt.com en chrome "},
+        )
+        assert res2["ok"] is True
+        assert res2["deduplicated"] is True
+        assert res2["already_done_do_not_repeat"] is True
+        assert len(spawned_cmds) == 1
+    finally:
+        browser_mod.clear_recent_browser_opens()
         bridge.stop()
         rt.shutdown()
 

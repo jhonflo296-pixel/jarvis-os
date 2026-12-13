@@ -273,6 +273,11 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Documento {'verificado (dry-run)' if out.get('dry_run') else 'abierto'}: '{out['path']}' ({out['extension']})"
             )
+        elif "opened" in out and "profile_directory" in out:
+            dup_note = " (ya estaba abierto; no se abrió duplicado)" if out.get("deduplicated") else ""
+            lines.append(
+                f"Sitio web abierto en Chrome: {out['opened']} (perfil {out.get('profile_label') or out.get('profile_directory')}){dup_note}."
+            )
         elif "sources_analyzed" in out and "bibliography" in out:
             lines.append(
                 f"Investigación '{out.get('topic')}': {out['sources_analyzed']} fuentes | {len(out.get('key_findings') or [])} hallazgos | {len(out.get('equations_and_models') or [])} fórmulas"

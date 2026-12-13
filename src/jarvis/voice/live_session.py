@@ -1313,7 +1313,7 @@ CONTROL TOTAL DE PC WINDOWS 11:
 
 USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
 - Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos o análisis usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con la orden completa y el dominio exacto del sitio (ej. `"Abre https://openrouter.ai"`).
-- NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: para abrir un sitio web NUNCA abras primero Chrome/Google en blanco y luego otra ventana/pestaña; abre el sitio directamente en UNA sola llamada (y deja intactas las pestañas actuales del usuario).
+- NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: para abrir un sitio web NUNCA abras primero Chrome/Google en blanco y luego otra ventana/pestaña; abre el sitio directamente en UNA sola llamada (y deja intactas las pestañas actuales del usuario). Si la herramienta devuelve status='succeeded', el sitio YA está abierto: NUNCA repitas la llamada.
 - EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
@@ -1506,6 +1506,8 @@ class LiveVoiceBridge:
         self._http_client: httpx.Client | None = None
         # Native GoogleSearch in Gemini Live requires a paid search quota; default off so voice never hits 1011 quota errors
         self._enable_google_search_grounding: bool = os.environ.get("NOVA_LIVE_NATIVE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
+        self._recent_mission_execs: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._suppress_screen_until: float = 0.0
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2743,6 +2745,8 @@ class LiveVoiceBridge:
                 await asyncio.sleep(0.35)
                 continue
             now = time.monotonic()
+            if self._active_tool_calls > 0 or now < self._suppress_screen_until:
+                continue
             cur_title = get_foreground_window_title()
             if (
                 cur_title
@@ -2979,17 +2983,37 @@ class LiveVoiceBridge:
             }
         if name == "execute_jarvis_mission":
             instruction = str(args.get("instruction") or "")
+            inst_key = " ".join(instruction.strip().lower().split())
+            recent_map = getattr(self, "_recent_mission_execs", None)
+            if isinstance(recent_map, dict) and inst_key:
+                cached = recent_map.get(inst_key)
+                if cached is not None and (time.monotonic() - cached[0]) < 5.0:
+                    dedup_res = dict(cached[1])
+                    dedup_res["deduplicated"] = True
+                    dedup_res["already_done_do_not_repeat"] = True
+                    return dedup_res
             task = await asyncio.to_thread(
                 self.runtime.orchestrator.run_mission,
                 UserRequest(text=instruction, source="voice", mode=self.runtime.session.mode),
             )
-            return {
+            ok_task = task.status.value == "succeeded"
+            res_payload: dict[str, Any] = {
+                "ok": ok_task,
                 "task_id": task.task_id,
                 "status": task.status.value,
+                "already_done_do_not_repeat": ok_task,
                 "response": task.response_text,
                 "evidence": task.evidence,
                 "pending_approval": task.pending_approval.approval_id if task.pending_approval else None,
             }
+            if ok_task and any(
+                isinstance(ev, dict) and ev.get("tool_name") in ("open_browser_url", "open_application", "open_or_focus_app")
+                for ev in (task.evidence or [])
+            ):
+                if isinstance(recent_map, dict) and inst_key:
+                    recent_map[inst_key] = (time.monotonic(), dict(res_payload))
+                self._suppress_screen_until = time.monotonic() + 2.2
+            return res_payload
         if name == "inspect_live_screen_detail":
             return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
         if name == "open_chrome_profile_url":
@@ -3006,6 +3030,8 @@ class LiveVoiceBridge:
                 },
                 mode=OperatingMode.OPERATOR,
             )
+            if tool_res.ok:
+                self._suppress_screen_until = time.monotonic() + 2.2
             return {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
         if name == "analyze_trading_market":
             from jarvis.tools.trading import fetch_market_analysis
