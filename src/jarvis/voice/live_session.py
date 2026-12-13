@@ -1312,7 +1312,8 @@ CONTROL TOTAL DE PC WINDOWS 11:
 - Tienes control completo autorizado del sistema mediante `control_laptop_system`: evalúa consumo y salud de la laptop (`evaluate_laptop`), inspecciona barra de tareas (`taskbar_state`), abre Administrador de tareas, barra de tareas o Configuración (`open_panel`), y lista o detén apps no críticas en segundo plano o inicio (`list_background`, `close_app`, `disable_startup`). NUNCA digas que careces de capacidad para estas tareas; solo procesos críticos del kernel (`csrss`, `lsass`) están protegidos contra cierre.
 
 USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
-- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos o análisis usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con toda la orden completa.
+- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos o análisis usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con la orden completa y el dominio exacto del sitio (ej. `"Abre https://openrouter.ai"`).
+- NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: para abrir un sitio web NUNCA abras primero Chrome/Google en blanco y luego otra ventana/pestaña; abre el sitio directamente en UNA sola llamada (y deja intactas las pestañas actuales del usuario).
 - EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
@@ -2992,6 +2993,7 @@ class LiveVoiceBridge:
         if name == "inspect_live_screen_detail":
             return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
         if name == "open_chrome_profile_url":
+            raw_target = str(args.get("url_or_site") or args.get("url") or args.get("query") or "https://www.google.com")
             tool_res, _status, _apr = await asyncio.to_thread(
                 self.runtime.executor.execute_step,
                 task_id="voice_chrome",
@@ -2999,7 +3001,7 @@ class LiveVoiceBridge:
                 correlation_id="voice",
                 tool_name="open_browser_url",
                 arguments={
-                    "url": str(args.get("url_or_site") or "https://www.google.com"),
+                    "url": raw_target,
                     "profile_hint": str(args.get("profile_hint") or ""),
                 },
                 mode=OperatingMode.OPERATOR,

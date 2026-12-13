@@ -7,6 +7,7 @@ import secrets
 import socket
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +57,8 @@ class LocalHeuristicPlannerProvider:
     _COMPOUND_CONNECTOR_RE = re.compile(
         r"\s+(?:y\s+adem[aá]s|y\s+tambi[eé]n|al\s+mismo\s+tiempo|en\s+paralelo|y\s+luego|luego|y\s+despu[eé]s|despu[eé]s)\s+"
         r"|\s*;\s*"
-        r"|,\s*(?=(?:abre|abrir|entra\s+a|ve\s+a|inicia|ejecuta|enfoca)\b)"
-        r"|\s+y\s+(?=(?:abre|abrir|entra\s+a|ve\s+a|inicia|ejecuta|enfoca)\b)",
+        r"|,\s*(?=(?:abre|abrir|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)"
+        r"|\s+y\s+(?=(?:abre|abrir|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)",
         flags=re.IGNORECASE,
     )
     _SEQUENTIAL_RE = re.compile(r"^\s*(?:y\s+)?(?:luego|despu[eé]s)\s*$", flags=re.IGNORECASE)
@@ -97,39 +98,109 @@ class LocalHeuristicPlannerProvider:
         ("google flow", "https://labs.google/fx/tools/flow"),
         ("flow.google", "https://flow.google"),
         ("google.com", "https://www.google.com"),
+        ("openrouter", "https://openrouter.ai"),
+        ("together ai", "https://www.together.ai"),
+        ("perplexity", "https://www.perplexity.ai"),
+        ("deepseek", "https://chat.deepseek.com"),
+        ("huggingface", "https://huggingface.co"),
+        ("wikipedia", "https://es.wikipedia.org"),
+        ("google ai studio", "https://aistudio.google.com"),
+        ("ai studio", "https://aistudio.google.com"),
+        ("neal.fun", "https://neal.fun"),
+        ("you.com", "https://you.com"),
+        ("poe.com", "https://poe.com"),
+        ("claude.ai", "https://claude.ai"),
     )
+    _BARE_DOMAIN_RE = re.compile(
+        r"(?<![@\w./\\\-])([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*"
+        r"\.(?:com|org|net|ai|io|co|app|dev|fun|edu|gov|gob|pe|es|mx|ar|cl|br|uk|de|fr|jp|gg|tv|me|xyz|info|biz|news|cloud|tech|store|online|site|web|google|chat|pro|us|ca|eu|ch|nl|se|it|pt|in|au)"
+        r"(?:\.[a-z]{2})?(?:/[^\s'\",;)]*)?)(?![@\w])",
+        flags=re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _url_dedupe_key(url: str) -> tuple[str, str]:
+        p = urllib.parse.urlparse(url.strip())
+        host = (p.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = (p.path or "").rstrip("/")
+        if p.query:
+            path = f"{path}?{p.query}"
+        return host, path
 
     @classmethod
     def _extract_web_targets(cls, text: str) -> list[str]:
         clean = (text or "").strip()
         low = clean.lower()
         matches: list[tuple[int, str]] = []
-        seen_urls: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
+        occupied_spans: list[tuple[int, int]] = [
+            (m.start(), m.end()) for m in re.finditer(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", clean)
+        ]
+
+        def _overlaps(start: int, end: int) -> bool:
+            return any(s < end and start < e for s, e in occupied_spans)
+
+        def _record(start: int, end: int, url: str) -> None:
+            occupied_spans.append((start, end))
+            key = cls._url_dedupe_key(url)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                matches.append((start, url))
 
         for m in re.finditer(r"https?://[^\s'\",;]+", clean, flags=re.IGNORECASE):
-            url = m.group(0).rstrip(").;")
-            if url.lower() not in seen_urls:
-                seen_urls.add(url.lower())
-                matches.append((m.start(), url))
+            url = m.group(0).rstrip(").;:,")
+            _record(m.start(), m.end(), url)
 
-        for m in re.finditer(r"\bwww\.[a-z0-9\-]+(?:\.[a-z]{2,})+(?:/[^\s'\",;]*)?", low):
-            url = f"https://{m.group(0)}"
-            if url not in seen_urls:
-                seen_urls.add(url)
-                matches.append((m.start(), url))
+        for m in re.finditer(r"\bwww\.[a-z0-9\-]+(?:\.[a-z]{2,})+(?:/[^\s'\",;]*)?", clean, flags=re.IGNORECASE):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw_dom = m.group(0).rstrip(").;:,")
+            host_part, *rest = raw_dom.split("/", 1)
+            url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
+            _record(m.start(), m.end(), url)
+
+        for m in cls._BARE_DOMAIN_RE.finditer(clean):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw_dom = m.group(1).rstrip(").;:,")
+            host_part, *rest = raw_dom.split("/", 1)
+            url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
+            _record(m.start(), m.end(), url)
 
         for kw, url in cls._WEB_SITE_PATTERNS:
             for m in re.finditer(rf"\b{re.escape(kw)}\b", low):
-                if url not in seen_urls:
-                    seen_urls.add(url)
-                    matches.append((m.start(), url))
+                if _overlaps(m.start(), m.end()):
+                    continue
+                _record(m.start(), m.end(), url)
                 break
 
-        if not seen_urls and any(t in low for t in ("acciones", "bolsa")):
+        if not seen_keys and any(t in low for t in ("acciones", "bolsa")):
             matches.append((0, "https://www.tradingview.com/chart/"))
 
         matches.sort(key=lambda item: item[0])
         return [u for _pos, u in matches]
+
+    @classmethod
+    def _has_unresolved_site_intent(cls, text: str) -> bool:
+        if cls._extract_web_targets(text):
+            return False
+        unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", text or "").lower().strip()
+        if not unquoted_low:
+            return False
+        if re.search(r"\b(?:p[aá]gina(?:\s+web)?|sitio(?:\s+web)?|enlace|link|url)\b", unquoted_low):
+            return True
+        m_enter = re.search(r"\b(?:entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|ir\s+a)\s+(.+)", unquoted_low)
+        if m_enter:
+            tail = m_enter.group(1).strip()
+            if not re.match(
+                r"^(?:mi\s+|el\s+|la\s+|al\s+|a\s+la\s+)?"
+                r"(?:perfil|chrome|google\s+chrome|pesta[ñn]a|ventana|chanchito|cerdito|predeterminado|principal|default)\b",
+                tail,
+            ):
+                return True
+        return False
 
     @staticmethod
     def _extract_document_request(goal_text: str) -> dict[str, Any]:
@@ -1584,7 +1655,7 @@ class LocalHeuristicPlannerProvider:
         elif any(k in unquoted_low for k in ("decisión de inversión", "decision de inversion", "decisión financiera", "decision financiera", "toma una decisión", "invertir en", "debo comprar", "conviene comprar")):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
-                if token.lower() in unquoted_low:
+                if re.search(rf"\b{re.escape(token.lower())}\b", unquoted_low):
                     sym = token
                     break
             steps.append({
@@ -1598,12 +1669,23 @@ class LocalHeuristicPlannerProvider:
         elif (
             any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com"))
             or (
-                any(v in unquoted_low for v in ("abre ", "abrir ", "entra ", "ve a "))
+                any(
+                    v in unquoted_low
+                    for v in (
+                        "abre ", "abrir ", "ábreme ", "abreme ",
+                        "entra ", "ve a ", "ir a ",
+                        "muéstrame ", "muestrame ", "llévame ", "llevame ",
+                    )
+                )
                 and bool(self._extract_web_targets(goal_text))
             )
         ):
             prof_hint = self._extract_chrome_profile_hint(goal_text)
-            web_targets = self._extract_web_targets(goal_text) or ["https://www.google.com"]
+            web_targets = self._extract_web_targets(goal_text)
+            if not web_targets:
+                if self._has_unresolved_site_intent(goal_text):
+                    return steps
+                web_targets = ["https://www.google.com"]
             for target_url in web_targets:
                 steps.append({
                     "step_id": f"{step_prefix}{len(steps) + 1}",
@@ -1613,10 +1695,12 @@ class LocalHeuristicPlannerProvider:
                     "expected_outcome": "Ventana de Chrome abierta en perfil y URL solicitados",
                     "idempotent": False,
                 })
-        elif any(k in unquoted_low for k in ("analiza ", "cotización", "precio de", "btc", "eth", "rsi", "macd")):
+        elif any(k in unquoted_low for k in ("analiza ", "cotización", "cotizacion", "precio de")) or bool(
+            re.search(r"\b(?:btc|eth|rsi|macd)\b", unquoted_low)
+        ):
             sym = "BTC-USD"
             for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if token.lower() in unquoted_low:
+                if re.search(rf"\b{re.escape(token.lower())}\b", unquoted_low):
                     sym = token
                     break
             steps.append({

@@ -69,6 +69,19 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "labs flow": "https://labs.google/fx/tools/flow",
     "veo flow": "https://labs.google/fx/tools/flow",
     "flow.google": "https://flow.google",
+    "openrouter": "https://openrouter.ai",
+    "together ai": "https://www.together.ai",
+    "together.ai": "https://together.ai",
+    "perplexity": "https://www.perplexity.ai",
+    "deepseek": "https://chat.deepseek.com",
+    "huggingface": "https://huggingface.co",
+    "wikipedia": "https://es.wikipedia.org",
+    "google ai studio": "https://aistudio.google.com",
+    "ai studio": "https://aistudio.google.com",
+    "neal.fun": "https://neal.fun",
+    "you.com": "https://you.com",
+    "poe.com": "https://poe.com",
+    "claude.ai": "https://claude.ai",
 }
 
 DEFAULT_PROFILE_ALIASES: dict[str, str] = {
@@ -192,14 +205,14 @@ def _resolve_target_url(raw_url: str, query: str) -> str:
         low = candidate.lower()
         if low in PLATFORM_SHORTCUTS:
             return PLATFORM_SHORTCUTS[low]
-        for key, mapped in PLATFORM_SHORTCUTS.items():
-            if key in low and not low.startswith("http"):
-                return mapped
         parsed = urllib.parse.urlparse(candidate)
         if parsed.scheme in ("http", "https"):
             return candidate
-        if "." in candidate and " " not in candidate:
+        if "." in candidate and " " not in candidate and "@" not in candidate:
             return "https://" + candidate
+        for key in sorted(PLATFORM_SHORTCUTS, key=len, reverse=True):
+            if re.search(rf"\b{re.escape(key)}\b", low):
+                return PLATFORM_SHORTCUTS[key]
         return "https://www.google.com/search?q=" + urllib.parse.quote_plus(candidate)
 
     if query.strip():

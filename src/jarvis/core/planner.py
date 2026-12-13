@@ -26,6 +26,7 @@ Devuelve SOLO un JSON válido con formato:
 Reglas:
 - Usa SOLO herramientas existentes en el catálogo entregado.
 - Nunca inventes rutas fuera del workspace salvo que la herramienta no dependa de rutas.
+- Para abrir un sitio web en Chrome, emite UNA sola llamada a open_browser_url con la URL directa del sitio solicitado (NUNCA abras https://www.google.com primero ni abras dos ventanas/pestañas para el mismo sitio).
 - Si es conversación simple sin acción en PC, devuelve `"steps": []`.
 """
 
@@ -107,6 +108,7 @@ class CognitivePlanner:
                 "corto anime", "guion anime", "guión anime", "storyboard anime", "veo 3", "veo3",
                 "extiende el video", "extender el video", "extiende la escena", "extender la escena",
                 "extiende el clip", "extender el clip",
+                "página web", "pagina web", "sitio web", "entra a ", "entra en ", "ve a ",
                 "busca en la web", "busca en internet", "buscar en la web", "buscar en internet",
                 "investiga en la web", "investiga en internet", "revisa en la web",
                 "verifica en internet", "averigua en internet",
