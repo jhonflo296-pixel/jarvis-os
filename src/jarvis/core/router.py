@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import math
 import random
 import threading
@@ -265,13 +266,23 @@ class ModelRouter:
         system: str,
         json_schema: dict[str, Any] | None,
         enable_web_search: bool,
+        timeout_s: float | None = None,
     ) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
         try:
+            gen_kwargs: dict[str, Any] = {"system": system, "json_schema": json_schema}
             if enable_web_search and bool(getattr(prov, "supports_web_search", False)):
-                res = prov.generate(prompt, system=system, json_schema=json_schema, enable_web_search=True)
-            else:
-                res = prov.generate(prompt, system=system, json_schema=json_schema)
+                gen_kwargs["enable_web_search"] = True
+            if timeout_s is not None:
+                try:
+                    sig = inspect.signature(prov.generate)
+                    if "timeout_s" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        gen_kwargs["timeout_s"] = float(timeout_s)
+                except (TypeError, ValueError):
+                    pass
+            res = prov.generate(prompt, **gen_kwargs)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if not isinstance(res, dict):
                 return {"ok": False, "error": "Respuesta inválida del proveedor", "transient": False}, elapsed_ms
@@ -294,6 +305,7 @@ class ModelRouter:
         json_schema: dict[str, Any] | None = None,
         max_retries_per_provider: int = 2,
         enable_web_search: bool = False,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         t_route0 = time.perf_counter()
         candidates = self._eligible_candidates(sensitivity)
@@ -310,6 +322,7 @@ class ModelRouter:
                     system=system,
                     json_schema=json_schema,
                     enable_web_search=enable_web_search,
+                    timeout_s=timeout_s,
                 )
                 if res.get("ok"):
                     self._record_success(name, latency_ms=elapsed_ms)

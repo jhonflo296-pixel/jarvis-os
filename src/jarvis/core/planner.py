@@ -76,6 +76,7 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "corto anime", "guion anime", "storyboard anime", "veo 3", "veo3",
     "pelicula", "cortometraje", "video cinematografico", "video consistente", "videos consistentes",
     "transiciones impecables", "director de cine", "audita continuidad", "continuidad cinematografica", "google flow cine",
+    "estilo anime", "un anime", "pelicula de anime", "pelicula anime", "video estilo anime",
     "extiende el video", "extender el video", "extiende la escena", "extender la escena",
     "extiende el clip", "extender el clip",
     "pagina web", "sitio web", "entra a ", "entra en ", "ve a ",

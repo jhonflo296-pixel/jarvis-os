@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from jarvis.api.routes import create_api_app
 from jarvis.app import build_runtime
 from jarvis.core.contracts import OperatingMode, UserRequest
+from jarvis.core.router import ModelRouter
 from jarvis.tools.google_flow_anime import (
     GOOGLE_FLOW_CINEMA_SKILL_SLUG,
     GoogleFlowChromeDirector,
@@ -319,6 +320,21 @@ async def test_supervisor_planner_api_and_voice_cinema_agent(tmp_path: Path) -> 
         p_anime = rt.planner.build_plan("t_ani", "Genera un video de anime de 2 minutos sobre cyberpunk", {})
         assert p_anime.steps[0].tool_name == "produce_anime_video_google_flow"
 
+        p_goku_1 = rt.planner.build_plan("t_gk1", "Crea un anime estilo anime de Goku viajando por todos los animes", {})
+        assert len(p_goku_1.steps) == 1
+        assert p_goku_1.steps[0].tool_name == "produce_cinema_film_google_flow"
+        assert p_goku_1.steps[0].arguments["style"] == "shonen_action"
+
+        p_goku_3m = rt.planner.build_plan(
+            "t_gk2",
+            "Haz una película estilo anime de 3 minutos de Goku viajando por todos los animes",
+            {},
+        )
+        assert len(p_goku_3m.steps) == 1
+        assert p_goku_3m.steps[0].tool_name == "produce_cinema_film_google_flow"
+        assert p_goku_3m.steps[0].arguments["duration_seconds"] == 180
+        assert p_goku_3m.steps[0].arguments["style"] == "shonen_action"
+
         # 4. FastAPI Studio endpoints enforce auth and return expected payloads
         app = create_api_app(rt)
         client = TestClient(app)
@@ -351,6 +367,7 @@ async def test_supervisor_planner_api_and_voice_cinema_agent(tmp_path: Path) -> 
         assert len(raw_compact) < 4000
         assert len(VOICE_LIVE_COMPACT_INSTRUCTION) < 4000
         assert len(VOICE_LIVE_COMPACT_INSTRUCTION) * 3 < len(VOICE_SYSTEM_INSTRUCTION)
+        assert "NO interrogues" in VOICE_LIVE_COMPACT_INSTRUCTION
         assert "produce_cinema_film_google_flow" in {t.name for t in VOICE_TOOLS}
 
         bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
@@ -369,3 +386,82 @@ async def test_supervisor_planner_api_and_voice_cinema_agent(tmp_path: Path) -> 
             bridge.stop()
     finally:
         rt.shutdown()
+
+
+def test_live_llm_creative_screenplay_sanitization_and_router_timeout(tmp_path: Path) -> None:
+    seen_timeouts: list[float | None] = []
+
+    class FakeLLMWithTimeout:
+        name = "fake_cloud"
+        kind = "cloud"
+        supports_web_search = False
+
+        def is_available(self) -> bool:
+            return True
+
+        def generate(self, prompt: str, *, system: str = "", json_schema=None, timeout_s: float = 12.0):
+            seen_timeouts.append(timeout_s)
+            payload = {
+                "creative_vision": {
+                    "titulo_sugerido": "Goku: Odisea Multiversal Sakuga",
+                    "premisa_es": "Goku salta por portales dimensionales visitando aldeas ninja, mares pirata y la Sociedad de Almas.",
+                    "tema_emocional": "Alegría de superarse frente a cada nuevo mundo anime",
+                    "simbolismo_visual": "Esfera dorada fractal que abre brechas entre universos",
+                    "giro_narrativo": "Cada combate despierta un eco cromático distinto sin perder la forma base de Goku.",
+                    "propuesta_creativa_alternativa": "Narrar cada portal como un whip-pan continuo de 8s.",
+                },
+                "protagonist_visual_es": "Son Goku en gi naranja e índigo con cabello negro en puntas icónico",
+                "protagonist_visual_en": "Son Goku in iconic vibrant orange and indigo martial arts gi with spiky jet-black hair",
+                "wardrobe_en": "orange martial arts gi with indigo undershirt, blue sash and weighted boots",
+                "environment_en": "dimensional rift sky bridging Konoha rooftops, Grand Line ocean and Soul Society roofs",
+                "beats": [
+                    {
+                        "act": "Acto 1 · Apertura y Escala" if i < 6 else ("Acto 2 · Tensión y Travesía" if i < 13 else ("Acto 3 · Clímax y Puente Lumínico" if i < 19 else "Acto 4 · Epílogo Inolvidable")),
+                        "title_es": f"Salto dimensional mundo {i + 1}",
+                        "action_en": f"crosses glowing dimensional gate into anime world sector {i + 1}",
+                        "camera_move": "epic shot" if i == 2 else "40mm anamorphic dolly track at 1.4 m/s left-to-right",
+                        "lighting_palette": "vibrant anime sunset amber and cyan portal highlights",
+                        "audio_cues": "ki aura hum, wind rush, taiko percussion hit",
+                        "director_notes_es": "Mantener gi naranja idéntico en todo el cruce.",
+                        "lens_mm": "40mm anamorphic",
+                        "framing": "Medium wide action",
+                        "depth_layers": "FG drifting portal sparks / MG @protagonist / BG anime horizon",
+                        "end_frame_anchor": f"@protagonist stabilized after leap into anime sector {i + 1}",
+                    }
+                    for i in range(23)
+                ],
+            }
+            return {"ok": True, "text": f"```json\n{json.dumps(payload)}\n```", "json": None}
+
+    router = ModelRouter(providers={"fake_cloud": FakeLLMWithTimeout()}, priority=["fake_cloud"], offline_only=False)  # type: ignore[dict-item]
+    plan_3m = build_cinema_flow_production_plan(
+        topic="Goku viajando por todos los animes",
+        duration_seconds=180,
+        clip_seconds=8,
+        style="shonen_action",
+        router=router,
+        output_root=tmp_path / "film_projects",
+    )
+    assert seen_timeouts == [35.0]
+    assert plan_3m["duration_seconds"] == 180
+    assert plan_3m["total_shots"] == 23
+    assert "Son Goku" in plan_3m["character_bible"]["protagonist_es"]
+    assert "epic shot" not in plan_3m["shots"][2]["camera_move"].lower()
+    assert "@protagonist" in plan_3m["shots"][2]["veo_prompt_en"]
+    assert plan_3m["continuity_audit"]["ok"] is True
+    assert plan_3m["continuity_audit"]["continuity_score"] >= 95
+
+    # Legacy mock without `timeout_s` parameter also works cleanly via router
+    class LegacyNoTimeoutMock:
+        name = "legacy"
+        kind = "cloud"
+
+        def is_available(self) -> bool:
+            return True
+
+        def generate(self, prompt: str, *, system: str = "", json_schema=None):
+            return {"ok": True, "text": "ok"}
+
+    legacy_router = ModelRouter(providers={"legacy": LegacyNoTimeoutMock()}, priority=["legacy"], offline_only=False)  # type: ignore[dict-item]
+    leg_res = legacy_router.route_and_generate("hola", timeout_s=10.0)
+    assert leg_res["ok"] is True

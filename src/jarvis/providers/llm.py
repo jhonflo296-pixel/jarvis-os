@@ -232,6 +232,9 @@ _GF_SHOT_NUM_RE = re.compile(r"plano\s*(\d+)")
 _GF_CINEMA_VERB_RE = re.compile(r"\b(?:genera|crea|haz|produce|dirige|automatiza|piensa|disena|planifica)\b")
 _GF_CINEMA_NOUN_RE = re.compile(r"\b(?:video|videos|pelicula|cortometraje|corto|escena|trailer|comercial|secuencia)\b")
 _GF_ANIME_HINT_RE = re.compile(r"\b(?:anime|sakuga|shonen|shinkai|ghibli|seinen|kyoani)\b")
+_GF_MOVIE_ANIME_PHRASE_RE = re.compile(
+    r"\b(?:estilo\s+anime|un\s+anime|una\s+pelicula|un\s+cortometraje|pelicula\s+de\s+anime|pelicula\s+anime|video\s+estilo\s+anime)\b"
+)
 _ORGANIZE_VERB_RE = re.compile(r"\b(?:organiza|organizar)\b")
 _OPEN_DOC_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|muestrame)\b")
 _OPEN_DOC_EXCLUDE_RE = re.compile(r"\b(?:genera|crea|escribe|haz|redacta|elabora|carpeta)\b")
@@ -1497,11 +1500,12 @@ class LocalHeuristicPlannerProvider:
                     "storyboard anime",
                 )
             )
-            or (
-                any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
-                and bool(_GF_CINEMA_VERB_RE.search(f_unq))
-                and bool(_GF_ANIME_HINT_RE.search(f_unq))
-            )
+            and not any(c in f_unq for c in ("pelicula", "consistente", "transiciones impecables"))
+        ) or (
+            any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
+            and bool(_GF_CINEMA_VERB_RE.search(f_unq))
+            and bool(_GF_ANIME_HINT_RE.search(f_unq))
+            and not any(c in f_unq for c in ("pelicula", "consistente", "transiciones impecables"))
         ):
             parsed_gf = parse_anime_request_params(goal_text)
             return [{
@@ -1528,13 +1532,19 @@ class LocalHeuristicPlannerProvider:
                     "director de cine en google flow",
                     "trailer cinematografico",
                     "cortometraje cinematografico",
+                    "pelicula de anime",
+                    "pelicula anime",
+                    "video estilo anime",
                 )
+            )
+            or (
+                bool(_GF_CINEMA_VERB_RE.search(f_unq))
+                and bool(_GF_MOVIE_ANIME_PHRASE_RE.search(f_unq))
             )
             or (
                 any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
                 and bool(_GF_CINEMA_VERB_RE.search(f_unq))
                 and bool(_GF_CINEMA_NOUN_RE.search(f_unq))
-                and not bool(_GF_ANIME_HINT_RE.search(f_unq))
             )
         ):
             parsed_cine = parse_cinema_request_params(goal_text)

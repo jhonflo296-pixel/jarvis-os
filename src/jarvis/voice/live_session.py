@@ -1340,6 +1340,7 @@ USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
 - EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
+- En Google Flow NO interrogues: infiere estilo, escenas y duración (2-3 min) y lanza `produce_cinema_film_google_flow` directo.
 - Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos con citas reales y `run_jarvis_tool` para herramientas avanzadas (Google Flow Cine/Anime y `supervised_self_improve`, pidiendo siempre permiso al usuario antes de modificar código). Nunca inventes datos ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [

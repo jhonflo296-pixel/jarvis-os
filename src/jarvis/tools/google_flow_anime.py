@@ -44,7 +44,7 @@ _FLOW_HTTP = httpx.Client(
 ANIME_STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "shonen_action": {
         "label_es": "Anime Shōnen de Acción Sakuga",
-        "keywords": ("pelea", "batalla", "espada", "katana", "guerrero", "poder", "duelo", "shonen", "accion", "acción", "samurai", "ninja", "jefe", "mounstro", "dragon", "dragón"),
+        "keywords": ("pelea", "batalla", "espada", "katana", "guerrero", "poder", "duelo", "shonen", "accion", "acción", "samurai", "ninja", "jefe", "mounstro", "dragon", "dragón", "goku", "dragon ball", "naruto", "one piece", "bleach", "multiverso"),
         "style_anchor": "High-budget modern 2D sakuga anime film aesthetic, crisp variable-weight ink line art, expressive cel-shading, dynamic impact frames",
         "palette_lock": "high-contrast midnight indigo shadows punctuated by incandescent amber and cyan energy trails",
         "camera_grammar": "whip-pan parallax tracking, Dutch-angle confrontation framing, dramatic speed-lines push-in",
@@ -448,7 +448,10 @@ def _format_mmss(total_s: int) -> str:
     return f"{mins}:{secs:02d}"
 
 
-_EXPLICIT_STYLE_TOKENS = frozenset({"cyberpunk", "trigger", "ghibli", "shinkai", "seinen", "kyoani", "shonen"})
+_EXPLICIT_STYLE_TOKENS = frozenset({
+    "cyberpunk", "trigger", "ghibli", "shinkai", "seinen", "kyoani", "shonen",
+    "goku", "dragon ball", "naruto", "one piece", "bleach", "multiverso",
+})
 _EXPLICIT_CINEMA_TOKENS = frozenset({
     "imax",
     "live action",
@@ -522,6 +525,10 @@ def infer_cinema_style(topic: str) -> str:
         if score > best_score:
             best_score = score
             best_key = key
+    if mentions_anime and best_key not in ANIME_STYLE_PRESETS:
+        if any(k in low for k in ("viaj", "pelea", "aventura", "lucha", "batalla", "poder")):
+            return "shonen_action"
+        return "cinematic_shinkai"
     return best_key
 
 
@@ -647,8 +654,8 @@ def parse_cinema_request_params(raw_text: str) -> dict[str, Any]:
         flags=re.IGNORECASE,
     )
     topic = re.sub(
-        r"^(?:un|una|el|la|los|las)?\s*(?:video|videos|pel[ií]cula|cortometraje|corto|tr[aá]iler|trailer|escena|comercial|secuencia)\s+"
-        r"(?:cinematogr[aá]fic[oa]|consistente|como\s+una\s+pel[ií]cula|neo-?noir|live-?\s*action|documental|3d)?\s*",
+        r"^(?:un|una|el|la|los|las)?\s*(?:anime|video|videos|pel[ií]cula|cortometraje|corto|tr[aá]iler|trailer|escena|comercial|secuencia)\s+"
+        r"(?:estilo\s+anime|cinematogr[aá]fic[oa]|consistente|como\s+una\s+pel[ií]cula|neo-?noir|live-?\s*action|documental|3d)?\s*(?:de\s+anime\s*)?",
         "",
         topic.strip(),
         flags=re.IGNORECASE,
@@ -826,8 +833,13 @@ def _build_deterministic_cinema_beats(
 ) -> dict[str, Any]:
     """Generates cohesive 4-Act cinema narrative beats with 6-layer camera specs and frame-chain anchors."""
     arch = preset["archetype"]
-    protag_es = character_notes.strip() or arch["protagonist"]
-    protag_en = arch["protagonist_en"]
+    topic_tail = f" protagonizado por la figura descrita en '{topic}'" if topic and "pelicula" not in _fold_ascii_lower(topic)[:10] else ""
+    protag_es = character_notes.strip() or f"{arch['protagonist']}{topic_tail}"
+    protag_en = (
+        f"{arch['protagonist_en']} (hero subject aligned with '{topic}')"
+        if topic and len(topic) < 110
+        else arch["protagonist_en"]
+    )
     wardrobe_en = str(arch.get("wardrobe_en") or protag_en)
     env_en = arch["environment_en"]
     motif = arch["motif"]
@@ -998,6 +1010,49 @@ def _build_deterministic_cinema_beats(
     }
 
 
+def _parse_json_from_llm_result(res: dict[str, Any]) -> dict[str, Any] | None:
+    if not res.get("ok"):
+        return None
+    if isinstance(res.get("json"), dict):
+        return dict(res["json"])
+    raw_txt = str(res.get("text") or "").strip()
+    if not raw_txt:
+        return None
+    raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    m_obj = re.search(r"\{.*\}", raw_txt, flags=re.DOTALL)
+    if not m_obj:
+        return None
+    try:
+        parsed = json.loads(m_obj.group(0))
+        return dict(parsed) if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _sanitize_llm_beats(
+    raw_beats: list[Any],
+    fallback_beats: list[dict[str, Any]],
+    total_shots: int,
+) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for idx in range(total_shots):
+        fb = dict(fallback_beats[min(idx, len(fallback_beats) - 1)])
+        b_raw = raw_beats[idx] if idx < len(raw_beats) and isinstance(raw_beats[idx], dict) else {}
+        merged: dict[str, Any] = {**fb}
+        for k in ("act", "title_es", "lens_mm", "framing", "depth_layers", "action_en", "camera_move", "lighting_palette", "audio_cues", "end_frame_anchor", "director_notes_es"):
+            val = str(b_raw.get(k) or "").strip()
+            if val:
+                merged[k] = val
+        if _VAGUE_CAMERA_RE.search(str(merged.get("camera_move") or "")):
+            merged["camera_move"] = fb["camera_move"]
+        if _VAGUE_CAMERA_RE.search(str(merged.get("action_en") or "")):
+            merged["action_en"] = _VAGUE_CAMERA_RE.sub("dynamic calibrated", str(merged["action_en"]))
+        if "@protagonist" not in str(merged.get("action_en") or ""):
+            merged["action_en"] = f"@protagonist: {merged['action_en']}"
+        sanitized.append(merged)
+    return sanitized
+
+
 def _try_llm_creative_concept(
     *,
     router: Any,
@@ -1015,27 +1070,41 @@ def _try_llm_creative_concept(
         if is_cinema
         else "Eres directora creativa de anime experta en Google Flow (Veo 3.1)."
     )
+    extra_beat_fields = (
+        ', "lens_mm", "framing", "depth_layers", "end_frame_anchor"' if is_cinema else ""
+    )
+    craft_rules = (
+        "Reglas obligatorias:\n"
+        "- Respeta fielmente al personaje, universo(s) y viaje exacto pedido en el tema (si el usuario nombra personajes/animes como Goku, Naruto, One Piece, Bleach, etc., inclúyelos directamente).\n"
+        "- Todo 'action_en' debe mencionar '@protagonist' y continuar visualmente desde la toma previa.\n"
+        "- Todo 'camera_move' debe indicar lente en mm, movimiento y velocidad concreta (PROHIBIDO usar 'epic shot', 'cool camera', 'awesome', 'cinematic vibe').\n"
+        "- Mantén exactamente 4 Actos con narrativa coherente de película de principio a fin."
+    )
     prompt = (
         f"{role_hdr}\n"
         f"Tema pedido por el usuario: {topic}\n"
         f"Estilo: {style_label} | Planos totales necesarios: {total_shots} (de ~8s c/u) | Idioma de narración/audio: {audio_language}\n"
-        f"Notas de personaje: {character_notes or 'Diseña uno original e icónico'}\n\n"
-        "Piensa creativamente 'cómo podría ser' esta historia para emocionar desde el segundo 1.\n"
-        "Devuelve SOLO un JSON válido con las claves:\n"
+        f"Notas de personaje: {character_notes or 'Diseña al protagonista fiel al tema pedido y mantenlo idéntico'}\n\n"
+        f"{craft_rules}\n"
+        "Devuelve ÚNICAMENTE JSON válido con las claves exactas:\n"
         "{\n"
         '  "creative_vision": {"titulo_sugerido": "...", "premisa_es": "...", "tema_emocional": "...", "simbolismo_visual": "...", "giro_narrativo": "...", "propuesta_creativa_alternativa": "..."},\n'
-        '  "protagonist_visual_es": "descripción visual consistente",\n'
-        '  "protagonist_visual_en": "immutable English character anchor",\n'
+        '  "protagonist_visual_es": "descripción visual fiel al tema",\n'
+        '  "protagonist_visual_en": "immutable English character appearance and outfit anchor",\n'
+        '  "wardrobe_en": "immutable English outfit and iconic props lock",\n'
         '  "environment_en": "primary English environment anchor",\n'
-        f'  "beats": [{total_shots} objetos con "act", "title_es", "action_en", "camera_move", "lighting_palette", "audio_cues", "director_notes_es"]\n'
+        f'  "beats": [{total_shots} objetos concisos con "act", "title_es", "action_en", "camera_move", "lighting_palette", "audio_cues", "director_notes_es"{extra_beat_fields}]\n'
         "}"
     )
     try:
-        res = router.route_and_generate(prompt, json_schema={"type": "object"}, timeout_s=8.0)
-        if not res.get("ok") or not isinstance(res.get("json"), dict):
-            return None
-        payload = dict(res["json"])
-        if not isinstance(payload.get("beats"), list) or len(payload["beats"]) < min(3, total_shots):
+        res = router.route_and_generate(
+            prompt,
+            json_schema={"type": "object"},
+            max_retries_per_provider=1,
+            timeout_s=35.0,
+        )
+        payload = _parse_json_from_llm_result(res)
+        if not payload or not isinstance(payload.get("beats"), list) or len(payload["beats"]) < min(3, total_shots):
             return None
         return payload
     except Exception:
@@ -1414,13 +1483,12 @@ def build_anime_flow_production_plan(
     )
 
     concept = llm_data or fallback_data
-    cv = concept.get("creative_vision") or fallback_data["creative_vision"]
+    cv_raw = concept.get("creative_vision") if isinstance(concept.get("creative_vision"), dict) else {}
+    cv = {**fallback_data["creative_vision"], **{k: str(v) for k, v in cv_raw.items() if str(v or "").strip()}}
     protag_es = str(concept.get("protagonist_visual_es") or fallback_data["protagonist_visual_es"])
     protag_en = str(concept.get("protagonist_visual_en") or fallback_data["protagonist_visual_en"])
     env_en = str(concept.get("environment_en") or fallback_data["environment_en"])
-    raw_beats = list(concept.get("beats") or [])
-    while len(raw_beats) < total_shots:
-        raw_beats.append(fallback_data["beats"][min(len(fallback_data["beats"]) - 1, len(raw_beats))])
+    raw_beats = _sanitize_llm_beats(list(concept.get("beats") or []), fallback_data["beats"], total_shots)
 
     char_sheet_prompt = (
         f"{preset['style_anchor']}, multi-angle anime character turnaround concept sheet of {protag_en}, "
@@ -1662,14 +1730,13 @@ def build_cinema_flow_production_plan(
     )
 
     concept = llm_data or fallback_data
-    cv = concept.get("creative_vision") or fallback_data["creative_vision"]
+    cv_raw = concept.get("creative_vision") if isinstance(concept.get("creative_vision"), dict) else {}
+    cv = {**fallback_data["creative_vision"], **{k: str(v) for k, v in cv_raw.items() if str(v or "").strip()}}
     protag_es = str(concept.get("protagonist_visual_es") or fallback_data["protagonist_visual_es"])
     protag_en = str(concept.get("protagonist_visual_en") or fallback_data["protagonist_visual_en"])
     wardrobe_en = str(concept.get("wardrobe_en") or fallback_data["wardrobe_en"])
     env_en = str(concept.get("environment_en") or fallback_data["environment_en"])
-    raw_beats = list(concept.get("beats") or [])
-    while len(raw_beats) < total_shots:
-        raw_beats.append(fallback_data["beats"][min(len(fallback_data["beats"]) - 1, len(raw_beats))])
+    raw_beats = _sanitize_llm_beats(list(concept.get("beats") or []), fallback_data["beats"], total_shots)
 
     char_sheet_prompt = (
         f"{preset['style_anchor']}, multi-angle character turnaround reference sheet of {protag_en}, "
@@ -2461,6 +2528,7 @@ class GoogleFlowProductionManager:
 
         wait_res = self.director.execute_action(
             "wait_for_render",
+            max_wait_s=120.0,
             dry_run=dry_run,
             grounding_override=grounding_override,
         )
