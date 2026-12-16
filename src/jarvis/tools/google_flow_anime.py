@@ -1887,11 +1887,12 @@ def analyze_google_flow_screen(
         }
 
     prompt = (
-        f"Analiza la ventana de Google Flow (labs.google/fx/tools/flow) en {width}x{height}.\n"
+        f"Analiza la ventana de Google Flow (labs.google/fx/tools/flow o flow.google.com) en {width}x{height}.\n"
         f"Objetivo de dirección: {goal}\n"
         f"Control exacto a ubicar: {target_description}\n"
-        "REGLAS DE SEGURIDAD: Si ves pantalla de login de Google, CAPTCHA / verificación humana o bloqueo de pago/créditos, "
-        "marca page_state='login_required' o 'captcha_blocked' y found=false.\n"
+        "REGLAS DE SEGURIDAD: Marca page_state='login_required' o 'captcha_blocked' y found=false SOLO si ves una pantalla real "
+        "de inicio de sesión de Google ('Sign in'/'Iniciar sesión'), un CAPTCHA humano o un muro bloqueante sin acceso. "
+        "NO marques 'login_required' por un botón opcional de 'Upgrade'/'Actualizar' o icono de perfil si la caja de prompt está visible y operativa.\n"
         "Responde ÚNICAMENTE JSON válido:\n"
         '{"page_state": "login_required|captcha_blocked|dashboard|project_editor|scenebuilder|generating|clip_ready|error_banner|unknown", '
         '"render_in_progress": true|false, "ready_clips_count": 0, '
@@ -1960,12 +1961,12 @@ _FLOW_ACTION_SPECS: dict[str, tuple[str, str]] = {
         "Área principal o indicador de estado del proyecto actual en Google Flow",
     ),
     "new_project": (
-        "Crear un nuevo proyecto en el panel principal de Google Flow",
-        "Botón '+ New project' o '+ Nuevo proyecto' en la esquina o cabecera del dashboard de Google Flow",
+        "Crear o iniciar un nuevo proyecto en Google Flow",
+        "Caja central 'Crea un anuncio, un cortometraje o un moodboard' o botón '+ New project' / '+ Nuevo proyecto' en Google Flow",
     ),
     "select_mode": (
         "Cambiar el selector de modo de generación en Google Flow ({value})",
-        "Selector desplegable de modo ('Text to Video', 'Frames to Video', 'Ingredients to Video') sobre la caja de prompt",
+        "Selector desplegable de modo ('Video', 'Text to Video', 'Frames to Video', 'Ingredients to Video', 'Frames', 'Ingredients') en la barra de prompt",
     ),
     "configure_settings": (
         "Abrir ajustes de Google Flow para configurar modelo Veo 3/3.1, aspecto ({value}) y salidas",
@@ -1973,7 +1974,7 @@ _FLOW_ACTION_SPECS: dict[str, tuple[str, str]] = {
     ),
     "submit_prompt": (
         "Seleccionar la caja de prompt de Google Flow, pegar las instrucciones de dirección e iniciar generación",
-        "Área de texto principal donde se escribe el prompt ('Describe tu escena' / prompt textarea) en Google Flow",
+        "Caja de prompt ('Crea un anuncio, un cortometraje o un moodboard', 'Describe tu escena' o prompt textarea) en Google Flow",
     ),
     "add_to_scene": (
         "Agregar el clip recién generado al montaje en Scenebuilder",
@@ -2047,6 +2048,8 @@ class GoogleFlowChromeDirector:
         existing = self._find_open_flow_window()
         if existing is not None and not force_open_url and not profile_hint.strip():
             focused = True if dry_run else focus_chrome_foreground()
+            if not dry_run:
+                time.sleep(0.75)
             return {
                 "ok": True,
                 "action": "open_studio",
