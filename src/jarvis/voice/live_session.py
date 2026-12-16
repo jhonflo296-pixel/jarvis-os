@@ -3369,6 +3369,26 @@ class LiveVoiceBridge:
         return exec_res
 
     @staticmethod
+    def _coerce_positive_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        if isinstance(val, int):
+            return val if val > 0 else None
+        if isinstance(val, float):
+            iv = int(round(val))
+            return iv if iv > 0 else None
+        raw = str(val).strip().lower()
+        if not raw:
+            return None
+        if raw.endswith("s"):
+            raw = raw[:-1].strip()
+        try:
+            iv = int(round(float(raw)))
+            return iv if iv > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
     def _extract_run_jarvis_tool_args(target: str, args: dict[str, Any]) -> dict[str, Any]:
         raw_sub = args.get("arguments")
         if isinstance(raw_sub, dict):
@@ -3392,7 +3412,8 @@ class LiveVoiceBridge:
                 pass
         for extra_k, extra_v in args.items():
             if extra_k not in ("tool_name", "arguments", "arguments_json") and extra_v not in (None, ""):
-                sub_args.setdefault(extra_k, extra_v)
+                if sub_args.get(extra_k) in (None, ""):
+                    sub_args[extra_k] = extra_v
         if target == "web_search" and not str(sub_args.get("query") or "").strip():
             fallback_q = str(
                 sub_args.get("topic")
@@ -3402,14 +3423,51 @@ class LiveVoiceBridge:
             ).strip()
             if fallback_q:
                 sub_args["query"] = fallback_q
-        if target in ("produce_cinema_film_google_flow", "produce_anime_video_google_flow") and not str(sub_args.get("topic") or "").strip():
-            fallback_t = str(
-                sub_args.get("query")
-                or sub_args.get("instruction")
-                or ""
-            ).strip()
-            if fallback_t:
-                sub_args["topic"] = fallback_t
+        if target in ("produce_cinema_film_google_flow", "produce_anime_video_google_flow"):
+            if not str(sub_args.get("topic") or "").strip():
+                fallback_t = str(
+                    sub_args.get("query")
+                    or sub_args.get("instruction")
+                    or ""
+                ).strip()
+                if fallback_t:
+                    sub_args["topic"] = fallback_t
+            if str(args.get("action") or "").strip() and not str(sub_args.get("action") or "").strip():
+                sub_args["action"] = str(args["action"]).strip()
+            for num_k in ("duration_seconds", "clip_seconds"):
+                raw_num = sub_args.get(num_k)
+                if raw_num in (None, "") and args.get(num_k) not in (None, ""):
+                    raw_num = args.get(num_k)
+                coerced = LiveVoiceBridge._coerce_positive_int(raw_num)
+                if coerced is not None:
+                    sub_args[num_k] = coerced
+        elif target == "google_flow_project_control":
+            raw_act = str(sub_args.get("action") or args.get("action") or "").strip()
+            if not raw_act:
+                cand_q = str(sub_args.get("query") or "").strip().lower()
+                if cand_q in (
+                    "status",
+                    "pause",
+                    "resume",
+                    "list",
+                    "audit_continuity",
+                    "repair_continuity",
+                    "edit_shot",
+                    "playbook",
+                    "cinema_playbook",
+                    "install_skill",
+                    "install_cinema_skill",
+                ):
+                    raw_act = cand_q
+            if raw_act:
+                sub_args["action"] = raw_act
+            for num_k in ("clip_seconds", "duration_seconds", "shot_number"):
+                raw_num = sub_args.get(num_k)
+                if raw_num in (None, "") and args.get(num_k) not in (None, ""):
+                    raw_num = args.get(num_k)
+                coerced = LiveVoiceBridge._coerce_positive_int(raw_num)
+                if coerced is not None:
+                    sub_args[num_k] = coerced
         return sub_args
 
     async def _dispatch_run_jarvis_tool(self, args: dict[str, Any]) -> dict[str, Any]:

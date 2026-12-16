@@ -33,8 +33,12 @@ from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_ti
 
 GOOGLE_FLOW_STUDIO_URL = "https://labs.google/fx/tools/flow"
 GOOGLE_FLOW_ALT_URL = "https://flow.google"
+GOOGLE_FLOW_2026_URL = "https://flow.google.com"
 GOOGLE_FLOW_SKILL_SLUG = "experto-google-flow-director-anime"
 GOOGLE_FLOW_CINEMA_SKILL_SLUG = "experto-google-flow-director-cine"
+MIN_CLIP_SECONDS = 4
+MAX_CLIP_SECONDS = 15
+ESTIMATED_RENDER_SECONDS_PER_CLIP = 35
 
 _FLOW_HTTP = httpx.Client(
     timeout=12.0,
@@ -477,6 +481,87 @@ _VAGUE_CAMERA_RE = re.compile(
     r"\b(?:epic\s+shot|cool\s+camera|awesome|cinematic\s+vibe|make\s+it\s+cinematic|amazing\s+shot)\b",
     flags=re.IGNORECASE,
 )
+_CLIP_DURATION_HINT_RE = re.compile(
+    r"\b(?:clips?|planos?|tomas?)\s+(?:de\s+)?(\d{1,2})\s*(?:seg|segundos?|s)\b",
+    flags=re.IGNORECASE,
+)
+_FAST_15S_RE = re.compile(r"\b15\s*(?:s|seg|segundos?)\b", flags=re.IGNORECASE)
+_UN_MINUTO_RE = re.compile(r"\bun\s+minuto\b", flags=re.IGNORECASE)
+_FAST_SPEED_WORDS = ("rapido", "acelera", "modo rapido")
+
+_COPYRIGHT_SAFE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bDragon\s+Ball\s+(?:Super|Z|GT)\b", re.IGNORECASE), "classic martial-arts shonen anime realm"),
+    (re.compile(r"\bDragon\s+Ball\b", re.IGNORECASE), "classic martial-arts shonen anime realm"),
+    (re.compile(r"\bNaruto\s+Shippuden\b", re.IGNORECASE), "shinobi ninja anime realm"),
+    (re.compile(r"\bNaruto\s+Uzumaki\b", re.IGNORECASE), "blonde spiky-haired young shinobi in orange and black jacket with metal headband"),
+    (re.compile(r"\bSon\s+Goku\b", re.IGNORECASE), "spiky-haired martial-arts warrior in an orange and indigo gi"),
+    (re.compile(r"\bGoku\b", re.IGNORECASE), "spiky-haired martial-arts warrior in an orange and indigo gi"),
+    (re.compile(r"\bVegeta\b", re.IGNORECASE), "proud spiky-haired rival warrior in blue and white battle armor"),
+    (re.compile(r"\bSasuke\s+Uchiha\b|\bSasuke\b", re.IGNORECASE), "dark-haired stoic shinobi swordsman in high-collar indigo tunic"),
+    (re.compile(r"\bNaruto\b", re.IGNORECASE), "blonde spiky-haired young shinobi warrior in an orange jacket"),
+    (re.compile(r"\bNagato\b|\bAkatsuki\b", re.IGNORECASE), "crimson-cloud-cloaked mysterious leader with concentric ringed eyes"),
+    (re.compile(r"\bMadara\b", re.IGNORECASE), "long-haired ancient armored shinobi warlord"),
+    (re.compile(r"\bMonkey\s+D\.?\s+Luffy\b|\bLuffy\b", re.IGNORECASE), "straw-hatted carefree young pirate captain in a red vest"),
+    (re.compile(r"\bRoronoa\s+Zoro\b|\bZoro\b", re.IGNORECASE), "green-haired three-sword pirate swordsman"),
+    (re.compile(r"\bOne\s+Piece\b", re.IGNORECASE), "grand pirate ocean adventure anime realm"),
+    (re.compile(r"\bIchigo\s+Kurosaki\b|\bIchigo\b", re.IGNORECASE), "orange-haired spirit swordsman in a black kimono holding an oversized blade"),
+    (re.compile(r"\bBleach\b", re.IGNORECASE), "spirit-blade soul realm anime universe"),
+    (re.compile(r"\bAttack\s+on\s+Titan\b|\bShingeki\s+no\s+Kyojin\b", re.IGNORECASE), "walled-city colossal-giant dark anime universe"),
+    (re.compile(r"\bDemon\s+Slayer\b|\bKimetsu\s+no\s+Yaiba\b", re.IGNORECASE), "historical blade-hunter anime universe"),
+    (re.compile(r"\bJujutsu\s+Kaisen\b", re.IGNORECASE), "modern supernatural sorcerer anime universe"),
+    (re.compile(r"\bMy\s+Hero\s+Academia\b", re.IGNORECASE), "superpowered academy anime universe"),
+    (re.compile(r"\bAldea\s+Oculta\s+de\s+la\s+Hoja\b|\bHidden\s+Leaf\s+Village\b|\bKonoha\b", re.IGNORECASE), "wooden hillside shinobi village surrounded by ancient forest"),
+    (re.compile(r"\bGrand\s+Line\b", re.IGNORECASE), "stormy charted ocean of fantastical islands"),
+    (re.compile(r"\bSoul\s+Society\b", re.IGNORECASE), "traditional white-walled celestial spirit city"),
+    (re.compile(r"\bNamek\b", re.IGNORECASE), "emerald-skied alien planet with twin suns"),
+    (re.compile(r"\bStudio\s+Ghibli\b|\bGhibli\b", re.IGNORECASE), "hand-painted watercolor theatrical fantasy anime"),
+    (re.compile(r"\bMakoto\s+Shinkai\b|\bShinkai\b", re.IGNORECASE), "photorealistic painted-sky theatrical anime"),
+    (re.compile(r"\bStudio\s+Trigger\b|\bEdgerunners\b", re.IGNORECASE), "bold stylized neon cyberpunk anime"),
+    (re.compile(r"\bKyoto\s+Animation\b|\bKyoAni\b", re.IGNORECASE), "expressive character-driven theatrical 2D anime"),
+    (re.compile(r"\bPixar\b|\bDreamWorks\b|\bDisney\b", re.IGNORECASE), "feature theatrical 3D CGI animation studio"),
+    (re.compile(r"\bSpider-?Man\b", re.IGNORECASE), "masked acrobatic urban vigilante in red-and-blue suit"),
+    (re.compile(r"\bBatman\b", re.IGNORECASE), "caped dark nocturnal vigilante in armored cowl"),
+    (re.compile(r"\bSuperman\b", re.IGNORECASE), "caped flying solar-powered hero"),
+    (re.compile(r"\bIron\s+Man\b", re.IGNORECASE), "armored crimson-and-gold exo-suit engineer"),
+    (re.compile(r"\bDarth\s+Vader\b", re.IGNORECASE), "tall black-armored cloaked dark space commander"),
+    (re.compile(r"\bHarry\s+Potter\b", re.IGNORECASE), "bespectacled young wand-wielding wizard in dark academy robes"),
+    (re.compile(r"\bHogwarts\b", re.IGNORECASE), "candlelit gothic highland wizard castle"),
+    (re.compile(r"\bGotham\b", re.IGNORECASE), "rain-slicked gothic nocturnal metropolis"),
+    (re.compile(r"\bPikachu\b", re.IGNORECASE), "small golden-yellow electric forest creature"),
+    (re.compile(r"\bMarvel\b|\bAvengers\b|\bDC\s+Comics\b", re.IGNORECASE), "heroic cinematic action universe"),
+    (re.compile(r"\bStar\s+Wars\b", re.IGNORECASE), "epic space-opera galaxy"),
+    (re.compile(r"\bBBC\s+Earth\b|\bNational\s+Geographic\b", re.IGNORECASE), "prestige natural-history theatrical documentary"),
+    (re.compile(r"\bKodak\s*5219\b|\bKodak\b", re.IGNORECASE), "35mm photochemical cinema film stock"),
+    (re.compile(r"\bIMAX\b", re.IGNORECASE), "large-format 65mm theatrical cinema"),
+    (re.compile(r"\bAlexa\s*65\b", re.IGNORECASE), "large-format 65mm digital cinema camera"),
+    (re.compile(r"\bGore-?Tex\b", re.IGNORECASE), "weatherproof technical shell"),
+)
+
+
+def _build_copyright_safe_visual_prompt(prompt: str) -> str:
+    """Rewrites trademarked franchise/character/studio names into copyright-safe visual descriptions."""
+    text = str(prompt or "").strip()
+    if not text:
+        return ""
+    safe = text
+    for pattern, replacement in _COPYRIGHT_SAFE_REPLACEMENTS:
+        safe = pattern.sub(replacement, safe)
+    safe = re.sub(r"[ \t]{2,}", " ", safe).strip()
+    if "original visual design, no trademarked logos or watermarks" not in safe.lower():
+        safe = f"{safe} [Safety: original visual design, no trademarked logos or watermarks]"
+    return safe
+
+
+def _infer_clip_seconds(raw_text: str) -> int:
+    low = _fold_ascii_lower(raw_text)
+    m_clip = _CLIP_DURATION_HINT_RE.search(low)
+    if m_clip:
+        val = _safe_nonneg_int(m_clip.group(1), 8)
+        if MIN_CLIP_SECONDS <= val <= MAX_CLIP_SECONDS:
+            return val
+    if _FAST_15S_RE.search(low) or any(tok in low for tok in _FAST_SPEED_WORDS):
+        return 15
+    return 8
 
 
 def infer_anime_style(topic: str) -> str:
@@ -543,8 +628,13 @@ def _extract_common_flow_request_fields(raw_text: str) -> dict[str, Any]:
         m_extra_sec = re.search(r"\b(?:y|con)\s*(\d+)\s*(?:seg|segundo|segundos)\b", low)
         extra_s = int(m_extra_sec.group(1)) if m_extra_sec else 0
         duration_s = int(round(mins * 60.0)) + extra_s
+    elif _UN_MINUTO_RE.search(low):
+        m_extra_sec = re.search(r"\b(?:y|con)\s*(\d+)\s*(?:seg|segundo|segundos)\b", low)
+        extra_s = int(m_extra_sec.group(1)) if m_extra_sec else 0
+        duration_s = 60 + extra_s
     else:
-        m_sec = re.search(r"(\d+)\s*(?:seg|segundo|segundos|s\b)\b", low)
+        low_no_clip_hint = _CLIP_DURATION_HINT_RE.sub(" ", low)
+        m_sec = re.search(r"(\d+)\s*(?:seg|segundo|segundos|s\b)\b", low_no_clip_hint)
         if m_sec:
             duration_s = int(m_sec.group(1))
     duration_s = max(16, min(600, duration_s))
@@ -644,6 +734,8 @@ def parse_cinema_request_params(raw_text: str) -> dict[str, Any]:
     elif any(k in low for k in ("plano secuencia", "contemplativo", "lento", "observacional")):
         transition_style = "contemplative_long_take"
 
+    clip_seconds = _infer_clip_seconds(clean)
+
     topic = clean
     topic = re.sub(
         r"^(?:por\s+favor\s+)?(?:(?:nova|jarvis)[,\s]+)?(?:delega\s+a[l]?\s+director\w*\s+de\s+cine\s*(?:en\s+google\s+flow)?\s+)?"
@@ -663,6 +755,8 @@ def parse_cinema_request_params(raw_text: str) -> dict[str, Any]:
     topic = re.sub(
         r"\b(?:en\s+google\s+flow|con\s+google\s+flow|usando\s+google\s+flow|en\s+chrome|"
         r"con\s+transiciones\s+impecables|transiciones\s+impecables|como\s+una\s+pel[ií]cula|"
+        r"(?:con\s+)?(?:clips?|planos?|tomas?)\s+de\s+\d+\s*(?:segundos?|seg|s)|"
+        r"(?:de\s+)?un\s+minuto|"
         r"(?:de\s+)?\d+(?:[.,]\d+)?\s*(?:minutos?|min|segundos?|seg)(?:\s+o\s+m[aá]s)?|"
         r"en\s+formato\s+(?:vertical|horizontal|16:9|9:16)|en\s+borrador|sin\s+abrir\s+chrome)\b",
         " ",
@@ -677,6 +771,7 @@ def parse_cinema_request_params(raw_text: str) -> dict[str, Any]:
     return {
         "topic": topic,
         "duration_seconds": base["duration_seconds"],
+        "clip_seconds": clip_seconds,
         "aspect_ratio": base["aspect_ratio"],
         "style": style,
         "transition_style": transition_style,
@@ -823,6 +918,18 @@ def _build_deterministic_creative_beats(
     }
 
 
+def _map_custom_beats_to_shots(custom_beats: list[str], total_shots: int) -> dict[int, str]:
+    """Distributes user-specified scene directives evenly across shots without dropping any beat."""
+    if not custom_beats or total_shots <= 0:
+        return {}
+    buckets: dict[int, list[str]] = {}
+    n_cb = len(custom_beats)
+    for k, text in enumerate(custom_beats):
+        shot_idx = min(total_shots - 1, int((k * total_shots) // n_cb))
+        buckets.setdefault(shot_idx, []).append(text)
+    return {idx: "; ".join(items) for idx, items in buckets.items()}
+
+
 def _build_deterministic_cinema_beats(
     *,
     topic: str,
@@ -830,6 +937,7 @@ def _build_deterministic_cinema_beats(
     preset: dict[str, Any],
     character_notes: str,
     audio_language: str,
+    custom_beats: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generates cohesive 4-Act cinema narrative beats with 6-layer camera specs and frame-chain anchors."""
     arch = preset["archetype"]
@@ -973,6 +1081,10 @@ def _build_deterministic_cinema_beats(
         ),
     ]
 
+    custom_map = _map_custom_beats_to_shots(
+        [str(x).strip() for x in (custom_beats or []) if str(x).strip()],
+        total_shots,
+    )
     shots_meta: list[dict[str, Any]] = []
     for idx in range(total_shots):
         tpl_idx = min(len(cinema_beats) - 1, int((idx / max(1, total_shots - 1)) * (len(cinema_beats) - 1)))
@@ -982,21 +1094,34 @@ def _build_deterministic_cinema_beats(
             tpl_idx = len(cinema_beats) - 1
         act_lbl, title_es, lens_mm, framing, depth_layers, action_en, cam_en, light_en, audio_en, end_anchor = cinema_beats[tpl_idx]
         sub_label = f" (Toma {idx + 1})" if total_shots > len(cinema_beats) else ""
-        shots_meta.append(
-            {
-                "act": act_lbl,
-                "title_es": f"{title_es}{sub_label}",
-                "lens_mm": lens_mm,
-                "framing": framing,
-                "depth_layers": depth_layers,
-                "action_en": f"{action_en} (story motif: {topic})",
-                "camera_move": cam_en,
-                "lighting_palette": light_en,
-                "audio_cues": audio_en,
-                "end_frame_anchor": end_anchor,
-                "director_notes_es": f"Mantener identidad de @protagonist ({lens_mm}) y eje 180° left_to_right; revisar último frame antes de encadenar plano {idx + 2}.",
-            }
+        resolved_title = f"{title_es}{sub_label}"
+        resolved_action = f"{action_en} (story motif: {topic})"
+        resolved_notes = (
+            f"Mantener identidad de @protagonist ({lens_mm}) y eje 180° left_to_right; "
+            f"revisar último frame antes de encadenar plano {idx + 2}."
         )
+        cb_txt = custom_map.get(idx, "")
+        if cb_txt:
+            safe_cb = _VAGUE_CAMERA_RE.sub("dynamic calibrated", cb_txt)
+            resolved_title = f"{title_es}: {cb_txt[:72]}"
+            resolved_action = f"@protagonist enacts key scene beat ({safe_cb}); {resolved_action}"
+            resolved_notes = f"Directiva de escena personalizada: {cb_txt}. {resolved_notes}"
+        beat_entry: dict[str, Any] = {
+            "act": act_lbl,
+            "title_es": resolved_title,
+            "lens_mm": lens_mm,
+            "framing": framing,
+            "depth_layers": depth_layers,
+            "action_en": resolved_action,
+            "camera_move": cam_en,
+            "lighting_palette": light_en,
+            "audio_cues": audio_en,
+            "end_frame_anchor": end_anchor,
+            "director_notes_es": resolved_notes,
+        }
+        if cb_txt:
+            beat_entry["custom_beat"] = cb_txt
+        shots_meta.append(beat_entry)
 
     return {
         "creative_vision": creative_vision,
@@ -1049,6 +1174,14 @@ def _sanitize_llm_beats(
             merged["action_en"] = _VAGUE_CAMERA_RE.sub("dynamic calibrated", str(merged["action_en"]))
         if "@protagonist" not in str(merged.get("action_en") or ""):
             merged["action_en"] = f"@protagonist: {merged['action_en']}"
+        cb_txt = str(fb.get("custom_beat") or "").strip()
+        if cb_txt:
+            merged["custom_beat"] = cb_txt
+            safe_cb = _VAGUE_CAMERA_RE.sub("dynamic calibrated", cb_txt)
+            if safe_cb.lower() not in str(merged.get("action_en") or "").lower():
+                merged["action_en"] = f"{merged['action_en']} — key scene beat: {safe_cb}"
+            if cb_txt.lower() not in str(merged.get("director_notes_es") or "").lower():
+                merged["director_notes_es"] = f"Directiva de escena personalizada: {cb_txt}. {merged['director_notes_es']}"
         sanitized.append(merged)
     return sanitized
 
@@ -1062,6 +1195,8 @@ def _try_llm_creative_concept(
     character_notes: str,
     audio_language: str,
     is_cinema: bool = False,
+    clip_seconds: int = 8,
+    custom_beats: list[str] | None = None,
 ) -> dict[str, Any] | None:
     if router is None or getattr(router, "offline_only", True):
         return None
@@ -1073,6 +1208,11 @@ def _try_llm_creative_concept(
     extra_beat_fields = (
         ', "lens_mm", "framing", "depth_layers", "end_frame_anchor"' if is_cinema else ""
     )
+    custom_beats_block = ""
+    clean_cb = [str(x).strip() for x in (custom_beats or []) if str(x).strip()]
+    if clean_cb:
+        numbered = "\n".join(f"  {idx + 1}. {b}" for idx, b in enumerate(clean_cb))
+        custom_beats_block = f"\nMomentos narrativos obligatorios pedidos por el usuario (intégralos en orden):\n{numbered}\n"
     craft_rules = (
         "Reglas obligatorias:\n"
         "- Respeta fielmente al personaje, universo(s) y viaje exacto pedido en el tema (si el usuario nombra personajes/animes como Goku, Naruto, One Piece, Bleach, etc., inclúyelos directamente).\n"
@@ -1083,8 +1223,9 @@ def _try_llm_creative_concept(
     prompt = (
         f"{role_hdr}\n"
         f"Tema pedido por el usuario: {topic}\n"
-        f"Estilo: {style_label} | Planos totales necesarios: {total_shots} (de ~8s c/u) | Idioma de narración/audio: {audio_language}\n"
-        f"Notas de personaje: {character_notes or 'Diseña al protagonista fiel al tema pedido y mantenlo idéntico'}\n\n"
+        f"Estilo: {style_label} | Planos totales necesarios: {total_shots} (de ~{clip_seconds}s c/u) | Idioma de narración/audio: {audio_language}\n"
+        f"Notas de personaje: {character_notes or 'Diseña al protagonista fiel al tema pedido y mantenlo idéntico'}\n"
+        f"{custom_beats_block}\n"
         f"{craft_rules}\n"
         "Devuelve ÚNICAMENTE JSON válido con las claves exactas:\n"
         "{\n"
@@ -1116,12 +1257,18 @@ def _render_storyboard_markdown(plan: dict[str, Any]) -> str:
     cb = plan.get("character_bible") or {}
     cont = plan.get("continuity_bible") or {}
     ca = plan.get("continuity_audit") or {}
+    est_render = plan.get("estimated_render_seconds")
+    render_suffix = (
+        f" | **Render estimado:** ~{_format_mmss(int(est_render))} ({int(est_render)}s)"
+        if est_render
+        else ""
+    )
     lines = [
         f"# {cv.get('titulo_sugerido') or plan.get('title')}",
         "",
         f"- **Proyecto:** `{plan['project_slug']}` | **Estilo:** {plan['style_label']}",
-        f"- **Duración objetivo:** {plan['duration_seconds']} s ({_format_mmss(plan['duration_seconds'])}) | **Planos:** {plan['total_shots']} x {plan['clip_seconds']}s | **Aspecto:** `{plan['aspect_ratio']}`",
-        f"- **Estudio objetivo:** {GOOGLE_FLOW_STUDIO_URL}",
+        f"- **Duración objetivo:** {plan['duration_seconds']} s ({_format_mmss(plan['duration_seconds'])}) | **Planos:** {plan['total_shots']} x {plan['clip_seconds']}s | **Aspecto:** `{plan['aspect_ratio']}`{render_suffix}",
+        f"- **Estudio objetivo:** {plan.get('studio_url') or GOOGLE_FLOW_STUDIO_URL}",
     ]
     if ca:
         lines.append(
@@ -1362,6 +1509,241 @@ def audit_film_continuity(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def repair_film_continuity(plan: dict[str, Any]) -> dict[str, Any]:
+    """Automatically repairs continuity defects detected by `audit_film_continuity` and re-audits the plan."""
+    before_audit = audit_film_continuity(plan)
+    before_score = int(before_audit.get("continuity_score") or 0)
+    shots = list(plan.get("shots") or [])
+    fixes: list[str] = []
+
+    if not shots:
+        plan["continuity_audit"] = before_audit
+        return {
+            "ok": False,
+            "before_score": before_score,
+            "after_score": before_score,
+            "fixed_count": 0,
+            "fixes_applied": fixes,
+            "continuity_audit": before_audit,
+        }
+
+    is_cinema_v2 = str(plan.get("schema_version") or "") == "2.0" or plan.get("project_type") == "cinema_film"
+    style_key = str(plan.get("style") or "").strip().lower()
+    preset = ALL_FLOW_STYLE_PRESETS.get(style_key) or (
+        CINEMA_STYLE_PRESETS["cinematic_live_action"] if is_cinema_v2 else ANIME_STYLE_PRESETS["cinematic_shinkai"]
+    )
+    arch = preset["archetype"]
+    cb = plan.get("character_bible")
+    if not isinstance(cb, dict):
+        cb = {}
+        plan["character_bible"] = cb
+
+    protag_en = str(cb.get("protagonist_en") or arch["protagonist_en"]).strip()
+    wardrobe_en = str(cb.get("wardrobe_en") or arch.get("wardrobe_en") or protag_en).strip()
+    env_en = str(cb.get("environment_en") or arch["environment_en"]).strip()
+    style_anchor = str(preset["style_anchor"])
+    palette_lock = str(preset["palette_lock"])
+    default_cam = str(
+        preset.get("camera_grammar")
+        or "40mm anamorphic steadicam push-in at 1.0 m/s settling cleanly into rest"
+    )
+    default_audio = str(
+        preset.get("audio_signature")
+        or "natural room-tone ambience, crisp spatialized footsteps, subtle theatrical low strings"
+    )
+
+    if not str(cb.get("character_sheet_prompt_en") or "").strip():
+        cb["character_sheet_prompt_en"] = (
+            f"{style_anchor}, multi-angle character turnaround reference sheet of {protag_en}, "
+            f"wearing {wardrobe_en}, front view, side profile, 85mm close-up, neutral backdrop, 4K"
+        )
+        fixes.append("Restaurado 'character_sheet_prompt_en' en character_bible.")
+
+    if not plan.get("ingredients"):
+        env_sheet = str(
+            cb.get("environment_sheet_prompt_en")
+            or f"{style_anchor}, wide establishing location plate of {env_en}"
+        )
+        style_sheet = str(
+            cb.get("style_lut_reference_prompt_en")
+            or f"{style_anchor}, calibrated color LUT frame, {palette_lock}"
+        )
+        plan["ingredients"] = [
+            {"handle": "@protagonist", "role": "character_sheet", "prompt_en": cb["character_sheet_prompt_en"]},
+            {"handle": "@location", "role": "environment_sheet", "prompt_en": env_sheet},
+            {"handle": "@style_lut", "role": "color_lut_sheet", "prompt_en": style_sheet},
+        ]
+        fixes.append("Restaurada lista base de ingredientes (@protagonist, @location, @style_lut).")
+
+    # 1. Opening Ingredients Lock on Shot 1
+    s1 = shots[0]
+    if str(s1.get("flow_mode") or "") != "Ingredients to Video":
+        old_fm = str(s1.get("flow_mode") or "")
+        s1["flow_mode"] = "Ingredients to Video"
+        if is_cinema_v2:
+            s1["transition_from_prev"] = "opening_poster_frame"
+            s1["audio_bridge"] = TRANSITION_PLAYBOOK["opening_poster_frame"]["audio_bridge"]
+        fixes.append(f"Plano 1: corregido flow_mode ('{old_fm}' -> 'Ingredients to Video').")
+
+    # 2, 3, 5, 6. Transition chain, anchors, style/protagonist locks, camera grammar, audio bridges
+    prev_act_trans = ""
+    transition_style = str(plan.get("transition_style") or "seamless_film")
+    for idx, sh in enumerate(shots):
+        s_num = int(sh.get("shot_number") or (idx + 1))
+        act_lbl = str(sh.get("act") or "Acto 2 · Tensión y Travesía")
+        fm = str(sh.get("flow_mode") or "")
+
+        if idx > 0 and (fm not in _VALID_FLOW_MODES or fm == "Text to Video"):
+            if is_cinema_v2:
+                new_fm, new_t = _select_cinema_transition(
+                    shot_idx=idx,
+                    total_shots=len(shots),
+                    act_lbl=act_lbl,
+                    prev_act=prev_act_trans,
+                    transition_style=transition_style,
+                )
+                sh["flow_mode"] = new_fm
+                sh["transition_from_prev"] = new_t
+                sh["audio_bridge"] = TRANSITION_PLAYBOOK[new_t]["audio_bridge"]
+            else:
+                sh["flow_mode"] = "Extend" if idx % 2 == 1 else "Jump to"
+            fixes.append(f"Plano {s_num}: corregido flow_mode ('{fm}' -> '{sh['flow_mode']}').")
+        prev_act_trans = act_lbl
+
+        if is_cinema_v2:
+            t_prev = str(sh.get("transition_from_prev") or "")
+            if t_prev not in TRANSITION_PLAYBOOK:
+                if idx == 0:
+                    t_new = "opening_poster_frame"
+                else:
+                    cur_fm = str(sh.get("flow_mode") or "")
+                    if cur_fm == "Extend":
+                        t_new = "continuous_extend"
+                    elif cur_fm == "Frames to Video":
+                        t_new = "frames_match_cut"
+                    elif cur_fm == "Jump to":
+                        t_new = "sound_j_cut_jump"
+                    else:
+                        sh["flow_mode"] = "Frames to Video"
+                        t_new = "frames_match_cut"
+                sh["transition_from_prev"] = t_new
+                sh["audio_bridge"] = TRANSITION_PLAYBOOK[t_new]["audio_bridge"]
+                fixes.append(f"Plano {s_num}: asignado transition_from_prev='{t_new}'.")
+
+            if not str(sh.get("end_frame_anchor") or "").strip():
+                framing = str(sh.get("framing") or "medium cinema framing")
+                sh["end_frame_anchor"] = f"@protagonist stabilized in {framing} at {env_en} (shot {s_num})"
+                fixes.append(f"Plano {s_num}: restaurado end_frame_anchor.")
+
+            if not str(sh.get("start_frame_anchor") or "").strip():
+                if idx == 0:
+                    sh["start_frame_anchor"] = (
+                        f"Opening Frame 0 Poster: @protagonist ({protag_en}) visibly lit at {env_en}"
+                    )
+                else:
+                    sh["start_frame_anchor"] = str(
+                        shots[idx - 1].get("end_frame_anchor") or f"Continuous frame anchor from shot {idx}"
+                    )
+                fixes.append(f"Plano {s_num}: restaurado start_frame_anchor.")
+
+        # Style / Medium & LUT + @protagonist lock
+        prompt_en = str(sh.get("veo_prompt_en") or "").strip()
+        has_style = "[Style:" in prompt_en or "[Medium & LUT:" in prompt_en
+        if not has_style:
+            style_prefix = (
+                f"[Medium & LUT: {style_anchor}; Color Lock: {palette_lock}]"
+                if is_cinema_v2
+                else f"[Style: {style_anchor}]"
+            )
+            prompt_en = f"{style_prefix} {prompt_en}".strip()
+            fixes.append(f"Plano {s_num}: inyectado bloque de estilo/LUT.")
+
+        has_ref = "@protagonist" in prompt_en or "@ReferenceLock" in prompt_en or "Ingredients Lock" in prompt_en
+        if not has_ref or (idx == 0 and "@protagonist" not in prompt_en):
+            ref_block = (
+                f"[Ingredients Lock: @protagonist ({protag_en}) inside @location ({env_en}) matching @style_lut]"
+            )
+            prompt_en = f"{prompt_en} {ref_block}".strip()
+            fixes.append(f"Plano {s_num}: inyectado bloqueo @protagonist.")
+
+        # Sealed camera grammar (no empty, no vague adjectives)
+        cam_str = str(sh.get("camera_move") or "").strip()
+        if not cam_str:
+            sh["camera_move"] = default_cam
+            fixes.append(f"Plano {s_num}: asignado movimiento de cámara concreto.")
+        elif _VAGUE_CAMERA_RE.search(cam_str):
+            lens = str(sh.get("lens_mm") or "40mm anamorphic").strip()
+            sh["camera_move"] = default_cam if "mm" in default_cam.lower() else f"{lens} {default_cam}"
+            fixes.append(f"Plano {s_num}: reemplazado lenguaje de cámara vago por especificación óptica concreta.")
+
+        if _VAGUE_CAMERA_RE.search(prompt_en):
+            prompt_en = _VAGUE_CAMERA_RE.sub("calibrated optical tracking shot", prompt_en)
+            fixes.append(f"Plano {s_num}: eliminados adjetivos vagos de cámara en veo_prompt_en.")
+
+        # Audio bridge continuity
+        audio_c = str(sh.get("audio_cues") or "").strip()
+        if not audio_c:
+            audio_c = default_audio
+            sh["audio_cues"] = audio_c
+            fixes.append(f"Plano {s_num}: restaurada pista audio_cues.")
+        if "[Audio:" not in prompt_en and "[Audio (" not in prompt_en:
+            bridge = str(sh.get("audio_bridge") or "continuous_bed")
+            prompt_en = f"{prompt_en} [Audio: ({bridge}) {audio_c}]".strip()
+            fixes.append(f"Plano {s_num}: inyectado bloque [Audio:] sincronizado.")
+
+        sh["veo_prompt_en"] = prompt_en
+
+    # Ensure at least one continuous bridge when len(shots) >= 3
+    if len(shots) >= 3 and not any(
+        str(s.get("flow_mode") or "") in ("Extend", "Frames to Video") for s in shots[1:]
+    ):
+        shots[1]["flow_mode"] = "Extend"
+        if is_cinema_v2:
+            shots[1]["transition_from_prev"] = "continuous_extend"
+            shots[1]["audio_bridge"] = TRANSITION_PLAYBOOK["continuous_extend"]["audio_bridge"]
+        fixes.append("Plano 2: añadido puente continuo 'Extend' para integridad de cadena.")
+
+    if is_cinema_v2:
+        for idx in range(len(shots) - 1):
+            shots[idx]["transition_to_next"] = str(
+                shots[idx + 1].get("transition_from_prev") or "continuous_extend"
+            )
+
+    # 4. Screen Direction 180-Degree Rule
+    prev_act_axis = ""
+    prev_dir = ""
+    for sh in shots:
+        s_num = int(sh.get("shot_number") or 0)
+        cur_act = str(sh.get("act") or "")
+        cur_dir = str(sh.get("screen_direction") or "").strip()
+        if cur_dir in ("left_to_right", "right_to_left"):
+            if cur_act == prev_act_axis and prev_dir and cur_dir != prev_dir:
+                if str(sh.get("transition_from_prev") or "") != "eye_line_match":
+                    sh["screen_direction"] = prev_dir
+                    p_en = str(sh.get("veo_prompt_en") or "")
+                    if cur_dir in p_en:
+                        sh["veo_prompt_en"] = p_en.replace(cur_dir, prev_dir)
+                    fixes.append(
+                        f"Plano {s_num}: restaurado eje de 180° ({cur_dir} -> {prev_dir}) en '{cur_act}'."
+                    )
+                    cur_dir = prev_dir
+            prev_act_axis = cur_act
+            prev_dir = cur_dir
+        else:
+            prev_act_axis = cur_act
+
+    after_audit = audit_film_continuity(plan)
+    plan["continuity_audit"] = after_audit
+    return {
+        "ok": bool(after_audit.get("ok")),
+        "before_score": before_score,
+        "after_score": int(after_audit.get("continuity_score") or 0),
+        "fixed_count": len(fixes),
+        "fixes_applied": fixes,
+        "continuity_audit": after_audit,
+    }
+
+
 def _safe_nonneg_int(val: Any, default: int = 0) -> int:
     try:
         num = float(val)
@@ -1456,7 +1838,7 @@ def build_anime_flow_production_plan(
     """Builds a creative multi-act Google Flow anime production plan and saves JSON + Markdown storyboard."""
     clean_topic = (topic or "Historia anime original cinematográfica").strip() or "Historia anime original cinematográfica"
     dur_s = max(16, min(600, _safe_nonneg_int(duration_seconds, 120) or 120))
-    clip_s = max(4, min(8, _safe_nonneg_int(clip_seconds, 8) or 8))
+    clip_s = max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, _safe_nonneg_int(clip_seconds, 8) or 8))
     total_shots = max(2, int(math.ceil(dur_s / float(clip_s))))
 
     chosen_style = (style or "auto").strip().lower()
@@ -1473,6 +1855,7 @@ def build_anime_flow_production_plan(
         character_notes=character_notes,
         audio_language=audio_language,
         is_cinema=False,
+        clip_seconds=clip_s,
     )
     fallback_data = _build_deterministic_creative_beats(
         topic=clean_topic,
@@ -1529,6 +1912,7 @@ def build_anime_flow_production_plan(
         "duration_seconds": dur_s,
         "clip_seconds": clip_s,
         "total_shots": len(shots),
+        "estimated_render_seconds": len(shots) * ESTIMATED_RENDER_SECONDS_PER_CLIP,
         "audio_language": audio_language,
         "creative_vision": cv,
         "character_bible": {
@@ -1644,33 +2028,35 @@ def _build_cinema_shots_list(
         )
         prev_end_anchor = end_anchor
 
-        shots.append(
-            {
-                "shot_number": i + 1,
-                "act": act_lbl,
-                "time_range_s": f"{_format_mmss(start_s)}-{_format_mmss(end_s)}",
-                "duration_s": max(4, end_s - start_s),
-                "title_es": str(b.get("title_es") or fb.get("title_es") or f"Plano {i + 1}"),
-                "flow_mode": flow_mode,
-                "transition_from_prev": trans_prev,
-                "transition_to_next": "final_fade_out_resolve",
-                "audio_bridge": audio_bridge,
-                "lens_mm": lens_mm,
-                "framing": framing,
-                "screen_direction": screen_direction,
-                "depth_layers": depth_layers,
-                "start_frame_anchor": shots[-1]["end_frame_anchor"] if shots else prev_end_anchor,
-                "end_frame_anchor": end_anchor,
-                "camera_move": cam,
-                "lighting_palette": light,
-                "audio_cues": audio_c,
-                "veo_prompt_en": veo_prompt_en,
-                "director_notes_es": str(b.get("director_notes_es") or fb.get("director_notes_es") or "Verificar consistencia de rostro, vestuario y encadenamiento."),
-                "status": "pending",
-                "attempts": 0,
-                "last_note": "",
-            }
-        )
+        shot_item: dict[str, Any] = {
+            "shot_number": i + 1,
+            "act": act_lbl,
+            "time_range_s": f"{_format_mmss(start_s)}-{_format_mmss(end_s)}",
+            "duration_s": max(4, end_s - start_s),
+            "title_es": str(b.get("title_es") or fb.get("title_es") or f"Plano {i + 1}"),
+            "flow_mode": flow_mode,
+            "transition_from_prev": trans_prev,
+            "transition_to_next": "final_fade_out_resolve",
+            "audio_bridge": audio_bridge,
+            "lens_mm": lens_mm,
+            "framing": framing,
+            "screen_direction": screen_direction,
+            "depth_layers": depth_layers,
+            "start_frame_anchor": shots[-1]["end_frame_anchor"] if shots else prev_end_anchor,
+            "end_frame_anchor": end_anchor,
+            "camera_move": cam,
+            "lighting_palette": light,
+            "audio_cues": audio_c,
+            "veo_prompt_en": veo_prompt_en,
+            "director_notes_es": str(b.get("director_notes_es") or fb.get("director_notes_es") or "Verificar consistencia de rostro, vestuario y encadenamiento."),
+            "status": "pending",
+            "attempts": 0,
+            "last_note": "",
+        }
+        cb_txt = str(b.get("custom_beat") or fb.get("custom_beat") or "").strip()
+        if cb_txt:
+            shot_item["custom_beat"] = cb_txt
+        shots.append(shot_item)
 
     for idx in range(len(shots) - 1):
         shots[idx]["transition_to_next"] = shots[idx + 1]["transition_from_prev"]
@@ -1691,6 +2077,7 @@ def build_cinema_flow_production_plan(
     character_notes: str = "",
     audio_language: str = "es",
     transition_style: str = "seamless_film",
+    custom_beats: list[str] | None = None,
     router: Any = None,
     sandbox: PathSandbox | None = None,
     output_root: str | Path | None = None,
@@ -1698,8 +2085,9 @@ def build_cinema_flow_production_plan(
     """Builds a feature-film consistent Google Flow production plan with seamless shot-to-shot transitions and continuity audit."""
     clean_topic = (topic or "Película cinematográfica original en Google Flow").strip() or "Película cinematográfica original en Google Flow"
     dur_s = max(16, min(600, _safe_nonneg_int(duration_seconds, 120) or 120))
-    clip_s = max(4, min(8, _safe_nonneg_int(clip_seconds, 8) or 8))
+    clip_s = max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, _safe_nonneg_int(clip_seconds, 8) or 8))
     total_shots = max(2, int(math.ceil(dur_s / float(clip_s))))
+    clean_custom_beats = [str(x).strip() for x in (custom_beats or []) if str(x).strip()]
 
     chosen_style = (style or "auto").strip().lower()
     if chosen_style not in ALL_FLOW_STYLE_PRESETS:
@@ -1720,6 +2108,8 @@ def build_cinema_flow_production_plan(
         character_notes=character_notes,
         audio_language=audio_language,
         is_cinema=True,
+        clip_seconds=clip_s,
+        custom_beats=clean_custom_beats,
     )
     fallback_data = _build_deterministic_cinema_beats(
         topic=clean_topic,
@@ -1727,6 +2117,7 @@ def build_cinema_flow_production_plan(
         preset=preset,
         character_notes=character_notes,
         audio_language=audio_language,
+        custom_beats=clean_custom_beats,
     )
 
     concept = llm_data or fallback_data
@@ -1785,8 +2176,10 @@ def build_cinema_flow_production_plan(
         "duration_seconds": dur_s,
         "clip_seconds": clip_s,
         "total_shots": len(shots),
+        "estimated_render_seconds": len(shots) * ESTIMATED_RENDER_SECONDS_PER_CLIP,
         "audio_language": audio_language,
         "transition_style": clean_trans,
+        "custom_beats": clean_custom_beats,
         "creative_vision": cv,
         "character_bible": {
             "protagonist_es": protag_es,
@@ -1976,6 +2369,10 @@ _FLOW_ACTION_SPECS: dict[str, tuple[str, str]] = {
         "Seleccionar la caja de prompt de Google Flow, pegar las instrucciones de dirección e iniciar generación",
         "Caja de prompt ('Crea un anuncio, un cortometraje o un moodboard', 'Describe tu escena' o prompt textarea) en Google Flow",
     ),
+    "attach_reference_clip": (
+        "Abrir '+' en la barra inferior de prompt de Google Flow y pulsar 'Agregar a la instrucción' para adjuntar el clip anterior como referencia visual ({value})",
+        "Botón '+' en la barra inferior de prompt de Google Flow (flow.google.com) para abrir las referencias y elegir 'Agregar a la instrucción' / 'Add to prompt'",
+    ),
     "add_to_scene": (
         "Agregar el clip recién generado al montaje en Scenebuilder",
         "Botón 'Add to scene' o 'Añadir a la escena' sobre la tarjeta de clip generado",
@@ -2016,6 +2413,7 @@ class GoogleFlowChromeDirector:
         self.capture_service = capture_service
         self.secrets = secrets
         self.event_bus = event_bus
+        self.last_studio_url: str = ""
 
     def _emit_cursor(self, state: str, *, x: int | None = None, y: int | None = None, label: str = "") -> None:
         if self.event_bus is None:
@@ -2045,6 +2443,7 @@ class GoogleFlowChromeDirector:
         target_url = url.strip() or GOOGLE_FLOW_STUDIO_URL
         if not target_url.startswith(("https://", "http://")):
             target_url = GOOGLE_FLOW_STUDIO_URL
+        self.last_studio_url = target_url
         existing = self._find_open_flow_window()
         if existing is not None and not force_open_url and not profile_hint.strip():
             focused = True if dry_run else focus_chrome_foreground()
@@ -2142,6 +2541,28 @@ class GoogleFlowChromeDirector:
                 )
                 if loc_m.get("ok") and loc_m.get("found"):
                     perform_click_at(int(loc_m["px"]), int(loc_m["py"]), action="click", event_bus=self.event_bus, label=value)
+        if act == "attach_reference_clip":
+            if grounding_override is None and api_key:
+                time.sleep(0.25)
+                cap_ref = self.capture_service.capture_screen(with_local_ocr=False)
+                if cap_ref.get("ok"):
+                    loc_ref = analyze_google_flow_screen(
+                        cap_ref.get("jpeg_bytes") or b"",
+                        int(cap_ref.get("width") or width),
+                        int(cap_ref.get("height") or height),
+                        goal="Pulsar 'Agregar a la instrucción' para adjuntar el clip anterior como referencia visual en flow.google.com",
+                        target_description="Opción 'Agregar a la instrucción' / 'Add to prompt' o miniatura del clip anterior dentro del menú '+'",
+                        api_key=api_key,
+                    )
+                    if loc_ref.get("ok") and loc_ref.get("found"):
+                        perform_click_at(
+                            int(loc_ref["px"]),
+                            int(loc_ref["py"]),
+                            action="click",
+                            event_bus=self.event_bus,
+                            label="Agregar a la instrucción",
+                        )
+            return "attach_reference_clip"
         return "click"
 
     def execute_action(
@@ -2256,7 +2677,11 @@ class GoogleFlowChromeDirector:
                     "element_label": label,
                     "target_xy": [px, py],
                     "thought": vision.get("thought", ""),
-                    "input_method": "clipboard_ctrl_v" if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text else "click",
+                    "input_method": (
+                        "clipboard_ctrl_v"
+                        if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text
+                        else ("attach_reference_clip" if act == "attach_reference_clip" else "click")
+                    ),
                 }
 
             perform_click_at(px, py, action="click", event_bus=self.event_bus, label=label)
@@ -2325,6 +2750,19 @@ class GoogleFlowChromeDirector:
                     "paused_for_user": True,
                     "page_state": last_state,
                     "reason": "Se detectó login o verificación humana en Chrome durante la espera.",
+                }
+            if last_state == "error_banner":
+                return {
+                    "ok": False,
+                    "action": "wait_for_render",
+                    "render_completed": False,
+                    "page_state": "error_banner",
+                    "policy_error": True,
+                    "error": str(
+                        vis.get("thought")
+                        or vis.get("notes")
+                        or "Google Flow mostró un error_banner de política durante la generación."
+                    ),
                 }
             if not vis.get("render_in_progress") and last_state in ("clip_ready", "scenebuilder", "project_editor"):
                 return {
@@ -2470,6 +2908,77 @@ class GoogleFlowProductionManager:
             "completed_shots": plan["completed_shots"],
         }
 
+    def _is_flow_2026_surface(self, plan: dict[str, Any]) -> bool:
+        studio_url = str(
+            plan.get("studio_url") or getattr(self.director, "last_studio_url", "") or ""
+        ).strip().lower()
+        return (
+            "flow.google.com" in studio_url
+            or "flow.google/" in studio_url
+            or studio_url.rstrip("/") == "https://flow.google"
+            or bool(plan.get("chain_reference_clips"))
+        )
+
+    def _submit_and_wait_with_policy_fallback(
+        self,
+        *,
+        plan: dict[str, Any],
+        sh: dict[str, Any],
+        step_act: str,
+        prompt_text: str,
+        dry_run: bool,
+        grounding_override: dict[str, Any] | str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+        act_res = self.director.execute_action(
+            step_act,
+            prompt_text=prompt_text,
+            dry_run=dry_run,
+            grounding_override=grounding_override,
+        )
+        if act_res.get("paused_for_user"):
+            return act_res, None, False
+
+        wait_res: dict[str, Any] | None = None
+        needs_policy_fallback = str(act_res.get("page_state") or "") == "error_banner"
+        if act_res.get("ok") and not needs_policy_fallback:
+            wait_res = self.director.execute_action(
+                "wait_for_render",
+                max_wait_s=120.0,
+                dry_run=dry_run,
+                grounding_override=grounding_override,
+            )
+            if str(wait_res.get("page_state") or "") == "error_banner":
+                needs_policy_fallback = True
+
+        if not needs_policy_fallback:
+            return act_res, wait_res, False
+
+        safe_prompt = _build_copyright_safe_visual_prompt(prompt_text)
+        sh["policy_fallback_used"] = True
+        sh["veo_prompt_safe_en"] = safe_prompt
+        self._emit_progress(
+            "running",
+            plan,
+            f"Plano {sh.get('shot_number')}: detectado error_banner de política; reintentando con prompt visual seguro.",
+        )
+        retry_act = self.director.execute_action(
+            step_act,
+            prompt_text=safe_prompt,
+            dry_run=dry_run,
+            grounding_override=grounding_override,
+        )
+        if retry_act.get("paused_for_user"):
+            return retry_act, None, True
+        if not retry_act.get("ok") or str(retry_act.get("page_state") or "") == "error_banner":
+            return retry_act, None, True
+        retry_wait = self.director.execute_action(
+            "wait_for_render",
+            max_wait_s=120.0,
+            dry_run=dry_run,
+            grounding_override=grounding_override,
+        )
+        return retry_act, retry_wait, True
+
     def _execute_single_shot(
         self,
         plan: dict[str, Any],
@@ -2486,6 +2995,7 @@ class GoogleFlowProductionManager:
 
         flow_mode = str(sh.get("flow_mode") or "Ingredients to Video")
         needs_add_to_scene = False
+        is_flow_2026 = self._is_flow_2026_surface(plan)
         if s_num == 1 or flow_mode in ("Frames to Video", "Ingredients to Video"):
             sel_res = self.director.execute_action(
                 "select_mode",
@@ -2495,6 +3005,15 @@ class GoogleFlowProductionManager:
             )
             if sel_res.get("paused_for_user"):
                 return self._pause_for_user(plan, sel_res, shot=sh)
+            if flow_mode == "Frames to Video" and s_num > 1 and is_flow_2026:
+                attach_res = self.director.execute_action(
+                    "attach_reference_clip",
+                    value=str(sh.get("start_frame_anchor") or "clip anterior"),
+                    dry_run=dry_run,
+                    grounding_override=grounding_override,
+                )
+                if attach_res.get("paused_for_user"):
+                    return self._pause_for_user(plan, attach_res, shot=sh)
             step_act = "submit_prompt"
             needs_add_to_scene = True
         elif flow_mode == "Extend":
@@ -2505,8 +3024,10 @@ class GoogleFlowProductionManager:
             step_act = "submit_prompt"
             needs_add_to_scene = True
 
-        act_res = self.director.execute_action(
-            step_act,
+        act_res, wait_res, policy_retried = self._submit_and_wait_with_policy_fallback(
+            plan=plan,
+            sh=sh,
+            step_act=step_act,
             prompt_text=str(sh.get("veo_prompt_en") or ""),
             dry_run=dry_run,
             grounding_override=grounding_override,
@@ -2514,9 +3035,9 @@ class GoogleFlowProductionManager:
         if act_res.get("paused_for_user"):
             return self._pause_for_user(plan, act_res, shot=sh)
 
-        if not act_res.get("ok"):
+        if not act_res.get("ok") or str(act_res.get("page_state") or "") == "error_banner":
             sh["status"] = "failed"
-            sh["attempts"] = int(sh.get("attempts") or 0) + 1
+            sh["attempts"] = int(sh.get("attempts") or 0) + (2 if policy_retried else 1)
             sh["last_note"] = str(act_res.get("error") or "Error ejecutando plano en Chrome.")
             plan["production_status"] = "paused_error"
             self._save_plan(plan)
@@ -2529,17 +3050,11 @@ class GoogleFlowProductionManager:
                 "plan_path": plan["plan_path"],
             }
 
-        wait_res = self.director.execute_action(
-            "wait_for_render",
-            max_wait_s=120.0,
-            dry_run=dry_run,
-            grounding_override=grounding_override,
-        )
-        if not wait_res.get("ok"):
+        if wait_res is None or not wait_res.get("ok"):
             sh["status"] = "failed"
-            sh["attempts"] = int(sh.get("attempts") or 0) + 1
-            sh["last_note"] = str(wait_res.get("reason") or wait_res.get("error") or "Render incompleto")
-            plan["production_status"] = "paused_needs_login" if wait_res.get("paused_for_user") else "paused_error"
+            sh["attempts"] = int(sh.get("attempts") or 0) + (2 if policy_retried else 1)
+            sh["last_note"] = str((wait_res or {}).get("reason") or (wait_res or {}).get("error") or "Render incompleto")
+            plan["production_status"] = "paused_needs_login" if (wait_res or {}).get("paused_for_user") else "paused_error"
             self._save_plan(plan)
             self._emit_progress(plan["production_status"], plan, sh["last_note"])
             return {"ok": False, "status": plan["production_status"], "error": sh["last_note"], "plan_path": plan["plan_path"]}
@@ -2554,8 +3069,9 @@ class GoogleFlowProductionManager:
                 return self._pause_for_user(plan, add_res, shot=sh)
 
         sh["status"] = "completed"
-        sh["attempts"] = int(sh.get("attempts") or 0) + 1
-        sh["last_note"] = f"Generado vía {flow_mode}/{step_act} ({act_res.get('input_method', 'ok')})"
+        sh["attempts"] = int(sh.get("attempts") or 0) + (2 if policy_retried else 1)
+        fallback_note = " [copyright-safe fallback]" if policy_retried else ""
+        sh["last_note"] = f"Generado vía {flow_mode}/{step_act} ({act_res.get('input_method', 'ok')}){fallback_note}"
         self._save_plan(plan)
         self._emit_progress("running", plan, f"Plano {s_num}/{total_shots} completado en Scenebuilder.")
         return None
@@ -2571,7 +3087,11 @@ class GoogleFlowProductionManager:
         grounding_override: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         try:
-            open_res = self.director.open_studio(profile_hint=profile_hint, dry_run=dry_run)
+            open_res = self.director.open_studio(
+                url=str(plan.get("studio_url") or GOOGLE_FLOW_STUDIO_URL),
+                profile_hint=profile_hint,
+                dry_run=dry_run,
+            )
             if not open_res.get("ok"):
                 plan["production_status"] = "failed"
                 self._save_plan(plan)
@@ -2749,6 +3269,9 @@ class GoogleFlowProductionManager:
                 "total_shots": plan.get("total_shots"),
                 "current_shot": plan.get("current_shot"),
                 "duration_seconds": plan.get("duration_seconds"),
+                "clip_seconds": plan.get("clip_seconds"),
+                "estimated_render_seconds": plan.get("estimated_render_seconds"),
+                "studio_url": plan.get("studio_url"),
                 "continuity_audit": plan.get("continuity_audit"),
                 "plan_path": plan.get("plan_path"),
                 "storyboard_path": plan.get("storyboard_path"),
@@ -2772,6 +3295,25 @@ class GoogleFlowProductionManager:
             "title": plan.get("title"),
             "plan_path": plan.get("plan_path"),
             **audit,
+        }
+
+    def repair_project_continuity(self, project: str = "") -> dict[str, Any]:
+        """Loads the specified (or latest) Google Flow project, runs `repair_film_continuity`, saves and returns report."""
+        plan = self._load_plan(project)
+        if plan is None:
+            return {
+                "ok": False,
+                "action": "repair_continuity",
+                "error": "No se encontró ningún proyecto Google Flow para reparar continuidad.",
+            }
+        repair_res = repair_film_continuity(plan)
+        self._save_plan(plan)
+        return {
+            "action": "repair_continuity",
+            "project_slug": plan.get("project_slug"),
+            "title": plan.get("title"),
+            "plan_path": plan.get("plan_path"),
+            **repair_res,
         }
 
     def cancel_active(self) -> dict[str, Any]:
@@ -2841,6 +3383,8 @@ class GoogleFlowProductionManager:
                         "title": data.get("title"),
                         "style_label": data.get("style_label"),
                         "duration_seconds": data.get("duration_seconds"),
+                        "clip_seconds": data.get("clip_seconds"),
+                        "estimated_render_seconds": data.get("estimated_render_seconds"),
                         "completed_shots": data.get("completed_shots"),
                         "total_shots": data.get("total_shots"),
                         "production_status": data.get("production_status"),
@@ -3001,7 +3545,8 @@ def register_google_flow_tools(
         parser = parse_cinema_request_params if is_cinema else parse_anime_request_params
         parsed = parser(topic) if not args.get("duration_seconds") else {}
         dur_s = int(args.get("duration_seconds") or parsed.get("duration_seconds") or 120)
-        clip_s = int(args.get("clip_seconds") or 8)
+        inferred_clip = parsed.get("clip_seconds") if parsed else (_infer_clip_seconds(topic) if is_cinema else 8)
+        clip_s = int(args.get("clip_seconds") or inferred_clip or 8)
         style = str(args.get("style") or parsed.get("style") or "auto")
         aspect = str(args.get("aspect_ratio") or parsed.get("aspect_ratio") or "16:9")
         mode = str(args.get("mode") or parsed.get("mode") or "automate").strip().lower()
@@ -3014,6 +3559,14 @@ def register_google_flow_tools(
         output_root = args.get("output_root")
         resolved_topic = str(parsed.get("topic") or topic) if not args.get("duration_seconds") else topic
 
+        raw_custom_beats = args.get("custom_beats")
+        custom_beats_list: list[str] | None = None
+        if isinstance(raw_custom_beats, (list, tuple)):
+            cleaned_cb = [str(item).strip() for item in raw_custom_beats if str(item).strip()]
+            custom_beats_list = cleaned_cb or None
+        elif isinstance(raw_custom_beats, str) and raw_custom_beats.strip():
+            custom_beats_list = [seg.strip() for seg in re.split(r"[\n|;]+", raw_custom_beats) if seg.strip()] or None
+
         if is_cinema:
             transition_style = str(args.get("transition_style") or parsed.get("transition_style") or "seamless_film")
             plan = build_cinema_flow_production_plan(
@@ -3025,6 +3578,7 @@ def register_google_flow_tools(
                 character_notes=str(args.get("character_notes") or ""),
                 audio_language=str(args.get("audio_language") or "es"),
                 transition_style=transition_style,
+                custom_beats=custom_beats_list,
                 router=router,
                 sandbox=sandbox,
                 output_root=output_root,
@@ -3060,7 +3614,9 @@ def register_google_flow_tools(
                 "style": plan["style"],
                 "style_label": plan["style_label"],
                 "duration_seconds": plan["duration_seconds"],
+                "clip_seconds": plan["clip_seconds"],
                 "total_shots": plan["total_shots"],
+                "estimated_render_seconds": plan["estimated_render_seconds"],
                 "creative_vision": plan["creative_vision"],
                 "character_bible": plan["character_bible"],
                 "plan_path": plan["plan_path"],
@@ -3083,7 +3639,9 @@ def register_google_flow_tools(
             "creative_vision": plan["creative_vision"],
             "style_label": plan["style_label"],
             "duration_seconds": plan["duration_seconds"],
+            "clip_seconds": plan["clip_seconds"],
             "total_shots": plan["total_shots"],
+            "estimated_render_seconds": plan["estimated_render_seconds"],
             "plan_path": plan["plan_path"],
             "storyboard_path": plan["storyboard_path"],
             **extra_meta,
@@ -3175,6 +3733,8 @@ def register_google_flow_tools(
             )
         if act == "audit_continuity":
             return manager.audit_project_continuity(proj)
+        if act == "repair_continuity":
+            return manager.repair_project_continuity(proj)
         if act in ("install_skill", "playbook", "manual"):
             inst = install_google_flow_anime_skill(hermes, learning) if act == "install_skill" else {}
             return {
@@ -3253,6 +3813,7 @@ def register_google_flow_tools(
                 "style": "string",
                 "aspect_ratio": "string",
                 "transition_style": "string",
+                "custom_beats": "array",
                 "mode": "string",
                 "character_notes": "string",
                 "audio_language": "string",
@@ -3294,8 +3855,8 @@ def register_google_flow_tools(
         ToolSpec(
             name="google_flow_project_control",
             description=(
-                "Consulta progreso, lista, pausa, reanuda, edita un plano específico, audita continuidad o carga "
-                "el manual experto de proyectos cinematográficos y anime en Google Flow."
+                "Consulta progreso, lista, pausa, reanuda, edita un plano específico, audita o repara continuidad "
+                "o carga el manual experto de proyectos cinematográficos y anime en Google Flow."
             ),
             risk_level=RiskLevel.R1,
             side_effects=["google_flow_project_state"],

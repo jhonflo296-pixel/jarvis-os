@@ -235,6 +235,29 @@ _GF_ANIME_HINT_RE = re.compile(r"\b(?:anime|sakuga|shonen|shinkai|ghibli|seinen|
 _GF_MOVIE_ANIME_PHRASE_RE = re.compile(
     r"\b(?:estilo\s+anime|un\s+anime|una\s+pelicula|un\s+cortometraje|pelicula\s+de\s+anime|pelicula\s+anime|video\s+estilo\s+anime)\b"
 )
+_GF_VIDEO_DURATION_HINT_RE = re.compile(
+    r"\b(?:video|videos|corto|cortometraje|pelicula|trailer|clip)\b"
+    r"(?:[^.,;!?]{0,40})\b(?:"
+    r"(?:\d+(?:[.,]\d+)?|un|uno|una|dos|tres|cuatro|cinco)\s*(?:minuto|minutos|min|segundo|segundos|seg)\b"
+    r"|\d+\s*s\b"
+    r"|medio\s+minuto\b"
+    r"|minuto\s+y\s+medio\b"
+    r")"
+)
+_GF_VIDEO_REQUEST_VERB_RE = re.compile(
+    r"\b(?:quiero|hazme|haz|hacer|crea|creame|crear|genera|generame|generar|"
+    r"produce|producir|dirige|dirigir|prepara|armame|arma|disena|planifica|necesito)\b"
+)
+_GF_NUMERIC_MINUTE_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:minuto|minutos|min)\b")
+_GF_WORD_MINUTE_HALF_RE = re.compile(r"\b(?:un\s+)?minuto\s+y\s+medio\b", flags=re.IGNORECASE)
+_GF_WORD_HALF_MINUTE_RE = re.compile(r"\bmedio\s+minuto\b", flags=re.IGNORECASE)
+_GF_WORD_ONE_MINUTE_RE = re.compile(r"\bun\s+minuto\b", flags=re.IGNORECASE)
+_GF_WORD_MINUTES_MAP_RE = re.compile(r"\b(dos|tres|cuatro|cinco)\s+minutos\b", flags=re.IGNORECASE)
+_GF_NATURAL_LEAD_VERB_RE = re.compile(
+    r"^(\s*(?:por\s+favor\s+)?(?:(?:nova|jarvis)[,\s]+)?)(?:quiero|hazme|creame|generame|armame|necesito)\s+",
+    flags=re.IGNORECASE,
+)
+_SPANISH_MINUTES_WORDS: dict[str, int] = {"dos": 2, "tres": 3, "cuatro": 4, "cinco": 5}
 _ORGANIZE_VERB_RE = re.compile(r"\b(?:organiza|organizar)\b")
 _OPEN_DOC_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|muestrame)\b")
 _OPEN_DOC_EXCLUDE_RE = re.compile(r"\b(?:genera|crea|escribe|haz|redacta|elabora|carpeta)\b")
@@ -296,7 +319,7 @@ class LocalHeuristicPlannerProvider:
     _NON_SPLIT_PREFIXES = (
         "aprende", "capta", "captura", "recuerda siempre", "guarda esta regla",
         "ten en cuenta", "crea una skill", "crea skill", "mejora la skill", "parcha la skill",
-        "genera un video", "crea un video", "haz un video", "produce un video",
+        "genera un video", "crea un video", "haz un video", "hazme un video", "quiero un video", "produce un video",
     )
     _WEB_SITE_PATTERNS: tuple[tuple[str, str], ...] = (
         ("tradingview", "https://www.tradingview.com/chart/"),
@@ -908,7 +931,9 @@ class LocalHeuristicPlannerProvider:
             elif "vision" in f_unq or "pantalla" in f_unq or "pestana" in f_unq:
                 role, tool_name, tool_args = "vision", "get_instant_active_tab", {}
             elif any(k in f_unq for k in ("google flow", "director de cine", "directora de cine", "pelicula", "cortometraje", "transiciones")):
-                if "audita" in f_unq or "continuidad" in f_unq:
+                if any(w in f_unq for w in ("repara", "corrige", "arregla")) and ("continuidad" in f_unq or "transiciones" in f_unq):
+                    role, tool_name, tool_args = "google_flow_director", "google_flow_project_control", {"action": "repair_continuity"}
+                elif "audita" in f_unq or "continuidad" in f_unq:
                     role, tool_name, tool_args = "google_flow_director", "google_flow_project_control", {"action": "audit_continuity"}
                 else:
                     role, tool_name, tool_args = (
@@ -1391,10 +1416,59 @@ class LocalHeuristicPlannerProvider:
 
         return None
 
+    @staticmethod
+    def _normalize_flow_duration_request(goal_text: str, folded_unquoted: str) -> tuple[str, int | None]:
+        """Normalizes natural Spanish video request phrasing and word-based durations ('un minuto' -> '1 minuto')."""
+        norm = _GF_NATURAL_LEAD_VERB_RE.sub(r"\1crea ", goal_text)
+        explicit_dur: int | None = None
+        if not _GF_NUMERIC_MINUTE_RE.search(folded_unquoted):
+            if _GF_WORD_MINUTE_HALF_RE.search(folded_unquoted):
+                norm = _GF_WORD_MINUTE_HALF_RE.sub("1.5 minutos", norm)
+                explicit_dur = 90
+            elif _GF_WORD_HALF_MINUTE_RE.search(folded_unquoted):
+                norm = _GF_WORD_HALF_MINUTE_RE.sub("30 segundos", norm)
+                explicit_dur = 30
+            elif _GF_WORD_ONE_MINUTE_RE.search(folded_unquoted):
+                norm = _GF_WORD_ONE_MINUTE_RE.sub("1 minuto", norm)
+                explicit_dur = 60
+            else:
+                m_wm = _GF_WORD_MINUTES_MAP_RE.search(folded_unquoted)
+                if m_wm:
+                    word_mins = _SPANISH_MINUTES_WORDS[m_wm.group(1).lower()]
+                    norm = _GF_WORD_MINUTES_MAP_RE.sub(f"{word_mins} minutos", norm)
+                    explicit_dur = word_mins * 60
+        return norm, explicit_dur
+
     def _plan_google_flow_anime(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
         f_unq = ctx.folded_unquoted
         goal_text = ctx.goal_text
         p = ctx.step_prefix
+
+        if any(
+            k in f_unq
+            for k in (
+                "repara continuidad",
+                "repara la continuidad",
+                "corrige continuidad",
+                "corrige la continuidad",
+                "arregla transiciones",
+                "arregla la continuidad",
+                "repara transiciones",
+                "corrige transiciones",
+            )
+        ) or (
+            any(v in f_unq for v in ("repara", "corrige", "arregla"))
+            and "continuidad" in f_unq
+            and any(g in f_unq for g in ("google flow", "pelicula", "video", "escena", "transiciones", "proyecto"))
+        ):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Reparar continuidad cinematográfica y transiciones en Google Flow",
+                "tool_name": "google_flow_project_control",
+                "arguments": {"action": "repair_continuity"},
+                "expected_outcome": "Continuidad cinematográfica reparada y re-auditada en Google Flow",
+                "idempotent": False,
+            }]
 
         if any(
             k in f_unq
@@ -1507,7 +1581,10 @@ class LocalHeuristicPlannerProvider:
             and bool(_GF_ANIME_HINT_RE.search(f_unq))
             and not any(c in f_unq for c in ("pelicula", "consistente", "transiciones impecables"))
         ):
-            parsed_gf = parse_anime_request_params(goal_text)
+            norm_anime, explicit_anime_dur = self._normalize_flow_duration_request(goal_text, f_unq)
+            parsed_gf = parse_anime_request_params(norm_anime)
+            if explicit_anime_dur is not None:
+                parsed_gf["duration_seconds"] = explicit_anime_dur
             return [{
                 "step_id": f"{p}1",
                 "title": f"Dirigir anime en Google Flow ({parsed_gf['duration_seconds']}s, {parsed_gf['style']})",
@@ -1516,6 +1593,18 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Guion creativo multi-acto guardado y dirección/automatización en Google Flow ejecutada",
                 "idempotent": False,
             }]
+
+        has_natural_duration_video = (
+            any(w in f_unq for w in ("video", "corto", "cortometraje", "pelicula", "trailer", "clip"))
+            and bool(_GF_VIDEO_DURATION_HINT_RE.search(f_unq))
+            and (
+                bool(_GF_VIDEO_REQUEST_VERB_RE.search(f_unq))
+                or not any(
+                    w in f_unq
+                    for w in ("abre", "abrir", "busca", "buscar", "reproduce", "mira", "ver", "youtube", "borra", "elimina")
+                )
+            )
+        )
 
         if (
             any(
@@ -1537,6 +1626,7 @@ class LocalHeuristicPlannerProvider:
                     "video estilo anime",
                 )
             )
+            or has_natural_duration_video
             or (
                 bool(_GF_CINEMA_VERB_RE.search(f_unq))
                 and bool(_GF_MOVIE_ANIME_PHRASE_RE.search(f_unq))
@@ -1547,7 +1637,10 @@ class LocalHeuristicPlannerProvider:
                 and bool(_GF_CINEMA_NOUN_RE.search(f_unq))
             )
         ):
-            parsed_cine = parse_cinema_request_params(goal_text)
+            norm_cine, explicit_cine_dur = self._normalize_flow_duration_request(goal_text, f_unq)
+            parsed_cine = parse_cinema_request_params(norm_cine)
+            if explicit_cine_dur is not None:
+                parsed_cine["duration_seconds"] = explicit_cine_dur
             return [{
                 "step_id": f"{p}1",
                 "title": f"Dirigir cine en Google Flow ({parsed_cine['duration_seconds']}s, {parsed_cine['style']})",

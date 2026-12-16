@@ -112,6 +112,36 @@ def _should_verify_question_online(text: str) -> bool:
     return False
 
 
+def _format_flow_eta(out: dict[str, Any]) -> str:
+    """Formats a realistic Google Flow render ETA (~35s/clip) concisely without inflated numbers."""
+    total_raw = out.get("total_shots")
+    completed_raw = out.get("completed_shots")
+    total_shots = int(total_raw) if isinstance(total_raw, (int, float)) and int(total_raw) > 0 else 0
+    completed = int(completed_raw) if isinstance(completed_raw, (int, float)) and int(completed_raw) >= 0 else None
+    est_raw = out.get("estimated_render_seconds")
+    est_s = 0
+    if total_shots > 0 and completed is not None:
+        rem = max(0, total_shots - completed)
+        if rem == 0:
+            return ""
+        if isinstance(est_raw, (int, float)) and est_raw > 0:
+            est_s = int(round((float(est_raw) / float(total_shots)) * rem))
+        else:
+            est_s = rem * 35
+    elif isinstance(est_raw, (int, float)) and est_raw > 0:
+        est_s = int(round(float(est_raw)))
+    elif total_shots > 0:
+        est_s = total_shots * 35
+    if est_s <= 0:
+        return ""
+    if est_s < 60:
+        return f"~{est_s}s"
+    mins, secs = divmod(est_s, 60)
+    if secs == 0:
+        return f"~{mins} min"
+    return f"~{mins}m {secs:02d}s"
+
+
 def _format_mission_results(task: TaskState) -> str:
     """Synthesizes key verified outputs from `task.step_results` into a readable 2-5 line summary."""
     lines: list[str] = []
@@ -349,6 +379,18 @@ def _format_mission_results(task: TaskState) -> str:
             )
         elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
             lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
+        elif out.get("action") == "repair_continuity" and "before_score" in out and "after_score" in out:
+            slug = out.get("project_slug") or "activo"
+            fixed = int(out.get("fixed_count") or 0)
+            ca = out.get("continuity_audit") if isinstance(out.get("continuity_audit"), dict) else {}
+            grade = ca.get("grade") or out.get("grade") or ""
+            grade_suffix = f" ({grade})" if grade else ""
+            lines.append(
+                f"Reparación Continuidad Google Flow [{slug}]: {out['before_score']}/100 -> {out['after_score']}/100{grade_suffix} | {fixed} correcciones aplicadas."
+            )
+            fixes = [str(f) for f in (out.get("fixes_applied") or []) if str(f).strip()]
+            if fixes:
+                lines.append("Correcciones: " + "; ".join(fixes[:2]))
         elif out.get("action") == "audit_continuity" and "continuity_score" in out:
             ts = out.get("transition_summary") or {}
             t_str = ", ".join(f"{k}={v}" for k, v in ts.items()) if ts else "sin planos"
@@ -363,8 +405,12 @@ def _format_mission_results(task: TaskState) -> str:
             tag = "Google Flow Cine" if is_cine else "Google Flow Anime"
             ca = out.get("continuity_audit") if isinstance(out.get("continuity_audit"), dict) else None
             cont_suffix = f" | continuidad={ca.get('continuity_score')}/100" if ca else ""
+            eta_lbl = _format_flow_eta(out)
+            eta_suffix = f" | ETA {eta_lbl}" if eta_lbl else ""
+            clip_s = out.get("clip_seconds")
+            clip_suffix = f", {int(clip_s)}s/clip" if isinstance(clip_s, (int, float)) and int(clip_s) > 0 else ""
             lines.append(
-                f"{tag} [{out['project_slug']}]: {out.get('total_shots')} planos ({out.get('duration_seconds')}s, {out.get('style_label')}){cont_suffix} | estado={st_lbl}. Guion: '{out['storyboard_path']}'."
+                f"{tag} [{out['project_slug']}]: {out.get('total_shots')} planos ({out.get('duration_seconds')}s{clip_suffix}, {out.get('style_label')}){cont_suffix}{eta_suffix} | estado={st_lbl}. Guion: '{out['storyboard_path']}'."
             )
             cv = out.get("creative_vision") or {}
             if cv.get("premisa_es"):
@@ -374,8 +420,10 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(f"Google Flow Chrome [{out['action']}] (estado={out['page_state']}): {str(note)[:180]}")
         elif "active_worker" in out and "project" in out:
             pj = out.get("project") or {}
+            eta_lbl = _format_flow_eta(pj)
+            eta_suffix = f", ETA {eta_lbl}" if eta_lbl else ""
             lines.append(
-                f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')})"
+                f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')}{eta_suffix})"
             )
         elif "results" in out and "query" in out and isinstance(out.get("results"), list):
             top = (out.get("results") or [{}])[0] if out.get("results") else {}

@@ -40,6 +40,16 @@ ALLOWED_PROPOSAL_STATUS_FILTERS: frozenset[str] = frozenset({
     "rolled_back_on_verification_failure",
 })
 
+ALLOWED_GOOGLE_FLOW_CONTROL_ACTIONS: frozenset[str] = frozenset({
+    "status",
+    "pause",
+    "resume",
+    "list",
+    "audit_continuity",
+    "repair_continuity",
+    "edit_shot",
+})
+
 
 class MissionSubmit(BaseModel):
     text: str
@@ -292,6 +302,19 @@ class GoogleFlowProduceBody(BaseModel):
 
 class GoogleFlowAuditBody(BaseModel):
     project: str = ""
+
+
+class GoogleFlowControlBody(BaseModel):
+    action: str = "status"
+    project: str = ""
+    shot_number: int | None = None
+    new_direction: str = ""
+    new_flow_mode: str = ""
+    max_shots: int | None = None
+    profile_hint: str = ""
+    auto_export: bool = False
+    dry_run: bool = False
+    run_in_background: bool = True
 
 
 class CognitionAuditBody(BaseModel):
@@ -1361,6 +1384,43 @@ def _register_voice_routes(app: FastAPI, runtime: JarvisRuntime, auth_dep: Any) 
         return {"ok": True, "action": "list", "entries": runtime.voice.pronunciation.list_entries()}
 
 
+def _validate_google_flow_control_body(body: GoogleFlowControlBody) -> dict[str, Any]:
+    action = (body.action or "").strip().lower()
+    if action not in ALLOWED_GOOGLE_FLOW_CONTROL_ACTIONS:
+        valid = ", ".join(sorted(ALLOWED_GOOGLE_FLOW_CONTROL_ACTIONS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Acción de Google Flow no soportada: '{body.action}'. Acciones válidas: {valid}.",
+        )
+    if body.max_shots is not None and body.max_shots < 1:
+        raise HTTPException(status_code=400, detail="'max_shots' debe ser >= 1.")
+
+    args: dict[str, Any] = {
+        "action": action,
+        "project": (body.project or "").strip(),
+    }
+    if action == "edit_shot":
+        if body.shot_number is not None and body.shot_number < 1:
+            raise HTTPException(status_code=400, detail="'shot_number' debe ser >= 1.")
+        if not (body.new_direction or "").strip() and not (body.new_flow_mode or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Se requiere 'new_direction' o 'new_flow_mode' para 'edit_shot'.",
+            )
+        args["shot_number"] = int(body.shot_number or 1)
+        args["new_direction"] = (body.new_direction or "").strip()
+        args["new_flow_mode"] = (body.new_flow_mode or "").strip()
+    elif action == "resume":
+        if body.max_shots is not None:
+            args["max_shots"] = int(body.max_shots)
+        if (body.profile_hint or "").strip():
+            args["profile_hint"] = body.profile_hint.strip()
+        args["auto_export"] = bool(body.auto_export)
+        args["dry_run"] = bool(body.dry_run)
+        args["run_in_background"] = bool(body.run_in_background)
+    return args
+
+
 def _register_google_flow_routes(app: FastAPI, runtime: JarvisRuntime, auth_dep: Any) -> None:
     @app.post("/v1/studio/google-flow/produce", dependencies=[auth_dep])
     def studio_google_flow_produce(body: GoogleFlowProduceBody) -> dict[str, Any]:
@@ -1393,7 +1453,26 @@ def _register_google_flow_routes(app: FastAPI, runtime: JarvisRuntime, auth_dep:
             runtime,
             task_id="api_google_flow_audit",
             tool_name="google_flow_project_control",
-            arguments={"action": "audit_continuity", "project": body.project},
+            arguments={"action": "audit_continuity", "project": body.project.strip()},
+        )
+
+    @app.post("/v1/studio/google-flow/repair-continuity", dependencies=[auth_dep])
+    def studio_google_flow_repair_continuity(body: GoogleFlowAuditBody) -> dict[str, Any]:
+        return _execute_api_tool(
+            runtime,
+            task_id="api_google_flow_repair",
+            tool_name="google_flow_project_control",
+            arguments={"action": "repair_continuity", "project": body.project.strip()},
+        )
+
+    @app.post("/v1/studio/google-flow/control", dependencies=[auth_dep])
+    def studio_google_flow_control(body: GoogleFlowControlBody) -> dict[str, Any]:
+        args = _validate_google_flow_control_body(body)
+        return _execute_api_tool(
+            runtime,
+            task_id="api_google_flow_control",
+            tool_name="google_flow_project_control",
+            arguments=args,
         )
 
     @app.get("/v1/studio/google-flow/projects", dependencies=[auth_dep])

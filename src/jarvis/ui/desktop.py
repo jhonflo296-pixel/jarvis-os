@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import html
+import json
 import os
 import queue
 import sys
@@ -12,12 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QGuiApplication, QIcon
+from PySide6.QtGui import QFont, QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QSystemTrayIcon,
@@ -47,7 +50,14 @@ from jarvis.tools.trading import (
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
-from jarvis.ui.minimal_orb import MinimalistOrbWidget, build_minimal_orb_icon
+from jarvis.ui.minimal_orb import (
+    _STATE_LABELS as _ORB_STATE_LABELS,
+)
+from jarvis.ui.minimal_orb import (
+    MinimalistOrbWidget,
+    _draw_orb_vector,
+    build_minimal_orb_icon,
+)
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
@@ -57,6 +67,8 @@ def _build_orb_icon() -> QIcon:
 
 CompactOrbWidget = MinimalistOrbWidget
 
+_GOOGLE_FLOW_DEFAULT_URL = "https://labs.google/fx/tools/flow"
+
 _PROPOSAL_STATUS_BADGES: dict[str, str] = {
     "pending_approval": "PENDIENTE",
     "applied": "APLICADA",
@@ -64,6 +76,80 @@ _PROPOSAL_STATUS_BADGES: dict[str, str] = {
     "rolled_back": "REVERTIDA",
     "rolled_back_on_verification_failure": "AUTO-REVERTIDA",
 }
+
+
+def _compute_continuity_badge(score: int | float | None) -> tuple[str, str, str]:
+    """Returns `(grade, label_text, accent_hex)` for a Google Flow continuity score."""
+    if score is None:
+        return "—", "Sin auditar", "#94a3b8"
+    val = int(round(float(score)))
+    if val >= 95:
+        return "A+", f"A+ · {val}/100", "#34d399"
+    if val >= 90:
+        return "A", f"A · {val}/100", "#38bdf8"
+    if val >= 85:
+        return "A-", f"A- · {val}/100", "#38bdf8"
+    if val >= 75:
+        return "B", f"B · {val}/100", "#fbbf24"
+    return "C", f"C · {val}/100", "#f87171"
+
+
+def _format_eta_seconds(seconds: int | float | None) -> str:
+    if seconds is None or float(seconds) <= 0:
+        return "—"
+    total = int(round(float(seconds)))
+    if total < 60:
+        return f"~{total} s"
+    mins, secs = divmod(total, 60)
+    if mins < 60:
+        return f"~{mins} min {secs:02d} s" if secs else f"~{mins} min"
+    hrs, rem_m = divmod(mins, 60)
+    return f"~{hrs} h {rem_m:02d} min"
+
+
+def _make_pill_style(accent_hex: str, bg_rgba: str) -> str:
+    return (
+        f"background-color: {bg_rgba}; border: 1px solid {accent_hex}; "
+        f"border-radius: 11px; padding: 3px 10px; color: {accent_hex}; "
+        f"font-size: 11px; font-weight: 600;"
+    )
+
+
+class _StudioOrbPreviewWidget(QWidget):
+    """Zero-timer inline vector preview of NOVA's refined minimalist orb."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._state = "idle"
+        self._energy = 0.34
+        self._phase = 0.85
+        self._style = "orb"
+        self.setFixedSize(92, 92)
+
+    def set_visual_state(self, state: str, *, energy: float = 0.42, style: str = "orb") -> None:
+        self._state = state or "idle"
+        self._energy = max(0.0, min(1.0, float(energy)))
+        self._style = style if style in ("orb", "crest") else "orb"
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        cx, cy = self.width() / 2.0, self.height() * 0.47
+        radius = min(self.width(), self.height()) * 0.35
+        _draw_orb_vector(
+            p,
+            cx,
+            cy,
+            radius,
+            style=self._style,
+            state=self._state,
+            phase=self._phase,
+            energy=self._energy,
+            show_status_indicator=True,
+        )
+        p.end()
 
 
 class JarvisMainWindow(QMainWindow):
@@ -79,7 +165,7 @@ class JarvisMainWindow(QMainWindow):
 
         self.setWindowTitle("NOVA v4.0 — Operador Digital Autónomo")
         self.setWindowIcon(_build_orb_icon())
-        self.resize(1060, 740)
+        self.resize(1180, 760)
         self._apply_theme()
 
         central = QWidget()
@@ -97,42 +183,183 @@ class JarvisMainWindow(QMainWindow):
     # ------------------------------------------------------------------ UI builders
     def _apply_theme(self) -> None:
         self.setStyleSheet("""
-            QMainWindow, QWidget { background-color: #060d1a; color: #e2f1ff; font-family: 'Segoe UI', sans-serif; font-size: 13px; }
-            QTabWidget::pane { border: 1px solid #1e3a5f; border-radius: 6px; padding: 6px; }
-            QTabBar::tab { background: #0b192e; color: #94a3b8; padding: 8px 16px; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; }
-            QTabBar::tab:selected { background: #0f294a; color: #38bdf8; font-weight: bold; border-bottom: 2px solid #38bdf8; }
-            QGroupBox { border: 1px solid #1e3a5f; border-radius: 6px; margin-top: 10px; padding-top: 10px; font-weight: bold; color: #7dd3fc; }
-            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 6px; }
-            QTextEdit, QListWidget, QLineEdit, QComboBox { background: #091528; border: 1px solid #1e3a5f; border-radius: 6px; padding: 6px; color: #f1f5f9; }
-            QPushButton { background: #0c2748; border: 1px solid #1e4976; border-radius: 6px; padding: 7px 14px; color: #bae6fd; font-weight: bold; }
-            QPushButton:hover { background: #143d6b; }
-            QPushButton:disabled { background: #0a1729; border-color: #1e293b; color: #64748b; }
+            QMainWindow, QWidget {
+                background-color: #050b16;
+                color: #e2f1ff;
+                font-family: 'Segoe UI', 'Inter', sans-serif;
+                font-size: 13px;
+            }
+            QTabWidget::pane {
+                background-color: #081120;
+                border: 1px solid #1a2f4d;
+                border-radius: 10px;
+                padding: 8px;
+                margin-top: -1px;
+            }
+            QTabBar::tab {
+                background: #091426;
+                color: #94a3b8;
+                padding: 8px 14px;
+                border: 1px solid transparent;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
+                margin-right: 3px;
+                font-weight: 500;
+            }
+            QTabBar::tab:hover {
+                background: #0e1e38;
+                color: #cbd5e1;
+            }
+            QTabBar::tab:selected {
+                background: #0e2444;
+                color: #38bdf8;
+                font-weight: 700;
+                border: 1px solid #1e3f66;
+                border-bottom: 2px solid #38bdf8;
+            }
+            QGroupBox {
+                background-color: #0a1527;
+                border: 1px solid #1b3152;
+                border-radius: 10px;
+                margin-top: 12px;
+                padding: 12px 10px 10px 10px;
+                font-weight: 600;
+                color: #7dd3fc;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 8px;
+            }
+            QFrame#flowHeroCard {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0b1830, stop:0.65 #0d1633, stop:1 #151434);
+                border: 1px solid #223b66;
+                border-radius: 12px;
+            }
+            QFrame#flowCard, QFrame#flowActionsCard {
+                background-color: #0a1526;
+                border: 1px solid #1b3152;
+                border-radius: 10px;
+            }
+            QFrame#flowOrbCard {
+                background-color: #071020;
+                border: 1px solid #1e3962;
+                border-radius: 12px;
+            }
+            QTextEdit, QListWidget, QLineEdit, QComboBox {
+                background: #081224;
+                border: 1px solid #1b3254;
+                border-radius: 8px;
+                padding: 6px 8px;
+                color: #f1f5f9;
+                selection-background-color: #0284c7;
+            }
+            QLineEdit:focus, QTextEdit:focus, QComboBox:focus {
+                border: 1px solid #38bdf8;
+            }
+            QListWidget::item {
+                padding: 6px 8px;
+                border-radius: 6px;
+            }
+            QListWidget::item:selected {
+                background: #102b52;
+                color: #e0f2fe;
+            }
+            QPushButton {
+                background: #0e2444;
+                border: 1px solid #1f4470;
+                border-radius: 8px;
+                padding: 6px 12px;
+                color: #bae6fd;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background: #163763;
+                border-color: #38bdf8;
+            }
+            QPushButton:pressed {
+                background: #0a1c36;
+            }
+            QPushButton:disabled {
+                background: #091424;
+                border-color: #1e293b;
+                color: #64748b;
+            }
+            QProgressBar#flowProgress {
+                background-color: #071120;
+                border: 1px solid #1b3457;
+                border-radius: 5px;
+                height: 10px;
+                text-align: center;
+                color: transparent;
+            }
+            QProgressBar#flowProgress::chunk {
+                border-radius: 4px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:0.55 #818cf8, stop:1 #f59e0b);
+            }
+            QScrollBar:vertical {
+                background: #060e1c;
+                width: 9px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical {
+                background: #1d3557;
+                min-height: 24px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #2b4d7c;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            QScrollBar:horizontal {
+                background: #060e1c;
+                height: 8px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #1d3557;
+                min-width: 24px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #2b4d7c;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                width: 0px;
+            }
         """)
 
-    def _build_top_bar(self) -> QHBoxLayout:
+    def _build_top_bar(self) -> QVBoxLayout:
         runtime = self.runtime
-        top_bar = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(6)
+
+        row_brand = QHBoxLayout()
+        row_brand.setSpacing(8)
 
         title_lbl = QLabel("◈ NOVA v4.0")
-        title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold;")
-        top_bar.addWidget(title_lbl)
+        title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: 700; letter-spacing: 0.4px;")
+        row_brand.addWidget(title_lbl)
 
         self.mode_combo = QComboBox()
         for m in OperatingMode:
             self.mode_combo.addItem(m.value.upper(), m)
         self.mode_combo.setCurrentText(runtime.session.mode.value.upper())
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        top_bar.addWidget(QLabel("Modo:"))
-        top_bar.addWidget(self.mode_combo)
+        row_brand.addWidget(QLabel("Modo:"))
+        row_brand.addWidget(self.mode_combo)
 
         self.listen_combo = QComboBox()
         self.listen_combo.addItem("Voz: Continua", "continuous")
         self.listen_combo.addItem("Palabra: NOVA", "wakeword")
         self.listen_combo.addItem("Push-to-Talk", "push_to_talk")
         self.listen_combo.currentIndexChanged.connect(self._on_listen_mode_changed)
-        top_bar.addWidget(self.listen_combo)
+        row_brand.addWidget(self.listen_combo)
 
         self.voice_combo = QComboBox()
+        self.voice_combo.setMaximumWidth(210)
         cur_voice = str(getattr(runtime.voice, "voice_name", "Kore") or "Kore")
         for vid, vlabel, _vgender in AVAILABLE_LIVE_VOICES:
             self.voice_combo.addItem(vlabel, vid)
@@ -140,9 +367,10 @@ class JarvisMainWindow(QMainWindow):
         if vidx >= 0:
             self.voice_combo.setCurrentIndex(vidx)
         self.voice_combo.currentIndexChanged.connect(self._on_voice_changed)
-        top_bar.addWidget(self.voice_combo)
+        row_brand.addWidget(self.voice_combo)
 
         self.fallback_voice_combo = QComboBox()
+        self.fallback_voice_combo.setMaximumWidth(235)
         self.fallback_voice_combo.setToolTip("Voz concreta usada si entra el respaldo local de Windows.")
         cur_fb = str(getattr(runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop") or "Microsoft Sabina Desktop")
         for fbid, fblabel, _fbgender in AVAILABLE_FALLBACK_VOICES:
@@ -151,14 +379,21 @@ class JarvisMainWindow(QMainWindow):
         if fbidx >= 0:
             self.fallback_voice_combo.setCurrentIndex(fbidx)
         self.fallback_voice_combo.currentIndexChanged.connect(self._on_fallback_voice_changed)
-        top_bar.addWidget(self.fallback_voice_combo)
+        row_brand.addWidget(self.fallback_voice_combo)
 
         self.lbl_active_voice = QLabel(f"Voz activa: {cur_voice} (en vivo)")
         self.lbl_active_voice.setStyleSheet("color: #7dd3fc; font-size: 11px;")
-        top_bar.addWidget(self.lbl_active_voice)
+        row_brand.addWidget(self.lbl_active_voice)
+        row_brand.addStretch(1)
 
-        self._add_top_bar_action_buttons(top_bar)
-        return top_bar
+        row_actions = QHBoxLayout()
+        row_actions.setSpacing(6)
+        self._add_top_bar_action_buttons(row_actions)
+        row_actions.addStretch(1)
+
+        header.addLayout(row_brand)
+        header.addLayout(row_actions)
+        return header
 
     def _add_top_bar_action_buttons(self, top_bar: QHBoxLayout) -> None:
         runtime = self.runtime
@@ -207,13 +442,226 @@ class JarvisMainWindow(QMainWindow):
 
     def _populate_tabs(self) -> None:
         self.tabs.addTab(self._build_mission_tab(), "Centro de Misión")
+        self.tabs.addTab(self._build_studio_flow_tab(), "Estudio Flow")
         self.tabs.addTab(self._build_approvals_tab(), "Aprobaciones (R2)")
-        self.tabs.addTab(self._build_telemetry_tab(), "Telemetría y Proveedores")
+        self.tabs.addTab(self._build_telemetry_and_audit_tab(), "Telemetría y Auditoría")
         self.tabs.addTab(self._build_memory_and_learning_tab(), "Memoria, Aprendizaje y Skills")
-        self.tabs.addTab(self._build_audit_tab(), "Auditoría y Rutinas")
         self.tabs.addTab(self._build_permissions_tab(), "Permisos y Apps")
         self.tabs.addTab(self._build_trading_tab(), "Trading y Simulador")
         self.tabs.addTab(self._build_ecosystem_tab(), "Visión, Meet y Conectores")
+
+    def _build_telemetry_and_audit_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(2, 2, 2, 2)
+        self.sys_subtabs = QTabWidget()
+        self.sys_subtabs.addTab(self._build_telemetry_tab(), "Telemetría y Proveedores")
+        self.sys_subtabs.addTab(self._build_audit_tab(), "Auditoría y Rutinas")
+        lay.addWidget(self.sys_subtabs)
+        return tab
+
+    def _build_studio_flow_tab(self) -> QWidget:
+        tab = QWidget()
+        self._tab_flow_studio = tab
+        root = QVBoxLayout(tab)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(10)
+
+        # 1. Hero Header Card + Inline Refined Orb Preview
+        hero = QFrame()
+        hero.setObjectName("flowHeroCard")
+        hero_lay = QHBoxLayout(hero)
+        hero_lay.setContentsMargins(16, 14, 16, 14)
+        hero_lay.setSpacing(16)
+
+        hero_left = QVBoxLayout()
+        hero_left.setSpacing(6)
+        eyebrow = QLabel("ESTUDIO GOOGLE FLOW · DIRECTOR CINEMATOGRÁFICO VEO 3.1")
+        eyebrow.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 700; letter-spacing: 1px; background: transparent;")
+        hero_left.addWidget(eyebrow)
+
+        self.flow_title_lbl = QLabel("Sin proyecto activo en Estudio Flow")
+        self.flow_title_lbl.setStyleSheet("color: #f8fafc; font-size: 20px; font-weight: 700; background: transparent;")
+        self.flow_title_lbl.setWordWrap(True)
+        hero_left.addWidget(self.flow_title_lbl)
+
+        self.flow_subtitle_lbl = QLabel("Crea o selecciona un proyecto cinematográfico o anime para supervisar planos, continuidad y render.")
+        self.flow_subtitle_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; background: transparent;")
+        self.flow_subtitle_lbl.setWordWrap(True)
+        hero_left.addWidget(self.flow_subtitle_lbl)
+
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(8)
+        self.flow_status_pill = QLabel("○ SIN PROYECTO")
+        self.flow_status_pill.setStyleSheet(_make_pill_style("#94a3b8", "rgba(148, 163, 184, 0.12)"))
+        self.flow_continuity_pill = QLabel("Continuidad: Sin auditar")
+        self.flow_continuity_pill.setStyleSheet(_make_pill_style("#94a3b8", "rgba(148, 163, 184, 0.12)"))
+        self.flow_worker_pill = QLabel("Motor: En espera")
+        self.flow_worker_pill.setStyleSheet(_make_pill_style("#38bdf8", "rgba(56, 189, 248, 0.12)"))
+        pills_row.addWidget(self.flow_status_pill)
+        pills_row.addWidget(self.flow_continuity_pill)
+        pills_row.addWidget(self.flow_worker_pill)
+        pills_row.addStretch(1)
+        hero_left.addLayout(pills_row)
+        hero_lay.addLayout(hero_left, stretch=1)
+
+        orb_card = QFrame()
+        orb_card.setObjectName("flowOrbCard")
+        orb_lay = QVBoxLayout(orb_card)
+        orb_lay.setContentsMargins(12, 8, 12, 8)
+        orb_lay.setSpacing(4)
+        orb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.flow_orb_preview = _StudioOrbPreviewWidget(orb_card)
+        orb_lay.addWidget(self.flow_orb_preview, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.flow_orb_state_lbl = QLabel("Orbe NOVA · En espera")
+        self.flow_orb_state_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 600; background: transparent;")
+        self.flow_orb_state_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        orb_lay.addWidget(self.flow_orb_state_lbl)
+        hero_lay.addWidget(orb_card)
+        root.addWidget(hero)
+
+        # 2. Four KPI Metric Cards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+
+        # Card A: Progress
+        card_prog, prog_lay = self._make_flow_metric_card("PROGRESO DE PLANOS")
+        self.flow_progress_lbl = QLabel("0 / 0 planos")
+        self.flow_progress_lbl.setStyleSheet("color: #f8fafc; font-size: 18px; font-weight: 700; background: transparent;")
+        prog_lay.addWidget(self.flow_progress_lbl)
+        self.flow_progress_bar = QProgressBar()
+        self.flow_progress_bar.setObjectName("flowProgress")
+        self.flow_progress_bar.setRange(0, 100)
+        self.flow_progress_bar.setValue(0)
+        self.flow_progress_bar.setTextVisible(False)
+        prog_lay.addWidget(self.flow_progress_bar)
+        self.flow_current_shot_lbl = QLabel("Plano actual: —")
+        self.flow_current_shot_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent;")
+        prog_lay.addWidget(self.flow_current_shot_lbl)
+        kpi_row.addWidget(card_prog, stretch=1)
+
+        # Card B: Continuity Grade
+        card_cont, cont_lay = self._make_flow_metric_card("CONTINUIDAD CINEMATOGRÁFICA")
+        self.flow_grade_lbl = QLabel("— · Sin auditar")
+        self.flow_grade_lbl.setStyleSheet("color: #34d399; font-size: 18px; font-weight: 700; background: transparent;")
+        cont_lay.addWidget(self.flow_grade_lbl)
+        self.flow_issues_lbl = QLabel("Ejecuta auditoría para evaluar triple bloqueo")
+        self.flow_issues_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent;")
+        self.flow_issues_lbl.setWordWrap(True)
+        cont_lay.addWidget(self.flow_issues_lbl)
+        kpi_row.addWidget(card_cont, stretch=1)
+
+        # Card C: Estimated Time
+        card_eta, eta_lay = self._make_flow_metric_card("ESTIMACIÓN DE RENDER")
+        self.flow_eta_lbl = QLabel("—")
+        self.flow_eta_lbl.setStyleSheet("color: #fbbf24; font-size: 18px; font-weight: 700; background: transparent;")
+        eta_lay.addWidget(self.flow_eta_lbl)
+        self.flow_duration_lbl = QLabel("Referencia realista: ~35 s por clip")
+        self.flow_duration_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent;")
+        self.flow_duration_lbl.setWordWrap(True)
+        eta_lay.addWidget(self.flow_duration_lbl)
+        kpi_row.addWidget(card_eta, stretch=1)
+
+        # Card D: Project URL
+        card_url, url_lay = self._make_flow_metric_card("URL DEL PROYECTO")
+        self.flow_url_lbl = QLabel(
+            f"<a href='{_GOOGLE_FLOW_DEFAULT_URL}' style='color:#38bdf8; text-decoration:none;'>{_GOOGLE_FLOW_DEFAULT_URL}</a>"
+        )
+        self.flow_url_lbl.setOpenExternalLinks(True)
+        self.flow_url_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.flow_url_lbl.setWordWrap(True)
+        self.flow_url_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        url_lay.addWidget(self.flow_url_lbl)
+        self.flow_plan_path_lbl = QLabel("Plan local: —")
+        self.flow_plan_path_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent;")
+        self.flow_plan_path_lbl.setWordWrap(True)
+        url_lay.addWidget(self.flow_plan_path_lbl)
+        kpi_row.addWidget(card_url, stretch=1)
+
+        root.addLayout(kpi_row)
+
+        # 3. Quick Actions Bar
+        actions_card = QFrame()
+        actions_card.setObjectName("flowActionsCard")
+        act_lay = QHBoxLayout(actions_card)
+        act_lay.setContentsMargins(12, 10, 12, 10)
+        act_lay.setSpacing(8)
+
+        self.btn_flow_refresh = QPushButton("↻ Actualizar Estado")
+        self.btn_flow_refresh.clicked.connect(lambda: self._refresh_flow_studio())
+
+        self.btn_flow_audit = QPushButton("✦ Auditar Continuidad")
+        self.btn_flow_audit.setStyleSheet(
+            "background: #231942; border: 1px solid #8b5cf6; color: #ddd6fe; font-weight: 600;"
+        )
+        self.btn_flow_audit.clicked.connect(self._flow_audit_continuity_from_ui)
+
+        self.btn_flow_repair = QPushButton("⚙ Reparar Continuidad")
+        self.btn_flow_repair.setStyleSheet(
+            "background: #0a362a; border: 1px solid #10b981; color: #a7f3d0; font-weight: 600;"
+        )
+        self.btn_flow_repair.clicked.connect(self._flow_repair_continuity_from_ui)
+
+        self.btn_flow_resume = QPushButton("▶ Reanudar Producción")
+        self.btn_flow_resume.setStyleSheet(
+            "background: #0c3b5e; border: 1px solid #38bdf8; color: #e0f2fe; font-weight: 700;"
+        )
+        self.btn_flow_resume.clicked.connect(self._flow_resume_production_from_ui)
+
+        self.btn_flow_pause = QPushButton("⏸ Pausar Producción")
+        self.btn_flow_pause.setStyleSheet(
+            "background: #422006; border: 1px solid #f59e0b; color: #fde68a; font-weight: 600;"
+        )
+        self.btn_flow_pause.clicked.connect(self._flow_pause_production_from_ui)
+
+        for btn in (
+            self.btn_flow_refresh,
+            self.btn_flow_audit,
+            self.btn_flow_repair,
+            self.btn_flow_resume,
+            self.btn_flow_pause,
+        ):
+            act_lay.addWidget(btn)
+        act_lay.addStretch(1)
+        root.addWidget(actions_card)
+
+        # 4. Bottom Split: Recent Projects List & Continuity / Production Detail Log
+        split = QSplitter(Qt.Orientation.Horizontal)
+
+        left_card, left_lay = self._make_flow_metric_card("PROYECTOS EN ESTUDIO FLOW")
+        self.flow_projects_list = QListWidget()
+        self.flow_projects_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.flow_projects_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.flow_projects_list.currentItemChanged.connect(self._on_flow_project_selected)
+        left_lay.addWidget(self.flow_projects_list)
+
+        right_card, right_lay = self._make_flow_metric_card("DIAGNÓSTICO DE CONTINUIDAD Y PLANOS")
+        self.flow_detail_view = QTextEdit()
+        self.flow_detail_view.setReadOnly(True)
+        self.flow_detail_view.setFont(QFont("Consolas", 10))
+        self.flow_detail_view.setPlaceholderText(
+            "Aquí verás el informe de continuidad, reparaciones aplicadas y el desglose del proyecto Google Flow..."
+        )
+        right_lay.addWidget(self.flow_detail_view)
+
+        split.addWidget(left_card)
+        split.addWidget(right_card)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        root.addWidget(split, stretch=1)
+        return tab
+
+    @staticmethod
+    def _make_flow_metric_card(title: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("flowCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(5)
+        lbl = QLabel(title)
+        lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; background: transparent;")
+        lay.addWidget(lbl)
+        return card, lay
 
     def _build_mission_tab(self) -> QWidget:
         tab_chat = QWidget()
@@ -541,6 +989,10 @@ class JarvisMainWindow(QMainWindow):
             "self_improve.",
             lambda t, p: self._voice_q.put({"kind": "self_improve_event", "topic": t, **p}),
         )
+        self._flow_sub_id: str | None = runtime.event_bus.subscribe(
+            "google_flow.progress",
+            lambda t, p: self._voice_q.put({"kind": "flow_event", "topic": t, **(p if isinstance(p, dict) else {})}),
+        )
 
         self._voice_timer = QTimer(self)
         self._voice_timer.timeout.connect(self._poll_voice_events)
@@ -553,6 +1005,7 @@ class JarvisMainWindow(QMainWindow):
         self._refresh_permissions()
         self._refresh_trading()
         self._refresh_ecosystem()
+        self._refresh_flow_studio()
         self._restore_chat_history()
 
     # ------------------------------------------------------------------ executor helper
@@ -734,6 +1187,7 @@ class JarvisMainWindow(QMainWindow):
     def _poll_voice_events(self) -> None:
         updated = False
         si_updated = False
+        flow_updated = False
         try:
             while True:
                 ev = self._voice_q.get_nowait()
@@ -745,6 +1199,9 @@ class JarvisMainWindow(QMainWindow):
                     continue
                 if kind == "self_improve_event":
                     si_updated = True
+                    continue
+                if kind == "flow_event":
+                    flow_updated = True
                     continue
                 spk = str(ev.get("speaker") or "NOVA")
                 txt = str(ev.get("text") or "").strip()
@@ -765,6 +1222,8 @@ class JarvisMainWindow(QMainWindow):
         bg_handled = self._drain_bg_results()
         if si_updated and not bg_handled:
             self._refresh_self_improve_proposals()
+        if flow_updated:
+            self._refresh_flow_studio()
         if updated and not chat_handled:
             self._refresh_approvals()
             self._refresh_audit()
@@ -790,7 +1249,7 @@ class JarvisMainWindow(QMainWindow):
 
         bus = getattr(self.runtime, "event_bus", None)
         if bus is not None and hasattr(bus, "unsubscribe"):
-            for sub_attr in ("_voice_sub_id", "_voice_out_sub_id", "_si_sub_id"):
+            for sub_attr in ("_voice_sub_id", "_voice_out_sub_id", "_si_sub_id", "_flow_sub_id"):
                 sub_id = getattr(self, sub_attr, None)
                 if sub_id is not None:
                     try:
@@ -1644,6 +2103,345 @@ class JarvisMainWindow(QMainWindow):
             busy_label="Revirtiendo último cambio aplicado desde respaldo (.bak)...",
             async_mode=async_mode,
         )
+
+    # ------------------------------------------------------------------ Google Flow Studio
+    def _selected_flow_project_slug(self) -> str:
+        item = self.flow_projects_list.currentItem()
+        if item is not None:
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("project_slug"):
+                return str(data["project_slug"])
+        return str(getattr(self, "_active_flow_slug", "") or "")
+
+    def _load_plan_metadata(self, plan_path: str) -> dict[str, Any]:
+        if not plan_path:
+            return {}
+        try:
+            p = Path(plan_path)
+            if p.is_file():
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _on_flow_project_selected(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None = None,
+    ) -> None:
+        if current is None:
+            return
+        data = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict) and data.get("project_slug"):
+            self._refresh_flow_studio(project_slug=str(data["project_slug"]), refresh_list=False)
+
+    def _sync_studio_orb_preview(self, *, worker_running: bool, production_status: str) -> None:
+        orb_style = getattr(self.compact_orb, "orb_style", "orb")
+        if worker_running or production_status in ("running", "starting", "in_progress"):
+            state_key = "directing_flow"
+            energy = 0.62
+        else:
+            state_key, _ = self.compact_orb.current_visual_state()
+            energy = 0.44 if state_key != "idle" else 0.30
+        label_es = _ORB_STATE_LABELS.get(state_key, "En espera")
+        self.flow_orb_preview.set_visual_state(state_key, energy=energy, style=orb_style)
+        self.flow_orb_state_lbl.setText(f"Orbe NOVA · {label_es}")
+
+    def _refresh_flow_studio(
+        self,
+        *,
+        project_slug: str = "",
+        refresh_list: bool = True,
+        detail_banner: str = "",
+    ) -> dict[str, Any]:
+        mgr = getattr(self.runtime, "google_flow_manager", None)
+        if mgr is None:
+            self.flow_title_lbl.setText("Estudio Google Flow no inicializado")
+            self.flow_subtitle_lbl.setText("Este runtime no expone google_flow_manager.")
+            self.flow_detail_view.setPlainText("Estudio Google Flow no disponible en este runtime.")
+            self._sync_studio_orb_preview(worker_running=False, production_status="idle")
+            return {"ok": False, "error": "google_flow_manager_missing"}
+
+        target_slug = (project_slug or "").strip()
+        if refresh_list:
+            listing = mgr.list_projects()
+            projects = list(listing.get("projects") or [])
+            prev_slug = target_slug or self._selected_flow_project_slug()
+            self.flow_projects_list.blockSignals(True)
+            self.flow_projects_list.clear()
+            sel_row = -1
+            for idx, proj in enumerate(projects):
+                slug = str(proj.get("project_slug") or "")
+                title = str(proj.get("title") or slug or "Proyecto sin título")
+                comp = int(proj.get("completed_shots") or 0)
+                tot = int(proj.get("total_shots") or 0)
+                grade, _, _ = _compute_continuity_badge(proj.get("continuity_score"))
+                st = str(proj.get("production_status") or "planned")
+                item = QListWidgetItem(f"[{grade}] {title}  ({comp}/{tot} · {st})")
+                item.setData(Qt.ItemDataRole.UserRole, dict(proj))
+                self.flow_projects_list.addItem(item)
+                if prev_slug and slug == prev_slug:
+                    sel_row = idx
+            if sel_row < 0 and self.flow_projects_list.count() > 0:
+                sel_row = 0
+            if sel_row >= 0:
+                self.flow_projects_list.setCurrentRow(sel_row)
+                if not target_slug:
+                    sel_data = self.flow_projects_list.item(sel_row).data(Qt.ItemDataRole.UserRole)
+                    if isinstance(sel_data, dict):
+                        target_slug = str(sel_data.get("project_slug") or "")
+            self.flow_projects_list.blockSignals(False)
+
+        status_data = mgr.get_status(target_slug)
+        worker = status_data.get("active_worker") if isinstance(status_data.get("active_worker"), dict) else {}
+        project = status_data.get("project") if isinstance(status_data.get("project"), dict) else None
+        worker_running = bool(worker.get("running"))
+
+        if worker_running:
+            self.flow_worker_pill.setText("● Motor: Dirigiendo en Chrome")
+            self.flow_worker_pill.setStyleSheet(_make_pill_style("#fbbf24", "rgba(251, 191, 36, 0.14)"))
+        else:
+            w_st = str(worker.get("status") or "idle")
+            self.flow_worker_pill.setText(f"○ Motor: {w_st}")
+            self.flow_worker_pill.setStyleSheet(_make_pill_style("#38bdf8", "rgba(56, 189, 248, 0.12)"))
+
+        if not project:
+            self._active_flow_slug = ""
+            self.flow_title_lbl.setText("Sin proyecto activo en Estudio Flow")
+            self.flow_subtitle_lbl.setText(
+                "Solicita a NOVA crear un video o película cinematográfica en Google Flow para supervisarlo aquí."
+            )
+            self.flow_status_pill.setText("○ SIN PROYECTO")
+            self.flow_status_pill.setStyleSheet(_make_pill_style("#94a3b8", "rgba(148, 163, 184, 0.12)"))
+            self.flow_continuity_pill.setText("Continuidad: Sin auditar")
+            self.flow_continuity_pill.setStyleSheet(_make_pill_style("#94a3b8", "rgba(148, 163, 184, 0.12)"))
+            self.flow_progress_lbl.setText("0 / 0 planos")
+            self.flow_progress_bar.setValue(0)
+            self.flow_current_shot_lbl.setText("Plano actual: —")
+            self.flow_grade_lbl.setText("— · Sin auditar")
+            self.flow_issues_lbl.setText("Sin proyecto cargado todavía.")
+            self.flow_eta_lbl.setText("—")
+            self.flow_duration_lbl.setText("Referencia realista: ~35 s por clip")
+            self.flow_url_lbl.setText(
+                f"<a href='{_GOOGLE_FLOW_DEFAULT_URL}' style='color:#38bdf8; text-decoration:none;'>{_GOOGLE_FLOW_DEFAULT_URL}</a>"
+            )
+            self.flow_plan_path_lbl.setText("Plan local: —")
+            if detail_banner:
+                self.flow_detail_view.setPlainText(detail_banner)
+            elif not self.flow_detail_view.toPlainText().strip():
+                self.flow_detail_view.setPlainText(
+                    "Estudio Google Flow listo.\n"
+                    "No hay proyectos guardados aún. Crea un proyecto de cine o anime desde el Centro de Misión o por voz."
+                )
+            self._sync_studio_orb_preview(worker_running=worker_running, production_status="idle")
+            return status_data
+
+        slug = str(project.get("project_slug") or "")
+        self._active_flow_slug = slug
+        plan_path = str(project.get("plan_path") or "")
+        plan_meta = self._load_plan_metadata(plan_path)
+
+        title = str(project.get("title") or slug or "Proyecto Google Flow")
+        proj_type = str(project.get("project_type") or plan_meta.get("project_type") or "cinema_film")
+        style_lbl = str(plan_meta.get("style_label") or plan_meta.get("style") or proj_type)
+        prod_status = str(project.get("production_status") or "planned")
+        completed = int(project.get("completed_shots") or 0)
+        total = max(0, int(project.get("total_shots") or 0))
+        cur_shot = int(project.get("current_shot") or 0)
+        duration_s = int(project.get("duration_seconds") or plan_meta.get("duration_seconds") or 0)
+        clip_s = int(plan_meta.get("clip_seconds") or 8)
+
+        pct = int(round((completed / total) * 100)) if total > 0 else 0
+        self.flow_title_lbl.setText(title)
+        self.flow_subtitle_lbl.setText(f"Slug: {slug}  ·  Tipo: {proj_type}  ·  Estilo: {style_lbl}")
+
+        status_color_map = {
+            "completed": ("✓ COMPLETADO", "#34d399", "rgba(52, 211, 153, 0.14)"),
+            "running": ("● EN PRODUCCIÓN", "#38bdf8", "rgba(56, 189, 248, 0.16)"),
+            "starting": ("● INICIANDO", "#38bdf8", "rgba(56, 189, 248, 0.16)"),
+            "paused_partial": ("⏸ PAUSADO PARCIAL", "#fbbf24", "rgba(251, 191, 36, 0.14)"),
+            "paused_for_user": ("⏸ ESPERANDO USUARIO", "#fbbf24", "rgba(251, 191, 36, 0.14)"),
+            "cancelled": ("■ PAUSADO", "#f87171", "rgba(248, 113, 113, 0.14)"),
+            "failed": ("✕ ERROR", "#f87171", "rgba(248, 113, 113, 0.14)"),
+        }
+        st_lbl, st_col, st_bg = status_color_map.get(
+            prod_status.lower(),
+            (f"◆ {prod_status.upper()}", "#a78bfa", "rgba(167, 139, 250, 0.14)"),
+        )
+        self.flow_status_pill.setText(st_lbl)
+        self.flow_status_pill.setStyleSheet(_make_pill_style(st_col, st_bg))
+
+        audit = project.get("continuity_audit") if isinstance(project.get("continuity_audit"), dict) else None
+        if audit is None and isinstance(plan_meta.get("continuity_audit"), dict):
+            audit = plan_meta["continuity_audit"]
+        score = audit.get("continuity_score") if isinstance(audit, dict) else None
+        grade, badge_txt, grade_col = _compute_continuity_badge(score)
+        self.flow_continuity_pill.setText(f"Continuidad: {badge_txt}")
+        self.flow_continuity_pill.setStyleSheet(_make_pill_style(grade_col, "rgba(15, 35, 62, 0.55)"))
+        self.flow_grade_lbl.setText(badge_txt)
+        self.flow_grade_lbl.setStyleSheet(
+            f"color: {grade_col}; font-size: 18px; font-weight: 700; background: transparent;"
+        )
+        issues = list(audit.get("issues") or []) if isinstance(audit, dict) else []
+        if audit is None:
+            self.flow_issues_lbl.setText("Pulsa 'Auditar Continuidad' para evaluar consistencia.")
+        elif not issues:
+            self.flow_issues_lbl.setText("0 incidencias · Triple bloqueo Ingredients + transiciones verificadas")
+        else:
+            self.flow_issues_lbl.setText(f"{len(issues)} incidencia(s) detectada(s) · Usa 'Reparar Continuidad'")
+
+        self.flow_progress_lbl.setText(f"{completed} / {total} planos")
+        self.flow_progress_bar.setValue(max(0, min(100, pct)))
+        self.flow_current_shot_lbl.setText(f"Plano actual: #{cur_shot or min(completed + 1, total)} · {pct}% completado")
+
+        est_sec = project.get("estimated_render_seconds") or plan_meta.get("estimated_render_seconds")
+        remaining = max(0, total - completed)
+        if est_sec is None:
+            est_sec = (remaining if remaining > 0 else total) * 35
+        elif completed > 0 and total > 0 and remaining < total:
+            est_sec = int(round(float(est_sec) * (remaining / total)))
+        self.flow_eta_lbl.setText(_format_eta_seconds(est_sec))
+        self.flow_duration_lbl.setText(
+            f"Duración {duration_s}s ({clip_s}s/clip) · ~35s render por clip"
+        )
+
+        proj_url = str(
+            project.get("project_url")
+            or plan_meta.get("project_url")
+            or plan_meta.get("studio_url")
+            or _GOOGLE_FLOW_DEFAULT_URL
+        ).strip()
+        esc_url = html.escape(proj_url)
+        self.flow_url_lbl.setText(
+            f"<a href='{esc_url}' style='color:#38bdf8; text-decoration:none;'>{esc_url}</a>"
+        )
+        short_plan = Path(plan_path).parent.name + "/" + Path(plan_path).name if plan_path else "—"
+        self.flow_plan_path_lbl.setText(f"Plan: {short_plan}")
+
+        lines: list[str] = []
+        if detail_banner:
+            lines.append(detail_banner)
+            lines.append("-" * 64)
+        lines.extend([
+            f"Proyecto:     {title} ({slug})",
+            f"Estado:       {prod_status} | Planos: {completed}/{total} ({pct}%)",
+            f"Continuidad:  {badge_txt} (grado {grade}) | Incidencias: {len(issues)}",
+            f"Estimación:   {_format_eta_seconds(est_sec)} | Video: {duration_s}s ({clip_s}s/clip)",
+            f"URL Studio:   {proj_url}",
+        ])
+        if issues:
+            lines.append("\nIncidencias de continuidad detectadas:")
+            for iss in issues[:8]:
+                lines.append(f"  • {iss}")
+        shots = list(plan_meta.get("shots") or [])
+        if shots:
+            lines.append(f"\nResumen de planos ({len(shots)}):")
+            for sh in shots[:8]:
+                snum = sh.get("shot_number", "?")
+                smode = sh.get("flow_mode", "Frames to Video")
+                sst = sh.get("status", "pending")
+                snote = str(sh.get("title_es") or sh.get("director_notes_es") or "")[:72]
+                lines.append(f"  [{snum:02d}] ({sst}) {smode} — {snote}")
+            if len(shots) > 8:
+                lines.append(f"  ... (+{len(shots) - 8} planos adicionales en el storyboard)")
+        self.flow_detail_view.setPlainText("\n".join(lines))
+
+        self._sync_studio_orb_preview(worker_running=worker_running, production_status=prod_status)
+        return status_data
+
+    def _flow_audit_continuity_from_ui(self) -> dict[str, Any]:
+        mgr = getattr(self.runtime, "google_flow_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "google_flow_manager_missing"}
+        slug = self._selected_flow_project_slug()
+        out = mgr.audit_project_continuity(slug)
+        if out.get("ok"):
+            score = out.get("continuity_score")
+            grade, badge_txt, _ = _compute_continuity_badge(score)
+            issues = list(out.get("issues") or [])
+            banner = f"✦ Auditoría completada: {badge_txt} (grado {grade}) · {len(issues)} incidencia(s)."
+            self.chat_log.append(f"<b style='color:#a78bfa'>[Estudio Flow]</b> {html.escape(banner)}")
+        else:
+            err = str(out.get("error") or "No se pudo auditar la continuidad.")
+            banner = f"⚠ Auditoría: {err}"
+            self.chat_log.append(f"<span style='color:#f87171'>[Estudio Flow] {html.escape(err)}</span>")
+        self._refresh_flow_studio(project_slug=slug, detail_banner=banner)
+        return out
+
+    def _flow_repair_continuity_from_ui(self) -> dict[str, Any]:
+        mgr = getattr(self.runtime, "google_flow_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "google_flow_manager_missing"}
+        slug = self._selected_flow_project_slug()
+        repair_fn = getattr(mgr, "repair_project_continuity", None)
+        if not callable(repair_fn):
+            banner = "⚙ Auto-reparación de continuidad aún no está habilitada en google_flow_manager."
+            self.flow_detail_view.setPlainText(banner)
+            self.chat_log.append(f"<i style='color:#fbbf24'>[Estudio Flow] {html.escape(banner)}</i>")
+            return {"ok": False, "error": "repair_project_continuity_unavailable"}
+
+        out = repair_fn(slug)
+        if out.get("ok"):
+            before = out.get("before_score", "—")
+            after = out.get("after_score", "—")
+            fixed = int(out.get("fixed_count") or 0)
+            fixes = list(out.get("fixes_applied") or [])
+            banner = f"⚙ Continuidad reparada: {before}/100 → {after}/100 ({fixed} corrección(es))."
+            if fixes:
+                banner += "\n" + "\n".join(f"  ✓ {fx}" for fx in fixes[:6])
+            self.chat_log.append(
+                f"<b style='color:#34d399'>[Estudio Flow]</b> Continuidad reparada: {before} → {after}/100 ({fixed} ajustes)."
+            )
+        else:
+            err = str(out.get("error") or "No se pudo reparar la continuidad.")
+            banner = f"⚠ Reparación: {err}"
+            self.chat_log.append(f"<span style='color:#f87171'>[Estudio Flow] {html.escape(err)}</span>")
+        self._refresh_flow_studio(project_slug=slug, detail_banner=banner)
+        return out
+
+    def _flow_resume_production_from_ui(
+        self,
+        _checked: bool = False,
+        *,
+        dry_run: bool = False,
+        run_in_background: bool = True,
+    ) -> dict[str, Any]:
+        mgr = getattr(self.runtime, "google_flow_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "google_flow_manager_missing"}
+        slug = self._selected_flow_project_slug()
+        out = mgr.start_or_resume_production(
+            slug,
+            dry_run=dry_run,
+            run_in_background=run_in_background,
+        )
+        if out.get("ok"):
+            mode_txt = "en curso" if out.get("already_running") else str(out.get("status") or "iniciada")
+            banner = f"▶ Producción Google Flow ({slug or 'activo'}): {mode_txt}."
+            self.chat_log.append(f"<b style='color:#38bdf8'>[Estudio Flow]</b> {html.escape(banner)}")
+        else:
+            err = str(out.get("error") or "No hay proyecto para reanudar.")
+            banner = f"⚠ Reanudar: {err}"
+            self.chat_log.append(f"<span style='color:#f87171'>[Estudio Flow] {html.escape(err)}</span>")
+        self._refresh_flow_studio(project_slug=slug, detail_banner=banner)
+        return out
+
+    def _flow_pause_production_from_ui(self) -> dict[str, Any]:
+        mgr = getattr(self.runtime, "google_flow_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "google_flow_manager_missing"}
+        slug = self._selected_flow_project_slug()
+        out = mgr.cancel_active()
+        was_running = bool(out.get("was_running"))
+        banner = (
+            "⏸ Pausa solicitada para la producción activa en Google Flow."
+            if was_running
+            else "⏸ No había una producción activa en ejecución; estado en espera."
+        )
+        self.chat_log.append(f"<b style='color:#fbbf24'>[Estudio Flow]</b> {html.escape(banner)}")
+        self._refresh_flow_studio(project_slug=slug, detail_banner=banner)
+        return out
 
     # ------------------------------------------------------------------ audit & cognitive eval
     def _refresh_audit(self) -> None:
