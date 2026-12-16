@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -19,15 +20,23 @@ import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.interfaces import SecretStore
-from jarvis.tools.browser import CHROME_EXE, focus_chrome_foreground, resolve_chrome_profile
+from jarvis.perception.desktop_controller import manage_clipboard
+from jarvis.tools.browser import (
+    CHROME_EXE,
+    _resolve_target_url,
+    focus_chrome_foreground,
+    resolve_chrome_profile,
+)
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.windows_control import perform_click_at, send_unicode_text, send_vk_combo
 from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
 
 _VISION_HTTP = httpx.Client(
-    timeout=8.0,
+    timeout=12.0,
     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
 )
+
+_VISUAL_SESSION_LOCK = threading.Lock()
 
 _OUTBOUND_MSG_LOCK = threading.Lock()
 _RECENT_OUTBOUND_SENDS: list[dict[str, Any]] = []
@@ -251,7 +260,8 @@ $tabs | ConvertTo-Json -Compress
     return []
 
 
-def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 800, max_h: int = 450, quality: int = 55) -> bytes:
+def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 1280, max_h: int = 720, quality: int = 72) -> bytes:
+    """Downscales large screenshots while preserving crisp small UI buttons and text."""
     if not jpeg_bytes:
         return jpeg_bytes
     try:
@@ -267,6 +277,106 @@ def _downscale_jpeg_for_grounding(jpeg_bytes: bytes, *, max_w: int = 800, max_h:
             return out.getvalue()
     except Exception:
         return jpeg_bytes
+
+
+def _parse_json_object_payload(raw_text: str | dict[str, Any]) -> dict[str, Any] | None:
+    """Extracts a JSON dictionary from raw text (fenced or inline) or shallow-copies a dict."""
+    if isinstance(raw_text, dict):
+        return dict(raw_text)
+    txt = (raw_text or "").strip()
+    if not txt:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        txt = fenced.group(1)
+    else:
+        m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
+        if m:
+            txt = m.group(0)
+    try:
+        parsed = json.loads(txt)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _scale_norm_coords(x_norm: Any, y_norm: Any, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """Validates 0..1000 normalized coordinates and converts them to clamped screen pixels."""
+    if x_norm is None or y_norm is None:
+        return None
+    try:
+        xf = float(x_norm)
+        yf = float(y_norm)
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    xn = max(0, min(1000, int(round(xf))))
+    yn = max(0, min(1000, int(round(yf))))
+    w = max(10, int(width))
+    h = max(10, int(height))
+    px = max(2, min(w - 2, int(round((xn / 1000.0) * w))))
+    py = max(2, min(h - 2, int(round((yn / 1000.0) * h))))
+    return xn, yn, px, py
+
+
+def _paste_or_type_text(text: str, *, replace_text: bool = False, prefer_paste: bool = False) -> str:
+    """Types or pastes text reliably into the currently focused Win32/browser control."""
+    if replace_text and os.name == "nt":
+        send_vk_combo("ctrl+a")
+        time.sleep(0.03)
+        send_vk_combo("backspace")
+        time.sleep(0.03)
+    if not text:
+        return "noop"
+    if prefer_paste:
+        clip_res = manage_clipboard(action="write", text=text)
+        if clip_res.get("ok") and os.name == "nt" and send_vk_combo("ctrl+v"):
+            return "clipboard_ctrl_v"
+    if os.name == "nt":
+        send_unicode_text(text)
+    return "unicode_sendinput"
+
+
+def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 1.2, dry_run: bool = False) -> dict[str, Any]:
+    """Validates http/https URL, opens it in Chrome with optional profile, and focuses foreground."""
+    target_url = _resolve_target_url(url, "")
+    parsed = urllib.parse.urlparse(target_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL no válida para el operador visual: '{url}'")
+
+    profile_dir = ""
+    profile_label = "default"
+    if profile_hint:
+        matched = resolve_chrome_profile(profile_hint)
+        if matched:
+            profile_dir, profile_label = matched
+
+    if dry_run:
+        return {
+            "opened": target_url,
+            "profile_directory": profile_dir or "default",
+            "profile_label": profile_label,
+            "dry_run": True,
+        }
+
+    if not CHROME_EXE.exists():
+        raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+    cmd = [str(CHROME_EXE)]
+    if profile_dir:
+        cmd.append(f"--profile-directory={profile_dir}")
+    cmd.append(target_url)
+    proc = subprocess.Popen(cmd, shell=False)
+    time.sleep(max(0.2, float(wait_s)))
+    focused = focus_chrome_foreground()
+    time.sleep(0.25)
+    return {
+        "opened": target_url,
+        "profile_directory": profile_dir or "default",
+        "profile_label": profile_label,
+        "pid": proc.pid,
+        "focused": focused,
+    }
 
 CHART_SYMBOL_ALIASES: dict[str, str] = {
     "tesla": "TSLA",
@@ -305,25 +415,9 @@ def normalize_chart_symbol(raw: str) -> str:
 
 def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int) -> dict[str, Any]:
     """Extracts 0..1000 normalized bounding center coordinates and scales safely to screen pixels."""
-    data: Any
-    if isinstance(raw_text, dict):
-        data = dict(raw_text)
-    else:
-        txt = (raw_text or "").strip()
-        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
-        if fenced:
-            txt = fenced.group(1)
-        else:
-            m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
-            if m:
-                txt = m.group(0)
-        try:
-            data = json.loads(txt)
-        except Exception:
-            return {"ok": False, "found": False, "thought": "No se pudo interpretar JSON de coordenadas.", "raw": raw_text}
-
-    if not isinstance(data, dict):
-        return {"ok": False, "found": False, "thought": "JSON de grounding debe ser un objeto.", "raw": raw_text}
+    data = _parse_json_object_payload(raw_text)
+    if data is None:
+        return {"ok": False, "found": False, "thought": "No se pudo interpretar JSON de coordenadas.", "raw": raw_text}
 
     found = bool(data.get("found", True))
     thought = str(data.get("thought") or "").strip()
@@ -332,20 +426,10 @@ def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int
     if not found or data.get("x_norm") is None or data.get("y_norm") is None:
         return {"ok": True, "found": False, "thought": thought, "element_label": label, "suggested_action": sug}
 
-    try:
-        xf = float(data["x_norm"])
-        yf = float(data["y_norm"])
-        if not (math.isfinite(xf) and math.isfinite(yf)):
-            raise ValueError("non-finite")
-        xn = max(0, min(1000, int(round(xf))))
-        yn = max(0, min(1000, int(round(yf))))
-    except (TypeError, ValueError, OverflowError):
+    scaled = _scale_norm_coords(data["x_norm"], data["y_norm"], width, height)
+    if scaled is None:
         return {"ok": False, "found": False, "thought": "Coordenadas normalizadas inválidas en JSON de grounding.", "element_label": label}
-
-    w = max(10, int(width))
-    h = max(10, int(height))
-    px = max(2, min(w - 2, int(round((xn / 1000.0) * w))))
-    py = max(2, min(h - 2, int(round((yn / 1000.0) * h))))
+    xn, yn, px, py = scaled
     return {
         "ok": True,
         "found": True,
@@ -357,6 +441,257 @@ def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int
         "element_label": label,
         "suggested_action": sug,
     }
+
+
+_VALID_OPERATOR_STATUSES = frozenset({"continue", "completed", "awaiting_user_input", "failed"})
+_VALID_BLOCKER_TYPES = frozenset(
+    {"none", "login_required", "credentials_required", "captcha_required", "2fa_required", "payment_required"}
+)
+_OPERATOR_ACTION_ALIASES = {"scroll": "scroll_down", "paste": "paste_text", "type": "type_text"}
+_VALID_OPERATOR_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "type_text",
+        "paste_text",
+        "hotkey",
+        "scroll_down",
+        "scroll_up",
+        "open_url",
+        "switch_tab",
+        "wait",
+        "done",
+    }
+)
+_CAPTCHA_UI_RE = re.compile(
+    r"\b(?:captcha|recaptcha|hcaptcha|turnstile|no\s+soy\s+un\s+robot|"
+    r"i(?:'| a)?m\s+not\s+a\s+robot|verify\s+you\s+are\s+human|"
+    r"verificaci[oó]n\s+humana|cloudflare\s+challenge)\b",
+    flags=re.IGNORECASE,
+)
+_SENSITIVE_FIELD_RE = re.compile(
+    r"\b(?:contrase[ñn]a|password|passcode|clave(?:\s+de\s+acceso)?|"
+    r"2fa|two[\s\-]?factor|mfa|c[oó]digo\s+(?:otp|sms|verificaci[oó]n|seguridad)|"
+    r"verification\s+code|totp|pin\s+de|cvv|c[oó]digo\s+cvc|n[uú]mero\s+de\s+tarjeta|"
+    r"card\s+number|secret\s*key|api[\s_\-]*token)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def parse_visual_operator_step(raw_text: str | dict[str, Any], width: int, height: int) -> dict[str, Any]:
+    """Parses a structured next-action JSON step from Gemini Vision into validated pixel/action fields."""
+    data = _parse_json_object_payload(raw_text)
+    if data is None:
+        return {
+            "ok": False,
+            "status": "failed",
+            "blocker_type": "none",
+            "action": "wait",
+            "thought": "No se pudo interpretar el paso JSON del operador visual.",
+            "raw": raw_text,
+        }
+
+    raw_action = str(data.get("action") or "wait").strip().lower()
+    action = _OPERATOR_ACTION_ALIASES.get(raw_action, raw_action)
+    if action not in _VALID_OPERATOR_ACTIONS:
+        action = "wait"
+
+    raw_status = str(data.get("status") or ("completed" if action == "done" else "continue")).strip().lower()
+    status = raw_status if raw_status in _VALID_OPERATOR_STATUSES else "continue"
+    if action == "done" and status == "continue":
+        status = "completed"
+
+    blocker = str(data.get("blocker_type") or "none").strip().lower()
+    if blocker not in _VALID_BLOCKER_TYPES:
+        blocker = "none"
+
+    thought = str(data.get("thought") or "").strip()
+    label = str(data.get("element_label") or data.get("label") or "").strip()
+    prompt_es = str(data.get("user_action_prompt") or "").strip()
+
+    scaled = _scale_norm_coords(data.get("x_norm"), data.get("y_norm"), width, height)
+    xn, yn, px, py = scaled if scaled is not None else (None, None, None, None)
+
+    return {
+        "ok": True,
+        "status": status,
+        "blocker_type": blocker,
+        "user_action_prompt": prompt_es,
+        "thought": thought,
+        "element_label": label,
+        "action": action,
+        "x_norm": xn,
+        "y_norm": yn,
+        "px": px,
+        "py": py,
+        "has_coords": scaled is not None,
+        "text": str(data.get("text") or ""),
+        "replace_text": bool(data.get("replace_text", False)),
+        "press_enter": bool(data.get("press_enter", False)),
+        "hotkey": str(data.get("hotkey") or "").strip(),
+        "url": str(data.get("url") or "").strip(),
+        "scroll_amount": int(data.get("scroll_amount") or 420),
+        "wait_seconds": min(5.0, max(0.2, float(data.get("wait_seconds") or 1.0))),
+    }
+
+
+def _enforce_credential_and_captcha_guard(step: dict[str, Any], window_title: str = "") -> dict[str, Any]:
+    """Defense-in-depth guard: never click CAPTCHAs or invent/enter secrets without the user."""
+    out = dict(step)
+    if not out.get("ok"):
+        return out
+
+    haystack = f"{out.get('element_label', '')} {out.get('thought', '')} {out.get('url', '')}"
+    if _CAPTCHA_UI_RE.search(haystack) and out.get("status") != "completed":
+        out["status"] = "awaiting_user_input"
+        out["blocker_type"] = "captcha_required"
+        out["action"] = "wait"
+        if not out.get("user_action_prompt"):
+            out["user_action_prompt"] = (
+                "Apareció una verificación de seguridad (CAPTCHA) en pantalla. "
+                "Por favor complétala tú mismo en el navegador y dime 'listo' para continuar."
+            )
+        return out
+
+    if out.get("action") in ("type_text", "paste_text") and _SENSITIVE_FIELD_RE.search(haystack):
+        out["status"] = "awaiting_user_input"
+        out["blocker_type"] = "credentials_required"
+        out["action"] = "wait"
+        field_lbl = out.get("element_label") or "contraseña o código de seguridad"
+        if not out.get("user_action_prompt"):
+            out["user_action_prompt"] = (
+                f"La página pide un dato privado ({field_lbl}). "
+                "Por seguridad, escríbelo tú en pantalla y dime 'listo' o 'continúa' para seguir."
+            )
+        return out
+
+    if out.get("blocker_type") != "none" or out.get("status") == "awaiting_user_input":
+        out["status"] = "awaiting_user_input"
+        if out.get("blocker_type") == "none":
+            out["blocker_type"] = "credentials_required"
+        if not out.get("user_action_prompt"):
+            default_prompts = {
+                "login_required": "Necesito que inicies sesión en tu cuenta en pantalla. Cuando entres, dime 'listo' y yo sigo con los clics.",
+                "captcha_required": "Hay una verificación humana (CAPTCHA) en pantalla. Complétala por favor y dime 'listo'.",
+                "2fa_required": "La página pide tu código 2FA o verificación en dos pasos. Ingrésalo y dime 'listo' para continuar.",
+                "payment_required": "La página llegó a una confirmación de pago o tarjeta. Revísala tú y dime cuando pueda seguir.",
+                "credentials_required": "Necesito que ingreses tus credenciales o datos privados en el formulario visible y me avises con 'listo'.",
+            }
+            out["user_action_prompt"] = default_prompts.get(
+                out["blocker_type"],
+                "Ingresa los datos requeridos en pantalla y dime 'listo' para que continúe.",
+            )
+    return out
+
+
+def decide_next_visual_step(
+    jpeg_bytes: bytes,
+    width: int,
+    height: int,
+    goal: str,
+    *,
+    api_key: str,
+    window_title: str = "",
+    step_index: int = 1,
+    max_steps: int = 8,
+    history: list[dict[str, Any]] | None = None,
+    resume_note: str = "",
+    override_result: dict[str, Any] | str | None = None,
+) -> dict[str, Any]:
+    """Observes current screen and decides the next grounded visual cursor/keyboard action via Gemini Vision."""
+    if override_result is not None:
+        return _enforce_credential_and_captcha_guard(
+            parse_visual_operator_step(override_result, width, height),
+            window_title=window_title,
+        )
+
+    if not api_key:
+        return {
+            "ok": False,
+            "status": "failed",
+            "blocker_type": "none",
+            "action": "wait",
+            "error": "GEMINI_API_KEY requerida para el operador visual de pantalla.",
+        }
+
+    recent_lines = []
+    for item in (history or [])[-6:]:
+        recent_lines.append(
+            f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or ''} "
+            f"(cambio_pantalla={item.get('screen_changed')})"
+        )
+    history_block = "\n".join(recent_lines) if recent_lines else "(ningún paso previo todavía)"
+    resume_block = f"\nNota reciente del usuario tras pausa: {resume_note}" if resume_note else ""
+
+    prompt = (
+        f"Eres el operador visual autónomo de NOVA con cursor propio en Windows 11.\n"
+        f"Ventana activa ({width}x{height}): '{window_title or 'desconocida'}'\n"
+        f"Objetivo del usuario: {goal}{resume_block}\n"
+        f"Paso actual: {step_index} de {max_steps}\n"
+        f"Historial reciente:\n{history_block}\n\n"
+        "REGLAS ESTRICTAS:\n"
+        "1. Ejecuta un único paso atómico preciso en pantalla (click, double_click, right_click, type_text, paste_text, hotkey, scroll_down, scroll_up, open_url, switch_tab, wait, done).\n"
+        "2. Coordenadas normalizadas (x_norm, y_norm) entre 0 y 1000 en el centro exacto del botón, enlace o campo visible.\n"
+        "3. Si ves un inicio de sesión, contraseña, código 2FA/OTP, CAPTCHA/Turnstile o pantalla de pago que requiera intervención humana, NO intentes adivinar ni evadirlo: "
+        "devuelve status='awaiting_user_input', el blocker_type correcto y un user_action_prompt claro en español indicando exactamente qué debe poner el usuario.\n"
+        "4. Si el objetivo ya está visualmente completado en pantalla, devuelve status='completed' y action='done'.\n"
+        "5. Si necesitas ir a un dominio web y aún no está abierto o te piden enlazar otro portal, usa action='open_url' con 'url'.\n\n"
+        "Responde ÚNICAMENTE con un objeto JSON válido:\n"
+        '{"status": "continue|completed|awaiting_user_input|failed", '
+        '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required", '
+        '"user_action_prompt": "", "thought": "observación breve en español", '
+        '"element_label": "etiqueta del control", '
+        '"action": "click|double_click|right_click|type_text|paste_text|hotkey|scroll_down|scroll_up|open_url|switch_tab|wait|done", '
+        '"x_norm": 0..1000, "y_norm": 0..1000, "text": "", "replace_text": false, "press_enter": false, '
+        '"hotkey": "", "url": "", "scroll_amount": 420, "wait_seconds": 1.0}'
+    )
+
+    b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes, max_w=1280, max_h=720, quality=72)).decode("ascii")
+    try:
+        resp = _VISION_HTTP.post(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": "gemini-3.1-flash-lite",
+                "store": False,
+                "input": [
+                    {
+                        "type": "user_input",
+                        "content": [
+                            {"type": "image", "data": b64, "mime_type": "image/jpeg"},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
+            },
+        )
+        if resp.status_code != 200:
+            return {
+                "ok": False,
+                "status": "failed",
+                "blocker_type": "none",
+                "action": "wait",
+                "error": f"HTTP {resp.status_code} en operador visual.",
+            }
+        txt = ""
+        for step in resp.json().get("steps") or []:
+            if step.get("type") == "model_output":
+                for c in step.get("content") or []:
+                    if c.get("type") == "text":
+                        txt += c.get("text", "")
+        return _enforce_credential_and_captcha_guard(
+            parse_visual_operator_step(txt, width, height),
+            window_title=window_title,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "failed",
+            "blocker_type": "none",
+            "action": "wait",
+            "error": f"Error operador visual: {type(exc).__name__}",
+        }
 
 
 def locate_element_on_screen(
@@ -706,6 +1041,12 @@ def register_visual_agent_tools(
     data_dir: Path | None = None,
 ) -> None:
     voice_notes_dir = (Path(data_dir) / "voice_notes") if data_dir is not None else (Path("data") / "voice_notes")
+    visual_session_path = (
+        (Path(data_dir) / "workspace" / "visual_sessions" / "latest_session.json")
+        if data_dir is not None
+        else (Path("data") / "workspace" / "visual_sessions" / "latest_session.json")
+    )
+
     def _emit_cursor(state: str, *, x: int | None = None, y: int | None = None, label: str = "") -> None:
         if event_bus is None:
             return
@@ -715,20 +1056,130 @@ def register_visual_agent_tools(
             payload["y"] = int(y)
         event_bus.publish("agent.cursor", payload)
 
+    def _load_visual_session() -> dict[str, Any] | None:
+        with _VISUAL_SESSION_LOCK:
+            if not visual_session_path.is_file():
+                return None
+            try:
+                data = json.loads(visual_session_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+
+    def _save_visual_session(session: dict[str, Any]) -> None:
+        with _VISUAL_SESSION_LOCK:
+            visual_session_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = visual_session_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, visual_session_path)
+
+    def _focus_target_window_if_needed(*, focus_browser: bool, dry_run: bool) -> None:
+        if dry_run or not focus_browser or os.name != "nt":
+            return
+        fg = get_foreground_window_title()
+        if is_jarvis_own_window(fg) or "chrome" not in fg.lower():
+            focus_chrome_foreground()
+            time.sleep(0.25)
+
+    def _execute_physical_visual_step(
+        step: dict[str, Any],
+        *,
+        dry_run: bool,
+        profile_hint: str,
+        default_delta: int = 420,
+    ) -> None:
+        action = str(step.get("action") or "click")
+        px = step.get("px")
+        py = step.get("py")
+        has_xy = px is not None and py is not None
+        label = str(step.get("element_label") or action)[:36]
+        text = str(step.get("text") or "")
+        replace_text = bool(step.get("replace_text", False))
+        press_enter = bool(step.get("press_enter", False))
+        hotkey = str(step.get("hotkey") or "").strip()
+
+        if action == "open_url" and step.get("url"):
+            _emit_cursor("thinking", label=f"Abriendo {step['url'][:28]}")
+            _open_url_for_operator(str(step["url"]), profile_hint, dry_run=dry_run)
+            return
+
+        if action == "wait":
+            _emit_cursor("thinking", label=label or "Esperando carga")
+            if not dry_run:
+                time.sleep(float(step.get("wait_seconds") or 1.0))
+            return
+
+        if action == "switch_tab":
+            if dry_run:
+                if has_xy:
+                    _emit_cursor("click", x=int(px), y=int(py), label=label or "Cambiar pestaña")
+                else:
+                    _emit_cursor("move", label=label or "Cambiar pestaña")
+                return
+            if has_xy:
+                perform_click_at(int(px), int(py), action="click", event_bus=event_bus, label=label or "Cambiar pestaña")
+            else:
+                send_vk_combo("ctrl+tab")
+            return
+
+        if dry_run:
+            cursor_kind = "click" if action in ("click", "double_click", "right_click", "type_text", "paste_text") else "move"
+            if has_xy:
+                _emit_cursor("move", x=int(px), y=int(py), label=label)
+                _emit_cursor(cursor_kind, x=int(px), y=int(py), label=label)
+            else:
+                _emit_cursor(cursor_kind, label=label)
+            return
+
+        if action == "hotkey" and hotkey:
+            if has_xy:
+                perform_click_at(int(px), int(py), action="click", event_bus=event_bus, label=label)
+                time.sleep(0.08)
+            send_vk_combo(hotkey)
+            return
+
+        if action in ("scroll", "scroll_down", "scroll_up"):
+            if has_xy:
+                perform_click_at(int(px), int(py), action="move", event_bus=event_bus, label=label)
+            raw_amt = abs(int(step.get("scroll_amount") or default_delta))
+            delta = raw_amt if action == "scroll_up" else -raw_amt
+            if os.name == "nt":
+                ctypes.windll.user32.mouse_event(0x0800, 0, 0, delta, 0)
+            return
+
+        if action in ("type_text", "paste_text"):
+            if has_xy:
+                perform_click_at(int(px), int(py), action="click", event_bus=event_bus, label=label)
+                time.sleep(0.14)
+            _emit_cursor("type_text", x=int(px) if has_xy else None, y=int(py) if has_xy else None, label=label)
+            _paste_or_type_text(text, replace_text=replace_text, prefer_paste=(action == "paste_text"))
+            if press_enter:
+                time.sleep(0.08)
+                send_vk_combo("enter")
+            return
+
+        if has_xy:
+            click_kind = action if action in ("click", "double_click", "right_click") else "click"
+            perform_click_at(int(px), int(py), action=click_kind, event_bus=event_bus, label=label)
+
     def interact_with_screen(args: dict[str, Any]) -> dict[str, Any]:
         goal = str(args.get("goal") or "").strip()
         target_desc = str(args.get("target_description") or goal).strip()
-        action = str(args.get("action") or "click").strip().lower()
+        raw_action = str(args.get("action") or "click").strip().lower()
+        action = _OPERATOR_ACTION_ALIASES.get(raw_action, raw_action)
         text_to_type = str(args.get("text_to_type") or "")
         replace_text = bool(args.get("replace_text", False))
         press_enter = bool(args.get("press_enter", False))
         hotkey = str(args.get("hotkey") or "").strip()
-        default_verify = False if action == "type_text" else True
+        default_verify = action not in ("type_text", "paste_text")
         verify_after = bool(args.get("verify_after", default_verify))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
 
         _emit_cursor("thinking", label=target_desc[:36] or "Analizando pantalla")
+        if bool(args.get("focus_browser")):
+            _focus_target_window_if_needed(focus_browser=True, dry_run=dry_run)
+
         if hotkey and not target_desc:
             if not dry_run:
                 send_vk_combo(hotkey)
@@ -767,9 +1218,23 @@ def register_visual_agent_tools(
 
         px, py = int(loc["px"]), int(loc["py"])
         label = loc.get("element_label") or target_desc[:30]
+        eff_action = "type_text" if (text_to_type and action not in ("type_text", "paste_text")) else action
+        raw_delta = int(args.get("scroll_delta") or -360)
+        if raw_action == "scroll" and raw_delta > 0:
+            eff_action = "scroll_up"
+        step_payload = {
+            "action": eff_action,
+            "px": px,
+            "py": py,
+            "element_label": label,
+            "text": text_to_type,
+            "replace_text": replace_text,
+            "press_enter": press_enter,
+            "hotkey": hotkey,
+            "scroll_amount": abs(raw_delta),
+        }
         if dry_run:
-            _emit_cursor("move", x=px, y=py, label=label)
-            _emit_cursor("click" if action in ("click", "double_click", "right_click", "type_text") else "move", x=px, y=py, label=label)
+            _execute_physical_visual_step(step_payload, dry_run=True, profile_hint="")
             _emit_cursor("idle", x=px, y=py, label="")
             return {
                 "ok": True,
@@ -777,33 +1242,11 @@ def register_visual_agent_tools(
                 "thought": loc.get("thought", ""),
                 "element_label": label,
                 "target_xy": [px, py],
-                "action": action,
+                "action": raw_action,
                 "window_title": cap.get("window_title", ""),
             }
 
-        if action == "hotkey" and hotkey:
-            perform_click_at(px, py, action="click", event_bus=event_bus, label=label)
-            time.sleep(0.08)
-            send_vk_combo(hotkey)
-        elif action == "scroll":
-            perform_click_at(px, py, action="click", event_bus=event_bus, label=label)
-            if os.name == "nt":
-                ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(args.get("scroll_delta") or -360), 0)
-        elif action == "type_text" or text_to_type:
-            perform_click_at(px, py, action="click", event_bus=event_bus, label=label)
-            time.sleep(0.14)
-            if replace_text:
-                send_vk_combo("ctrl+a")
-                send_vk_combo("backspace")
-            if text_to_type:
-                send_unicode_text(text_to_type)
-            if press_enter:
-                time.sleep(0.08)
-                send_vk_combo("enter")
-        else:
-            click_kind = action if action in ("click", "double_click", "right_click") else "click"
-            perform_click_at(px, py, action=click_kind, event_bus=event_bus, label=label)
-
+        _execute_physical_visual_step(step_payload, dry_run=False, profile_hint="")
         post_changed = False
         post_title = cap.get("window_title", "")
         if verify_after:
@@ -817,7 +1260,7 @@ def register_visual_agent_tools(
             "thought": loc.get("thought", ""),
             "element_label": label,
             "target_xy": [px, py],
-            "action": action,
+            "action": raw_action,
             "screen_changed": post_changed,
             "window_title": post_title,
         }
@@ -833,6 +1276,285 @@ def register_visual_agent_tools(
                 "screen_changed": (out or {}).get("screen_changed"),
             },
             message=str((out or {}).get("thought") or (out or {}).get("reason") or ""),
+        )
+
+    def operate_screen_and_web(args: dict[str, Any]) -> dict[str, Any]:
+        """Autonomous multi-step visual cursor operator for websites and Windows apps with login/CAPTCHA pause-resume."""
+        action = str(args.get("action") or "run").strip().lower()
+        goal = str(args.get("goal") or args.get("instruction") or "").strip()
+        start_url = str(args.get("start_url") or args.get("url") or "").strip()
+        resume_note = str(args.get("resume_note") or "").strip()
+        profile_hint = str(args.get("profile_hint") or "").strip()
+        dry_run = bool(args.get("dry_run", False))
+        override_steps = list(args.get("override_steps") or [])
+        try:
+            max_steps = max(1, min(15, int(args.get("max_steps") or 8)))
+        except (TypeError, ValueError):
+            max_steps = 8
+
+        if action == "status":
+            saved = _load_visual_session()
+            if not saved:
+                return {"ok": True, "status": "idle", "can_resume": False, "summary_es": "No hay tarea visual activa."}
+            return {"ok": True, **saved}
+
+        if action == "cancel":
+            saved = _load_visual_session() or {}
+            cancelled = {
+                **saved,
+                "status": "cancelled",
+                "can_resume": False,
+                "blocker_type": "none",
+                "summary_es": "Automatización visual cancelada.",
+            }
+            _save_visual_session(cancelled)
+            _emit_cursor("idle", label="")
+            return {"ok": True, **cancelled}
+
+        prior_steps: list[dict[str, Any]] = []
+        if action == "resume":
+            saved = _load_visual_session()
+            if saved and str(saved.get("goal") or "").strip():
+                goal = goal or str(saved["goal"])
+                start_url = start_url or str(saved.get("start_url") or "")
+                profile_hint = profile_hint or str(saved.get("profile_hint") or "")
+                prior_steps = list(saved.get("steps_log") or [])
+            elif not goal:
+                return {
+                    "ok": False,
+                    "status": "no_active_session",
+                    "can_resume": False,
+                    "error": "No hay ninguna automatización pausada en pantalla para reanudar.",
+                }
+
+        if not goal:
+            return {"ok": False, "status": "failed", "error": "Falta describir el objetivo ('goal') a ejecutar en pantalla."}
+
+        session_id = f"vis_{int(time.time() * 1000)}"
+        steps_log: list[dict[str, Any]] = list(prior_steps)
+        if start_url and action != "resume":
+            _emit_cursor("thinking", label=f"Abriendo {start_url[:28]}")
+            try:
+                open_info = _open_url_for_operator(start_url, profile_hint, wait_s=1.2, dry_run=dry_run)
+                steps_log.append(
+                    {
+                        "step": len(steps_log) + 1,
+                        "action": "open_url",
+                        "url": open_info["opened"],
+                        "element_label": open_info["opened"],
+                        "screen_changed": True,
+                        "thought": "Sitio web abierto en Chrome para operar.",
+                    }
+                )
+            except Exception as exc:
+                _emit_cursor("idle", label="")
+                return {"ok": False, "status": "failed", "error": f"No se pudo abrir URL inicial: {exc}"}
+
+        focus_raw = args.get("focus_browser")
+        should_focus_browser = bool(focus_raw) if focus_raw is not None else bool(
+            start_url or any(k in goal.lower() for k in ("chrome", "web", "sitio", "pagina", "página", "cloudflare", "yunamo"))
+        )
+        _focus_target_window_if_needed(focus_browser=should_focus_browser, dry_run=dry_run)
+
+        api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+        last_fp: tuple[str, int, int, str, str] | None = None
+        repeat_count = 0
+
+        for idx in range(1, max_steps + 1):
+            cap = capture_service.capture_screen(with_local_ocr=False)
+            if not cap.get("ok"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "blocked": bool(cap.get("blocked")),
+                    "error": cap.get("reason", "No se pudo capturar pantalla autorizada."),
+                }
+
+            w = int(cap.get("width") or 1920)
+            h = int(cap.get("height") or 1080)
+            win_title = str(cap.get("window_title") or "")
+            step_ov = override_steps[idx - 1] if (idx - 1) < len(override_steps) else None
+            _emit_cursor("thinking", label=f"Paso {idx}/{max_steps}: evaluando")
+
+            decision = decide_next_visual_step(
+                cap.get("jpeg_bytes") or b"",
+                w,
+                h,
+                goal,
+                api_key=api_key,
+                window_title=win_title,
+                step_index=idx,
+                max_steps=max_steps,
+                history=steps_log,
+                resume_note=resume_note if idx == 1 else "",
+                override_result=step_ov,
+            )
+            if not decision.get("ok") or decision.get("status") == "failed":
+                err_msg = str(decision.get("error") or decision.get("thought") or "El operador visual no pudo determinar la siguiente acción.")
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": False,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "status": "failed",
+                    "can_resume": True,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "error": err_msg,
+                }
+
+            st = str(decision["status"])
+            if st == "awaiting_user_input":
+                prompt_es = str(decision.get("user_action_prompt") or "Completa el acceso o verificación en pantalla y dime 'listo'.")
+                blocker = str(decision.get("blocker_type") or "credentials_required")
+                paused_state = {
+                    "ok": True,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "start_url": start_url,
+                    "profile_hint": profile_hint,
+                    "status": "awaiting_user_input",
+                    "blocker_type": blocker,
+                    "user_action_prompt": prompt_es,
+                    "can_resume": True,
+                    "window_title": win_title,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "summary_es": prompt_es,
+                }
+                _save_visual_session(paused_state)
+                _emit_cursor(
+                    "waiting_user",
+                    x=decision.get("px"),
+                    y=decision.get("py"),
+                    label="Tu turno: ingresa datos",
+                )
+                return paused_state
+
+            if st == "completed" or decision.get("action") == "done":
+                done_msg = str(decision.get("thought") or f"Tarea visual completada en {len(steps_log)} pasos.")
+                done_state = {
+                    "ok": True,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "status": "completed",
+                    "blocker_type": "none",
+                    "can_resume": False,
+                    "window_title": win_title,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "summary_es": done_msg,
+                }
+                _save_visual_session(done_state)
+                _emit_cursor("idle", label="")
+                return done_state
+
+            act_name = str(decision.get("action") or "click")
+            if act_name in ("click", "double_click", "right_click", "type_text", "paste_text") and not decision.get("has_coords"):
+                _emit_cursor("idle", label="")
+                return {
+                    "ok": False,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "status": "failed",
+                    "can_resume": True,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "error": f"No se detectaron coordenadas en pantalla para '{decision.get('element_label') or act_name}'.",
+                }
+
+            fp = (
+                act_name,
+                int(round((decision.get("x_norm") or 0) / 25)),
+                int(round((decision.get("y_norm") or 0) / 25)),
+                str(decision.get("text") or "")[:24],
+                str(decision.get("element_label") or "")[:24],
+            )
+            _execute_physical_visual_step(decision, dry_run=dry_run, profile_hint=profile_hint)
+
+            post_changed = True
+            post_title = win_title
+            if not dry_run:
+                time.sleep(0.45)
+            post_cap = capture_service.capture_screen(with_local_ocr=False)
+            if post_cap.get("ok"):
+                post_changed = bool(post_cap.get("screen_changed", True))
+                post_title = str(post_cap.get("window_title") or win_title)
+
+            if fp == last_fp and not post_changed:
+                repeat_count += 1
+            else:
+                last_fp = fp
+                repeat_count = 1
+
+            steps_log.append(
+                {
+                    "step": len(steps_log) + 1,
+                    "action": act_name,
+                    "element_label": decision.get("element_label") or "",
+                    "target_xy": [decision["px"], decision["py"]] if decision.get("px") is not None else None,
+                    "text_len": len(str(decision.get("text") or "")),
+                    "url": decision.get("url") or "",
+                    "thought": decision.get("thought") or "",
+                    "screen_changed": post_changed,
+                    "window_title": post_title,
+                    "dry_run": dry_run,
+                }
+            )
+
+            if repeat_count >= 3:
+                guidance_msg = (
+                    f"La pantalla no cambió tras 3 intentos sobre '{decision.get('element_label') or act_name}'. "
+                    "Indícame si debo hacer clic en otro lado o continuar."
+                )
+                stuck_state = {
+                    "ok": True,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "start_url": start_url,
+                    "profile_hint": profile_hint,
+                    "status": "needs_guidance",
+                    "blocker_type": "none",
+                    "can_resume": True,
+                    "window_title": post_title,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "summary_es": guidance_msg,
+                }
+                _save_visual_session(stuck_state)
+                _emit_cursor("idle", label="")
+                return stuck_state
+
+        progress_state = {
+            "ok": True,
+            "session_id": session_id,
+            "goal": goal,
+            "start_url": start_url,
+            "profile_hint": profile_hint,
+            "status": "in_progress",
+            "blocker_type": "none",
+            "can_resume": True,
+            "steps_completed": len(steps_log),
+            "steps_log": steps_log,
+            "summary_es": f"Ejecuté {len(steps_log)} pasos en pantalla para '{goal[:60]}'. Dime 'continúa' si quieres que avance más pasos.",
+        }
+        _save_visual_session(progress_state)
+        _emit_cursor("idle", label="")
+        return progress_state
+
+    def verify_operate_screen_and_web(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="visual_operator_loop_verified",
+            evidence={
+                "status": (out or {}).get("status"),
+                "steps_completed": (out or {}).get("steps_completed"),
+                "blocker_type": (out or {}).get("blocker_type"),
+                "can_resume": (out or {}).get("can_resume"),
+            },
+            message=str((out or {}).get("summary_es") or (out or {}).get("error") or ""),
         )
 
     def switch_trading_chart(args: dict[str, Any]) -> dict[str, Any]:
@@ -1594,6 +2316,28 @@ def register_visual_agent_tools(
             },
         )
 
+    registry.register(
+        ToolSpec(
+            name="operate_screen_and_web",
+            description="Operador visual autónomo multipaso con cursor propio: navega, hace clic, llena formularios y automatiza cualquier sitio web o aplicación Windows, pausando con aviso claro si pide credenciales, login o CAPTCHA.",
+            risk_level=RiskLevel.R1,
+            side_effects=["visual_gui_interaction", "browser_navigation"],
+            reversible=True,
+            verification_strategy="visual_operator_loop_verified",
+            parameters_schema={
+                "goal": "string",
+                "action": "string",
+                "start_url": "string",
+                "resume_note": "string",
+                "profile_hint": "string",
+                "max_steps": "integer",
+                "focus_browser": "boolean",
+                "dry_run": "boolean",
+            },
+        ),
+        operate_screen_and_web,
+        verify_operate_screen_and_web,
+    )
     registry.register(
         ToolSpec(
             name="interact_with_screen",

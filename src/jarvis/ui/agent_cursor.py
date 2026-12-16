@@ -14,7 +14,9 @@ _STATE_COLORS = {
     "click": "#fbbf24",
     "double_click": "#fbbf24",
     "right_click": "#f59e0b",
+    "type_text": "#38bdf8",
     "thinking": "#a5b4fc",
+    "waiting_user": "#34d399",
     "idle": "#38bdf8",
 }
 
@@ -148,7 +150,13 @@ class JarvisAgentCursorWidget(QWidget):
                 self.update()
 
     def _sync_window_pos(self) -> None:
-        self.move(int(round(self._cur_x - self.HOTSPOT_X)), int(round(self._cur_y - self.HOTSPOT_Y)))
+        screen = QGuiApplication.primaryScreen()
+        dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+        if not math.isfinite(dpr) or dpr < 1.0:
+            dpr = 1.0
+        lx = self._cur_x / dpr
+        ly = self._cur_y / dpr
+        self.move(int(round(lx - self.HOTSPOT_X)), int(round(ly - self.HOTSPOT_Y)))
 
     def showEvent(self, event) -> None:  # noqa: N802 - API de Qt
         if not self._closed and not self._timer.isActive():
@@ -171,7 +179,8 @@ class JarvisAgentCursorWidget(QWidget):
         dx = self._target_x - self._cur_x
         dy = self._target_y - self._cur_y
         moving = abs(dx) > 0.5 or abs(dy) > 0.5
-        animating = moving or (now < self._ripple_until) or (self._state == "thinking")
+        waiting_pulse = self._state == "waiting_user" and (now - self._last_active_ts) <= (self.AUTO_HIDE_IDLE_S * 2.0)
+        animating = moving or (now < self._ripple_until) or (self._state == "thinking") or waiting_pulse
 
         if not animating and (now - self._last_active_ts) > self.AUTO_HIDE_IDLE_S:
             self._state = "idle"
@@ -211,6 +220,13 @@ class JarvisAgentCursorWidget(QWidget):
             ring = QColor("#a5b4fc")
             ring.setAlpha(155)
             p.setPen(QPen(ring, 1.8))
+            p.drawEllipse(QPointF(hx, hy), rad, rad)
+        elif self._state == "waiting_user":
+            rad = 10.0 + 4.0 * abs(math.sin(self._phase * 0.8))
+            ring = QColor("#34d399")
+            ring.setAlpha(185)
+            p.setPen(QPen(ring, 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(hx, hy), rad, rad)
 
         # Futuristic arrow pointer anchored at (HOTSPOT_X, HOTSPOT_Y)

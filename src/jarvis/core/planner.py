@@ -86,6 +86,12 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "busca en la web", "busca en internet", "buscar en la web", "buscar en internet",
     "investiga en la web", "investiga en internet", "revisa en la web",
     "verifica en internet", "averigua en internet",
+    "tu cursor", "propio cursor", "haz clic", "dar clic", "dale clic", "cliquear",
+    "presiona el boton", "pulsa el boton", "enlaza", "enlazar", "vincula", "vincular",
+    "registrate", "registrarte", "registrarse", "crea una cuenta", "crear cuenta",
+    "llena el formulario", "rellena el formulario", "completa el formulario",
+    "ya inicie sesion", "ya puse mis datos", "ya ingrese",
+    "continua con la tarea", "continua la tarea", "sigue con la tarea",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.

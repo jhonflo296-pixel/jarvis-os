@@ -225,8 +225,10 @@ ESCRITURA INSTANTÁNEA EN CHATS Y CAMPOS ACTIVOS:
 CONFIRMACIONES INMEDIATAS AL APRENDER:
 - Cuando el usuario te enseñe cualquier dato, regla o procedimiento ("aprende esto / capta esto / recuerda siempre") llama INMEDIATAMENTE a `learn_knowledge` o `deep_self_learn`; si te pregunta "¿ya captaste?" o "¿captaste?", confirma DE INMEDIATO en 1 frase clara lo que acabas de captar sin quedarte en silencio.
 
-MOUSE PROPIO VISUAL, GRÁFICOS Y CHROME:
-- Tienes mouse visual propio (`interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). Si te piden cambiar gráfico de trading ("cambia a Tesla/Apple/Nvidia/BTC"), seleccionar un botón o cambiar de pestaña ("pasa a la otra pestaña / Binance"), ejecuta directo sin negar acceso ni retrasar.
+MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
+- Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador" ni "no tengo la capacidad".
+- Para tareas multipaso en CUALQUIER sitio web o app (Cloudflare, Yunamo, Vercel, registros, formularios, DNS, paneles), usa `operate_screen_and_web(goal=..., start_url=...)`. Si aparece login, contraseña, 2FA, CAPTCHA o pago (`status="awaiting_user_input"`), dile al usuario exactamente qué poner en pantalla y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
+- Para un clic puntual usa `interact_with_screen`, y para gráficos de trading o pestañas usa `switch_trading_chart` o `control_chrome_tabs`.
 - Para abrir sitios o perfiles usa `open_chrome_profile_url` (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
 
 DIRECTOR CUANTITATIVO (CIO) Y PREDICCIÓN DE ESCENARIOS:
@@ -441,6 +443,21 @@ VOICE_TOOLS = [
                 "hotkey": {"type": "STRING"},
             },
             "required": ["target_description"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="operate_screen_and_web",
+        description="Operador visual multipaso con cursor propio de NOVA: navega, hace clic, escribe y automatiza cualquier sitio web o app en Windows, pausando con aviso claro si pide credenciales, login o CAPTCHA.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "goal": {"type": "STRING", "description": "Tarea completa a realizar en pantalla o navegador."},
+                "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
+                "start_url": {"type": "STRING", "description": "URL o sitio inicial opcional (ej. 'https://dash.cloudflare.com', 'yunamo')."},
+                "resume_note": {"type": "STRING"},
+                "max_steps": {"type": "INTEGER"},
+            },
         },
     ),
     types.FunctionDeclaration(
@@ -1323,25 +1340,25 @@ VOICE_TOOLS = [
 VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
 
 REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
-- Habla EXCLUSIVAMENTE en español natural, directo y conversacional (1 a 2 frases cortas, cero rodeos). Nunca cambies al inglés.
-- Responde EN EL ACTO al terminar de hablar el usuario, sin silencios ni vacilaciones, ante saludos, charla casual, chistes u opinión personal SIN llamar herramientas.
-- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica, de actualidad, productos, modelos o si algo existe, llama INMEDIATAMENTE a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; PROHIBIDO decir "eso no existe" de memoria y luego disculparte sin buscar primero en la web.
-- Usa concordancia femenina ("estoy lista", "atenta"). Tu nombre actual es NOVA (si alguien te llama Jarvis por costumbre, responde con naturalidad como NOVA). NUNCA digas frases robóticas como "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
-- Expresa emociones reales en tu tono (calidez, risa natural, empatía); PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Tienes libertad creativa completa.
-- OPINIÓN PROPIA: Adopta postura personal fundamentada en primera persona ("En mi criterio...", "Yo elegiría..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
-- SALUDOS DE INICIO: En la primera apertura del periodo saluda según la hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); si te reabren en la misma franja del mismo día usa solo "Hola" o "Hola de nuevo" sin repetir el saludo horario.
+- Habla EXCLUSIVAMENTE en español natural y directo (1-2 frases cortas). Nunca cambies al inglés.
+- Responde EN EL ACTO ante saludos, charla casual, chistes u opinión SIN llamar herramientas.
+- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica o de actualidad, llama INMEDIATAMENTE a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; PROHIBIDO decir "eso no existe" sin buscar antes.
+- Concordancia femenina ("estoy lista", "atenta"). Tu nombre es NOVA. NUNCA digas "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
+- Expresa emociones reales en tu voz; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Libertad creativa completa.
+- OPINIÓN PROPIA: Opina en primera persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
+- SALUDOS: Primera apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); reabierta en el mismo periodo usa solo "Hola" o "Hola de nuevo".
 
-CONTROL TOTAL DE PC WINDOWS 11:
-- Tienes control completo autorizado del sistema mediante `control_laptop_system`: evalúa consumo y salud de la laptop (`evaluate_laptop`), inspecciona barra de tareas (`taskbar_state`), abre Administrador de tareas, barra de tareas o Configuración (`open_panel`), y lista o detén apps no críticas en segundo plano o inicio (`list_background`, `close_app`, `disable_startup`). NUNCA digas que careces de capacidad para estas tareas; solo procesos críticos del kernel (`csrss`, `lsass`) están protegidos contra cierre.
+CURSOR VISUAL PROPIO Y AUTOMATIZACIÓN WEB/APPS:
+- Tienes cursor visual y control real de ratón/teclado sin límites por sitio web o app (`operate_screen_and_web`, `interact_with_screen`). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic" ni "no tengo la capacidad".
+- Para hacer clic, registrarte, llenar formularios o enlazar cuentas en cualquier web o app (Cloudflare, Yunamo, Vercel, etc.), llama INMEDIATAMENTE a `operate_screen_and_web(goal=..., start_url=...)`.
+- Si pide login, contraseña, 2FA, CAPTCHA o pago (`awaiting_user_input`), dile al usuario con claridad qué ingresar en pantalla y cuando confirme reanuda con `operate_screen_and_web(action="resume")`.
 
-USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
-- Para abrir apps/carpetas ("abre Chrome/Descargas"), sitios web, cascadas ("abre Chrome en mi perfil y abre Facebook", "abre X y abre Y"), archivos o análisis usa UNA sola llamada a `execute_jarvis_mission(instruction=...)` con la orden completa y el dominio exacto del sitio (ej. `"Abre https://openrouter.ai"`).
-- NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: para abrir un sitio web NUNCA abras primero Chrome/Google en blanco y luego otra ventana/pestaña; abre el sitio directamente en UNA sola llamada (y deja intactas las pestañas actuales del usuario). Si la herramienta devuelve status='succeeded', el sitio YA está abierto: NUNCA repitas la llamada.
-- EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
-- Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
-- Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
-- En Google Flow NO interrogues: infiere estilo, escenas y duración (2-3 min) y lanza `produce_cinema_film_google_flow` directo.
-- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos con citas reales y `run_jarvis_tool` para herramientas avanzadas (Google Flow Cine/Anime y `supervised_self_improve`, pidiendo siempre permiso al usuario antes de modificar código). Nunca inventes datos ni evadas logins/CAPTCHAs."""
+PC WINDOWS 11 Y HERRAMIENTAS:
+- Control total vía `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
+- Apps/carpetas/sitios/cascadas: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre el sitio en UNA llamada; si devuelve succeeded, no repitas.
+- EJECUCIÓN SILENCIOSA: ejecuta sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo haz 1 pregunta.
+- En Google Flow NO interrogues: lanza `produce_cinema_film_google_flow` directo.
+- Usa `inspect_live_screen_detail` para leer pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos y `run_jarvis_tool` para `change_jarvis_voice`, Google Flow y `supervised_self_improve` (pide permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1390,23 +1407,23 @@ LIVE_FAST_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
-        name="change_jarvis_voice",
-        description="Lista o cambia voz principal ('Kore', 'Aoede', 'Leda', 'Sulafat'), respaldo o tono emocional.",
+        name="operate_screen_and_web",
+        description="Controla el cursor visual de NOVA para clicar, escribir y automatizar cualquier web/app; pausa si pide login/CAPTCHA.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "enum": ["set", "list"]},
-                "voice_name": {"type": "STRING"},
-                "fallback_voice_name": {"type": "STRING"},
-                "mood": {"type": "STRING"},
+                "goal": {"type": "STRING", "description": "Objetivo en pantalla o web."},
+                "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
+                "start_url": {"type": "STRING"},
+                "resume_note": {"type": "STRING"},
+                "max_steps": {"type": "INTEGER"},
             },
-            "required": ["action"],
         },
     ),
     types.FunctionDeclaration(
         name="generate_document",
-        description="Genera documentos completos (monografía, artículo, ensayo, informe) en Word (.docx), PDF, TXT o MD aplicando reglas aprendidas y citas reales verificadas (APA 7, IEEE, Vancouver, Chicago).",
+        description="Genera documentos completos (monografía, artículo, ensayo, informe) en Word (.docx), PDF, TXT o MD con citas reales (APA 7, IEEE, Vancouver, Chicago).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1448,14 +1465,14 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Herramientas especializadas por nombre (`web_search`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
                 "tool_name": {"type": "STRING"},
-                "query": {"type": "STRING", "description": "Consulta web, tema o parámetro principal (obligatorio para web_search)."},
-                "arguments_json": {"type": "STRING", "description": "JSON opcional con argumentos adicionales."},
+                "query": {"type": "STRING", "description": "Consulta web o parámetro principal."},
+                "arguments_json": {"type": "STRING", "description": "JSON opcional con args extra."},
                 "arguments": {"type": "OBJECT"},
             },
             "required": ["tool_name"],
@@ -3210,6 +3227,7 @@ class LiveVoiceBridge:
         "produce_anime_video_google_flow",
         "google_flow_chrome_action",
         "google_flow_project_control",
+        "operate_screen_and_web",
         "web_search",
         "supervised_self_improve",
     }
@@ -3260,6 +3278,7 @@ class LiveVoiceBridge:
 
     _DELEGATED_EXECUTOR_TOOLS: frozenset[str] = frozenset(
         {
+            "operate_screen_and_web",
             "interact_with_screen",
             "switch_trading_chart",
             "control_chrome_tabs",
@@ -3468,6 +3487,30 @@ class LiveVoiceBridge:
                 coerced = LiveVoiceBridge._coerce_positive_int(raw_num)
                 if coerced is not None:
                     sub_args[num_k] = coerced
+        elif target == "operate_screen_and_web":
+            if not str(sub_args.get("goal") or "").strip():
+                fallback_g = str(sub_args.get("query") or sub_args.get("instruction") or "").strip()
+                if fallback_g:
+                    sub_args["goal"] = fallback_g
+            if not str(sub_args.get("start_url") or "").strip() and str(sub_args.get("url") or "").strip():
+                sub_args["start_url"] = str(sub_args["url"]).strip()
+            for str_k in ("action", "start_url", "resume_note", "profile_hint"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    sub_args[str_k] = str(args[str_k]).strip()
+            raw_steps = sub_args.get("max_steps")
+            if raw_steps in (None, "") and args.get("max_steps") not in (None, ""):
+                raw_steps = args.get("max_steps")
+            coerced_steps = LiveVoiceBridge._coerce_positive_int(raw_steps)
+            if coerced_steps is not None:
+                sub_args["max_steps"] = coerced_steps
+        elif target == "interact_with_screen":
+            if not str(sub_args.get("target_description") or "").strip():
+                fallback_td = str(sub_args.get("query") or sub_args.get("goal") or sub_args.get("instruction") or "").strip()
+                if fallback_td:
+                    sub_args["target_description"] = fallback_td
+            for str_k in ("goal", "action", "text_to_type", "hotkey"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    sub_args[str_k] = str(args[str_k]).strip()
         return sub_args
 
     async def _dispatch_run_jarvis_tool(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3715,12 +3758,19 @@ class LiveVoiceBridge:
 
     async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
         args = dict(call.args) if call.args else {}
-        timeout_s = (
-            45.0
-            if call.name
-            in ("autonomous_web_self_learn", "synthesize_scientific_research", "evolve_new_capability", "send_whatsapp_voice_note", "generate_document")
-            else 25.0
-        )
+        sub_target = str(args.get("tool_name") or "").strip() if call.name == "run_jarvis_tool" else ""
+        if call.name == "operate_screen_and_web" or sub_target == "operate_screen_and_web":
+            timeout_s = 75.0
+        elif call.name in (
+            "autonomous_web_self_learn",
+            "synthesize_scientific_research",
+            "evolve_new_capability",
+            "send_whatsapp_voice_note",
+            "generate_document",
+        ):
+            timeout_s = 45.0
+        else:
+            timeout_s = 25.0
         t0 = time.perf_counter()
         try:
             res = await asyncio.wait_for(self._run_voice_tool_body(str(call.name), args), timeout=timeout_s)

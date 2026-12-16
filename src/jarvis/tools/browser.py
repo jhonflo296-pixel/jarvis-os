@@ -83,6 +83,21 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "you.com": "https://you.com",
     "poe.com": "https://poe.com",
     "claude.ai": "https://claude.ai",
+    "cloudflare": "https://dash.cloudflare.com",
+    "yunamo": "https://yunamo.com",
+    "nodeloc": "https://www.nodeloc.com",
+    "vercel": "https://vercel.com",
+    "netlify": "https://app.netlify.com",
+    "namecheap": "https://www.namecheap.com",
+    "godaddy": "https://www.godaddy.com",
+    "porkbun": "https://porkbun.com",
+    "dynadot": "https://www.dynadot.com",
+    "hostinger": "https://hpanel.hostinger.com",
+    "supabase": "https://supabase.com/dashboard",
+    "firebase": "https://console.firebase.google.com",
+    "digitalocean": "https://cloud.digitalocean.com",
+    "render": "https://dashboard.render.com",
+    "railway": "https://railway.app",
 }
 
 DEFAULT_PROFILE_ALIASES: dict[str, str] = {

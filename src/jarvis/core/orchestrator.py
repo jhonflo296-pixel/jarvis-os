@@ -425,6 +425,18 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')}{eta_suffix})"
             )
+        elif "steps_completed" in out and ("can_resume" in out or "blocker_type" in out):
+            st_op = str(out.get("status") or "")
+            if st_op == "awaiting_user_input":
+                prompt_es = str(
+                    out.get("user_action_prompt")
+                    or "Ingresa los datos o verificación en pantalla y dime 'listo' para continuar."
+                )
+                lines.append(f"Pausa visual ({out.get('blocker_type', 'credenciales')}): {prompt_es}")
+            else:
+                steps_n = int(out.get("steps_completed") or 0)
+                summary = str(out.get("summary_es") or f"Automatización visual en {steps_n} pasos.")
+                lines.append(f"Operador visual [{st_op or 'ok'}, {steps_n} pasos]: {summary}")
         elif "results" in out and "query" in out and isinstance(out.get("results"), list):
             top = (out.get("results") or [{}])[0] if out.get("results") else {}
             lines.append(

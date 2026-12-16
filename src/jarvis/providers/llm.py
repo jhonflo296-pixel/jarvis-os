@@ -284,6 +284,35 @@ _ANALYZE_VERB_RE = re.compile(r"\banaliza\b")
 _MARKET_WORD_RE = re.compile(r"\b(?:btc|eth|rsi|macd)\b")
 _OPEN_APP_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|ejecuta|inicia|enfoca)\b")
 _RAG_WORD_RE = re.compile(r"\brag\b")
+_VISUAL_RESUME_RE = re.compile(
+    r"\b(?:ya\s+inicie\s+sesion|ya\s+puse\s+mis\s+datos|ya\s+ingrese|"
+    r"ya\s+(?:resolvi|complete)\s+el\s+captcha|continua\s+con\s+la\s+tarea|"
+    r"continua\s+la\s+tarea|sigue\s+con\s+la\s+tarea|continua\s+enlazando|continua\s+registrandote)\b"
+)
+_VISUAL_WEB_AUTO_RE = re.compile(
+    r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
+    r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
+    r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor\s+para)\b"
+)
+_VISUAL_CLICK_RE = re.compile(
+    r"\b(?:(?:haz|dar|dale)\s+(?:un\s+)?clics?|cliquear|clickea|presiona|pulsa)\b"
+)
+_VISUAL_CLICK_TARGET_RE = re.compile(
+    r"\b(?:haz\s+clics?\s+en|dale\s+clics?\s+(?:a|en)|dar\s+clics?\s+(?:a|en)|"
+    r"cliquear\s+(?:en\s+)?|clickea\s+(?:en\s+)?|presiona\s+(?:el\s+bot[oó]n\s+)?|pulsa\s+(?:el\s+bot[oó]n\s+)?)"
+    r"(.{2,80})",
+    flags=re.IGNORECASE,
+)
+_VISUAL_EXCLUDE_RE = re.compile(
+    r"\b(?:busca\s+en\s+(?:la\s+)?(?:web|internet)|buscar\s+en\s+(?:la\s+)?(?:web|internet)|"
+    r"investiga\s+en\s+(?:la\s+)?(?:web|internet)|verifica\s+en\s+internet|averigua\s+en\s+internet|"
+    r"monografia|articulo|ensayo|tesis|en\s+(?:pdf|word|docx|txt)|genera\s+un\s+informe|"
+    r"borra|borrar|elimina|eliminar|cambia\s+(?:el\s+)?grafico|"
+    r"cambia\s+de\s+pestana|otra\s+pestana|siguiente\s+pestana|pestana\s+anterior|"
+    r"barra\s+de\s+tareas|administrador\s+de\s+tareas|segundo\s+plano|inicio\s+automatico|"
+    r"evalua\s+(?:mi|la)\s+laptop)\b"
+)
+_VISUAL_MULTI_STEP_CUE_RE = re.compile(r"\b(?:y\s+(?:crea|llena|completa|configura|enlaza|vincula|entra|pulsa|escribe|selecciona))\b")
 _APP_CANDIDATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"\b{re.escape(pattern)}\b"), canonical) for pattern, canonical in _APP_CANDIDATES
 )
@@ -364,6 +393,21 @@ class LocalHeuristicPlannerProvider:
         ("you.com", "https://you.com"),
         ("poe.com", "https://poe.com"),
         ("claude.ai", "https://claude.ai"),
+        ("cloudflare", "https://dash.cloudflare.com"),
+        ("yunamo", "https://yunamo.com"),
+        ("nodeloc", "https://www.nodeloc.com"),
+        ("vercel", "https://vercel.com"),
+        ("netlify", "https://app.netlify.com"),
+        ("namecheap", "https://www.namecheap.com"),
+        ("godaddy", "https://www.godaddy.com"),
+        ("porkbun", "https://porkbun.com"),
+        ("dynadot", "https://www.dynadot.com"),
+        ("hostinger", "https://hpanel.hostinger.com"),
+        ("supabase", "https://supabase.com/dashboard"),
+        ("firebase", "https://console.firebase.google.com"),
+        ("digitalocean", "https://cloud.digitalocean.com"),
+        ("render", "https://dashboard.render.com"),
+        ("railway", "https://railway.app"),
     )
     _WEB_SITE_MAP: dict[str, str] = dict(_WEB_SITE_PATTERNS)
     _WEB_SITE_COMBINED_RE = re.compile(
@@ -1705,6 +1749,64 @@ class LocalHeuristicPlannerProvider:
 
         return None
 
+    def _plan_visual_cursor_and_web_automation(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if _VISUAL_EXCLUDE_RE.search(f_unq):
+            return None
+
+        if _VISUAL_RESUME_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Reanudar automatización visual con cursor propio",
+                "tool_name": "operate_screen_and_web",
+                "arguments": {"action": "resume", "resume_note": goal_text},
+                "expected_outcome": "Tarea visual en pantalla reanudada desde el punto pausado",
+                "idempotent": False,
+            }]
+
+        has_web_auto = bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
+        has_click = bool(_VISUAL_CLICK_RE.search(f_unq))
+        if not (has_web_auto or has_click):
+            return None
+
+        web_targets = self._extract_web_targets(goal_text)
+        prof_hint = self._extract_chrome_profile_hint(goal_text)
+        first_url = web_targets[0] if web_targets else ""
+
+        if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
+            op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
+            if first_url:
+                op_args["start_url"] = first_url
+            if prof_hint:
+                op_args["profile_hint"] = prof_hint
+            return [{
+                "step_id": f"{p}1",
+                "title": "Automatizar sitio web o app con cursor visual propio",
+                "tool_name": "operate_screen_and_web",
+                "arguments": op_args,
+                "expected_outcome": "Acciones en pantalla ejecutadas con cursor visual (o pausa clara para credenciales)",
+                "idempotent": False,
+            }]
+
+        m_tgt = _VISUAL_CLICK_TARGET_RE.search(goal_text)
+        target_desc = (m_tgt.group(1).strip(" .,:;\"'") if m_tgt else goal_text).strip()
+        return [{
+            "step_id": f"{p}1",
+            "title": f"Hacer clic visual en ({(target_desc or 'elemento')[:36]})",
+            "tool_name": "interact_with_screen",
+            "arguments": {
+                "goal": goal_text,
+                "target_description": target_desc or goal_text,
+                "action": "click",
+                "focus_browser": True,
+            },
+            "expected_outcome": "Control ubicado visualmente y clic ejecutado con cursor propio",
+            "idempotent": False,
+        }]
+
     def _plan_vision_files_and_documents(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
         f_unq = ctx.folded_unquoted
         f_non = ctx.folded_non_url
@@ -2375,6 +2477,7 @@ class LocalHeuristicPlannerProvider:
             self._plan_evolution_and_learning,
             self._plan_video_meetings,
             self._plan_google_flow_anime,
+            self._plan_visual_cursor_and_web_automation,
             self._plan_vision_files_and_documents,
             self._plan_system_and_laptop_control,
             self._plan_trading_and_finance,
