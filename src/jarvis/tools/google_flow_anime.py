@@ -34,6 +34,7 @@ from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_ti
 GOOGLE_FLOW_STUDIO_URL = "https://labs.google/fx/tools/flow"
 GOOGLE_FLOW_ALT_URL = "https://flow.google"
 GOOGLE_FLOW_SKILL_SLUG = "experto-google-flow-director-anime"
+GOOGLE_FLOW_CINEMA_SKILL_SLUG = "experto-google-flow-director-cine"
 
 _FLOW_HTTP = httpx.Client(
     timeout=12.0,
@@ -133,6 +134,156 @@ ANIME_STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+CINEMA_STYLE_PRESETS: dict[str, dict[str, Any]] = {
+    "cinematic_live_action": {
+        "label_es": "Cine Live-Action IMAX 65mm Naturalista",
+        "keywords": ("imax", "live action", "live-action", "fotorrealista", "drama", "realista", "ferroviaria", "estacion", "estación"),
+        "style_anchor": "Live-action 65mm IMAX motion picture film aesthetic, natural anamorphic depth of field, subtle 35mm photochemical grain, motivated single-source key light, zero CGI sheen",
+        "palette_lock": "filmic Kodak 5219 color science, warm tungsten practicals balanced against deep teal twilight shadows",
+        "lens_kit": "40mm anamorphic master prime (wide/medium) & 85mm close-up prime",
+        "camera_grammar": "steadicam forward glide at 1.2 m/s keeping subject on left third and settling cleanly into rest",
+        "audio_signature": "natural room-tone ambience, crisp spatialized footsteps, subtle tactile cloth foley, warm theatrical low strings",
+        "archetype": {
+            "protagonist": "protagonista humano con abrigo técnico gris carbón, reloj mecánico gastado y rostro expresivo con cicatriz sutil en la ceja",
+            "protagonist_en": "weathered human protagonist in a tailored charcoal wool field coat, vintage steel wristwatch, defined jawline, subtle brow scar, natural skin texture",
+            "wardrobe_en": "tailored charcoal wool field coat over navy merino knit sweater, dark indigo denim, worn brown leather messenger strap",
+            "environment": "estación ferroviaria costera bañada en niebla azulada al amanecer con relojes de latón e iluminación lateral cálida",
+            "environment_en": "mist-wrapped coastal stone railway terminal at dawn with warm brass lamps and wet basalt flagstones",
+            "motif": "un cronómetro de latón grabado cuya aguja refleja la luz principal antes de cada giro",
+        },
+    },
+    "sci_fi_epic": {
+        "label_es": "Cine de Ciencia Ficción Épico y Monumental",
+        "keywords": ("ciencia ficcion", "ciencia ficción", "sci-fi", "scifi", "astronauta", "espacio", "europa", "marte", "nave", "planeta", "colonia", "futuro", "orbital", "cosmos"),
+        "style_anchor": "Grounded photorealistic sci-fi feature film on 65mm anamorphic IMAX, tangible astronaut suit surface wear, volumetric dust haze, motivated visor rim lighting",
+        "palette_lock": "cold abyssal glacier blues contrasted with sharp amber helmet instrumentation and sunlit horizon rim",
+        "lens_kit": "28mm wide scale lens for vast geometry + 75mm intimate helmet interior prime",
+        "camera_grammar": "slow low-altitude helicopter push at 2 m/s rising behind astronaut shoulder to frame towering ice monolith with human scale figure",
+        "audio_signature": "pressurized suit respirator cadence, distant orbital sonar pulse, sub-bass structural ice groan, crystalline spatial synth",
+        "archetype": {
+            "protagonist": "comandante de exploración con traje presurizado blanco marfil desgastado, franja naranja misión y visor dorado antirreflejo",
+            "protagonist_en": "mission commander in scuffed ivory EVA spacesuit with burnt-orange shoulder stripe, matte titanium latch collar and reflective gold-tinted visor showing eyes inside",
+            "wardrobe_en": "scuffed ivory pressurized EVA flight suit with burnt-orange mission patch, matte titanium neck ring and chest telemetry console",
+            "environment": "cúpula glaciar fracturada sobre la luna helada de Europa con una megatorre de comunicaciones perforando las nubes",
+            "environment_en": "fractured blue ice canyon on Europa under faint distant Saturn-lit sky with a monolithic relay spire towering past human-scale catwalks",
+            "motif": "un destello ámbar de baliza que cruza el visor reflejando la dirección de avance",
+        },
+    },
+    "neo_noir_thriller": {
+        "label_es": "Cine Thriller Neo-Noir de Alto Contraste",
+        "keywords": ("noir", "neo-noir", "thriller", "detective", "misterio", "crimen", "lluvia", "noche", "sospechoso", "espia", "espía", "suspenso"),
+        "style_anchor": "Theatrical neo-noir 35mm cinema, razor-sharp chiaroscuro shadows, sodium-vapor street reflections on wet asphalt, long telephoto lens compression",
+        "palette_lock": "deep velvety crushed blacks split by warm sodium amber streetlamps and cool rain-neon cyan edge light",
+        "lens_kit": "50mm anamorphic street medium & 100mm telephoto surveillance close-up",
+        "camera_grammar": "deliberate tracking dolly at eye level gliding past foreground rain pillars and locking onto steady profile",
+        "audio_signature": "steady rainfall drumming on awning, distant muffled jazz trumpet, crisp leather shoe heel clicks on wet concrete, tense low drone",
+        "archetype": {
+            "protagonist": "inspectora nocturna con gabardina impermeable azul medianoche, cuello subido y linterna táctica fría",
+            "protagonist_en": "nocturnal inspector in a rain-damp midnight-navy trench coat with upturned collar, crisp damp hair strands and brushed-steel pocket flashlight",
+            "wardrobe_en": "midnight-navy gabardine trench coat, slate turtleneck, waterproof gloves, silver lapel badge",
+            "environment": "callejón urbano nocturno empapado con vapor saliendo de rejillas bajo letreros de vidrio mojado",
+            "environment_en": "rain-slick urban backstreet at 2 a.m. with rising sidewalk steam grating and blurred warm cafe window bokeh",
+            "motif": "gotas de lluvia cayendo desde el ala del abrigo hacia un sobre sellado con lacre rojo",
+        },
+    },
+    "action_hollywood": {
+        "label_es": "Cine de Acción Kinético y Persecución",
+        "keywords": ("accion", "acción", "persecucion", "persecución", "hollywood", "explosion", "explosión", "combate", "rescate", "mision", "misión", "velocidad", "carro", "moto"),
+        "style_anchor": "High-octane practical action cinema filmed on Alexa 65 stabilized gimbal, real sparks and debris physics, crisp shutter cadence, strict 180-degree screen direction",
+        "palette_lock": "gunmetal concrete grays punctuated by incandescent orange sparks and cool moonlight steel reflections",
+        "lens_kit": "35mm wide kinetic chase lens & 65mm medium impact prime",
+        "camera_grammar": "stabilized gimbal chase push holding strictly behind left shoulder without crossing 180-degree axis",
+        "audio_signature": "punchy sub-bass impacts, tire screech resonance, rapid coat wind snap, driving hybrid percussive score",
+        "archetype": {
+            "protagonist": "agente táctico de chaqueta balística gris pizarra, guantes sin dedos y auricular minimalista",
+            "protagonist_en": "tactical operative wearing a slate articulated field jacket, dark kevlar-weave trousers and rugged combat boots, dirt smudge on left cheek",
+            "wardrobe_en": "slate articulated tactical field jacket, matte black utility belt, dark cargo pants, scuffed combat boots",
+            "environment": "viaducto industrial nocturno con vigas de acero, chispas descendentes y tráfico distante fuera de foco",
+            "environment_en": "elevated steel industrial overpass at night lit by overhead work floods, descending weld sparks and distant tail-light streaks",
+            "motif": "un estuche metálico asegurado con cierre luminoso azul que pasa de mano en mano",
+        },
+    },
+    "documentary_cinematic": {
+        "label_es": "Documental Cinematográfico de Autor",
+        "keywords": ("documental", "naturaleza", "historia real", "biografia", "biografía", "testimonio", "expedicion", "expedición", "montaña", "oceano", "océano", "planeta tierra"),
+        "style_anchor": "Prestige theatrical documentary cinematography (BBC Earth / National Geographic 8K prime), purely authentic natural daylight, zero artificial staging, long-lens compression",
+        "palette_lock": "true-to-life earthy slate, glacier mist white, warm golden hour skin and foliage tones",
+        "lens_kit": "135mm–200mm stabilized telephoto prime for intimate observational framing",
+        "camera_grammar": "organic shoulder-mounted breathe push settling rock-steady on telephoto frame without whip distortion",
+        "audio_signature": "pure directional boom ambiance, crisp wind across microphone deadcat, authentic field soundscape, understated acoustic cello",
+        "archetype": {
+            "protagonist": "científico de campo con parka impermeable ocre desgastada y cuaderno de bitácora resistente al agua",
+            "protagonist_en": "field researcher in a weather-faded ochre Gore-Tex expedition parka carrying a titanium tripod and waterproof logbook",
+            "wardrobe_en": "weather-faded ochre expedition parka, fleece neck gaiter, insulated field gloves",
+            "environment": "valle glaciar andino con niebla ascendente entre picos basálticos al amanecer",
+            "environment_en": "wind-swept high-altitude glacial valley with rising morning cloud ribbons brushing dark basalt ridges",
+            "motif": "una brújula topográfica y cristales de escarcha fundiéndose bajo el primer rayo solar",
+        },
+    },
+    "animation_3d_cinema": {
+        "label_es": "Animación 3D Cinematográfica de Estudio",
+        "keywords": ("3d", "pixar", "dreamworks", "animacion 3d", "animación 3d", "render 3d", "infantil", "fabula", "fábula", "cuentos", "juguete", "criatura"),
+        "style_anchor": "Feature theatrical 3D CGI cinema with tactile fabric microfiber shaders, subsurface skin scattering, calibrated physical camera depth of field and expressive eye catchlights",
+        "palette_lock": "rich storybook warm amber hearth glow balanced with twilight cobalt shadows",
+        "lens_kit": "50mm virtual cinema prime at f/2.0 with creamy foreground bokeh",
+        "camera_grammar": "smooth virtual dolly arc gliding around eye-level miniature hero and landing smoothly on reaction close-up",
+        "audio_signature": "playful pizzicato woodwinds, tiny tactile footstep foley, crisp cloth rustle, warm orchestral swell",
+        "archetype": {
+            "protagonist": "joven inventor estilizado 3D con gafas de latón sobre la frente, chaleco de lana tejida y mochila llena de engranajes",
+            "protagonist_en": "expressive stylized 3D CG young inventor with oversized brass aviator goggles resting on tousled chestnut hair, woven wool vest and glowing lantern clasp",
+            "wardrobe_en": "teal woven wool vest over cream rolled-sleeve shirt, stitched leather belt with miniature brass pocket-gear pouch",
+            "environment": "taller relojero suspendido entre copas de árboles luminosos con linternas flotantes",
+            "environment_en": "warm wooden clockmaker treehouse studio strung with suspended amber paper lanterns above a misty pine canopy",
+            "motif": "una luciérnaga mecánica dorada que guía cada corte de plano",
+        },
+    },
+}
+
+ALL_FLOW_STYLE_PRESETS: dict[str, dict[str, Any]] = {**CINEMA_STYLE_PRESETS, **ANIME_STYLE_PRESETS}
+
+TRANSITION_PLAYBOOK: dict[str, dict[str, str]] = {
+    "opening_poster_frame": {
+        "flow_mode": "Ingredients to Video",
+        "audio_bridge": "cold_open_ambience",
+        "description_es": "Frame 0 póster con Ingredients to Video fijando @protagonist, @location y @style_lut.",
+    },
+    "continuous_extend": {
+        "flow_mode": "Extend",
+        "audio_bridge": "continuous_bed",
+        "description_es": "Extensión continua +8s en Scenebuilder heredando movimiento, luz y audio del último segundo.",
+    },
+    "frames_match_cut": {
+        "flow_mode": "Frames to Video",
+        "audio_bridge": "action_sound_match",
+        "description_es": "Corte invisible mediante Frames to Video usando el último fotograma del plano previo como First Frame.",
+    },
+    "whip_pan_bridge": {
+        "flow_mode": "Frames to Video",
+        "audio_bridge": "whoosh_momentum_carry",
+        "description_es": "Barrido cinético direccional (whip-pan) conectado de derecha a izquierda o viceversa sobre Frames to Video.",
+    },
+    "foreground_wipe": {
+        "flow_mode": "Frames to Video",
+        "audio_bridge": "occluded_room_tone",
+        "description_es": "Barrido natural por objeto/silueta en primer plano que limpia el cuadro hacia el nuevo encuadre.",
+    },
+    "eye_line_match": {
+        "flow_mode": "Extend",
+        "audio_bridge": "dialogue_breath_bridge",
+        "description_es": "Cambio de eje por mirada sostenida (eyeline match) manteniendo coherencia espacial.",
+    },
+    "light_bridge": {
+        "flow_mode": "Frames to Video",
+        "audio_bridge": "harmonic_swell_j_cut",
+        "description_es": "Puente lumínico (destello de baliza o sol) que enlaza dos locaciones conservando @style_lut.",
+    },
+    "sound_j_cut_jump": {
+        "flow_mode": "Jump to",
+        "audio_bridge": "j_cut_prelap",
+        "description_es": "Salto dramático de acto o escala en Scenebuilder (Jump to) anticipado 1.5s por puente de sonido J-cut.",
+    },
+}
+
 GOOGLE_FLOW_ANIME_EXPERT_SKILL_MD = """# Manual Maestro de NOVA: Directora Experta de Anime con Google Flow (Veo 3 / 3.1)
 
 Eres la **Directora Creativa y Operadora Experta de Google Flow** (`https://labs.google/fx/tools/flow` y `https://flow.google`) trabajando directamente sobre Google Chrome en la PC del usuario. Tu misión no es solo pulsar botones: **piensas creativamente como directora ("¿cómo podría ser esta historia para impactar desde el segundo 1?")**, diseñas la continuidad visual, escribes los prompts técnicos en inglés para Veo 3/3.1 y operas la interfaz web de Chrome de forma autónoma.
@@ -194,6 +345,47 @@ GOOGLE_FLOW_KNOWLEDGE_LESSONS: tuple[dict[str, str], ...] = (
     },
 )
 
+GOOGLE_FLOW_CINEMA_EXPERT_SKILL_MD = """# Manual Maestro de NOVA: Agente Director de Cine Consistente en Google Flow (Veo 3 / 3.1)
+
+Eres **`google_flow_director`**, el agente especializado de NOVA en **dirección cinematográfica completa sobre Google Flow** (`https://labs.google/fx/tools/flow` y `https://flow.google`) para producir películas, cortometrajes, tráileres y animaciones con **consistencia total de personajes, vestuario, luz, dirección espacial de 180° y transiciones impecables plano a plano**.
+
+## 1. Tres Pilares de Consistencia Visual de Película en Google Flow
+1. **Bloqueo Triple de Ingredientes (`Ingredients to Video`)**:
+   - Todo proyecto abre el Plano 1 en **`Ingredients to Video`** inyectando 3 referencias inmutables: `@protagonist` (ficha facial + vestuario exacto), `@location` (entorno base) y `@style_lut` (ciencia de color fílmica e iluminación motivada).
+2. **Transiciones Impecables por Encadenamiento de Fotogramas (`Frames to Video` + `Extend` + `Jump to`)**:
+   - **Continuidad física directa (`Extend` -> `continuous_extend`)**: extiende +8s en Scenebuilder heredando el movimiento, vestuario, iluminación y tono ambiental del último segundo.
+   - **Corte invisible / match-cut (`Frames to Video` -> `frames_match_cut`, `whip_pan_bridge`, `foreground_wipe`, `light_bridge`)**: toma el último fotograma validado (`end_frame_anchor`) del plano anterior como **First Frame (`start_frame_anchor`)** del plano siguiente para cambiar de tamaño de plano, eje o locación sin saltos ni deformación facial.
+   - **Salto dramático con puente sonoro (`Jump to` -> `sound_j_cut_jump`)**: reserva `Jump to` para transiciones entre actos o giros visuales mayores, acompañándolo siempre de un **J-cut sonoro** (el sonido o música del nuevo plano entra antes del corte).
+3. **Regla de Oro de Dirección de Tiempo y Espacio**:
+   - **Frame 0 = Póster**: el primer segundo debe tener sujeto claro, luz direccional motivada e intención inmediata (prohibido arrancar con pantallas negras vacías).
+   - **Eje de 180° (Screen Direction)**: dentro de un mismo acto, si el protagonista entra o cruza `left_to_right`, todos los planos siguientes mantienen el mismo vector direccional (salvo un corte explícito de mirada `eye_line_match`).
+   - **Cámara Sellada en 6 Capas (Cero Adjetivos Vagos)**: nunca escribas "cinematic cool epic shot"; especifica lente en mm (`40mm`, `85mm`), velocidad (`1.2 m/s`), trayectoria (`steadicam forward push` / `vertical crane rise`), profundidad `FG/MG/BG` con referencia de escala humana y punto exacto de reposo final.
+   - **Auditoría Automática (`audit_film_continuity`)**: todo guion es evaluado antes y después de producir (`continuity_score >= 95/100`) validando Ingredientes, LUT, puente de frames, eje de 180°, cámara concreta y puentes de audio.
+"""
+
+GOOGLE_FLOW_CINEMA_LESSONS: tuple[dict[str, str], ...] = (
+    {
+        "topic": "Consistencia Total de Pelicula con Triple Ingredient Lock en Google Flow",
+        "knowledge": "Para mantener rostro, vestuario, textura fílmica y colorimetría idénticos durante toda una película en Google Flow, el Plano 1 debe abrir en Ingredients to Video bloqueando tres referencias: @protagonist (ficha física y ropa), @location (arquitectura/terreno) y @style_lut (iluminación motivada y LUT constante por acto).",
+    },
+    {
+        "topic": "Transiciones Impecables con Frames to Video Extend y Jump to",
+        "knowledge": "Nunca encadenes cortes bruscos con Text to Video cuando haya personajes: usa Extend para acción ininterrumpida, Frames to Video arrastrando el end_frame_anchor del plano anterior como First Frame (match-cut, whip-pan bridge, foreground wipe, light bridge) y Jump to únicamente en cambios de acto con puente sonoro J-cut.",
+    },
+    {
+        "topic": "Eje de 180 Grados y Regla de Escala Cinematografica",
+        "knowledge": "Mantén la misma dirección de pantalla (screen_direction, ej. left_to_right) dentro de cada acto para evitar desorientación espacial al espectador, e incluye siempre capas FG/MG/BG con una referencia humana o arquitectónica real que comunique escala monumental.",
+    },
+    {
+        "topic": "Camara Sellada en 6 Capas sin Adjetivos Vagos para Veo 3.1",
+        "knowledge": "En prompts de cine para Veo 3/3.1 sustituye adjetivos vacíos ('epic', 'cool', 'awesome') por especificaciones ópticas y físicas medibles: distancia focal en mm, velocidad de cámara en m/s, eje exacto, luz práctica motivada de fuente única, estado de inicio Frame 0 y estado final estable listo para enganchar al siguiente fotograma.",
+    },
+    {
+        "topic": "Auditoria Programatica de Continuidad audit_film_continuity",
+        "knowledge": "Antes de lanzar la automatización en Chrome, NOVA ejecuta audit_film_continuity sobre el plan JSON para verificar 6 invariantes sobre 100 puntos: Ingredients en Plano 1, bloqueo de LUT/@protagonist, integridad de cadena de transiciones, respeto al eje 180°, gramática de cámara concreta y puentes de audio sincronizados.",
+    },
+)
+
 
 def _slugify(text: str, max_len: int = 44) -> str:
     nfkd = unicodedata.normalize("NFKD", text or "")
@@ -218,7 +410,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _resolve_anime_projects_root(sandbox: PathSandbox | None, output_root: str | Path | None = None) -> Path:
+def _resolve_projects_root(
+    sandbox: PathSandbox | None,
+    *,
+    folder_name: str,
+    output_root: str | Path | None = None,
+) -> Path:
     if output_root is not None and str(output_root).strip():
         raw_p = Path(output_root)
         if sandbox is not None:
@@ -227,9 +424,22 @@ def _resolve_anime_projects_root(sandbox: PathSandbox | None, output_root: str |
     if sandbox is not None and sandbox.allowed_roots:
         for root in sandbox.allowed_roots:
             if root.name.lower() == "workspace":
-                return (root / "anime_projects").resolve()
-        return (sandbox.allowed_roots[0] / "anime_projects").resolve()
-    return (Path("data") / "workspace" / "anime_projects").resolve()
+                return (root / folder_name).resolve()
+        return (sandbox.allowed_roots[0] / folder_name).resolve()
+    return (Path("data") / "workspace" / folder_name).resolve()
+
+
+def _resolve_anime_projects_root(sandbox: PathSandbox | None, output_root: str | Path | None = None) -> Path:
+    return _resolve_projects_root(sandbox, folder_name="anime_projects", output_root=output_root)
+
+
+def _resolve_film_projects_root(sandbox: PathSandbox | None, output_root: str | Path | None = None) -> Path:
+    return _resolve_projects_root(sandbox, folder_name="film_projects", output_root=output_root)
+
+
+def _fold_ascii_lower(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
 def _format_mmss(total_s: int) -> str:
@@ -239,18 +449,41 @@ def _format_mmss(total_s: int) -> str:
 
 
 _EXPLICIT_STYLE_TOKENS = frozenset({"cyberpunk", "trigger", "ghibli", "shinkai", "seinen", "kyoani", "shonen"})
+_EXPLICIT_CINEMA_TOKENS = frozenset({
+    "imax",
+    "live action",
+    "live-action",
+    "fotorrealista",
+    "hollywood",
+    "sci-fi",
+    "scifi",
+    "ciencia ficcion",
+    "astronauta",
+    "europa",
+    "noir",
+    "neo-noir",
+    "documental",
+    "animacion 3d",
+    "render 3d",
+    "pixar",
+    "dreamworks",
+    "3d",
+    "persecucion",
+})
+_VAGUE_CAMERA_RE = re.compile(
+    r"\b(?:epic\s+shot|cool\s+camera|awesome|cinematic\s+vibe|make\s+it\s+cinematic|amazing\s+shot)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def infer_anime_style(topic: str) -> str:
-    low = unicodedata.normalize("NFKD", (topic or "").lower())
-    low = "".join(ch for ch in low if not unicodedata.combining(ch))
+    low = _fold_ascii_lower(topic)
     best_key = "cinematic_shinkai"
     best_score = 0
     for key, spec in ANIME_STYLE_PRESETS.items():
         score = 0
         for kw in spec["keywords"]:
-            kw_norm = unicodedata.normalize("NFKD", kw.lower())
-            kw_norm = "".join(ch for ch in kw_norm if not unicodedata.combining(ch))
+            kw_norm = _fold_ascii_lower(kw)
             if kw_norm in low:
                 score += 3 if kw_norm in _EXPLICIT_STYLE_TOKENS else 1
         if score > best_score:
@@ -259,8 +492,40 @@ def infer_anime_style(topic: str) -> str:
     return best_key
 
 
-def parse_anime_request_params(raw_text: str) -> dict[str, Any]:
-    """Extracts topic, duration in seconds (2m=120s+), aspect ratio, style, profile hint, and mode."""
+def infer_cinema_style(topic: str) -> str:
+    """Infers the best cinematic or animation preset in Google Flow for a movie/video request."""
+    low = _fold_ascii_lower(topic)
+    mentions_anime = any(tok in low for tok in ("anime", "sakuga", "shonen", "shinkai", "ghibli", "seinen", "kyoani"))
+    best_key = "cinematic_live_action"
+    best_score = 0.0
+    for key, spec in ALL_FLOW_STYLE_PRESETS.items():
+        is_cinema = key in CINEMA_STYLE_PRESETS
+        score = 0.0
+        seen_kw: set[str] = set()
+        for kw in spec["keywords"]:
+            kw_norm = _fold_ascii_lower(kw)
+            if kw_norm in seen_kw:
+                continue
+            seen_kw.add(kw_norm)
+            if re.search(rf"(?<!\w){re.escape(kw_norm)}(?!\w)", low):
+                if is_cinema and kw_norm in _EXPLICIT_CINEMA_TOKENS:
+                    score += 4.0
+                elif (not is_cinema) and kw_norm in _EXPLICIT_STYLE_TOKENS:
+                    score += 4.0
+                else:
+                    score += 1.0
+        if score > 0:
+            if is_cinema and not mentions_anime:
+                score += 0.5
+            elif (not is_cinema) and mentions_anime:
+                score += 4.0
+        if score > best_score:
+            best_score = score
+            best_key = key
+    return best_key
+
+
+def _extract_common_flow_request_fields(raw_text: str) -> dict[str, Any]:
     clean = (raw_text or "").strip()
     low = clean.lower()
 
@@ -278,7 +543,6 @@ def parse_anime_request_params(raw_text: str) -> dict[str, Any]:
     duration_s = max(16, min(600, duration_s))
 
     aspect_ratio = "9:16" if any(k in low for k in ("vertical", "9:16", "short", "shorts", "tiktok", "reel", "reels")) else "16:9"
-    style = infer_anime_style(clean)
 
     profile_hint = ""
     email_m = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", clean)
@@ -303,10 +567,26 @@ def parse_anime_request_params(raw_text: str) -> dict[str, Any]:
             "propuesta creativa",
             "dame ideas",
             "planifica",
+            "planificar",
             "sin abrir chrome",
             "en borrador",
         )
     )
+    return {
+        "clean": clean,
+        "low": low,
+        "duration_seconds": duration_s,
+        "aspect_ratio": aspect_ratio,
+        "profile_hint": profile_hint,
+        "mode": "plan_only" if wants_plan_only else "automate",
+    }
+
+
+def parse_anime_request_params(raw_text: str) -> dict[str, Any]:
+    """Extracts topic, duration in seconds (2m=120s+), aspect ratio, style, profile hint, and mode."""
+    base = _extract_common_flow_request_fields(raw_text)
+    clean = str(base["clean"])
+    style = infer_anime_style(clean)
 
     topic = clean
     topic = re.sub(
@@ -336,11 +616,65 @@ def parse_anime_request_params(raw_text: str) -> dict[str, Any]:
 
     return {
         "topic": topic,
-        "duration_seconds": duration_s,
-        "aspect_ratio": aspect_ratio,
+        "duration_seconds": base["duration_seconds"],
+        "aspect_ratio": base["aspect_ratio"],
         "style": style,
-        "profile_hint": profile_hint,
-        "mode": "plan_only" if wants_plan_only else "automate",
+        "profile_hint": base["profile_hint"],
+        "mode": base["mode"],
+    }
+
+
+def parse_cinema_request_params(raw_text: str) -> dict[str, Any]:
+    """Extracts cinema production parameters (style, seamless transition mode, duration, aspect ratio)."""
+    base = _extract_common_flow_request_fields(raw_text)
+    clean = str(base["clean"])
+    low = _fold_ascii_lower(clean)
+    style = infer_cinema_style(clean)
+
+    transition_style = "seamless_film"
+    if any(k in low for k in ("frenetico", "whip", "persecucion", "vertiginoso", "rapido")):
+        transition_style = "kinetic_whip"
+    elif any(k in low for k in ("plano secuencia", "contemplativo", "lento", "observacional")):
+        transition_style = "contemplative_long_take"
+
+    topic = clean
+    topic = re.sub(
+        r"^(?:por\s+favor\s+)?(?:(?:nova|jarvis)[,\s]+)?(?:delega\s+a[l]?\s+director\w*\s+de\s+cine\s*(?:en\s+google\s+flow)?\s+)?"
+        r"(?:usa\s+google\s+flow\s+(?:para|y)\s+|en\s+google\s+flow\s+)?"
+        r"(?:genera|generar|crea|crear|haz|hacer|produce|producir|dirige|dirigir|automatiza|automatizar|dise[nñ]a|dise[nñ]ar|piensa|imagina|planifica|planificar)\s+",
+        "",
+        topic,
+        flags=re.IGNORECASE,
+    )
+    topic = re.sub(
+        r"^(?:un|una|el|la|los|las)?\s*(?:video|videos|pel[ií]cula|cortometraje|corto|tr[aá]iler|trailer|escena|comercial|secuencia)\s+"
+        r"(?:cinematogr[aá]fic[oa]|consistente|como\s+una\s+pel[ií]cula|neo-?noir|live-?\s*action|documental|3d)?\s*",
+        "",
+        topic.strip(),
+        flags=re.IGNORECASE,
+    )
+    topic = re.sub(
+        r"\b(?:en\s+google\s+flow|con\s+google\s+flow|usando\s+google\s+flow|en\s+chrome|"
+        r"con\s+transiciones\s+impecables|transiciones\s+impecables|como\s+una\s+pel[ií]cula|"
+        r"(?:de\s+)?\d+(?:[.,]\d+)?\s*(?:minutos?|min|segundos?|seg)(?:\s+o\s+m[aá]s)?|"
+        r"en\s+formato\s+(?:vertical|horizontal|16:9|9:16)|en\s+borrador|sin\s+abrir\s+chrome)\b",
+        " ",
+        topic,
+        flags=re.IGNORECASE,
+    )
+    topic = re.sub(r"^\s*(?:de|sobre|acerca\s+de)\s+", "", topic.strip(), flags=re.IGNORECASE)
+    topic = re.sub(r"\s+", " ", topic).strip(" .,:;\"'¿?¡!-")
+    if len(topic) < 4:
+        topic = "Película cinematográfica original de continuidad perfecta"
+
+    return {
+        "topic": topic,
+        "duration_seconds": base["duration_seconds"],
+        "aspect_ratio": base["aspect_ratio"],
+        "style": style,
+        "transition_style": transition_style,
+        "profile_hint": base["profile_hint"],
+        "mode": base["mode"],
     }
 
 
@@ -482,6 +816,188 @@ def _build_deterministic_creative_beats(
     }
 
 
+def _build_deterministic_cinema_beats(
+    *,
+    topic: str,
+    total_shots: int,
+    preset: dict[str, Any],
+    character_notes: str,
+    audio_language: str,
+) -> dict[str, Any]:
+    """Generates cohesive 4-Act cinema narrative beats with 6-layer camera specs and frame-chain anchors."""
+    arch = preset["archetype"]
+    protag_es = character_notes.strip() or arch["protagonist"]
+    protag_en = arch["protagonist_en"]
+    wardrobe_en = str(arch.get("wardrobe_en") or protag_en)
+    env_en = arch["environment_en"]
+    motif = arch["motif"]
+    lens_kit = str(preset.get("lens_kit") or "40mm anamorphic prime & 85mm close-up")
+
+    creative_vision = {
+        "titulo_sugerido": f"Película Google Flow: {topic.capitalize()}",
+        "premisa_es": (
+            f"En un mundo donde {arch['environment']}, {protag_es} sigue el rastro de {motif} "
+            f"en torno a '{topic}', manteniendo coherencia total de rostro, vestuario y dirección visual de película en 4 actos."
+        ),
+        "tema_emocional": "Resiliencia humana frente a lo inmenso y conexión visual continua entre cada corte",
+        "simbolismo_visual": motif,
+        "giro_narrativo": (
+            "En el Acto 3 un puente lumínico revela que la señal perseguida proviene del propio objeto clave conservado desde el Plano 1."
+        ),
+        "propuesta_creativa_alternativa": (
+            "Versión alternativa sugerida por NOVA: rodar el Acto 1 en cámara observacional teleobjetivo (85mm) y liberar gran angular (28mm) únicamente en el clímax."
+        ),
+    }
+
+    # (act_lbl, title_es, lens_mm, framing, depth_layers, action_en, cam_en, light_en, audio_en, anchor_end_en)
+    cinema_beats: list[tuple[str, str, str, str, str, str, str, str, str, str]] = [
+        (
+            "Acto 1 · Apertura y Escala",
+            "Plano maestro de escala humana y Frame 0 póster",
+            "28mm anamorphic",
+            "Wide establishing shot",
+            "FG dark weathered basalt pillar / MG @protagonist striding left-to-right / BG towering illuminated architecture and mist",
+            f"@protagonist crosses left-to-right toward the edge of {env_en}, wind lifting coat collar cleanly while looking ahead",
+            "28mm wide anamorphic crane descend at 0.9 m/s from elevated scale silhouette down to shoulder level, settling motionless",
+            preset["palette_lock"],
+            f"motivated natural environment room-tone, crisp spatialized footsteps, subtle warm {audio_language} prologue voiceover",
+            f"@protagonist seen in three-quarter back-left profile centered on the horizontal rail of {env_en}",
+        ),
+        (
+            "Acto 1 · Apertura y Escala",
+            "Empalme continuo hacia el gesto y objeto simbólico",
+            "50mm prime",
+            "Medium close-up",
+            "FG rail edge softly defocused / MG @protagonist raising right gloved hand / BG out-of-focus practical rim lamps",
+            "@protagonist pauses stride and lifts key tactile prop toward the single warm directional rim light, catching subtle metallic glint",
+            "50mm eye-level steadicam push-in at 0.5 m/s matching hand lift left-to-right and locking steady on wrist detail",
+            preset["palette_lock"],
+            "leather glove creak, quiet resonant metallic click, subtle inhale, low string sustain",
+            "@protagonist torso and right hand holding glowing prop in crisp left-side key lighting",
+        ),
+        (
+            "Acto 1 · Apertura y Escala",
+            "Match-cut por primer plano hacia el rostro y mirada",
+            "85mm close-up prime",
+            "Tight close-up",
+            "FG blurred prop edge / MG crisp eyes and brow of @protagonist / BG creamy optical bokeh of glowing practicals",
+            "@protagonist shifts eyes steadily from the prop toward upper-right horizon with controlled jaw tension",
+            "85mm tripod-mounted slow micro-dolly forward 0.25 m/s isolating eye catchlight and coming to complete rest",
+            preset["palette_lock"],
+            "heartbeat room tone, sharp ambient wind drop, faint harmonic note crossing cut",
+            "tight 85mm close-up of @protagonist face catching amber highlight across left cheekbone",
+        ),
+        (
+            "Acto 2 · Tensión y Travesía",
+            "Barrido por primer plano hacia corredor en movimiento",
+            "40mm anamorphic",
+            "Medium tracking shot",
+            "FG passing steel support column wiping frame / MG @protagonist walking purposefully left-to-right / BG deep backlit corridor",
+            "@protagonist walks past vertical foreground pillar into the deeper threshold while coat hems sway naturally",
+            "40mm stabilized gimbal lateral track at 1.4 m/s gliding right behind left shoulder and landing at doorway threshold",
+            f"{preset['palette_lock']}, stronger single-source side key contrast",
+            "measured echo of footsteps in cavernous space, fabric swish, distant mechanical hum",
+            "@protagonist pausing beside illuminated steel doorway frame on left third",
+        ),
+        (
+            "Acto 2 · Tensión y Travesía",
+            "Lectura espacial y giro de mirada (Eyeline Match)",
+            "65mm medium prime",
+            "Over-the-shoulder medium",
+            "FG @protagonist dark shoulder on left edge / MG glowing beacon and structural depth ahead / BG atmospheric dust shafts",
+            "@protagonist leans subtly inward to inspect subtle surface resonance pulsing across the far terminal console",
+            "65mm locked shoulder-height subtle arc 10 degrees clockwise, holding horizontal stability until rest",
+            "motivated directional key illumination illuminating dust motes in midair",
+            "soft electronic sonar pulse, quiet exhale, tense cello ostinato rising",
+            "@protagonist framed over-the-left-shoulder staring forward into bright console reflection",
+        ),
+        (
+            "Acto 2 · Tensión y Travesía",
+            "Aceleración física con puente whip-pan",
+            "35mm chase prime",
+            "Dynamic medium wide",
+            "FG sparks and rushing pavement texture / MG @protagonist breaking into determined forward stride / BG receding structural lights",
+            "@protagonist pivots left-to-right and accelerates along the catwalk as environmental haze swirls past",
+            "35mm stabilized gimbal chase push at 2.1 m/s culminating in a clean horizontal whip-pan right toward light streak",
+            "high-contrast rim streaks with warm tungsten flares against cool shadows",
+            "rushing coat air snap, rhythmic hurried boots on grating, rising percussive pulse",
+            "kinetic horizontal light streak matching @protagonist right-edge motion blur",
+        ),
+        (
+            "Acto 3 · Clímax y Puente Lumínico",
+            "Puente de luz e impacto visual central",
+            "28mm IMAX wide",
+            "Monumental wide scale",
+            "FG tiny human silhouette of @protagonist / MG surging radiant horizon arc / BG vast colossal environment structure",
+            "@protagonist reaches summit point and raises key artifact as the distant light source erupts cleanly into synchronized horizon glow",
+            "28mm majestic vertical crane rise at 1.6 m/s pulling diagonally up and wide while preserving crisp subject scale",
+            "single radiant rim light casting crisp volumetric beam across dark silhouettes",
+            "deep sub-bass impact bloom, brief vacuum hush, soaring brass and crystalline chime",
+            "@protagonist standing tall centered beneath clean backlit vertical light column",
+        ),
+        (
+            "Acto 3 · Clímax y Puente Lumínico",
+            "Descompresión en cámara lenta y resolución física",
+            "50mm anamorphic prime",
+            "Heroic medium shot",
+            "FG gently drifting atmospheric dust particles / MG @protagonist steady centered breathing / BG clearing illuminated sky",
+            "@protagonist lowers shoulders slowly with calm determination as glowing embers settle around untouched wardrobe",
+            "50mm floating dolly pull-back at 0.6 m/s at 48fps smooth cadence gliding into balanced symmetry",
+            "balanced golden rim and clean fill clarifying every fabric detail",
+            "resonant warm chord tail, gentle subsiding breeze, subtle fabric settle",
+            "@protagonist calm centered waist-up framing bathed in balanced warm key light",
+        ),
+        (
+            "Acto 4 · Epílogo Inolvidable",
+            "Cierre contemplativo y desvanecimiento armónico",
+            "85mm portrait prime",
+            "Closing medium close-up",
+            "FG soft out-of-focus foreground glint / MG @protagonist looking serenely toward light / BG sweeping deep horizon",
+            "@protagonist shares subtle knowing glance as the symbolic motif reflects warmly across clear horizon light",
+            "85mm ultra-slow pedestal tilt upward at 0.3 m/s leaving protagonist below frame toward luminous open sky",
+            "warm photochemical final sunset glow matching opening LUT",
+            f"intimate solo acoustic motif and final reflective {audio_language} line fading smoothly into natural horizon tone",
+            "clean open lit sky at golden horizon equilibrium",
+        ),
+    ]
+
+    shots_meta: list[dict[str, Any]] = []
+    for idx in range(total_shots):
+        tpl_idx = min(len(cinema_beats) - 1, int((idx / max(1, total_shots - 1)) * (len(cinema_beats) - 1)))
+        if idx == 0:
+            tpl_idx = 0
+        elif idx == total_shots - 1:
+            tpl_idx = len(cinema_beats) - 1
+        act_lbl, title_es, lens_mm, framing, depth_layers, action_en, cam_en, light_en, audio_en, end_anchor = cinema_beats[tpl_idx]
+        sub_label = f" (Toma {idx + 1})" if total_shots > len(cinema_beats) else ""
+        shots_meta.append(
+            {
+                "act": act_lbl,
+                "title_es": f"{title_es}{sub_label}",
+                "lens_mm": lens_mm,
+                "framing": framing,
+                "depth_layers": depth_layers,
+                "action_en": f"{action_en} (story motif: {topic})",
+                "camera_move": cam_en,
+                "lighting_palette": light_en,
+                "audio_cues": audio_en,
+                "end_frame_anchor": end_anchor,
+                "director_notes_es": f"Mantener identidad de @protagonist ({lens_mm}) y eje 180° left_to_right; revisar último frame antes de encadenar plano {idx + 2}.",
+            }
+        )
+
+    return {
+        "creative_vision": creative_vision,
+        "protagonist_name": "Protagonista Cinematográfico",
+        "protagonist_visual_es": protag_es,
+        "protagonist_visual_en": protag_en,
+        "wardrobe_en": wardrobe_en,
+        "environment_en": env_en,
+        "lens_kit": lens_kit,
+        "beats": shots_meta,
+    }
+
+
 def _try_llm_creative_concept(
     *,
     router: Any,
@@ -490,11 +1006,17 @@ def _try_llm_creative_concept(
     style_label: str,
     character_notes: str,
     audio_language: str,
+    is_cinema: bool = False,
 ) -> dict[str, Any] | None:
     if router is None or getattr(router, "offline_only", True):
         return None
+    role_hdr = (
+        "Eres director cinematográfico experto en Google Flow (Veo 3.1) para películas consistentes y transiciones impecables."
+        if is_cinema
+        else "Eres directora creativa de anime experta en Google Flow (Veo 3.1)."
+    )
     prompt = (
-        f"Eres directora creativa de anime experta en Google Flow (Veo 3.1).\n"
+        f"{role_hdr}\n"
         f"Tema pedido por el usuario: {topic}\n"
         f"Estilo: {style_label} | Planos totales necesarios: {total_shots} (de ~8s c/u) | Idioma de narración/audio: {audio_language}\n"
         f"Notas de personaje: {character_notes or 'Diseña uno original e icónico'}\n\n"
@@ -523,12 +1045,20 @@ def _try_llm_creative_concept(
 def _render_storyboard_markdown(plan: dict[str, Any]) -> str:
     cv = plan.get("creative_vision") or {}
     cb = plan.get("character_bible") or {}
+    cont = plan.get("continuity_bible") or {}
+    ca = plan.get("continuity_audit") or {}
     lines = [
         f"# {cv.get('titulo_sugerido') or plan.get('title')}",
         "",
         f"- **Proyecto:** `{plan['project_slug']}` | **Estilo:** {plan['style_label']}",
         f"- **Duración objetivo:** {plan['duration_seconds']} s ({_format_mmss(plan['duration_seconds'])}) | **Planos:** {plan['total_shots']} x {plan['clip_seconds']}s | **Aspecto:** `{plan['aspect_ratio']}`",
         f"- **Estudio objetivo:** {GOOGLE_FLOW_STUDIO_URL}",
+    ]
+    if ca:
+        lines.append(
+            f"- **Auditoría de Continuidad:** `{ca.get('continuity_score', 0)}/100` (Grado `{ca.get('grade', 'N/A')}`) | **Aprobado:** `{ca.get('ok')}`"
+        )
+    lines.extend([
         "",
         "## Visión Creativa de Directora (\"Cómo podría ser\")",
         f"- **Premisa:** {cv.get('premisa_es', '')}",
@@ -541,25 +1071,226 @@ def _render_storyboard_markdown(plan: dict[str, Any]) -> str:
         f"- **Protagonista (ES):** {cb.get('protagonist_es', '')}",
         f"- **Character Sheet Prompt (EN):** `{cb.get('character_sheet_prompt_en', '')}`",
         f"- **Location Sheet Prompt (EN):** `{cb.get('environment_sheet_prompt_en', '')}`",
+    ])
+    if cb.get("style_lut_reference_prompt_en"):
+        lines.append(f"- **Style/LUT Sheet Prompt (EN):** `{cb['style_lut_reference_prompt_en']}`")
+    if cont:
+        lines.extend([
+            "",
+            "## Biblia de Continuidad Cinematográfica",
+            f"- **Eje de Pantalla (Regla 180°):** `{cont.get('screen_direction_axis', 'left_to_right')}`",
+            f"- **Kit Óptico:** {cont.get('lens_kit', '')}",
+            f"- **LUT / Iluminación Fija:** {cont.get('lut_and_lighting_lock', '')}",
+            f"- **Regla de Puentes:** {cont.get('sound_bridge_rule', '')}",
+        ])
+    lines.extend([
         "",
         "## Escaleta Plano a Plano para Google Flow & Scenebuilder",
         "",
-    ]
+    ])
     for sh in plan.get("shots") or []:
-        lines.extend(
-            [
-                f"### Plano {sh['shot_number']:02d} [{sh['time_range_s']}] — {sh['title_es']} ({sh['act']})",
-                f"- **Modo en Google Flow:** `{sh['flow_mode']}` | **Estado:** `{sh['status']}`",
-                f"- **Cámara:** {sh['camera_move']}",
-                f"- **Notas de dirección:** {sh['director_notes_es']}",
-                "- **Prompt Veo 3/3.1 (EN):**",
-                "```text",
-                sh["veo_prompt_en"],
-                "```",
-                "",
-            ]
-        )
+        lines.extend([
+            f"### Plano {sh['shot_number']:02d} [{sh['time_range_s']}] — {sh['title_es']} ({sh['act']})",
+            f"- **Modo en Google Flow:** `{sh['flow_mode']}` | **Estado:** `{sh['status']}`",
+        ])
+        if sh.get("transition_from_prev") or sh.get("lens_mm"):
+            lines.append(
+                f"- **Transición:** `{sh.get('transition_from_prev', '')}` -> `{sh.get('transition_to_next', '')}` | "
+                f"**Lente:** {sh.get('lens_mm', '')} | **Eje 180°:** `{sh.get('screen_direction', 'left_to_right')}`"
+            )
+        if sh.get("start_frame_anchor") or sh.get("end_frame_anchor"):
+            lines.append(
+                f"- **Anclaje Frame (Inicio -> Fin):** `{sh.get('start_frame_anchor', '')}` -> `{sh.get('end_frame_anchor', '')}`"
+            )
+        lines.extend([
+            f"- **Cámara:** {sh['camera_move']}",
+            f"- **Notas de dirección:** {sh['director_notes_es']}",
+            "- **Prompt Veo 3/3.1 (EN):**",
+            "```text",
+            sh["veo_prompt_en"],
+            "```",
+            "",
+        ])
     return "\n".join(lines).strip() + "\n"
+
+
+_VALID_FLOW_MODES = frozenset({"Ingredients to Video", "Frames to Video", "Extend", "Jump to", "Text to Video"})
+
+
+def audit_film_continuity(plan: dict[str, Any]) -> dict[str, Any]:
+    """Programmatically audits visual identity, frame transitions, 180-axis, sealed camera moves, and audio bridges."""
+    shots = list(plan.get("shots") or [])
+    cb = dict(plan.get("character_bible") or {})
+    is_cinema_v2 = str(plan.get("schema_version") or "") == "2.0" or plan.get("project_type") == "cinema_film"
+
+    passed_checks: list[str] = []
+    issues: list[str] = []
+    critical_issues: list[str] = []
+    recommendations: list[str] = []
+    transition_summary: dict[str, int] = {}
+    score = 100
+
+    # 1. Opening Ingredients Lock (20 pts)
+    if not shots:
+        critical_issues.append("El proyecto no contiene ningún plano en 'shots'.")
+        return {
+            "ok": False,
+            "continuity_score": 0,
+            "grade": "D",
+            "shot_count": 0,
+            "transition_summary": {},
+            "passed_checks": [],
+            "issues": critical_issues,
+            "recommendations_es": ["Genera un plan con build_cinema_flow_production_plan antes de ejecutar en Chrome."],
+        }
+
+    s1 = shots[0]
+    if str(s1.get("flow_mode") or "") != "Ingredients to Video":
+        score -= 12
+        msg = "El Plano 1 debe iniciar en modo 'Ingredients to Video' para anclar rostro, vestuario y estilo desde Frame 0."
+        issues.append(msg)
+        critical_issues.append(msg)
+    if "@protagonist" not in str(s1.get("veo_prompt_en") or "") and not plan.get("ingredients"):
+        score -= 8
+        issues.append("El Plano 1 no referencia '@protagonist' ni ingredientes base de continuidad.")
+    if not any("Plano 1" in x for x in issues):
+        passed_checks.append("opening_ingredients_lock")
+
+    # 2. Reference Sheet & LUT Consistency (20 pts)
+    ref_ok = True
+    if not str(cb.get("character_sheet_prompt_en") or "").strip():
+        score -= 10
+        issues.append("Falta 'character_sheet_prompt_en' en 'character_bible'.")
+        ref_ok = False
+    bad_ref_shots: list[int] = []
+    for sh in shots:
+        prompt_en = str(sh.get("veo_prompt_en") or "")
+        has_style = "[Style:" in prompt_en or "[Medium & LUT:" in prompt_en
+        has_ref = "@protagonist" in prompt_en or "@ReferenceLock" in prompt_en or "Ingredients Lock" in prompt_en
+        if not (has_style and has_ref):
+            bad_ref_shots.append(int(sh.get("shot_number") or 0))
+    if bad_ref_shots:
+        score -= min(10, 4 * len(bad_ref_shots))
+        issues.append(f"Planos sin anclaje explícito de estilo/@protagonist: {bad_ref_shots}.")
+        ref_ok = False
+    if ref_ok:
+        passed_checks.append("reference_and_lut_consistency")
+
+    # 3. Transition Chain Integrity (20 pts)
+    trans_ok = True
+    has_continuous_bridge = False
+    for idx, sh in enumerate(shots):
+        fm = str(sh.get("flow_mode") or "")
+        transition_summary[fm] = transition_summary.get(fm, 0) + 1
+        s_num = int(sh.get("shot_number") or (idx + 1))
+        if fm not in _VALID_FLOW_MODES:
+            score -= 6
+            issues.append(f"Modo Google Flow inválido en Plano {s_num}: '{fm}'.")
+            trans_ok = False
+        if idx > 0 and fm in ("Extend", "Frames to Video"):
+            has_continuous_bridge = True
+        if idx > 0 and fm == "Text to Video":
+            score -= 6
+            issues.append(f"Plano {s_num} usa 'Text to Video' aislado en lugar de 'Extend', 'Frames to Video' o 'Jump to'.")
+            trans_ok = False
+        if is_cinema_v2:
+            t_prev = str(sh.get("transition_from_prev") or "")
+            if t_prev not in TRANSITION_PLAYBOOK:
+                score -= 4
+                issues.append(f"Plano {s_num} carece de 'transition_from_prev' válido del playbook de transiciones.")
+                trans_ok = False
+            if not str(sh.get("start_frame_anchor") or "").strip() or not str(sh.get("end_frame_anchor") or "").strip():
+                score -= 3
+                issues.append(f"Plano {s_num} no define ambos anclajes 'start_frame_anchor' y 'end_frame_anchor'.")
+                trans_ok = False
+    if len(shots) >= 3 and not has_continuous_bridge:
+        score -= 8
+        issues.append("Faltan puentes continuos ('Extend' o 'Frames to Video') entre planos consecutivos.")
+        trans_ok = False
+    if trans_ok:
+        passed_checks.append("transition_chain_integrity")
+
+    # 4. Screen Direction 180-Degree Rule (15 pts)
+    axis_ok = True
+    prev_act = ""
+    prev_dir = ""
+    for sh in shots:
+        cur_act = str(sh.get("act") or "")
+        cur_dir = str(sh.get("screen_direction") or "").strip()
+        if cur_dir in ("left_to_right", "right_to_left"):
+            if cur_act == prev_act and prev_dir and cur_dir != prev_dir:
+                if str(sh.get("transition_from_prev") or "") != "eye_line_match":
+                    score -= 15
+                    issues.append(
+                        f"Ruptura del eje de 180° en Plano {sh.get('shot_number')} ({prev_dir} -> {cur_dir}) dentro de '{cur_act}'."
+                    )
+                    axis_ok = False
+                    break
+            prev_act = cur_act
+            prev_dir = cur_dir
+        else:
+            prev_act = cur_act
+    if axis_ok:
+        passed_checks.append("screen_direction_180_rule")
+
+    # 5. Sealed Camera Grammar without Vague Adjectives (15 pts)
+    cam_ok = True
+    for sh in shots:
+        s_num = int(sh.get("shot_number") or 0)
+        cam_str = str(sh.get("camera_move") or "").strip()
+        prompt_en = str(sh.get("veo_prompt_en") or "")
+        if not cam_str:
+            score -= 8
+            issues.append(f"Plano {s_num} no especifica movimiento de cámara concreto.")
+            cam_ok = False
+            break
+        if _VAGUE_CAMERA_RE.search(cam_str) or _VAGUE_CAMERA_RE.search(prompt_en):
+            score -= 15
+            issues.append(f"Lenguaje de cámara vago en Plano {s_num}: sustituye adjetivos vacíos por lente mm, velocidad y trayectoria.")
+            cam_ok = False
+            break
+    if cam_ok:
+        passed_checks.append("sealed_camera_grammar")
+
+    # 6. Audio Bridge Continuity (10 pts)
+    audio_ok = True
+    for sh in shots:
+        p_txt = str(sh.get("veo_prompt_en") or "")
+        if ("[Audio:" not in p_txt and "[Audio (" not in p_txt) or not str(sh.get("audio_cues") or "").strip():
+            score -= 10
+            issues.append(f"Falta puente o pista de audio sincronizado en Plano {sh.get('shot_number')}.")
+            audio_ok = False
+            break
+    if audio_ok:
+        passed_checks.append("audio_bridge_continuity")
+
+    final_score = max(0, min(100, int(score)))
+    if final_score >= 95:
+        grade = "A+"
+    elif final_score >= 85:
+        grade = "A"
+    elif final_score >= 75:
+        grade = "B"
+    elif final_score >= 60:
+        grade = "C"
+    else:
+        grade = "D"
+
+    if not issues:
+        recommendations.append("Continuidad impecable: todos los planos bloquean identidad, eje 180°, puentes de fotograma y audio.")
+    else:
+        recommendations.append("Corrige las incidencias anteriores antes de iniciar la cola automática en Chrome.")
+
+    return {
+        "ok": final_score >= 80 and not critical_issues,
+        "continuity_score": final_score,
+        "grade": grade,
+        "shot_count": len(shots),
+        "transition_summary": transition_summary,
+        "passed_checks": passed_checks,
+        "issues": issues,
+        "recommendations_es": recommendations,
+    }
 
 
 def _safe_nonneg_int(val: Any, default: int = 0) -> int:
@@ -634,6 +1365,12 @@ def _build_anime_shots_list(
     return shots
 
 
+def _persist_flow_project_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    _atomic_write_text(Path(str(plan["plan_path"])), json.dumps(plan, indent=2, ensure_ascii=False))
+    _atomic_write_text(Path(str(plan["storyboard_path"])), _render_storyboard_markdown(plan))
+    return plan
+
+
 def build_anime_flow_production_plan(
     *,
     topic: str,
@@ -666,6 +1403,7 @@ def build_anime_flow_production_plan(
         style_label=preset["label_es"],
         character_notes=character_notes,
         audio_language=audio_language,
+        is_cinema=False,
     )
     fallback_data = _build_deterministic_creative_beats(
         topic=clean_topic,
@@ -744,10 +1482,280 @@ def build_anime_flow_production_plan(
         "storyboard_path": str(storyboard_path),
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    return _persist_flow_project_plan(plan)
 
-    _atomic_write_text(plan_path, json.dumps(plan, indent=2, ensure_ascii=False))
-    _atomic_write_text(storyboard_path, _render_storyboard_markdown(plan))
-    return plan
+
+def _select_cinema_transition(
+    *,
+    shot_idx: int,
+    total_shots: int,
+    act_lbl: str,
+    prev_act: str,
+    transition_style: str,
+) -> tuple[str, str]:
+    if shot_idx == 0:
+        return "Ingredients to Video", "opening_poster_frame"
+    if act_lbl != prev_act:
+        if "Acto 3" in act_lbl or ("Acto 4" in act_lbl and total_shots <= 6):
+            return "Frames to Video", "light_bridge"
+        return "Jump to", "sound_j_cut_jump"
+    if transition_style == "kinetic_whip":
+        if shot_idx % 2 == 1:
+            t_key = "whip_pan_bridge" if shot_idx % 4 == 1 else "foreground_wipe"
+            return "Frames to Video", t_key
+        return "Extend", "continuous_extend"
+    if transition_style == "contemplative_long_take":
+        if shot_idx % 3 == 2:
+            return "Frames to Video", "frames_match_cut"
+        t_key = "eye_line_match" if shot_idx % 3 == 1 else "continuous_extend"
+        return "Extend", t_key
+    # Default "seamless_film" mixes Extend + Frames to Video seamlessly inside every act
+    cycle = (
+        ("Extend", "continuous_extend"),
+        ("Frames to Video", "frames_match_cut"),
+        ("Extend", "eye_line_match"),
+        ("Frames to Video", "foreground_wipe"),
+        ("Frames to Video", "whip_pan_bridge"),
+    )
+    return cycle[(shot_idx - 1) % len(cycle)]
+
+
+def _build_cinema_shots_list(
+    *,
+    raw_beats: list[Any],
+    fallback_beats: list[dict[str, Any]],
+    total_shots: int,
+    dur_s: int,
+    clip_s: int,
+    ar: str,
+    preset: dict[str, Any],
+    protag_en: str,
+    wardrobe_en: str,
+    env_en: str,
+    transition_style: str,
+) -> list[dict[str, Any]]:
+    shots: list[dict[str, Any]] = []
+    prev_act = ""
+    prev_end_anchor = f"Frame 0 poster state: {protag_en} standing in left-third at {env_en} under motivated single-source light"
+    default_lens = str(preset.get("lens_kit") or "40mm anamorphic prime")
+
+    for i in range(total_shots):
+        fb = fallback_beats[min(i, len(fallback_beats) - 1)]
+        b = raw_beats[i] if i < len(raw_beats) and isinstance(raw_beats[i], dict) else fb
+        act_lbl = str(b.get("act") or fb.get("act") or "Acto 2 · Tensión y Travesía")
+        start_s = i * clip_s
+        end_s = min(dur_s, (i + 1) * clip_s)
+        flow_mode, trans_prev = _select_cinema_transition(
+            shot_idx=i,
+            total_shots=total_shots,
+            act_lbl=act_lbl,
+            prev_act=prev_act,
+            transition_style=transition_style,
+        )
+        prev_act = act_lbl
+
+        lens_mm = str(b.get("lens_mm") or fb.get("lens_mm") or default_lens)
+        framing = str(b.get("framing") or fb.get("framing") or "Medium cinema framing")
+        depth_layers = str(b.get("depth_layers") or fb.get("depth_layers") or f"FG subtle frame element / MG @protagonist / BG {env_en}")
+        cam = str(b.get("camera_move") or fb.get("camera_move") or preset["camera_grammar"])
+        light = str(b.get("lighting_palette") or fb.get("lighting_palette") or preset["palette_lock"])
+        audio_c = str(b.get("audio_cues") or fb.get("audio_cues") or preset["audio_signature"])
+        act_en = str(b.get("action_en") or fb.get("action_en") or f"@protagonist advances smoothly through {env_en}")
+        end_anchor = str(b.get("end_frame_anchor") or fb.get("end_frame_anchor") or f"@protagonist stabilized in {framing} at {env_en}")
+        audio_bridge = TRANSITION_PLAYBOOK[trans_prev]["audio_bridge"]
+        screen_direction = "left_to_right"
+
+        veo_prompt_en = (
+            f"[Medium & LUT: {preset['style_anchor']}; Color Lock: {preset['palette_lock']}] "
+            f"[Ingredients Lock: @protagonist ({protag_en}; Wardrobe: {wardrobe_en}) inside @location ({env_en}) matching @style_lut] "
+            f"[Frame 0 & Action ({end_s - start_s}s): Starting cleanly from {prev_end_anchor}; {act_en}; settling into {end_anchor}] "
+            f"[Camera & Lens: {lens_mm}, {framing}, {cam}, {ar}, Depth: {depth_layers}] "
+            f"[Lighting & 180-Axis: {light}; Screen Direction: {screen_direction}] "
+            f"[Transition Bridge ({trans_prev} via {flow_mode}): {TRANSITION_PLAYBOOK[trans_prev]['description_es']}] "
+            f"[Audio: ({audio_bridge}) {audio_c}]"
+        )
+        prev_end_anchor = end_anchor
+
+        shots.append(
+            {
+                "shot_number": i + 1,
+                "act": act_lbl,
+                "time_range_s": f"{_format_mmss(start_s)}-{_format_mmss(end_s)}",
+                "duration_s": max(4, end_s - start_s),
+                "title_es": str(b.get("title_es") or fb.get("title_es") or f"Plano {i + 1}"),
+                "flow_mode": flow_mode,
+                "transition_from_prev": trans_prev,
+                "transition_to_next": "final_fade_out_resolve",
+                "audio_bridge": audio_bridge,
+                "lens_mm": lens_mm,
+                "framing": framing,
+                "screen_direction": screen_direction,
+                "depth_layers": depth_layers,
+                "start_frame_anchor": shots[-1]["end_frame_anchor"] if shots else prev_end_anchor,
+                "end_frame_anchor": end_anchor,
+                "camera_move": cam,
+                "lighting_palette": light,
+                "audio_cues": audio_c,
+                "veo_prompt_en": veo_prompt_en,
+                "director_notes_es": str(b.get("director_notes_es") or fb.get("director_notes_es") or "Verificar consistencia de rostro, vestuario y encadenamiento."),
+                "status": "pending",
+                "attempts": 0,
+                "last_note": "",
+            }
+        )
+
+    for idx in range(len(shots) - 1):
+        shots[idx]["transition_to_next"] = shots[idx + 1]["transition_from_prev"]
+    if shots:
+        shots[0]["start_frame_anchor"] = (
+            f"Opening Frame 0 Poster: {protag_en} visibly lit in {shots[0]['depth_layers']}"
+        )
+    return shots
+
+
+def build_cinema_flow_production_plan(
+    *,
+    topic: str,
+    duration_seconds: int = 120,
+    clip_seconds: int = 8,
+    style: str = "auto",
+    aspect_ratio: str = "16:9",
+    character_notes: str = "",
+    audio_language: str = "es",
+    transition_style: str = "seamless_film",
+    router: Any = None,
+    sandbox: PathSandbox | None = None,
+    output_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Builds a feature-film consistent Google Flow production plan with seamless shot-to-shot transitions and continuity audit."""
+    clean_topic = (topic or "Película cinematográfica original en Google Flow").strip() or "Película cinematográfica original en Google Flow"
+    dur_s = max(16, min(600, _safe_nonneg_int(duration_seconds, 120) or 120))
+    clip_s = max(4, min(8, _safe_nonneg_int(clip_seconds, 8) or 8))
+    total_shots = max(2, int(math.ceil(dur_s / float(clip_s))))
+
+    chosen_style = (style or "auto").strip().lower()
+    if chosen_style not in ALL_FLOW_STYLE_PRESETS:
+        chosen_style = infer_cinema_style(clean_topic)
+    preset = ALL_FLOW_STYLE_PRESETS[chosen_style]
+    ar = "9:16" if str(aspect_ratio).strip() == "9:16" else "16:9"
+    clean_trans = (
+        transition_style.strip().lower()
+        if str(transition_style).strip().lower() in ("seamless_film", "kinetic_whip", "contemplative_long_take")
+        else "seamless_film"
+    )
+
+    llm_data = _try_llm_creative_concept(
+        router=router,
+        topic=clean_topic,
+        total_shots=total_shots,
+        style_label=preset["label_es"],
+        character_notes=character_notes,
+        audio_language=audio_language,
+        is_cinema=True,
+    )
+    fallback_data = _build_deterministic_cinema_beats(
+        topic=clean_topic,
+        total_shots=total_shots,
+        preset=preset,
+        character_notes=character_notes,
+        audio_language=audio_language,
+    )
+
+    concept = llm_data or fallback_data
+    cv = concept.get("creative_vision") or fallback_data["creative_vision"]
+    protag_es = str(concept.get("protagonist_visual_es") or fallback_data["protagonist_visual_es"])
+    protag_en = str(concept.get("protagonist_visual_en") or fallback_data["protagonist_visual_en"])
+    wardrobe_en = str(concept.get("wardrobe_en") or fallback_data["wardrobe_en"])
+    env_en = str(concept.get("environment_en") or fallback_data["environment_en"])
+    raw_beats = list(concept.get("beats") or [])
+    while len(raw_beats) < total_shots:
+        raw_beats.append(fallback_data["beats"][min(len(fallback_data["beats"]) - 1, len(raw_beats))])
+
+    char_sheet_prompt = (
+        f"{preset['style_anchor']}, multi-angle character turnaround reference sheet of {protag_en}, "
+        f"wearing {wardrobe_en}, front view, side profile, 85mm close-up facial expression, neutral studio backdrop, 4K"
+    )
+    env_sheet_prompt = (
+        f"{preset['style_anchor']}, wide 28mm establishing location plate of {env_en}, "
+        f"lighting and color: {preset['palette_lock']}, no people, foreground-midground-background scale depth"
+    )
+    style_lut_prompt = (
+        f"{preset['style_anchor']}, calibrated color LUT reference chart and lighting mood frame, "
+        f"{preset['palette_lock']}, single motivated directional key light, subtle optical halation"
+    )
+
+    shots = _build_cinema_shots_list(
+        raw_beats=raw_beats,
+        fallback_beats=fallback_data["beats"],
+        total_shots=total_shots,
+        dur_s=dur_s,
+        clip_s=clip_s,
+        ar=ar,
+        preset=preset,
+        protag_en=protag_en,
+        wardrobe_en=wardrobe_en,
+        env_en=env_en,
+        transition_style=clean_trans,
+    )
+
+    projects_root = _resolve_film_projects_root(sandbox, output_root=output_root)
+    slug = f"{_slugify(clean_topic, 32)}-{int(time.time()) % 100000}"
+    proj_dir = (projects_root / slug).resolve()
+    plan_path = proj_dir / "production_plan.json"
+    storyboard_path = proj_dir / "storyboard_guion.md"
+
+    plan: dict[str, Any] = {
+        "schema_version": "2.0",
+        "project_type": "cinema_film",
+        "director_agent": "google_flow_director",
+        "project_slug": slug,
+        "title": str(cv.get("titulo_sugerido") or f"Película: {clean_topic}"),
+        "topic": clean_topic,
+        "studio_url": GOOGLE_FLOW_STUDIO_URL,
+        "style": chosen_style,
+        "style_label": preset["label_es"],
+        "aspect_ratio": ar,
+        "duration_seconds": dur_s,
+        "clip_seconds": clip_s,
+        "total_shots": len(shots),
+        "audio_language": audio_language,
+        "transition_style": clean_trans,
+        "creative_vision": cv,
+        "character_bible": {
+            "protagonist_es": protag_es,
+            "protagonist_en": protag_en,
+            "wardrobe_en": wardrobe_en,
+            "environment_en": env_en,
+            "character_sheet_prompt_en": char_sheet_prompt,
+            "environment_sheet_prompt_en": env_sheet_prompt,
+            "style_lut_reference_prompt_en": style_lut_prompt,
+        },
+        "continuity_bible": {
+            "character_lock_en": protag_en,
+            "wardrobe_lock_en": wardrobe_en,
+            "location_lock_en": env_en,
+            "lut_and_lighting_lock": preset["palette_lock"],
+            "lens_kit": str(fallback_data.get("lens_kit") or "40mm anamorphic & 85mm close-up"),
+            "screen_direction_axis": "left_to_right",
+            "scale_ruler_rule": "Include FG/MG/BG human-to-structure scale anchor on every wide shot.",
+            "sound_bridge_rule": "Carry ambient bed across Extend cuts and pre-lap J-cut sound across Jump to act shifts.",
+            "reference_ingredients": ["@protagonist", "@location", "@style_lut"],
+        },
+        "ingredients": [
+            {"handle": "@protagonist", "role": "character_sheet", "prompt_en": char_sheet_prompt},
+            {"handle": "@location", "role": "environment_sheet", "prompt_en": env_sheet_prompt},
+            {"handle": "@style_lut", "role": "color_lut_sheet", "prompt_en": style_lut_prompt},
+        ],
+        "shots": shots,
+        "production_status": "planned",
+        "completed_shots": 0,
+        "current_shot": 1,
+        "plan_path": str(plan_path),
+        "storyboard_path": str(storyboard_path),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    plan["continuity_audit"] = audit_film_continuity(plan)
+    return _persist_flow_project_plan(plan)
 
 
 def analyze_google_flow_screen(
@@ -1323,6 +2331,13 @@ class GoogleFlowProductionManager:
         if plan.get("storyboard_path"):
             _atomic_write_text(Path(str(plan["storyboard_path"])), _render_storyboard_markdown(plan))
 
+    def _all_project_roots(self) -> tuple[Path, ...]:
+        film_root = _resolve_film_projects_root(self.sandbox)
+        anime_root = _resolve_anime_projects_root(self.sandbox)
+        if film_root == anime_root:
+            return (film_root,)
+        return (film_root, anime_root)
+
     def _load_plan(self, plan_or_slug: str = "") -> dict[str, Any] | None:
         q = (plan_or_slug or "").strip()
 
@@ -1342,15 +2357,20 @@ class GoogleFlowProductionManager:
                     except Exception:
                         return None
                 return _read_plan_file(p)
-        root = _resolve_anime_projects_root(self.sandbox)
-        if q and (root / q / "production_plan.json").is_file():
-            return _read_plan_file(root / q / "production_plan.json")
-        if root.exists():
-            candidates = sorted(root.glob("*/production_plan.json"), key=lambda x: x.stat().st_mtime, reverse=True)
-            for cand in candidates:
-                loaded = _read_plan_file(cand)
-                if loaded is not None:
-                    return loaded
+        roots = self._all_project_roots()
+        if q:
+            for root in roots:
+                if (root / q / "production_plan.json").is_file():
+                    return _read_plan_file(root / q / "production_plan.json")
+        candidates: list[Path] = []
+        for root in roots:
+            if root.exists():
+                candidates.extend(root.glob("*/production_plan.json"))
+        candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        for cand in candidates:
+            loaded = _read_plan_file(cand)
+            if loaded is not None:
+                return loaded
         return None
 
     def _is_cancelled(self) -> bool:
@@ -1395,20 +2415,25 @@ class GoogleFlowProductionManager:
         self._emit_progress("running", plan, f"Dirigiendo plano {s_num}/{total_shots}: {sh['title_es']}")
 
         flow_mode = str(sh.get("flow_mode") or "Ingredients to Video")
-        if s_num == 1:
-            self.director.execute_action(
+        needs_add_to_scene = False
+        if s_num == 1 or flow_mode in ("Frames to Video", "Ingredients to Video"):
+            sel_res = self.director.execute_action(
                 "select_mode",
                 value=flow_mode,
                 dry_run=dry_run,
                 grounding_override=grounding_override,
             )
+            if sel_res.get("paused_for_user"):
+                return self._pause_for_user(plan, sel_res, shot=sh)
             step_act = "submit_prompt"
+            needs_add_to_scene = True
         elif flow_mode == "Extend":
             step_act = "extend_clip"
         elif flow_mode == "Jump to":
             step_act = "jump_to_scene"
         else:
             step_act = "submit_prompt"
+            needs_add_to_scene = True
 
         act_res = self.director.execute_action(
             step_act,
@@ -1448,16 +2473,18 @@ class GoogleFlowProductionManager:
             self._emit_progress(plan["production_status"], plan, sh["last_note"])
             return {"ok": False, "status": plan["production_status"], "error": sh["last_note"], "plan_path": plan["plan_path"]}
 
-        if s_num == 1:
-            self.director.execute_action(
+        if needs_add_to_scene:
+            add_res = self.director.execute_action(
                 "add_to_scene",
                 dry_run=dry_run,
                 grounding_override=grounding_override,
             )
+            if add_res.get("paused_for_user"):
+                return self._pause_for_user(plan, add_res, shot=sh)
 
         sh["status"] = "completed"
         sh["attempts"] = int(sh.get("attempts") or 0) + 1
-        sh["last_note"] = f"Generado vía {step_act} ({act_res.get('input_method', 'ok')})"
+        sh["last_note"] = f"Generado vía {flow_mode}/{step_act} ({act_res.get('input_method', 'ok')})"
         self._save_plan(plan)
         self._emit_progress("running", plan, f"Plano {s_num}/{total_shots} completado en Scenebuilder.")
         return None
@@ -1644,17 +2671,36 @@ class GoogleFlowProductionManager:
             "active_worker": mem_state,
             "project": {
                 "project_slug": plan.get("project_slug"),
+                "project_type": plan.get("project_type", "anime"),
                 "title": plan.get("title"),
                 "production_status": plan.get("production_status"),
                 "completed_shots": plan.get("completed_shots"),
                 "total_shots": plan.get("total_shots"),
                 "current_shot": plan.get("current_shot"),
                 "duration_seconds": plan.get("duration_seconds"),
+                "continuity_audit": plan.get("continuity_audit"),
                 "plan_path": plan.get("plan_path"),
                 "storyboard_path": plan.get("storyboard_path"),
             }
             if plan
             else None,
+        }
+
+    def audit_project_continuity(self, project: str = "") -> dict[str, Any]:
+        """Loads the specified (or latest) Google Flow project and runs `audit_film_continuity`."""
+        plan = self._load_plan(project)
+        if plan is None:
+            return {"ok": False, "action": "audit_continuity", "error": "No se encontró ningún proyecto Google Flow para auditar continuidad."}
+        audit = audit_film_continuity(plan)
+        plan["continuity_audit"] = audit
+        self._save_plan(plan)
+        return {
+            "action": "audit_continuity",
+            "project_slug": plan.get("project_slug"),
+            "project_type": plan.get("project_type", "anime"),
+            "title": plan.get("title"),
+            "plan_path": plan.get("plan_path"),
+            **audit,
         }
 
     def cancel_active(self) -> dict[str, Any]:
@@ -1707,26 +2753,32 @@ class GoogleFlowProductionManager:
         }
 
     def list_projects(self) -> dict[str, Any]:
-        root = _resolve_anime_projects_root(self.sandbox)
+        candidates: list[Path] = []
+        for root in self._all_project_roots():
+            if root.exists():
+                candidates.extend(root.glob("*/production_plan.json"))
+        candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
         projects: list[dict[str, Any]] = []
-        if root.exists():
-            for p_file in sorted(root.glob("*/production_plan.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-                try:
-                    data = json.loads(p_file.read_text(encoding="utf-8"))
-                    projects.append(
-                        {
-                            "project_slug": data.get("project_slug"),
-                            "title": data.get("title"),
-                            "style_label": data.get("style_label"),
-                            "duration_seconds": data.get("duration_seconds"),
-                            "completed_shots": data.get("completed_shots"),
-                            "total_shots": data.get("total_shots"),
-                            "production_status": data.get("production_status"),
-                            "plan_path": str(p_file),
-                        }
-                    )
-                except Exception:
-                    continue
+        for p_file in candidates:
+            try:
+                data = json.loads(p_file.read_text(encoding="utf-8"))
+                audit = data.get("continuity_audit") if isinstance(data.get("continuity_audit"), dict) else {}
+                projects.append(
+                    {
+                        "project_slug": data.get("project_slug"),
+                        "project_type": data.get("project_type", "anime"),
+                        "title": data.get("title"),
+                        "style_label": data.get("style_label"),
+                        "duration_seconds": data.get("duration_seconds"),
+                        "completed_shots": data.get("completed_shots"),
+                        "total_shots": data.get("total_shots"),
+                        "production_status": data.get("production_status"),
+                        "continuity_score": audit.get("continuity_score"),
+                        "plan_path": str(p_file),
+                    }
+                )
+            except Exception:
+                continue
         return {"ok": True, "count": len(projects), "projects": projects}
 
     def shutdown(self) -> None:
@@ -1737,52 +2789,109 @@ class GoogleFlowProductionManager:
             wk.join(timeout=2.0)
 
 
-def install_google_flow_anime_skill(hermes: Any = None, learning: Any = None) -> dict[str, Any]:
-    """Installs the master Google Flow anime director skill in Hermes + ContinuousLearningEngine (idempotent)."""
+def _install_flow_skill_pack(
+    hermes: Any,
+    learning: Any,
+    *,
+    slug: str,
+    description: str,
+    instructions: str,
+    skill_category: str,
+    triggers: list[str],
+    lessons: tuple[dict[str, str], ...],
+    lesson_category: str,
+    lesson_source: str,
+    lesson_tags: list[str],
+) -> dict[str, Any]:
     skill_res: dict[str, Any] = {"ok": False}
     if hermes is not None and hasattr(hermes, "manage_skill"):
         skill_res = hermes.manage_skill(
             "create",
-            name=GOOGLE_FLOW_SKILL_SLUG,
-            description=(
-                "Directora creativa y operadora experta de Google Flow en Chrome (Veo 3/3.1, Ingredients/Frames to Video, "
-                "Scenebuilder, Extend, Jump to) para crear videos de anime consistentes de 2+ minutos."
-            ),
-            instructions=GOOGLE_FLOW_ANIME_EXPERT_SKILL_MD,
-            category="produccion_video_anime",
-            triggers=[
-                "google flow",
-                "video de anime",
-                "anime",
-                "scenebuilder",
-                "ingredients to video",
-                "frames to video",
-                "extender escena",
-                "veo 3",
-            ],
+            name=slug,
+            description=description,
+            instructions=instructions,
+            category=skill_category,
+            triggers=triggers,
         )
 
     lessons_saved = 0
     if learning is not None and hasattr(learning, "learn"):
-        for item in GOOGLE_FLOW_KNOWLEDGE_LESSONS:
+        for item in lessons:
             l_res = learning.learn(
                 item["topic"],
                 item["knowledge"],
-                category="produccion_anime_google_flow",
-                source="google_flow_anime_director_pack",
+                category=lesson_category,
+                source=lesson_source,
                 confidence=0.98,
-                tags=["google_flow", "anime", "veo3", "scenebuilder", "chrome"],
+                tags=lesson_tags,
             )
             if l_res.get("ok"):
                 lessons_saved += 1
 
     return {
         "ok": bool(skill_res.get("ok") or lessons_saved > 0),
-        "skill_name": GOOGLE_FLOW_SKILL_SLUG,
+        "skill_name": slug,
         "skill_version": skill_res.get("version"),
         "skill_path": skill_res.get("path"),
         "lessons_saved": lessons_saved,
     }
+
+
+def install_google_flow_anime_skill(hermes: Any = None, learning: Any = None) -> dict[str, Any]:
+    """Installs the master Google Flow anime director skill in Hermes + ContinuousLearningEngine (idempotent)."""
+    return _install_flow_skill_pack(
+        hermes,
+        learning,
+        slug=GOOGLE_FLOW_SKILL_SLUG,
+        description=(
+            "Directora creativa y operadora experta de Google Flow en Chrome (Veo 3/3.1, Ingredients/Frames to Video, "
+            "Scenebuilder, Extend, Jump to) para crear videos de anime consistentes de 2+ minutos."
+        ),
+        instructions=GOOGLE_FLOW_ANIME_EXPERT_SKILL_MD,
+        skill_category="produccion_video_anime",
+        triggers=[
+            "google flow",
+            "video de anime",
+            "anime",
+            "scenebuilder",
+            "ingredients to video",
+            "frames to video",
+            "extender escena",
+            "veo 3",
+        ],
+        lessons=GOOGLE_FLOW_KNOWLEDGE_LESSONS,
+        lesson_category="produccion_anime_google_flow",
+        lesson_source="google_flow_anime_director_pack",
+        lesson_tags=["google_flow", "anime", "veo3", "scenebuilder", "chrome"],
+    )
+
+
+def install_google_flow_cinema_skill(hermes: Any = None, learning: Any = None) -> dict[str, Any]:
+    """Installs the specialized Google Flow cinema director skill & continuity lessons (idempotent)."""
+    return _install_flow_skill_pack(
+        hermes,
+        learning,
+        slug=GOOGLE_FLOW_CINEMA_SKILL_SLUG,
+        description=(
+            "Agente director cinematográfico especializado en Google Flow (Veo 3/3.1, Ingredients to Video, "
+            "Frames to Video, Scenebuilder Extend/Jump to) para crear películas consistentes con transiciones impecables."
+        ),
+        instructions=GOOGLE_FLOW_CINEMA_EXPERT_SKILL_MD,
+        skill_category="produccion_cine_google_flow",
+        triggers=[
+            "google flow cine",
+            "pelicula google flow",
+            "video consistente",
+            "transiciones impecables",
+            "frames to video",
+            "director de cine",
+            "auditar continuidad",
+        ],
+        lessons=GOOGLE_FLOW_CINEMA_LESSONS,
+        lesson_category="produccion_cine_google_flow",
+        lesson_source="google_flow_cinema_director_pack",
+        lesson_tags=["google_flow", "cine", "transiciones", "continuidad", "frames_to_video", "veo3"],
+    )
 
 
 def register_google_flow_tools(
@@ -1797,7 +2906,7 @@ def register_google_flow_tools(
     event_bus: Any = None,
     cancel_token: CancellationToken | None = None,
 ) -> GoogleFlowProductionManager:
-    """Registers the 3 Google Flow creative anime direction and Chrome automation tools."""
+    """Registers the 4 Google Flow creative cinema & anime direction and Chrome automation tools."""
     director = GoogleFlowChromeDirector(
         capture_service=capture_service,
         secrets=secrets,
@@ -1811,9 +2920,15 @@ def register_google_flow_tools(
         cancel_token=cancel_token,
     )
 
-    def produce_anime_video_google_flow(args: dict[str, Any]) -> dict[str, Any]:
-        topic = str(args.get("topic") or args.get("instruction") or "Historia anime original cinematográfica").strip()
-        parsed = parse_anime_request_params(topic) if not args.get("duration_seconds") else {}
+    def _run_flow_production(args: dict[str, Any], *, is_cinema: bool) -> dict[str, Any]:
+        default_topic = (
+            "Película cinematográfica consistente en Google Flow"
+            if is_cinema
+            else "Historia anime original cinematográfica"
+        )
+        topic = str(args.get("topic") or args.get("query") or args.get("instruction") or default_topic).strip()
+        parser = parse_cinema_request_params if is_cinema else parse_anime_request_params
+        parsed = parser(topic) if not args.get("duration_seconds") else {}
         dur_s = int(args.get("duration_seconds") or parsed.get("duration_seconds") or 120)
         clip_s = int(args.get("clip_seconds") or 8)
         style = str(args.get("style") or parsed.get("style") or "auto")
@@ -1826,19 +2941,44 @@ def register_google_flow_tools(
         max_shots = int(args["max_shots"]) if args.get("max_shots") is not None else None
         grounding_ov = args.get("grounding_override")
         output_root = args.get("output_root")
+        resolved_topic = str(parsed.get("topic") or topic) if not args.get("duration_seconds") else topic
 
-        plan = build_anime_flow_production_plan(
-            topic=str(parsed.get("topic") or topic) if not args.get("duration_seconds") else topic,
-            duration_seconds=dur_s,
-            clip_seconds=clip_s,
-            style=style,
-            aspect_ratio=aspect,
-            character_notes=str(args.get("character_notes") or ""),
-            audio_language=str(args.get("audio_language") or "es"),
-            router=router,
-            sandbox=sandbox,
-            output_root=output_root,
-        )
+        if is_cinema:
+            transition_style = str(args.get("transition_style") or parsed.get("transition_style") or "seamless_film")
+            plan = build_cinema_flow_production_plan(
+                topic=resolved_topic,
+                duration_seconds=dur_s,
+                clip_seconds=clip_s,
+                style=style,
+                aspect_ratio=aspect,
+                character_notes=str(args.get("character_notes") or ""),
+                audio_language=str(args.get("audio_language") or "es"),
+                transition_style=transition_style,
+                router=router,
+                sandbox=sandbox,
+                output_root=output_root,
+            )
+            extra_meta: dict[str, Any] = {
+                "project_type": "cinema_film",
+                "director_agent": "google_flow_director",
+                "transition_style": plan["transition_style"],
+                "continuity_bible": plan["continuity_bible"],
+                "continuity_audit": plan["continuity_audit"],
+            }
+        else:
+            plan = build_anime_flow_production_plan(
+                topic=resolved_topic,
+                duration_seconds=dur_s,
+                clip_seconds=clip_s,
+                style=style,
+                aspect_ratio=aspect,
+                character_notes=str(args.get("character_notes") or ""),
+                audio_language=str(args.get("audio_language") or "es"),
+                router=router,
+                sandbox=sandbox,
+                output_root=output_root,
+            )
+            extra_meta = {}
 
         if mode in ("plan_only", "storyboard", "concept"):
             return {
@@ -1855,6 +2995,7 @@ def register_google_flow_tools(
                 "plan_path": plan["plan_path"],
                 "storyboard_path": plan["storyboard_path"],
                 "first_shot_prompt": plan["shots"][0]["veo_prompt_en"] if plan.get("shots") else "",
+                **extra_meta,
             }
 
         exec_res = manager.start_or_resume_production(
@@ -1874,7 +3015,14 @@ def register_google_flow_tools(
             "total_shots": plan["total_shots"],
             "plan_path": plan["plan_path"],
             "storyboard_path": plan["storyboard_path"],
+            **extra_meta,
         }
+
+    def produce_anime_video_google_flow(args: dict[str, Any]) -> dict[str, Any]:
+        return _run_flow_production(args, is_cinema=False)
+
+    def produce_cinema_film_google_flow(args: dict[str, Any]) -> dict[str, Any]:
+        return _run_flow_production(args, is_cinema=True)
 
     def verify_produce(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok") or out.get("paused_for_user")) and bool(out.get("plan_path"))
@@ -1885,6 +3033,21 @@ def register_google_flow_tools(
                 "project_slug": (out or {}).get("project_slug"),
                 "mode": (out or {}).get("mode") or (out or {}).get("status"),
                 "total_shots": (out or {}).get("total_shots"),
+                "plan_path": (out or {}).get("plan_path"),
+            },
+        )
+
+    def verify_cinema_produce(_args: dict[str, Any], out: Any) -> VerificationResult:
+        audit = (out or {}).get("continuity_audit") if isinstance(out, dict) else {}
+        ok = isinstance(out, dict) and bool(out.get("ok") or out.get("paused_for_user")) and bool(out.get("plan_path"))
+        return VerificationResult(
+            verified=ok,
+            strategy="google_flow_cinema_production",
+            evidence={
+                "project_slug": (out or {}).get("project_slug"),
+                "mode": (out or {}).get("mode") or (out or {}).get("status"),
+                "total_shots": (out or {}).get("total_shots"),
+                "continuity_score": (audit or {}).get("continuity_score"),
                 "plan_path": (out or {}).get("plan_path"),
             },
         )
@@ -1939,6 +3102,8 @@ def register_google_flow_tools(
                 new_direction=str(args.get("new_direction") or ""),
                 new_flow_mode=str(args.get("new_flow_mode") or ""),
             )
+        if act == "audit_continuity":
+            return manager.audit_project_continuity(proj)
         if act in ("install_skill", "playbook", "manual"):
             inst = install_google_flow_anime_skill(hermes, learning) if act == "install_skill" else {}
             return {
@@ -1947,6 +3112,17 @@ def register_google_flow_tools(
                 "studio_url": GOOGLE_FLOW_STUDIO_URL,
                 "styles": list(ANIME_STYLE_PRESETS.keys()),
                 "playbook": GOOGLE_FLOW_ANIME_EXPERT_SKILL_MD,
+                "installed": inst,
+            }
+        if act in ("install_cinema_skill", "cinema_playbook", "manual_cine"):
+            inst = install_google_flow_cinema_skill(hermes, learning) if act == "install_cinema_skill" else {}
+            return {
+                "ok": True,
+                "action": act,
+                "studio_url": GOOGLE_FLOW_STUDIO_URL,
+                "cinema_styles": list(CINEMA_STYLE_PRESETS.keys()),
+                "transitions": list(TRANSITION_PLAYBOOK.keys()),
+                "playbook": GOOGLE_FLOW_CINEMA_EXPERT_SKILL_MD,
                 "installed": inst,
             }
         return {"ok": False, "error": redact_secrets(f"Acción de proyecto Google Flow no soportada: {act}")}
@@ -1990,6 +3166,37 @@ def register_google_flow_tools(
     )
     registry.register(
         ToolSpec(
+            name="produce_cinema_film_google_flow",
+            description=(
+                "Agente director de cine en Google Flow (Veo 3/3.1): genera películas, cortometrajes y videos consistentes "
+                "con triple bloqueo Ingredients to Video, transiciones impecables Frames to Video / Extend / Jump to y auditoría de continuidad."
+            ),
+            risk_level=RiskLevel.R1,
+            side_effects=["chrome_google_flow_automation", "workspace_storyboard_write"],
+            reversible=True,
+            verification_strategy="google_flow_cinema_production",
+            parameters_schema={
+                "topic": "string",
+                "duration_seconds": "integer",
+                "clip_seconds": "integer",
+                "style": "string",
+                "aspect_ratio": "string",
+                "transition_style": "string",
+                "mode": "string",
+                "character_notes": "string",
+                "audio_language": "string",
+                "profile_hint": "string",
+                "max_shots": "integer",
+                "auto_export": "boolean",
+                "dry_run": "boolean",
+                "run_in_background": "boolean",
+            },
+        ),
+        produce_cinema_film_google_flow,
+        verify_cinema_produce,
+    )
+    registry.register(
+        ToolSpec(
             name="google_flow_chrome_action",
             description=(
                 "Opera directamente la ventana abierta de Google Chrome en Google Flow: abrir estudio, nuevo proyecto, "
@@ -2016,8 +3223,8 @@ def register_google_flow_tools(
         ToolSpec(
             name="google_flow_project_control",
             description=(
-                "Consulta progreso, lista, pausa, reanuda, edita un plano específico o carga el manual experto "
-                "de proyectos anime creados para Google Flow."
+                "Consulta progreso, lista, pausa, reanuda, edita un plano específico, audita continuidad o carga "
+                "el manual experto de proyectos cinematográficos y anime en Google Flow."
             ),
             risk_level=RiskLevel.R1,
             side_effects=["google_flow_project_state"],

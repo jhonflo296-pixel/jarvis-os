@@ -1278,6 +1278,23 @@ VOICE_TOOLS = [
         },
     ),
     types.FunctionDeclaration(
+        name="produce_cinema_film_google_flow",
+        description="Agente director cinematográfico en Google Flow: genera películas y videos consistentes con transiciones impecables (Ingredients/Frames/Extend/Jump) y auditoría de continuidad.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "topic": {"type": "STRING"},
+                "duration_seconds": {"type": "INTEGER"},
+                "style": {"type": "STRING"},
+                "aspect_ratio": {"type": "STRING"},
+                "transition_style": {"type": "STRING"},
+                "mode": {"type": "STRING"},
+            },
+            "required": ["topic"],
+        },
+    ),
+    types.FunctionDeclaration(
         name="google_flow_chrome_action",
         description="Opera Chrome sobre Google Flow: abrir estudio, nuevo proyecto, Ingredients/Frames/Text to Video, Scenebuilder, Extend, Jump to o Export.",
         behavior="NON_BLOCKING",
@@ -1323,7 +1340,7 @@ USO RÁPIDO DE HERRAMIENTAS Y EJECUCIÓN SILENCIOSA EN CASCADA:
 - EJECUCIÓN SILENCIOSA: ejecuta las acciones directas y en cascada EN SILENCIO e INMEDIATAMENTE sin narrar pasos intermedios. CONFIRMACIÓN ÚNICA AL FINAL: recién al terminar di UNA sola frase ultra breve ("Listo", "Ya está").
 - Nunca uses `send_social_message` ni WhatsApp para abrir una app. Si una orden es ambigua (ej. "abre la carpeta"), haz 1 pregunta corta.
 - Solo para investigaciones largas (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`, `deep_self_learn`) avisa breve ("¡Ya voy!") si tarda más de 1 s.
-- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos con citas reales y `run_jarvis_tool` para herramientas avanzadas (Google Flow Chrome y `supervised_self_improve`, pidiendo siempre permiso al usuario antes de modificar código). Nunca inventes datos ni evadas logins/CAPTCHAs."""
+- Usa `inspect_live_screen_detail` para detalles de pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos con citas reales y `run_jarvis_tool` para herramientas avanzadas (Google Flow Cine/Anime y `supervised_self_improve`, pidiendo siempre permiso al usuario antes de modificar código). Nunca inventes datos ni evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1430,7 +1447,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `supervised_self_improve`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Ejecuta cualquier herramienta especializada de NOVA por nombre (`web_search`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -3188,6 +3205,7 @@ class LiveVoiceBridge:
         "control_laptop_system",
         "evaluate_laptop_health",
         "manage_background_apps",
+        "produce_cinema_film_google_flow",
         "produce_anime_video_google_flow",
         "google_flow_chrome_action",
         "google_flow_project_control",
@@ -3299,6 +3317,7 @@ class LiveVoiceBridge:
             "open_workspace_document",
             "evaluate_laptop_health",
             "manage_background_apps",
+            "produce_cinema_film_google_flow",
             "produce_anime_video_google_flow",
             "google_flow_chrome_action",
             "google_flow_project_control",
@@ -3382,6 +3401,14 @@ class LiveVoiceBridge:
             ).strip()
             if fallback_q:
                 sub_args["query"] = fallback_q
+        if target in ("produce_cinema_film_google_flow", "produce_anime_video_google_flow") and not str(sub_args.get("topic") or "").strip():
+            fallback_t = str(
+                sub_args.get("query")
+                or sub_args.get("instruction")
+                or ""
+            ).strip()
+            if fallback_t:
+                sub_args["topic"] = fallback_t
         return sub_args
 
     async def _dispatch_run_jarvis_tool(self, args: dict[str, Any]) -> dict[str, Any]:

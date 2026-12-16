@@ -275,6 +275,25 @@ class VoiceConfigUpdateBody(BaseModel):
     call_audio_mode: str = ""
 
 
+class GoogleFlowProduceBody(BaseModel):
+    topic: str
+    kind: str = "cinema"
+    duration_seconds: int = 120
+    clip_seconds: int = 8
+    style: str = "auto"
+    aspect_ratio: str = "16:9"
+    transition_style: str = "seamless_film"
+    mode: str = "plan_only"
+    character_notes: str = ""
+    audio_language: str = "es"
+    dry_run: bool = True
+    run_in_background: bool = False
+
+
+class GoogleFlowAuditBody(BaseModel):
+    project: str = ""
+
+
 class CognitionAuditBody(BaseModel):
     candidate_text: str
     evidence_texts: list[str] = []
@@ -1342,6 +1361,46 @@ def _register_voice_routes(app: FastAPI, runtime: JarvisRuntime, auth_dep: Any) 
         return {"ok": True, "action": "list", "entries": runtime.voice.pronunciation.list_entries()}
 
 
+def _register_google_flow_routes(app: FastAPI, runtime: JarvisRuntime, auth_dep: Any) -> None:
+    @app.post("/v1/studio/google-flow/produce", dependencies=[auth_dep])
+    def studio_google_flow_produce(body: GoogleFlowProduceBody) -> dict[str, Any]:
+        is_anime = (body.kind or "").strip().lower() == "anime"
+        tool_name = "produce_anime_video_google_flow" if is_anime else "produce_cinema_film_google_flow"
+        args: dict[str, Any] = {
+            "topic": body.topic,
+            "duration_seconds": body.duration_seconds,
+            "clip_seconds": body.clip_seconds,
+            "style": body.style,
+            "aspect_ratio": body.aspect_ratio,
+            "mode": body.mode,
+            "character_notes": body.character_notes,
+            "audio_language": body.audio_language,
+            "dry_run": body.dry_run,
+            "run_in_background": body.run_in_background,
+        }
+        if not is_anime:
+            args["transition_style"] = body.transition_style
+        return _execute_api_tool(
+            runtime,
+            task_id="api_google_flow_produce",
+            tool_name=tool_name,
+            arguments=args,
+        )
+
+    @app.post("/v1/studio/google-flow/audit-continuity", dependencies=[auth_dep])
+    def studio_google_flow_audit_continuity(body: GoogleFlowAuditBody) -> dict[str, Any]:
+        return _execute_api_tool(
+            runtime,
+            task_id="api_google_flow_audit",
+            tool_name="google_flow_project_control",
+            arguments={"action": "audit_continuity", "project": body.project},
+        )
+
+    @app.get("/v1/studio/google-flow/projects", dependencies=[auth_dep])
+    def studio_google_flow_projects() -> dict[str, Any]:
+        return runtime.google_flow_manager.list_projects()
+
+
 def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     app = FastAPI(title="NOVA v4.0 Local Control API", version="4.0.0")
     auth_dep = make_auth_dependency(runtime.api_token)
@@ -1359,5 +1418,6 @@ def create_api_app(runtime: JarvisRuntime) -> FastAPI:
     _register_self_improve_routes(app, runtime, auth_dep)
     _register_system_and_perception_routes(app, runtime, auth_dep)
     _register_voice_routes(app, runtime, auth_dep)
+    _register_google_flow_routes(app, runtime, auth_dep)
 
     return app

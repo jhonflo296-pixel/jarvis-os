@@ -245,6 +245,23 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
         allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "diagnose_system_errors", "list_processes"}),
         max_risk=RiskLevel.R0,
     ),
+    "google_flow_director": SpecialistSpec(
+        role="google_flow_director",
+        description=(
+            "Agente director cinematográfico especializado en Google Flow (Veo 3/3.1, Ingredients to Video, "
+            "Frames to Video, Scenebuilder Extend y Jump to) para crear películas y videos consistentes con transiciones impecables."
+        ),
+        allowed_tools=frozenset({
+            "produce_cinema_film_google_flow",
+            "produce_anime_video_google_flow",
+            "google_flow_chrome_action",
+            "google_flow_project_control",
+            "web_search",
+            "read_text_file",
+            "write_text_file",
+        }),
+        max_risk=RiskLevel.R1,
+    ),
 }
 
 

@@ -18,7 +18,7 @@ from jarvis.core.interfaces import SecretStore
 from jarvis.memory.indexing import fold_accents
 from jarvis.memory.learning import parse_learning_instruction
 from jarvis.observability.metrics import MetricsRegistry
-from jarvis.tools.google_flow_anime import parse_anime_request_params
+from jarvis.tools.google_flow_anime import parse_anime_request_params, parse_cinema_request_params
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -228,6 +228,10 @@ _SOCIAL_SEND_RE = re.compile(r"\b(?:envia\w*|manda\w*)\b")
 _LEARN_VERB_RE = re.compile(r"\b(?:aprende|capta)\b")
 _MEET_SAL_RE = re.compile(r"\bsal\b")
 _GF_OPEN_VERB_RE = re.compile(r"\b(?:abre|abrir|entra)\b|\bve\s+a\b")
+_GF_SHOT_NUM_RE = re.compile(r"plano\s*(\d+)")
+_GF_CINEMA_VERB_RE = re.compile(r"\b(?:genera|crea|haz|produce|dirige|automatiza|piensa|disena|planifica)\b")
+_GF_CINEMA_NOUN_RE = re.compile(r"\b(?:video|videos|pelicula|cortometraje|corto|escena|trailer|comercial|secuencia)\b")
+_GF_ANIME_HINT_RE = re.compile(r"\b(?:anime|sakuga|shonen|shinkai|ghibli|seinen|kyoani)\b")
 _ORGANIZE_VERB_RE = re.compile(r"\b(?:organiza|organizar)\b")
 _OPEN_DOC_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|muestrame)\b")
 _OPEN_DOC_EXCLUDE_RE = re.compile(r"\b(?:genera|crea|escribe|haz|redacta|elabora|carpeta)\b")
@@ -900,6 +904,15 @@ class LocalHeuristicPlannerProvider:
                 role, tool_name, tool_args = "trading", "scan_market_opportunities", {"capital_usd": 10000.0}
             elif "vision" in f_unq or "pantalla" in f_unq or "pestana" in f_unq:
                 role, tool_name, tool_args = "vision", "get_instant_active_tab", {}
+            elif any(k in f_unq for k in ("google flow", "director de cine", "directora de cine", "pelicula", "cortometraje", "transiciones")):
+                if "audita" in f_unq or "continuidad" in f_unq:
+                    role, tool_name, tool_args = "google_flow_director", "google_flow_project_control", {"action": "audit_continuity"}
+                else:
+                    role, tool_name, tool_args = (
+                        "google_flow_director",
+                        "produce_cinema_film_google_flow",
+                        {**parse_cinema_request_params(goal_text), "mode": "plan_only"},
+                    )
             elif "browser" in f_unq or "chrome" in f_unq:
                 role, tool_name, tool_args = "browser", "get_chrome_profiles", {}
             elif "coding" in f_unq or "codigo" in f_unq:
@@ -1380,8 +1393,50 @@ class LocalHeuristicPlannerProvider:
         goal_text = ctx.goal_text
         p = ctx.step_prefix
 
+        if any(
+            k in f_unq
+            for k in (
+                "audita continuidad",
+                "audita la continuidad",
+                "auditoria de continuidad",
+                "revisa continuidad",
+                "revisa la continuidad",
+                "revisa transiciones",
+                "audita transiciones",
+                "puntaje de continuidad",
+            )
+        ) or ("audita" in f_unq and "continuidad" in f_unq and any(g in f_unq for g in ("google flow", "pelicula", "video", "escena", "transiciones"))):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Auditar continuidad cinematográfica y transiciones en Google Flow",
+                "tool_name": "google_flow_project_control",
+                "arguments": {"action": "audit_continuity"},
+                "expected_outcome": "Informe auditado de continuidad, eje 180°, transiciones e ingredientes",
+                "idempotent": True,
+            }]
+
+        if any(
+            k in f_unq
+            for k in (
+                "instala habilidad cine",
+                "instala agente google flow",
+                "especializa google flow",
+                "manual de cine google flow",
+                "manual cine google flow",
+            )
+        ):
+            p_act = "cinema_playbook" if "manual" in f_unq else "install_cinema_skill"
+            return [{
+                "step_id": f"{p}1",
+                "title": f"Gestionar especialización cinematográfica Google Flow ({p_act})",
+                "tool_name": "google_flow_project_control",
+                "arguments": {"action": p_act},
+                "expected_outcome": "Manual o habilidad cinematográfica Google Flow instalada",
+                "idempotent": p_act == "cinema_playbook",
+            }]
+
         if (
-            any(k in f_unq for k in ("google flow", "flow.google", "scenebuilder", "proyecto anime", "video de anime", "video anime"))
+            any(k in f_unq for k in ("google flow", "flow.google", "scenebuilder", "proyecto anime", "video de anime", "video anime", "pelicula"))
             and any(
                 k in f_unq
                 for k in (
@@ -1415,15 +1470,15 @@ class LocalHeuristicPlannerProvider:
                 p_act = "list"
             elif any(k in f_unq for k in ("edita el plano", "cambia el plano")):
                 p_act = "edit_shot"
-                m_sh = re.search(r"plano\s*(\d+)", f_unq)
+                m_sh = _GF_SHOT_NUM_RE.search(f_unq)
                 extra_args["shot_number"] = int(m_sh.group(1)) if m_sh else 1
                 extra_args["new_direction"] = goal_text
             return [{
                 "step_id": f"{p}1",
-                "title": f"Gestionar proyecto anime en Google Flow ({p_act})",
+                "title": f"Gestionar proyecto en Google Flow ({p_act})",
                 "tool_name": "google_flow_project_control",
                 "arguments": {"action": p_act, **extra_args},
-                "expected_outcome": "Estado o actualización del proyecto anime persistido",
+                "expected_outcome": "Estado o actualización del proyecto Google Flow persistido",
                 "idempotent": p_act in ("status", "list", "playbook"),
             }]
 
@@ -1444,8 +1499,8 @@ class LocalHeuristicPlannerProvider:
             )
             or (
                 any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
-                and any(v in f_unq for v in ("genera", "crea", "haz", "produce", "dirige", "automatiza", "piensa"))
-                and "video" in f_unq
+                and bool(_GF_CINEMA_VERB_RE.search(f_unq))
+                and bool(_GF_ANIME_HINT_RE.search(f_unq))
             )
         ):
             parsed_gf = parse_anime_request_params(goal_text)
@@ -1455,6 +1510,40 @@ class LocalHeuristicPlannerProvider:
                 "tool_name": "produce_anime_video_google_flow",
                 "arguments": parsed_gf,
                 "expected_outcome": "Guion creativo multi-acto guardado y dirección/automatización en Google Flow ejecutada",
+                "idempotent": False,
+            }]
+
+        if (
+            any(
+                k in f_unq
+                for k in (
+                    "pelicula en google flow",
+                    "pelicula con google flow",
+                    "cortometraje en google flow",
+                    "video cinematografico",
+                    "video consistente",
+                    "videos consistentes",
+                    "transiciones impecables",
+                    "como una pelicula",
+                    "director de cine en google flow",
+                    "trailer cinematografico",
+                    "cortometraje cinematografico",
+                )
+            )
+            or (
+                any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
+                and bool(_GF_CINEMA_VERB_RE.search(f_unq))
+                and bool(_GF_CINEMA_NOUN_RE.search(f_unq))
+                and not bool(_GF_ANIME_HINT_RE.search(f_unq))
+            )
+        ):
+            parsed_cine = parse_cinema_request_params(goal_text)
+            return [{
+                "step_id": f"{p}1",
+                "title": f"Dirigir cine en Google Flow ({parsed_cine['duration_seconds']}s, {parsed_cine['style']})",
+                "tool_name": "produce_cinema_film_google_flow",
+                "arguments": parsed_cine,
+                "expected_outcome": "Guion cinematográfico consistente con auditoría de continuidad y dirección en Google Flow ejecutada",
                 "idempotent": False,
             }]
 

@@ -349,10 +349,22 @@ def _format_mission_results(task: TaskState) -> str:
             )
         elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
             lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
+        elif out.get("action") == "audit_continuity" and "continuity_score" in out:
+            ts = out.get("transition_summary") or {}
+            t_str = ", ".join(f"{k}={v}" for k, v in ts.items()) if ts else "sin planos"
+            lines.append(
+                f"Auditoría Continuidad Google Flow [{out.get('project_slug')}]: {out['continuity_score']}/100 ({out.get('grade')}) | {out.get('shot_count')} planos ({t_str})"
+            )
+            if out.get("issues"):
+                lines.append("Incidencias: " + "; ".join(str(x) for x in list(out["issues"])[:2]))
         elif "project_slug" in out and "total_shots" in out and "storyboard_path" in out:
             st_lbl = out.get("mode") or out.get("status") or "listo"
+            is_cine = out.get("project_type") == "cinema_film" or "continuity_audit" in out
+            tag = "Google Flow Cine" if is_cine else "Google Flow Anime"
+            ca = out.get("continuity_audit") if isinstance(out.get("continuity_audit"), dict) else None
+            cont_suffix = f" | continuidad={ca.get('continuity_score')}/100" if ca else ""
             lines.append(
-                f"Google Flow Anime [{out['project_slug']}]: {out.get('total_shots')} planos ({out.get('duration_seconds')}s, {out.get('style_label')}) | estado={st_lbl}. Guion: '{out['storyboard_path']}'."
+                f"{tag} [{out['project_slug']}]: {out.get('total_shots')} planos ({out.get('duration_seconds')}s, {out.get('style_label')}){cont_suffix} | estado={st_lbl}. Guion: '{out['storyboard_path']}'."
             )
             cv = out.get("creative_vision") or {}
             if cv.get("premisa_es"):
