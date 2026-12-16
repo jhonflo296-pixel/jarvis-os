@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import os
 import threading
 import time
@@ -66,8 +67,88 @@ def normalize_ticker_symbol(raw_symbol: str) -> str:
     return clean.upper()
 
 
+def _safe_finite_float(value: Any, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _sanitize_close_series(closes: Any, *, min_len: int = 30) -> np.ndarray:
+    """Filters out None/NaN/Inf/non-positive closes and enforces minimum valid sample length."""
+    if not isinstance(closes, (list, tuple, np.ndarray)):
+        raise ValueError(f"Se requieren al menos {min_len} velas de cierre finitas y positivas.")
+    clean: list[float] = []
+    for raw in closes:
+        if raw is None:
+            continue
+        try:
+            fv = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0.0:
+            clean.append(fv)
+    if len(clean) < min_len:
+        raise ValueError(f"Se requieren al menos {min_len} velas de cierre finitas y positivas (recibidas: {len(clean)}).")
+    return np.asarray(clean, dtype=np.float64)
+
+
+def _sanitize_ohlcv_series(
+    closes: Any,
+    highs: Any,
+    lows: Any,
+    volumes: Any = None,
+    *,
+    min_len: int = 15,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Validates parallel OHLC(V) arrays, drops NaN/Inf/non-positive rows, and normalizes high>=low."""
+    if not isinstance(closes, (list, tuple, np.ndarray)) or not isinstance(highs, (list, tuple, np.ndarray)) or not isinstance(lows, (list, tuple, np.ndarray)):
+        raise ValueError(f"Se requieren al menos {min_len} velas OHLC consistentes para calcular indicadores.")
+    if len(highs) != len(closes) or len(lows) != len(closes):
+        raise ValueError(f"Se requieren al menos {min_len} velas OHLC consistentes para calcular indicadores.")
+    has_vol = isinstance(volumes, (list, tuple, np.ndarray)) and len(volumes) == len(closes)
+
+    c_out: list[float] = []
+    h_out: list[float] = []
+    l_out: list[float] = []
+    v_out: list[float] = []
+    for idx in range(len(closes)):
+        try:
+            cv = float(closes[idx])
+            hv = float(highs[idx])
+            lv = float(lows[idx])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(cv) and math.isfinite(hv) and math.isfinite(lv)):
+            continue
+        if cv <= 0.0 or hv <= 0.0 or lv <= 0.0:
+            continue
+        if hv < lv:
+            hv, lv = lv, hv
+        c_out.append(cv)
+        h_out.append(hv)
+        l_out.append(lv)
+        if has_vol:
+            vv = _safe_finite_float(volumes[idx], 0.0)
+            v_out.append(max(0.0, vv))
+
+    if len(c_out) < min_len:
+        raise ValueError(
+            f"Se requieren al menos {min_len} velas OHLC válidas y finitas para calcular indicadores (válidas: {len(c_out)})."
+        )
+    return (
+        np.asarray(c_out, dtype=np.float64),
+        np.asarray(h_out, dtype=np.float64),
+        np.asarray(l_out, dtype=np.float64),
+        np.asarray(v_out, dtype=np.float64) if has_vol else None,
+    )
+
+
 def _ema_series(values: np.ndarray, period: int) -> np.ndarray:
-    alpha = 2.0 / (period + 1.0)
+    if len(values) == 0:
+        return np.asarray([], dtype=np.float64)
+    alpha = 2.0 / (max(1, int(period)) + 1.0)
     out = np.empty_like(values, dtype=np.float64)
     out[0] = float(values[0])
     for i in range(1, len(values)):
@@ -82,12 +163,7 @@ def compute_technical_indicators(
     volumes: list[float] | None = None,
 ) -> dict[str, Any]:
     """Computes deterministic real technical indicators with NumPy (no invented prices)."""
-    if len(closes) < 15 or len(highs) != len(closes) or len(lows) != len(closes):
-        raise ValueError("Se requieren al menos 15 velas OHLC consistentes para calcular indicadores.")
-
-    c = np.asarray(closes, dtype=np.float64)
-    h = np.asarray(highs, dtype=np.float64)
-    lo = np.asarray(lows, dtype=np.float64)
+    c, h, lo, v = _sanitize_ohlcv_series(closes, highs, lows, volumes, min_len=15)
 
     ema_9 = float(_ema_series(c, 9)[-1])
     ema_21 = float(_ema_series(c, 21)[-1])
@@ -141,15 +217,14 @@ def compute_technical_indicators(
         trend = "lateral"
 
     rel_volume = None
-    if volumes and len(volumes) == len(closes):
-        v = np.asarray(volumes, dtype=np.float64)
+    if v is not None and len(v) == len(c):
         mean_v = float(np.mean(v[-lookback:]))
         if mean_v > 0:
             rel_volume = round(float(v[-1]) / mean_v, 2)
 
     return {
         "last_price": round(last_price, 4),
-        "candles_analyzed": len(closes),
+        "candles_analyzed": len(c),
         "trend": trend,
         "ema_9": round(ema_9, 4),
         "ema_21": round(ema_21, 4),
@@ -207,10 +282,15 @@ def fetch_market_analysis(symbol: str, interval: str = "1d", range_period: str =
             lv = raw_l[idx] if idx < len(raw_l) else None
             vv = raw_v[idx] if idx < len(raw_v) else 0.0
             if cv is not None and hv is not None and lv is not None:
-                closes.append(float(cv))
-                highs.append(float(hv))
-                lows.append(float(lv))
-                vols.append(float(vv or 0.0))
+                fcv, fhv, flv = _safe_finite_float(cv, -1.0), _safe_finite_float(hv, -1.0), _safe_finite_float(lv, -1.0)
+                if fcv > 0.0 and fhv > 0.0 and flv > 0.0:
+                    closes.append(fcv)
+                    highs.append(max(fhv, flv))
+                    lows.append(min(fhv, flv))
+                    vols.append(max(0.0, _safe_finite_float(vv, 0.0)))
+
+        if len(closes) < 15:
+            return {"ok": False, "symbol": sym, "error": f"Datos históricos insuficientes para {sym} ({len(closes)} velas válidas)."}
 
         indicators = compute_technical_indicators(closes, highs, lows, vols)
         out = {
@@ -243,14 +323,16 @@ def run_strategy_backtest(
     Deterministic backtester comparing EMA 9/21 crossover + RSI filter vs Buy & Hold.
     Computes exact net return %, max drawdown %, win rate %, profit factor, and trade log.
     """
-    if len(closes) < 30:
-        raise ValueError("Se requieren al menos 30 velas de cierre para ejecutar backtesting.")
+    c = _sanitize_close_series(closes, min_len=30)
+    cap = _safe_finite_float(initial_capital, -1.0)
+    if cap <= 0.0:
+        raise ValueError("El capital inicial para backtesting debe ser positivo y finito.")
+    fee = max(0.0, min(0.25, _safe_finite_float(fee_rate, 0.001)))
 
-    c = np.asarray(closes, dtype=np.float64)
     ema9 = _ema_series(c, 9)
     ema21 = _ema_series(c, 21)
 
-    cash = initial_capital
+    cash = cap
     qty = 0.0
     entry_px = 0.0
     trades: list[dict[str, Any]] = []
@@ -266,12 +348,12 @@ def run_strategy_backtest(
         rsi = 100.0 if lo < 1e-12 and g > 0 else (50.0 if lo < 1e-12 else 100.0 - (100.0 / (1.0 + g / lo)))
 
         if qty == 0.0 and ema9[i] > ema21[i] and ema9[i - 1] <= ema21[i - 1] and rsi < 72.0:
-            spend = cash * (1.0 - fee_rate)
+            spend = cash * (1.0 - fee)
             qty = spend / px
             entry_px = px
             cash = 0.0
         elif qty > 0.0 and (ema9[i] < ema21[i] or rsi > 78.0):
-            proceeds = qty * px * (1.0 - fee_rate)
+            proceeds = qty * px * (1.0 - fee)
             pnl = proceeds - (qty * entry_px)
             trades.append({
                 "entry_idx": i - 1,
@@ -279,7 +361,7 @@ def run_strategy_backtest(
                 "entry": round(entry_px, 4),
                 "exit": round(px, 4),
                 "pnl": round(pnl, 2),
-                "return_pct": round(((px - entry_px) / entry_px) * 100.0, 2),
+                "return_pct": round(((px - entry_px) / max(entry_px, 1e-12)) * 100.0, 2),
             })
             cash = proceeds
             qty = 0.0
@@ -287,11 +369,11 @@ def run_strategy_backtest(
         equity_curve.append(cash + qty * px)
 
     final_equity = cash + qty * float(c[-1])
-    total_ret_pct = ((final_equity - initial_capital) / initial_capital) * 100.0
-    buy_hold_pct = ((float(c[-1]) - float(c[21])) / float(c[21])) * 100.0
+    total_ret_pct = ((final_equity - cap) / cap) * 100.0
+    buy_hold_pct = ((float(c[-1]) - float(c[21])) / max(float(c[21]), 1e-12)) * 100.0
 
     # Max drawdown calculation
-    peak = equity_curve[0] if equity_curve else initial_capital
+    peak = equity_curve[0] if equity_curve else cap
     max_dd_pct = 0.0
     for eq in equity_curve:
         if eq > peak:
@@ -310,8 +392,8 @@ def run_strategy_backtest(
     return {
         "ok": True,
         "strategy": strategy_name,
-        "candles": len(closes),
-        "initial_capital": round(initial_capital, 2),
+        "candles": len(c),
+        "initial_capital": round(cap, 2),
         "final_equity": round(final_equity, 2),
         "total_return_pct": round(total_ret_pct, 2),
         "buy_and_hold_pct": round(buy_hold_pct, 2),
@@ -381,9 +463,11 @@ class PaperTradingEngine:
         stop_loss: float | None = None,
     ) -> dict[str, Any]:
         sym = normalize_ticker_symbol(symbol)
-        sd_up = side.strip().upper()
-        if price <= 0 or usd_amount <= 0:
-            raise ValueError("El monto y precio simulado deben ser positivos.")
+        sd_up = (side or "").strip().upper()
+        if not (math.isfinite(price) and math.isfinite(usd_amount)) or price <= 0 or usd_amount <= 0:
+            raise ValueError("El monto y precio simulado deben ser positivos y finitos.")
+        if stop_loss is not None and (not math.isfinite(stop_loss) or stop_loss <= 0):
+            raise ValueError("El stop_loss simulado debe ser positivo y finito.")
 
         with self._lock:
             cash = float(self.state["cash_usd"])
@@ -429,8 +513,11 @@ def calculate_position_risk(
     take_profit: float = 0.0,
 ) -> dict[str, Any]:
     """Calculates institutional position sizing, risk exposure, R:R ratio, and safety warnings."""
-    if capital <= 0 or risk_percent <= 0 or entry_price <= 0 or stop_loss <= 0:
-        raise ValueError("Capital, porcentaje de riesgo, entrada y stop_loss deben ser positivos.")
+    vals = (capital, risk_percent, entry_price, stop_loss)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals) or capital <= 0 or risk_percent <= 0 or entry_price <= 0 or stop_loss <= 0:
+        raise ValueError("Capital, porcentaje de riesgo, entrada y stop_loss deben ser positivos y finitos.")
+    if not (isinstance(take_profit, (int, float)) and math.isfinite(take_profit)):
+        raise ValueError("El take_profit debe ser un valor finito.")
     stop_dist = abs(entry_price - stop_loss)
     if stop_dist <= 1e-12:
         raise ValueError("El precio de entrada y el stop_loss no pueden ser iguales.")
@@ -491,30 +578,7 @@ DEFAULT_SCAN_UNIVERSE: tuple[str, ...] = (
 )
 
 
-def compute_quantitative_decision(
-    symbol: str,
-    closes_1d: list[float],
-    highs_1d: list[float],
-    lows_1d: list[float],
-    volumes_1d: list[float] | None = None,
-    *,
-    closes_1h: list[float] | None = None,
-    capital_usd: float = 10000.0,
-    risk_percent: float = 1.5,
-) -> dict[str, Any]:
-    """
-    Deterministic multi-factor quantitative investment decision engine:
-    Combines daily/intraday trend structure, momentum, risk-adjusted Sharpe/Sortino,
-    backtest expectancy, relative volume, and ATR-based SL/TP + position sizing.
-    """
-    sym = normalize_ticker_symbol(symbol)
-    ind = compute_technical_indicators(closes_1d, highs_1d, lows_1d, volumes_1d)
-    bt = run_strategy_backtest(closes_1d, initial_capital=capital_usd) if len(closes_1d) >= 30 else None
-
-    c = np.asarray(closes_1d, dtype=np.float64)
-    h = np.asarray(highs_1d, dtype=np.float64)
-    lo = np.asarray(lows_1d, dtype=np.float64)
-
+def _compute_return_and_risk_metrics(c: np.ndarray) -> dict[str, Any]:
     ret_5d = round(((float(c[-1]) - float(c[-6])) / max(float(c[-6]), 1e-12)) * 100.0, 2) if len(c) >= 6 else None
     ret_20d = round(((float(c[-1]) - float(c[-21])) / max(float(c[-21]), 1e-12)) * 100.0, 2) if len(c) >= 21 else None
     ret_60d = round(((float(c[-1]) - float(c[-61])) / max(float(c[-61]), 1e-12)) * 100.0, 2) if len(c) >= 61 else None
@@ -529,7 +593,6 @@ def compute_quantitative_decision(
     down_dev = float(np.sqrt(np.mean(down_diff**2))) if len(down_diff) else 0.0
     sortino = round(((mean_ret - rf_daily) / down_dev) * float(np.sqrt(252.0)), 2) if down_dev > 1e-12 else sharpe
 
-    # Asset max drawdown
     peak = float(c[0])
     asset_max_dd = 0.0
     for px in c:
@@ -540,36 +603,67 @@ def compute_quantitative_decision(
         if dd > asset_max_dd:
             asset_max_dd = dd
 
-    # Market structure (recent 20-bar halves)
+    return {
+        "ret_5d": ret_5d,
+        "ret_20d": ret_20d,
+        "ret_60d": ret_60d,
+        "vol_ann_pct": vol_ann_pct,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "asset_max_dd": round(asset_max_dd, 2),
+    }
+
+
+def _detect_market_structure(h: np.ndarray, lo: np.ndarray) -> str:
     win_n = min(20, len(h))
     mid = max(2, win_n // 2)
     h_slice, l_slice = h[-win_n:], lo[-win_n:]
     if float(np.max(h_slice[mid:])) > float(np.max(h_slice[:mid])) and float(np.min(l_slice[mid:])) >= float(np.min(l_slice[:mid])):
-        market_structure = "HH_HL_ALCISTA"
-    elif float(np.max(h_slice[mid:])) <= float(np.max(h_slice[:mid])) and float(np.min(l_slice[mid:])) < float(np.min(l_slice[:mid])):
-        market_structure = "LH_LL_BAJISTA"
-    else:
-        market_structure = "CONSOLIDACION"
+        return "HH_HL_ALCISTA"
+    if float(np.max(h_slice[mid:])) <= float(np.max(h_slice[:mid])) and float(np.min(l_slice[mid:])) < float(np.min(l_slice[:mid])):
+        return "LH_LL_BAJISTA"
+    return "CONSOLIDACION"
 
-    intraday_alignment = "neutral"
-    if closes_1h and len(closes_1h) >= 21:
-        c1h = np.asarray(closes_1h, dtype=np.float64)
-        e9_1h = float(_ema_series(c1h, 9)[-1])
-        e21_1h = float(_ema_series(c1h, 21)[-1])
-        if float(c1h[-1]) > e9_1h > e21_1h:
-            intraday_alignment = "alcista"
-        elif float(c1h[-1]) < e9_1h < e21_1h:
-            intraday_alignment = "bajista"
 
-    # Weighted 6-pillar scoring (-100 .. +100)
+def _detect_intraday_alignment(closes_1h: list[float] | None) -> str:
+    if not closes_1h:
+        return "neutral"
+    clean_1h = [
+        fv
+        for raw in closes_1h
+        if raw is not None and math.isfinite(fv := _safe_finite_float(raw, -1.0)) and fv > 0.0
+    ]
+    if len(clean_1h) < 21:
+        return "neutral"
+    c1h = np.asarray(clean_1h, dtype=np.float64)
+    e9_1h = float(_ema_series(c1h, 9)[-1])
+    e21_1h = float(_ema_series(c1h, 21)[-1])
+    if float(c1h[-1]) > e9_1h > e21_1h:
+        return "alcista"
+    if float(c1h[-1]) < e9_1h < e21_1h:
+        return "bajista"
+    return "neutral"
+
+
+def _score_quantitative_pillars(
+    *,
+    ind: dict[str, Any],
+    bt: dict[str, Any] | None,
+    market_structure: str,
+    intraday_alignment: str,
+    metrics: dict[str, Any],
+) -> tuple[int, list[str]]:
     score = 0
     thesis: list[str] = []
     last_price = float(ind["last_price"])
     ema9, ema21, ema50, sma200 = ind["ema_9"], ind["ema_21"], ind["ema_50"], ind["sma_200"]
     rsi = float(ind["rsi_14"])
     macd_h = float(ind["macd_hist"])
-    atr = max(float(ind["atr_14"]), last_price * 0.005)
-    sup = float(ind["support_recent"])
+    sharpe = float(metrics["sharpe"])
+    sortino = float(metrics["sortino"])
+    vol_ann_pct = float(metrics["vol_ann_pct"])
+    ret_5d = metrics["ret_5d"]
+    ret_20d = metrics["ret_20d"]
 
     # Pillar 1: Daily Trend (-30..+30)
     p1 = 0
@@ -588,8 +682,7 @@ def compute_quantitative_decision(
     score += max(-30, min(30, p1))
 
     # Pillar 2: Momentum MACD + RSI (-20..+20)
-    p2 = 0
-    p2 += 10 if macd_h > 0 else -10
+    p2 = 10 if macd_h > 0 else -10
     if 48.0 <= rsi <= 68.0:
         p2 += 10
         thesis.append(f"Impulso saludable: RSI(14) en {rsi} y MACD histograma {ind['macd_hist']}.")
@@ -604,11 +697,7 @@ def compute_quantitative_decision(
     score += max(-20, min(20, p2))
 
     # Pillar 3: Intraday 1h + Multi-horizon returns (-15..+15)
-    p3 = 0
-    if intraday_alignment == "alcista":
-        p3 += 7
-    elif intraday_alignment == "bajista":
-        p3 -= 7
+    p3 = 7 if intraday_alignment == "alcista" else (-7 if intraday_alignment == "bajista" else 0)
     if ret_20d is not None:
         if ret_20d > 3.0 and (ret_5d is None or ret_5d > -2.0):
             p3 += 8
@@ -617,15 +706,7 @@ def compute_quantitative_decision(
     score += max(-15, min(15, p3))
 
     # Pillar 4: Risk-adjusted Sharpe (-15..+15)
-    p4 = 0
-    if sharpe >= 1.2:
-        p4 = 15
-    elif sharpe >= 0.5:
-        p4 = 8
-    elif sharpe <= -0.5:
-        p4 = -15
-    elif sharpe < 0.0:
-        p4 = -6
+    p4 = 15 if sharpe >= 1.2 else (8 if sharpe >= 0.5 else (-15 if sharpe <= -0.5 else (-6 if sharpe < 0.0 else 0)))
     score += p4
     thesis.append(f"Métrica riesgo-retorno: Sharpe {sharpe}, Sortino {sortino}, volatilidad anual {vol_ann_pct}%.")
 
@@ -651,8 +732,10 @@ def compute_quantitative_decision(
             thesis.append(f"Confirmación institucional de volumen relativo ({rel_vol}x sobre media).")
         elif float(rel_vol) < 0.7:
             p6 = -3 if score > 0 else 0
-    score = max(-100, min(100, int(score + p6)))
+    return max(-100, min(100, int(score + p6))), thesis
 
+
+def _build_operational_levels(score: int, last_price: float, atr: float, sup: float) -> tuple[str, float, float, float]:
     if score >= 45:
         verdict = "COMPRAR FUERTE (STRONG BUY)"
     elif score >= 20:
@@ -664,28 +747,72 @@ def compute_quantitative_decision(
     else:
         verdict = "EVITAR / SESGO BAJISTA FUERTE (STRONG SELL)"
 
-    # ATR operational levels
-    entry_price = last_price
     if score >= 0:
         candidate_sl = min(sup, last_price - 1.5 * atr) if sup > last_price * 0.88 else (last_price - 1.8 * atr)
         stop_loss = round(max(0.0001, candidate_sl), 4)
-        risk_unit = max(entry_price - stop_loss, entry_price * 0.01)
-        tp1 = round(entry_price + 2.0 * risk_unit, 4)
-        tp2 = round(entry_price + 3.2 * risk_unit, 4)
+        if abs(last_price - stop_loss) <= 1e-6:
+            stop_loss = round(max(0.0001, last_price * 0.99), 4)
+        risk_unit = max(last_price - stop_loss, last_price * 0.01)
+        tp1 = round(last_price + 2.0 * risk_unit, 4)
+        tp2 = round(last_price + 3.2 * risk_unit, 4)
     else:
-        stop_loss = round(entry_price + 1.8 * atr, 4)
-        risk_unit = max(stop_loss - entry_price, entry_price * 0.01)
-        tp1 = round(max(0.0001, entry_price - 2.0 * risk_unit), 4)
-        tp2 = round(max(0.0001, entry_price - 3.2 * risk_unit), 4)
+        stop_loss = round(last_price + 1.8 * atr, 4)
+        risk_unit = max(stop_loss - last_price, last_price * 0.01)
+        tp1 = round(max(0.0001, last_price - 2.0 * risk_unit), 4)
+        tp2 = round(max(0.0001, last_price - 3.2 * risk_unit), 4)
+    return verdict, stop_loss, tp1, tp2
+
+
+def compute_quantitative_decision(
+    symbol: str,
+    closes_1d: list[float],
+    highs_1d: list[float],
+    lows_1d: list[float],
+    volumes_1d: list[float] | None = None,
+    *,
+    closes_1h: list[float] | None = None,
+    capital_usd: float = 10000.0,
+    risk_percent: float = 1.5,
+) -> dict[str, Any]:
+    """
+    Deterministic multi-factor quantitative investment decision engine:
+    Combines daily/intraday trend structure, momentum, risk-adjusted Sharpe/Sortino,
+    backtest expectancy, relative volume, and ATR-based SL/TP + position sizing.
+    """
+    sym = normalize_ticker_symbol(symbol)
+    c, h, lo, v = _sanitize_ohlcv_series(closes_1d, highs_1d, lows_1d, volumes_1d, min_len=15)
+    cap_safe = _safe_finite_float(capital_usd, 10000.0)
+    if cap_safe <= 0.0:
+        cap_safe = 10000.0
+    risk_safe = max(0.1, min(25.0, _safe_finite_float(risk_percent, 1.5)))
+
+    ind = compute_technical_indicators(c.tolist(), h.tolist(), lo.tolist(), v.tolist() if v is not None else None)
+    bt = run_strategy_backtest(c.tolist(), initial_capital=cap_safe) if len(c) >= 30 else None
+
+    metrics = _compute_return_and_risk_metrics(c)
+    market_structure = _detect_market_structure(h, lo)
+    intraday_alignment = _detect_intraday_alignment(closes_1h)
+    score, thesis = _score_quantitative_pillars(
+        ind=ind,
+        bt=bt,
+        market_structure=market_structure,
+        intraday_alignment=intraday_alignment,
+        metrics=metrics,
+    )
+
+    last_price = float(ind["last_price"])
+    atr = max(float(ind["atr_14"]), last_price * 0.005)
+    sup = float(ind["support_recent"])
+    verdict, stop_loss, tp1, tp2 = _build_operational_levels(score, last_price, atr, sup)
 
     position_plan = calculate_position_risk(
-        capital=capital_usd,
-        risk_percent=risk_percent,
-        entry_price=entry_price,
+        capital=cap_safe,
+        risk_percent=risk_safe,
+        entry_price=last_price,
         stop_loss=stop_loss,
         take_profit=tp1,
     )
-    recommended_capital_usd = round(min(float(position_plan["notional_value"]), capital_usd * 0.25), 2)
+    recommended_capital_usd = round(min(float(position_plan["notional_value"]), cap_safe * 0.25), 2)
     confidence_pct = min(95, max(35, 50 + int(abs(score) * 0.45)))
 
     return {
@@ -694,19 +821,23 @@ def compute_quantitative_decision(
         "verdict": verdict,
         "conviction_score": score,
         "confidence_pct": confidence_pct,
-        "entry_price": round(entry_price, 4),
+        "entry_price": round(last_price, 4),
         "stop_loss": stop_loss,
         "take_profit_1": tp1,
         "take_profit_2": tp2,
         "recommended_capital_usd": recommended_capital_usd,
         "market_structure": market_structure,
         "intraday_alignment": intraday_alignment,
-        "returns": {"ret_5d_pct": ret_5d, "ret_20d_pct": ret_20d, "ret_60d_pct": ret_60d},
+        "returns": {
+            "ret_5d_pct": metrics["ret_5d"],
+            "ret_20d_pct": metrics["ret_20d"],
+            "ret_60d_pct": metrics["ret_60d"],
+        },
         "risk_metrics": {
-            "volatility_annual_pct": vol_ann_pct,
-            "sharpe_ratio": sharpe,
-            "sortino_ratio": sortino,
-            "asset_max_drawdown_pct": round(asset_max_dd, 2),
+            "volatility_annual_pct": metrics["vol_ann_pct"],
+            "sharpe_ratio": metrics["sharpe"],
+            "sortino_ratio": metrics["sortino"],
+            "asset_max_drawdown_pct": metrics["asset_max_dd"],
         },
         "indicators": ind,
         "backtest_summary": bt,
@@ -715,53 +846,18 @@ def compute_quantitative_decision(
     }
 
 
-def scan_market_opportunities(
-    symbols: list[str] | None = None,
-    *,
-    capital_usd: float = 10000.0,
-    risk_percent: float = 1.5,
-) -> dict[str, Any]:
-    """Scans multiple assets concurrently and constructs an optimal risk-capped portfolio allocation."""
-    universe = [normalize_ticker_symbol(s) for s in (symbols or list(DEFAULT_SCAN_UNIVERSE)) if str(s).strip()]
-
-    def _eval_one(sym: str) -> dict[str, Any] | None:
-        d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
-        if not d1.get("ok"):
-            return None
-        d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
-        c1h = d1h.get("closes") if d1h.get("ok") else None
-        return compute_quantitative_decision(
-            sym,
-            d1["closes"],
-            d1["highs"],
-            d1["lows"],
-            None,
-            closes_1h=c1h,
-            capital_usd=capital_usd,
-            risk_percent=risk_percent,
-        )
-
-    evaluated: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        for res in pool.map(_eval_one, universe):
-            if res and res.get("ok"):
-                evaluated.append(res)
-
-    if not evaluated:
-        return {"ok": False, "error": "No se pudieron obtener cotizaciones reales de mercado."}
-
-    evaluated.sort(key=lambda x: int(x["conviction_score"]), reverse=True)
+def _classify_market_regime(evaluated: list[dict[str, Any]]) -> str:
     risk_assets = [e for e in evaluated if e["symbol"] != "GC=F"]
     avg_risk_score = sum(e["conviction_score"] for e in risk_assets) / len(risk_assets) if risk_assets else 0.0
     gold_item = next((e for e in evaluated if e["symbol"] == "GC=F"), None)
-
     if avg_risk_score >= 18.0:
-        market_regime = "RISK-ON ALCISTA"
-    elif gold_item and avg_risk_score < 0.0 and gold_item["conviction_score"] > avg_risk_score:
-        market_regime = "DEFENSIVO / REFUGIO"
-    else:
-        market_regime = "SELECTIVO / ROTACIÓN"
+        return "RISK-ON ALCISTA"
+    if gold_item and avg_risk_score < 0.0 and gold_item["conviction_score"] > avg_risk_score:
+        return "DEFENSIVO / REFUGIO"
+    return "SELECTIVO / ROTACIÓN"
 
+
+def _build_portfolio_allocation(evaluated: list[dict[str, Any]], capital_usd: float) -> list[dict[str, Any]]:
     candidates = [e for e in evaluated if int(e["conviction_score"]) >= 15][:4]
     allocation: list[dict[str, Any]] = []
     allocated_pct = 0.0
@@ -790,7 +886,56 @@ def scan_market_opportunities(
         "verdict": "RESERVA TÁCTICA",
         "conviction_score": 0,
     })
+    return allocation
 
+
+def scan_market_opportunities(
+    symbols: list[str] | None = None,
+    *,
+    capital_usd: float = 10000.0,
+    risk_percent: float = 1.5,
+) -> dict[str, Any]:
+    """Scans multiple assets concurrently and constructs an optimal risk-capped portfolio allocation."""
+    raw_list = list(DEFAULT_SCAN_UNIVERSE) if symbols is None else list(symbols)
+    universe = list(dict.fromkeys(normalize_ticker_symbol(str(s)) for s in raw_list if str(s).strip()))
+    if not universe:
+        return {"ok": False, "error": "Lista de símbolos vacía para escaneo de mercado."}
+
+    cap_safe = max(100.0, _safe_finite_float(capital_usd, 10000.0))
+    risk_safe = max(0.1, min(25.0, _safe_finite_float(risk_percent, 1.5)))
+
+    def _eval_one(sym: str) -> dict[str, Any] | None:
+        try:
+            d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+            if not d1.get("ok"):
+                return None
+            d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
+            c1h = d1h.get("closes") if d1h.get("ok") else None
+            return compute_quantitative_decision(
+                sym,
+                d1["closes"],
+                d1["highs"],
+                d1["lows"],
+                None,
+                closes_1h=c1h,
+                capital_usd=cap_safe,
+                risk_percent=risk_safe,
+            )
+        except Exception:
+            return None
+
+    evaluated: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(universe))) as pool:
+        for res in pool.map(_eval_one, universe):
+            if res and res.get("ok"):
+                evaluated.append(res)
+
+    if not evaluated:
+        return {"ok": False, "error": "No se pudieron obtener cotizaciones reales de mercado."}
+
+    evaluated.sort(key=lambda x: int(x["conviction_score"]), reverse=True)
+    market_regime = _classify_market_regime(evaluated)
+    allocation = _build_portfolio_allocation(evaluated, cap_safe)
     ranking = [
         {
             "symbol": e["symbol"],
@@ -808,7 +953,7 @@ def scan_market_opportunities(
     return {
         "ok": True,
         "scanned_count": len(evaluated),
-        "capital_usd": round(capital_usd, 2),
+        "capital_usd": round(cap_safe, 2),
         "market_regime": market_regime,
         "top_pick": ranking[0],
         "ranking": ranking,
@@ -820,15 +965,18 @@ def analyze_financial_scenario(args: dict[str, Any]) -> dict[str, Any]:
     """
     Deterministic NPV / IRR / Debt-vs-Investment / Emergency-Buffer financial decision analyzer.
     """
-    initial_capital = max(0.0, float(args.get("initial_capital", 5000.0)))
-    monthly_cashflow = float(args.get("monthly_cashflow", 0.0))
-    horizon_months = max(1, min(360, int(args.get("horizon_months", 24))))
-    discount_annual_pct = max(0.0, float(args.get("discount_rate_annual_pct", 10.0)))
-    debt_amount = max(0.0, float(args.get("debt_amount", 0.0)))
-    debt_apr_pct = max(0.0, float(args.get("debt_apr_pct", 0.0)))
-    expected_return_annual_pct = float(args.get("expected_investment_return_annual_pct", 12.0))
-    monthly_expenses = max(1.0, float(args.get("monthly_expenses", 1000.0)))
-    current_emergency_fund = max(0.0, float(args.get("current_emergency_fund", 3000.0)))
+    initial_capital = max(0.0, _safe_finite_float(args.get("initial_capital", 5000.0), 5000.0))
+    monthly_cashflow = _safe_finite_float(args.get("monthly_cashflow", 0.0), 0.0)
+    try:
+        horizon_months = max(1, min(360, int(args.get("horizon_months", 24))))
+    except (TypeError, ValueError):
+        horizon_months = 24
+    discount_annual_pct = max(0.0, min(500.0, _safe_finite_float(args.get("discount_rate_annual_pct", 10.0), 10.0)))
+    debt_amount = max(0.0, _safe_finite_float(args.get("debt_amount", 0.0), 0.0))
+    debt_apr_pct = max(0.0, min(500.0, _safe_finite_float(args.get("debt_apr_pct", 0.0), 0.0)))
+    expected_return_annual_pct = max(-95.0, min(500.0, _safe_finite_float(args.get("expected_investment_return_annual_pct", 12.0), 12.0)))
+    monthly_expenses = max(1.0, _safe_finite_float(args.get("monthly_expenses", 1000.0), 1000.0))
+    current_emergency_fund = max(0.0, _safe_finite_float(args.get("current_emergency_fund", 3000.0), 3000.0))
 
     emergency_months = round(current_emergency_fund / monthly_expenses, 2)
     r_m = (1.0 + discount_annual_pct / 100.0) ** (1.0 / 12.0) - 1.0
@@ -845,7 +993,6 @@ def analyze_financial_scenario(args: dict[str, Any]) -> dict[str, Any]:
         roi_total_pct = round(((total_in - initial_capital) / initial_capital) * 100.0, 2)
         payback_months = round(initial_capital / monthly_cashflow, 1)
 
-        # Bisection for monthly IRR in [-0.5, 1.0]
         def _npv_at(rm: float) -> float:
             if rm <= -0.99:
                 return 1e12
@@ -910,6 +1057,69 @@ def analyze_financial_scenario(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _simulate_gbm_paths(
+    closes: np.ndarray,
+    entry_price: float,
+    *,
+    horizon_days: int,
+    simulations: int,
+    seed: int,
+) -> tuple[np.ndarray, int, int]:
+    log_rets = np.diff(np.log(np.maximum(closes, 1e-12)))
+    mu = float(np.mean(log_rets)) if len(log_rets) else 0.0
+    sigma = max(1e-4, float(np.std(log_rets))) if len(log_rets) else 0.015
+    drift = mu - 0.5 * (sigma**2)
+    h_days = max(5, min(365, int(horizon_days)))
+    n_sims = max(200, min(5000, int(simulations)))
+    rng = np.random.default_rng(seed)
+    shocks = rng.normal(drift, sigma, size=(n_sims, h_days))
+    paths = entry_price * np.exp(np.cumsum(shocks, axis=1))
+    return paths, h_days, n_sims
+
+
+def _evaluate_scenario_outcomes(
+    paths: np.ndarray,
+    *,
+    entry_price: float,
+    sl: float,
+    tp1: float,
+    score: int,
+    h_days: int,
+) -> dict[str, Any]:
+    finals = paths[:, -1]
+    prob_profit_pct = round(float(np.mean(finals > entry_price)) * 100.0, 1)
+    if score >= 0:
+        hit_tp, hit_sl = paths >= tp1, paths <= sl
+    else:
+        hit_tp, hit_sl = paths <= tp1, paths >= sl
+    tp_day = np.where(np.any(hit_tp, axis=1), np.argmax(hit_tp, axis=1), h_days + 1)
+    sl_day = np.where(np.any(hit_sl, axis=1), np.argmax(hit_sl, axis=1), h_days + 1)
+    prob_hit_tp_before_sl_pct = round(float(np.mean(tp_day < sl_day)) * 100.0, 1)
+    expected_value_pct = round(float(np.mean((finals - entry_price) / max(entry_price, 1e-12)) * 100.0), 2)
+
+    if score >= 25 and prob_hit_tp_before_sl_pct >= 45.0 and expected_value_pct >= 1.5:
+        own_decision = "EJECUTAR ENTRADA LONG AUTÓNOMA"
+    elif score >= 10 and expected_value_pct > 0.0:
+        own_decision = "ACUMULAR EN RETROCESO A SOPORTE"
+    elif score <= -20:
+        own_decision = "REDUCIR EXPOSICIÓN / SALIR"
+    else:
+        own_decision = "MANTENER LIQUIDEZ / ESPERAR RUPTURA"
+
+    return {
+        "bull_px": float(np.percentile(finals, 80)),
+        "base_px": float(np.percentile(finals, 50)),
+        "p35_px": float(np.percentile(finals, 35)),
+        "p65_px": float(np.percentile(finals, 65)),
+        "bear_px": float(np.percentile(finals, 20)),
+        "var95_px": float(np.percentile(finals, 5)),
+        "prob_profit_pct": prob_profit_pct,
+        "prob_hit_tp_before_sl_pct": prob_hit_tp_before_sl_pct,
+        "expected_value_pct": expected_value_pct,
+        "own_decision": own_decision,
+    }
+
+
 def run_predictive_scenarios(
     symbol: str,
     closes_1d: list[float],
@@ -929,12 +1139,13 @@ def run_predictive_scenarios(
     Produces Bull (P80), Base (P50), and Bear (P20 / VaR95) paths, TP-before-SL probability,
     autonomous if-then contingency plan, and JARVIS's own actionable decision.
     """
+    c, h, lo, v = _sanitize_ohlcv_series(closes_1d, highs_1d, lows_1d, volumes_1d, min_len=15)
     base = compute_quantitative_decision(
         symbol,
-        closes_1d,
-        highs_1d,
-        lows_1d,
-        volumes_1d,
+        c.tolist(),
+        h.tolist(),
+        lo.tolist(),
+        v.tolist() if v is not None else None,
         closes_1h=closes_1h,
         capital_usd=capital_usd,
         risk_percent=risk_percent,
@@ -948,52 +1159,26 @@ def run_predictive_scenarios(
     res = float(ind["resistance_recent"])
     score = int(base["conviction_score"])
 
-    c = np.asarray(closes_1d, dtype=np.float64)
-    log_rets = np.diff(np.log(np.maximum(c, 1e-12)))
-    mu = float(np.mean(log_rets)) if len(log_rets) else 0.0
-    sigma = max(1e-4, float(np.std(log_rets))) if len(log_rets) else 0.015
-    drift = mu - 0.5 * (sigma**2)
-    h_days = max(5, min(365, int(horizon_days)))
-    n_sims = max(200, min(5000, int(simulations)))
-
-    rng = np.random.default_rng(seed)
-    shocks = rng.normal(drift, sigma, size=(n_sims, h_days))
-    paths = entry_price * np.exp(np.cumsum(shocks, axis=1))
-    finals = paths[:, -1]
-
-    bull_px = float(np.percentile(finals, 80))
-    base_px = float(np.percentile(finals, 50))
-    p35_px = float(np.percentile(finals, 35))
-    p65_px = float(np.percentile(finals, 65))
-    bear_px = float(np.percentile(finals, 20))
-    var95_px = float(np.percentile(finals, 5))
+    paths, h_days, n_sims = _simulate_gbm_paths(
+        c,
+        entry_price,
+        horizon_days=horizon_days,
+        simulations=simulations,
+        seed=seed,
+    )
+    stats = _evaluate_scenario_outcomes(
+        paths,
+        entry_price=entry_price,
+        sl=sl,
+        tp1=tp1,
+        score=score,
+        h_days=h_days,
+    )
 
     def _ret_pct(target: float) -> float:
         return round(((target - entry_price) / max(entry_price, 1e-12)) * 100.0, 2)
 
-    prob_profit_pct = round(float(np.mean(finals > entry_price)) * 100.0, 1)
-    if score >= 0:
-        hit_tp = paths >= tp1
-        hit_sl = paths <= sl
-    else:
-        hit_tp = paths <= tp1
-        hit_sl = paths >= sl
-    tp_any = np.any(hit_tp, axis=1)
-    sl_any = np.any(hit_sl, axis=1)
-    tp_day = np.where(tp_any, np.argmax(hit_tp, axis=1), h_days + 1)
-    sl_day = np.where(sl_any, np.argmax(hit_sl, axis=1), h_days + 1)
-    prob_hit_tp_before_sl_pct = round(float(np.mean(tp_day < sl_day)) * 100.0, 1)
-    expected_value_pct = round(float(np.mean((finals - entry_price) / max(entry_price, 1e-12)) * 100.0), 2)
-
-    if score >= 25 and prob_hit_tp_before_sl_pct >= 45.0 and expected_value_pct >= 1.5:
-        own_decision = "EJECUTAR ENTRADA LONG AUTÓNOMA"
-    elif score >= 10 and expected_value_pct > 0.0:
-        own_decision = "ACUMULAR EN RETROCESO A SOPORTE"
-    elif score <= -20:
-        own_decision = "REDUCIR EXPOSICIÓN / SALIR"
-    else:
-        own_decision = "MANTENER LIQUIDEZ / ESPERAR RUPTURA"
-
+    bull_px, base_px, bear_px, var95_px = stats["bull_px"], stats["base_px"], stats["bear_px"], stats["var95_px"]
     if_then_plan = {
         "if_bull_breakout": f"Si consolida sobre resistencia {res}, proyecta escenario alcista hacia {round(bull_px, 4)} tomando parciales en {tp1} y {base['take_profit_2']}.",
         "if_pullback": f"Si retrocede hacia soporte {sup} sin perder {sl}, es zona óptima de recompra escalonada para mejorar ratio R:R.",
@@ -1005,7 +1190,7 @@ def run_predictive_scenarios(
         "symbol": sym,
         "horizon_days": h_days,
         "simulations": n_sims,
-        "own_decision": own_decision,
+        "own_decision": stats["own_decision"],
         "verdict": base["verdict"],
         "conviction_score": score,
         "entry_price": entry_price,
@@ -1013,9 +1198,9 @@ def run_predictive_scenarios(
         "take_profit_1": tp1,
         "take_profit_2": base["take_profit_2"],
         "recommended_capital_usd": base["recommended_capital_usd"],
-        "prob_profit_pct": prob_profit_pct,
-        "prob_hit_tp_before_sl_pct": prob_hit_tp_before_sl_pct,
-        "expected_value_pct": expected_value_pct,
+        "prob_profit_pct": stats["prob_profit_pct"],
+        "prob_hit_tp_before_sl_pct": stats["prob_hit_tp_before_sl_pct"],
+        "expected_value_pct": stats["expected_value_pct"],
         "bull_case": {
             "percentile": "P80",
             "target_price": round(bull_px, 4),
@@ -1027,7 +1212,7 @@ def run_predictive_scenarios(
             "percentile": "P50",
             "target_price": round(base_px, 4),
             "return_pct": _ret_pct(base_px),
-            "band_p35_p65": [round(p35_px, 4), round(p65_px, 4)],
+            "band_p35_p65": [round(stats["p35_px"], 4), round(stats["p65_px"], 4)],
         },
         "bear_case": {
             "percentile": "P20 / VaR95",
@@ -1039,6 +1224,28 @@ def run_predictive_scenarios(
         "if_then_plan": if_then_plan,
         "thesis": base["thesis"],
     }
+
+
+def _resolve_tool_ohlcv_inputs(
+    sym: str,
+    args: dict[str, Any],
+) -> tuple[list[float], list[float], list[float], list[float] | None, list[float] | None] | dict[str, Any]:
+    closes_ov = args.get("closes_1d")
+    highs_ov = args.get("highs_1d")
+    lows_ov = args.get("lows_1d")
+    if closes_ov:
+        c1d = [float(x) for x in closes_ov]
+        h1d = [float(x) for x in highs_ov] if highs_ov else [x * 1.01 for x in c1d]
+        l1d = [float(x) for x in lows_ov] if lows_ov else [x * 0.99 for x in c1d]
+        c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
+        vols = [float(x) for x in args["volumes_1d"]] if args.get("volumes_1d") else None
+        return c1d, h1d, l1d, vols, c1h
+    d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+    if not d1.get("ok"):
+        return d1
+    d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
+    c1h = d1h.get("closes") if d1h.get("ok") else None
+    return d1["closes"], d1["highs"], d1["lows"], None, c1h
 
 
 def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: PaperTradingEngine | None = None) -> None:
@@ -1161,26 +1368,12 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
     def decision_handler(args: dict[str, Any]) -> dict[str, Any]:
         sym = str(args.get("symbol") or "BTC-USD")
         default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
-        capital_usd = float(args.get("capital_usd") or default_cap or 10000.0)
-        risk_pct = float(args.get("risk_percent") or 1.5)
-        closes_ov = args.get("closes_1d")
-        highs_ov = args.get("highs_1d")
-        lows_ov = args.get("lows_1d")
-
-        if closes_ov:
-            c1d = [float(x) for x in closes_ov]
-            h1d = [float(x) for x in highs_ov] if highs_ov else [x * 1.01 for x in c1d]
-            l1d = [float(x) for x in lows_ov] if lows_ov else [x * 0.99 for x in c1d]
-            c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
-            vols = [float(x) for x in args["volumes_1d"]] if args.get("volumes_1d") else None
-        else:
-            d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
-            if not d1.get("ok"):
-                return d1
-            d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
-            c1d, h1d, l1d = d1["closes"], d1["highs"], d1["lows"]
-            c1h = d1h.get("closes") if d1h.get("ok") else None
-            vols = None
+        capital_usd = _safe_finite_float(args.get("capital_usd") or default_cap or 10000.0, 10000.0)
+        risk_pct = _safe_finite_float(args.get("risk_percent") or 1.5, 1.5)
+        resolved = _resolve_tool_ohlcv_inputs(sym, args)
+        if isinstance(resolved, dict):
+            return resolved
+        c1d, h1d, l1d, vols, c1h = resolved
 
         dec = compute_quantitative_decision(
             sym,
@@ -1260,24 +1453,12 @@ def register_trading_tools(registry: InMemoryToolRegistry, *, paper_engine: Pape
         sym = str(args.get("symbol") or "BTC-USD")
         horizon_days = int(args.get("horizon_days") or 30)
         default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
-        capital_usd = float(args.get("capital_usd") or default_cap or 10000.0)
-        risk_pct = float(args.get("risk_percent") or 1.5)
-        closes_ov = args.get("closes_1d")
-        highs_ov = args.get("highs_1d")
-        lows_ov = args.get("lows_1d")
-
-        if closes_ov:
-            c1d = [float(x) for x in closes_ov]
-            h1d = [float(x) for x in highs_ov] if highs_ov else [x * 1.01 for x in c1d]
-            l1d = [float(x) for x in lows_ov] if lows_ov else [x * 0.99 for x in c1d]
-            c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
-        else:
-            d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
-            if not d1.get("ok"):
-                return d1
-            d1h = fetch_market_analysis(sym, interval="1h", range_period="1mo")
-            c1d, h1d, l1d = d1["closes"], d1["highs"], d1["lows"]
-            c1h = d1h.get("closes") if d1h.get("ok") else None
+        capital_usd = _safe_finite_float(args.get("capital_usd") or default_cap or 10000.0, 10000.0)
+        risk_pct = _safe_finite_float(args.get("risk_percent") or 1.5, 1.5)
+        resolved = _resolve_tool_ohlcv_inputs(sym, args)
+        if isinstance(resolved, dict):
+            return resolved
+        c1d, h1d, l1d, _vols, c1h = resolved
 
         pred = run_predictive_scenarios(
             sym,

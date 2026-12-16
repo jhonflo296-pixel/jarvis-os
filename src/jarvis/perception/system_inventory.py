@@ -36,7 +36,10 @@ def _read_installed_software_winreg(*, limit: int = 300) -> list[dict[str, str]]
         except OSError:
             continue
         with key:
-            count = winreg.QueryInfoKey(key)[0]
+            try:
+                count = winreg.QueryInfoKey(key)[0]
+            except OSError:
+                continue
             for i in range(count):
                 if len(items) >= limit:
                     return sorted(items, key=lambda x: x["name"].lower())
@@ -161,15 +164,28 @@ class SystemTelemetryService:
 
         os_info = _read_windows_os_details()
         gpu_details = _read_gpu_cim_details()
-        software = _read_installed_software_winreg(limit=300)
-        freq = psutil.cpu_freq()
+        try:
+            software = _read_installed_software_winreg(limit=300)
+        except Exception:
+            software = []
+        try:
+            freq = psutil.cpu_freq()
+        except Exception:
+            freq = None
         net_adapters = []
         try:
             for name, st in psutil.net_if_stats().items():
                 net_adapters.append({"name": name, "is_up": bool(st.isup), "speed_mbps": int(st.speed or 0)})
         except Exception:
             pass
-        displays = self.capture_service.list_monitors() if self.capture_service is not None else []
+        displays: list[dict[str, Any]] = []
+        if self.capture_service is not None:
+            try:
+                raw_disp = self.capture_service.list_monitors()
+                if isinstance(raw_disp, list):
+                    displays = raw_disp
+            except Exception:
+                displays = []
 
         static = {
             "windows": os_info,
@@ -186,7 +202,18 @@ class SystemTelemetryService:
 
     def sample_live_telemetry(self) -> dict[str, Any]:
         t0 = time.perf_counter()
-        base = collect_real_hardware_telemetry()
+        try:
+            raw_base = collect_real_hardware_telemetry()
+            base = dict(raw_base) if isinstance(raw_base, dict) else {}
+        except Exception:
+            base = {}
+        base.setdefault("cpu", {})
+        base.setdefault("ram", {})
+        base.setdefault("gpu", {})
+        base.setdefault("network_bytes", {})
+        base.setdefault("battery", {})
+        if not isinstance(base.get("temperatures"), dict):
+            base["temperatures"] = {"available": False}
         disks: list[dict[str, Any]] = []
         try:
             for part in psutil.disk_partitions(all=False):
@@ -216,9 +243,12 @@ class SystemTelemetryService:
 
         base["disks"] = disks
         base["disk_io"] = disk_io
-        base["processes_count"] = len(psutil.pids())
+        try:
+            base["processes_count"] = len(psutil.pids())
+        except Exception:
+            base["processes_count"] = 0
         base["timestamp"] = time.time()
-        if not base.get("temperatures", {}).get("available"):
+        if not base["temperatures"].get("available"):
             base["temperatures"]["reason"] = "Sensor térmico no expuesto por hardware/driver ACPI sin privilegios kernel."
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -232,36 +262,40 @@ class SystemTelemetryService:
         live = self.sample_live_telemetry()
         static = self.collect_static_inventory(refresh=refresh_static)
         procs: list[dict[str, Any]] = []
-        for p in psutil.process_iter(["pid", "name", "memory_info"]):
-            try:
-                mi = p.info.get("memory_info")
-                rss_mb = round(mi.rss / (1024**2), 1) if mi else 0.0
-                procs.append({"pid": p.info["pid"], "name": p.info["name"] or "", "ram_mb": rss_mb})
-            except Exception:
-                continue
+        try:
+            for p in psutil.process_iter(["pid", "name", "memory_info"]):
+                try:
+                    mi = p.info.get("memory_info")
+                    rss_mb = round(mi.rss / (1024**2), 1) if mi else 0.0
+                    procs.append({"pid": p.info["pid"], "name": p.info["name"] or "", "ram_mb": rss_mb})
+                except Exception:
+                    continue
+        except Exception:
+            pass
         procs.sort(key=lambda x: x["ram_mb"], reverse=True)
 
+        cpu_live = live.get("cpu") if isinstance(live.get("cpu"), dict) else {}
         out = {
             "ok": True,
-            "windows": static["windows"],
-            "cpu": {**live["cpu"], "max_mhz": static["cpu_max_mhz"]},
-            "ram": live["ram"],
-            "gpu_controllers": static["gpu_controllers"],
-            "gpu_summary": live["gpu"],
-            "disks": live["disks"],
-            "disk_io": live["disk_io"],
-            "displays": static["displays"],
-            "network_adapters": static["network_adapters"],
-            "network_bytes": live["network_bytes"],
-            "battery": live["battery"],
-            "temperatures": live["temperatures"],
-            "processes_count": live["processes_count"],
+            "windows": static.get("windows", {}),
+            "cpu": {**cpu_live, "max_mhz": static.get("cpu_max_mhz")},
+            "ram": live.get("ram", {}),
+            "gpu_controllers": static.get("gpu_controllers", []),
+            "gpu_summary": live.get("gpu", {}),
+            "disks": live.get("disks", []),
+            "disk_io": live.get("disk_io", {}),
+            "displays": static.get("displays", []),
+            "network_adapters": static.get("network_adapters", []),
+            "network_bytes": live.get("network_bytes", {}),
+            "battery": live.get("battery", {}),
+            "temperatures": live.get("temperatures", {"available": False}),
+            "processes_count": live.get("processes_count", 0),
             "top_processes_by_ram": procs[:15],
-            "installed_software_count": static["installed_software_count"],
-            "timestamp": live["timestamp"],
+            "installed_software_count": static.get("installed_software_count", 0),
+            "timestamp": live.get("timestamp", time.time()),
         }
         if include_software:
-            out["installed_software"] = static["installed_software"]
+            out["installed_software"] = static.get("installed_software", [])
         return out
 
     def latency_stats(self) -> dict[str, float]:
@@ -276,26 +310,31 @@ class SystemTelemetryService:
         }
 
     def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="jarvis-telemetry-loop")
-        self._thread.start()
+        with self._lock:
+            if self._running and self._thread is not None and self._thread.is_alive():
+                return
+            self._running = True
+            self._stop_evt.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="jarvis-telemetry-loop")
+            self._thread.start()
 
     def stop(self) -> None:
-        self._running = False
-        self._stop_evt.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
-        self._thread = None
+        with self._lock:
+            self._running = False
+            self._stop_evt.set()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+        with self._lock:
+            if not (self._thread and self._thread.is_alive()):
+                self._thread = None
 
     def _loop(self) -> None:
         while self._running:
-            if not self.context_store.paused:
-                try:
+            try:
+                if not self.context_store.paused:
                     self.sample_live_telemetry()
-                except Exception:
-                    pass
+            except Exception:
+                pass
             if self._stop_evt.wait(self.sample_interval_s):
                 break

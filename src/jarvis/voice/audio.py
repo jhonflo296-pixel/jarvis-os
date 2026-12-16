@@ -106,8 +106,20 @@ def probe_audio_devices() -> dict[str, Any]:
         return {"available": False, "input_devices": [], "output_devices": [], "reason": "sounddevice no disponible"}
     try:
         devs = sd.query_devices()
-        ins = [d["name"] for d in devs if int(d.get("max_input_channels") or 0) > 0]
-        outs = [d["name"] for d in devs if int(d.get("max_output_channels") or 0) > 0]
+        if devs is None:
+            return {"available": False, "input_devices": [], "output_devices": [], "reason": "sin dispositivos"}
+        ins: list[str] = []
+        outs: list[str] = []
+        for d in devs:
+            if not isinstance(d, dict):
+                continue
+            name = str(d.get("name") or "").strip()
+            if not name:
+                continue
+            if int(d.get("max_input_channels") or 0) > 0:
+                ins.append(name)
+            if int(d.get("max_output_channels") or 0) > 0:
+                outs.append(name)
         return {
             "available": bool(ins and outs),
             "input_devices": ins[:8],
@@ -131,16 +143,22 @@ class FasterWhisperRecognizer:
         return importlib.util.find_spec("faster_whisper") is not None
 
     def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000, language: str = "es") -> str:
-        if not self.is_available() or not pcm_bytes:
+        if not self.is_available() or not pcm_bytes or int(sample_rate or 0) <= 0:
             return ""
-        import numpy as np
-        from faster_whisper import WhisperModel
+        usable = (len(pcm_bytes) // 2) * 2
+        if usable <= 0:
+            return ""
+        try:
+            import numpy as np
+            from faster_whisper import WhisperModel
 
-        if self._model is None:
-            self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
-        arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        segments, _info = self._model.transcribe(arr, language=language, vad_filter=False)
-        return " ".join(s.text.strip() for s in segments).strip()
+            if self._model is None:
+                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+            arr = np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+            segments, _info = self._model.transcribe(arr, language=language, vad_filter=False)
+            return " ".join(str(s.text or "").strip() for s in segments).strip()
+        except Exception:
+            return ""
 
 
 class EdgeTTSSynthesizer:
@@ -160,13 +178,14 @@ class EdgeTTSSynthesizer:
         pitch: str = "+0Hz",
         voice_override: str = "",
     ) -> bytes:
-        if not self.is_available() or not text.strip():
+        clean_text = str(text or "").strip()
+        if not self.is_available() or not clean_text:
             return b""
 
         async def _run() -> bytes:
             chunks: list[bytes] = []
             async for chunk in self.stream_synthesize(
-                text,
+                clean_text,
                 language=language,
                 gender=gender,
                 rate=rate,
@@ -190,21 +209,23 @@ class EdgeTTSSynthesizer:
         pitch: str = "+0Hz",
         voice_override: str = "",
     ) -> AsyncIterator[bytes]:
-        if not self.is_available() or not text.strip():
+        clean_text = str(text or "").strip()
+        if not self.is_available() or not clean_text:
             return
         import edge_tts
 
-        override = (voice_override or "").strip()
+        override = str(voice_override or "").strip()
+        lang = str(language or "es").strip().lower()
         if "neural" in override.lower():
             voice = override
-        elif language.startswith("es"):
+        elif lang.startswith("es"):
             voice = "es-MX-DaliaNeural" if gender != "male" else "es-MX-JorgeNeural"
         else:
             voice = "en-US-AriaNeural" if gender != "male" else "en-US-GuyNeural"
 
-        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+        comm = edge_tts.Communicate(clean_text, voice=voice, rate=rate, pitch=pitch)
         async for item in comm.stream():
-            if item.get("type") == "audio":
+            if isinstance(item, dict) and item.get("type") == "audio" and item.get("data"):
                 yield bytes(item["data"])
 
 
@@ -243,19 +264,20 @@ class VoiceSubsystem:
         if self._prefs_path is not None and self._prefs_path.exists():
             try:
                 saved = json.loads(self._prefs_path.read_text(encoding="utf-8"))
-                saved_v = str((saved or {}).get("voice_name") or "").strip().lower()
-                if saved_v in _VOICE_CANONICAL_MAP:
-                    initial_voice = _VOICE_CANONICAL_MAP[saved_v]
-                if (saved or {}).get("fallback_voice_name"):
-                    initial_fallback = str(saved["fallback_voice_name"]).strip()
-                if (saved or {}).get("speech_rate"):
-                    self.speech_rate = str(saved["speech_rate"])
-                if (saved or {}).get("speech_pitch"):
-                    self.speech_pitch = str(saved["speech_pitch"])
-                if (saved or {}).get("turn_sensitivity"):
-                    loaded_sens = str(saved["turn_sensitivity"])
-                if (saved or {}).get("call_audio_mode"):
-                    self.call_audio_mode = self._normalize_call_audio_mode(str(saved["call_audio_mode"]))
+                if isinstance(saved, dict):
+                    saved_v = str(saved.get("voice_name") or "").strip().lower()
+                    if saved_v in _VOICE_CANONICAL_MAP:
+                        initial_voice = _VOICE_CANONICAL_MAP[saved_v]
+                    if saved.get("fallback_voice_name"):
+                        initial_fallback = str(saved["fallback_voice_name"]).strip()
+                    if saved.get("speech_rate"):
+                        self.speech_rate = str(saved["speech_rate"])
+                    if saved.get("speech_pitch"):
+                        self.speech_pitch = str(saved["speech_pitch"])
+                    if saved.get("turn_sensitivity"):
+                        loaded_sens = str(saved["turn_sensitivity"])
+                    if saved.get("call_audio_mode"):
+                        self.call_audio_mode = self._normalize_call_audio_mode(str(saved["call_audio_mode"]))
             except Exception:
                 pass
         self.voice_name = initial_voice
@@ -293,24 +315,26 @@ class VoiceSubsystem:
     def _save_voice_prefs(self) -> None:
         if self._prefs_path is not None:
             try:
-                self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-                self._prefs_path.write_text(
-                    json.dumps(
-                        {
-                            "voice_name": self.voice_name,
-                            "fallback_voice_name": self.fallback_voice_name,
-                            "speech_rate": self.speech_rate,
-                            "speech_pitch": self.speech_pitch,
-                            "turn_sensitivity": self.turn_detector.sensitivity,
-                            "call_audio_mode": self.call_audio_mode,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
+                from jarvis.voice.speech_engine import _atomic_write_json
+
+                _atomic_write_json(
+                    self._prefs_path,
+                    {
+                        "voice_name": self.voice_name,
+                        "fallback_voice_name": self.fallback_voice_name,
+                        "speech_rate": self.speech_rate,
+                        "speech_pitch": self.speech_pitch,
+                        "turn_sensitivity": self.turn_detector.sensitivity,
+                        "call_audio_mode": self.call_audio_mode,
+                    },
                 )
             except Exception:
                 pass
+
+    def refresh_audio_devices(self) -> dict[str, Any]:
+        """Re-probes available audio input/output devices cleanly after hotplug changes."""
+        self.devices = probe_audio_devices()
+        return dict(self.devices)
 
     def set_voice_name(self, name_or_hint: str) -> str:
         raw = (name_or_hint or "").strip().lower()
@@ -401,10 +425,10 @@ class VoiceSubsystem:
         return self.mood
 
     def set_muted(self, muted: bool) -> None:
-        self.gate.muted = muted
+        self.gate.muted = bool(muted)
 
     def set_listen_mode(self, mode: str) -> str:
-        norm = mode.strip().lower()
+        norm = str(mode or "").strip().lower()
         if norm in ("continuous", "wakeword", "push_to_talk"):
             self.listen_mode = norm
         return self.listen_mode

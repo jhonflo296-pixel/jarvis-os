@@ -5,7 +5,7 @@ import queue
 import time
 from typing import Any
 
-from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -29,7 +29,11 @@ class JarvisAgentCursorWidget(QWidget):
     HOTSPOT_X = 18
     HOTSPOT_Y = 18
     TICK_MS = 25
+    ACTIVE_TICK_MS = 25
+    IDLE_TICK_MS = 150
     AUTO_HIDE_IDLE_S = 4.5
+
+    _wake_signal = Signal()
 
     def __init__(self, runtime: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -45,6 +49,8 @@ class JarvisAgentCursorWidget(QWidget):
         self._last_active_ts = 0.0
         self._phase = 0.0
         self._manually_hidden = False
+        self._closed = False
+        self._cur_interval_ms = self.ACTIVE_TICK_MS
 
         self.setWindowTitle("NOVA — Cursor Visual")
         self.setWindowFlags(
@@ -67,13 +73,27 @@ class JarvisAgentCursorWidget(QWidget):
             self._target_x = self._cur_x = float(c.x())
             self._target_y = self._cur_y = float(c.y())
 
-        self._sub_id = runtime.event_bus.subscribe(
-            "agent.cursor",
-            lambda _topic, payload: self._q.put(dict(payload) if isinstance(payload, dict) else {}),
-        )
+        self._wake_signal.connect(self._on_wake, Qt.ConnectionType.QueuedConnection)
+        self._sub_id: str | None = None
+        bus = getattr(runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "subscribe"):
+            self._sub_id = bus.subscribe("agent.cursor", self._on_cursor_event)
         self._timer = QTimer(self)
+        self._timer.setInterval(self._cur_interval_ms)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(self.TICK_MS)
+
+    def _on_cursor_event(self, _topic: str, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._q.put(dict(payload) if isinstance(payload, dict) else {})
+        try:
+            self._wake_signal.emit()
+        except RuntimeError:
+            pass
+
+    def _on_wake(self) -> None:
+        if not self._closed:
+            self.process_pending_events()
 
     def set_manual_visible(self, visible: bool) -> None:
         self._manually_hidden = not visible
@@ -98,11 +118,16 @@ class JarvisAgentCursorWidget(QWidget):
                     continue
                 self._state = st
                 if ev.get("x") is not None and ev.get("y") is not None:
-                    self._target_x = float(ev["x"])
-                    self._target_y = float(ev["y"])
-                    # Snap faster if far away so pointer tracks tightly
-                    if math.hypot(self._target_x - self._cur_x, self._target_y - self._cur_y) > 900.0:
-                        self._cur_x, self._cur_y = self._target_x, self._target_y
+                    try:
+                        tx = float(ev["x"])
+                        ty = float(ev["y"])
+                        if math.isfinite(tx) and math.isfinite(ty):
+                            self._target_x = tx
+                            self._target_y = ty
+                            if math.hypot(self._target_x - self._cur_x, self._target_y - self._cur_y) > 900.0:
+                                self._cur_x, self._cur_y = self._target_x, self._target_y
+                    except (TypeError, ValueError):
+                        pass
                 if "label" in ev:
                     self._label = str(ev.get("label") or "")[:44]
                 if st in ("click", "double_click", "right_click"):
@@ -116,30 +141,54 @@ class JarvisAgentCursorWidget(QWidget):
             pass
 
         if changed:
-            self.update()
+            if self._cur_interval_ms != self.ACTIVE_TICK_MS:
+                self._cur_interval_ms = self.ACTIVE_TICK_MS
+                self._timer.setInterval(self.ACTIVE_TICK_MS)
+            if self.isVisible():
+                self.update()
 
     def _sync_window_pos(self) -> None:
         self.move(int(round(self._cur_x - self.HOTSPOT_X)), int(round(self._cur_y - self.HOTSPOT_Y)))
 
+    def showEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        if not self._closed and not self._timer.isActive():
+            self._cur_interval_ms = self.ACTIVE_TICK_MS
+            self._timer.start(self._cur_interval_ms)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        self._timer.stop()
+        super().hideEvent(event)
+
     def _tick(self) -> None:
-        self._phase += 0.2
+        self._phase = (self._phase + 0.2) % (math.tau * 100.0)
         self.process_pending_events()
         if self._manually_hidden or not self.isVisible():
+            self._timer.stop()
             return
 
         now = time.monotonic()
-        if self._state == "idle" and (now - self._last_active_ts) > self.AUTO_HIDE_IDLE_S:
+        dx = self._target_x - self._cur_x
+        dy = self._target_y - self._cur_y
+        moving = abs(dx) > 0.5 or abs(dy) > 0.5
+        animating = moving or (now < self._ripple_until) or (self._state == "thinking")
+
+        if not animating and (now - self._last_active_ts) > self.AUTO_HIDE_IDLE_S:
+            self._state = "idle"
             self.hide()
             return
 
-        # Smooth interpolation towards target coordinates
-        dx = self._target_x - self._cur_x
-        dy = self._target_y - self._cur_y
-        if abs(dx) > 0.5 or abs(dy) > 0.5:
+        target_ms = self.ACTIVE_TICK_MS if animating else self.IDLE_TICK_MS
+        if target_ms != self._cur_interval_ms:
+            self._cur_interval_ms = target_ms
+            self._timer.setInterval(target_ms)
+
+        if moving:
             self._cur_x += dx * 0.42
             self._cur_y += dy * 0.42
             self._sync_window_pos()
-        self.update()
+        if animating:
+            self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - API de Qt
         p = QPainter(self)
@@ -202,9 +251,13 @@ class JarvisAgentCursorWidget(QWidget):
         p.end()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        self._closed = True
         self._timer.stop()
-        try:
-            self.runtime.event_bus.unsubscribe(self._sub_id)
-        except Exception:
-            pass
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and self._sub_id is not None:
+            try:
+                bus.unsubscribe(self._sub_id)
+            except Exception:
+                pass
+            self._sub_id = None
         super().closeEvent(event)

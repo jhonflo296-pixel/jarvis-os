@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.tools.registry import InMemoryToolRegistry
@@ -58,6 +61,8 @@ class _INPUT(ctypes.Structure):
 
 
 def _send_unicode_text(text: str) -> int:
+    if os.name != "nt" or not text:
+        return 0
     user32 = ctypes.windll.user32
     inputs: list[_INPUT] = []
     for ch in text:
@@ -287,7 +292,19 @@ def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) 
         tl = title.lower()
         if not tl:
             continue
-        if any(jm in tl for jm in ("jarvis v", "jarvis — orbe", "jarvis — indicador", "jarvis — cursor")):
+        if any(
+            jm in tl
+            for jm in (
+                "nova v",
+                "nova — orbe",
+                "nova — indicador",
+                "nova — cursor",
+                "jarvis v",
+                "jarvis — orbe",
+                "jarvis — indicador",
+                "jarvis — cursor",
+            )
+        ):
             continue
         if not any(h in tl for h in hints):
             continue
@@ -318,32 +335,36 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
     if norm not in hints:
         hints.insert(0, norm)
 
-    local_app = os.environ.get("LOCALAPPDATA", "")
-    prog_files = os.environ.get("PROGRAMFILES", "")
-    prog_files_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    prog_files = os.environ.get("PROGRAMFILES", "").strip()
+    prog_files_x86 = os.environ.get("PROGRAMFILES(X86)", "").strip()
+
+    def _p(base: str, *parts: str) -> str:
+        return str(Path(base).joinpath(*parts)) if base else ""
+
     known_exes: dict[str, tuple[str, ...]] = {
         "antigravity": (
-            str(Path(local_app) / "Programs" / "Antigravity" / "Antigravity.exe"),
-            str(Path(prog_files) / "Antigravity" / "Antigravity.exe"),
+            _p(local_app, "Programs", "Antigravity", "Antigravity.exe"),
+            _p(prog_files, "Antigravity", "Antigravity.exe"),
         ),
         "chrome": (
-            str(Path(prog_files) / "Google" / "Chrome" / "Application" / "chrome.exe"),
-            str(Path(prog_files_x86) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+            _p(prog_files, "Google", "Chrome", "Application", "chrome.exe"),
+            _p(prog_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
         ),
         "vscode": (
-            str(Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe"),
-            str(Path(prog_files) / "Microsoft VS Code" / "Code.exe"),
+            _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
+            _p(prog_files, "Microsoft VS Code", "Code.exe"),
         ),
         "vs code": (
-            str(Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe"),
+            _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
         ),
         "notepad": ("C:\\Windows\\System32\\notepad.exe",),
         "bloc de notas": ("C:\\Windows\\System32\\notepad.exe",),
         "calculadora": ("C:\\Windows\\System32\\calc.exe",),
         "calc": ("C:\\Windows\\System32\\calc.exe",),
         "edge": (
-            str(Path(prog_files_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
-            str(Path(prog_files) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+            _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
         ),
         "taskmgr": ("C:\\Windows\\System32\\Taskmgr.exe",),
         "administrador de tareas": ("C:\\Windows\\System32\\Taskmgr.exe",),
@@ -369,11 +390,15 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
             if p.is_file():
                 return ("exe", str(p))
 
-    search_roots = [
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
-    ]
+    search_roots: list[Path] = []
+    for env_key, rel_parts in (
+        ("APPDATA", ("Microsoft", "Windows", "Start Menu", "Programs")),
+        ("PROGRAMDATA", ("Microsoft", "Windows", "Start Menu", "Programs")),
+        ("USERPROFILE", ("Desktop",)),
+    ):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            search_roots.append(Path(env_val).joinpath(*rel_parts))
     for root in search_roots:
         if not root.exists():
             continue
@@ -387,6 +412,99 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
         except Exception:
             continue
     return None
+
+
+def _focus_hwnd_win32(hwnd: int) -> bool:
+    if os.name != "nt" or hwnd <= 0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.keybd_event(VK_MENU, 0, 0, 0)
+        user32.SetForegroundWindow(hwnd)
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _hwnd_belongs_to_protected_process(hwnd: int) -> str | None:
+    if os.name != "nt" or hwnd <= 0:
+        return None
+    try:
+        from jarvis.tools.system_control import CORE_PROTECTED_PROCESSES
+
+        user32 = ctypes.windll.user32
+        p_dw = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p_dw))
+        pid = int(p_dw.value)
+        if pid <= 4 or pid in (os.getpid(), os.getppid()):
+            return f"pid:{pid}"
+        pname = psutil.Process(pid).name().lower()
+        if pname in CORE_PROTECTED_PROCESSES:
+            return pname
+    except Exception:
+        pass
+    return None
+
+
+_KNOWN_USER_FOLDERS: dict[str, tuple[str, str]] = {
+    "descargas": ("Descargas", "Downloads"),
+    "descarga": ("Descargas", "Downloads"),
+    "downloads": ("Descargas", "Downloads"),
+    "documentos": ("Documentos", "Documents"),
+    "documento": ("Documentos", "Documents"),
+    "documents": ("Documentos", "Documents"),
+    "escritorio": ("Escritorio", "Desktop"),
+    "desktop": ("Escritorio", "Desktop"),
+    "imagenes": ("Imágenes", "Pictures"),
+    "imágenes": ("Imágenes", "Pictures"),
+    "pictures": ("Imágenes", "Pictures"),
+    "musica": ("Música", "Music"),
+    "música": ("Música", "Music"),
+    "music": ("Música", "Music"),
+    "videos": ("Videos", "Videos"),
+    "vídeos": ("Videos", "Videos"),
+}
+
+
+def _open_or_focus_known_folder(
+    norm_key: str,
+    wins: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+    has_override: bool,
+) -> dict[str, Any] | None:
+    if norm_key not in _KNOWN_USER_FOLDERS:
+        return None
+    label_es, sub_en = _KNOWN_USER_FOLDERS[norm_key]
+    home = Path.home()
+    folder_path = (home / sub_en) if (home / sub_en).exists() else ((home / label_es) if (home / label_es).exists() else (home / sub_en))
+    match_folder = _find_matching_desktop_window(label_es, wins) or _find_matching_desktop_window(sub_en, wins)
+    if match_folder is not None:
+        hwnd = int(match_folder.get("hwnd") or 0)
+        if not dry_run and hwnd:
+            _focus_hwnd_win32(hwnd)
+        return {
+            "ok": True,
+            "mode": "focused_existing_folder",
+            "app": label_es,
+            "folder_path": str(folder_path),
+            "window": str(match_folder.get("title") or label_es),
+            "hwnd": hwnd,
+            "dry_run": dry_run,
+        }
+    if not dry_run and os.name == "nt" and not has_override:
+        subprocess.Popen(["explorer.exe", str(folder_path)], shell=False)
+    return {
+        "ok": True,
+        "mode": "opened_folder",
+        "app": label_es,
+        "folder_path": str(folder_path),
+        "window": label_es,
+        "dry_run": dry_run,
+    }
 
 
 def register_advanced_windows_tools(
@@ -411,33 +529,47 @@ def register_advanced_windows_tools(
         tx = int(x) if x is not None else pt.x
         ty = int(y) if y is not None else pt.y
 
-        if action == "move":
-            smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
-        elif action in ("click", "double_click", "right_click"):
-            perform_click_at(tx, ty, action=action, event_bus=event_bus, label=label)
-        elif action == "scroll":
+        try:
+            if action == "move":
+                smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
+            elif action in ("click", "double_click", "right_click"):
+                perform_click_at(tx, ty, action=action, event_bus=event_bus, label=label)
+            elif action == "scroll":
+                if event_bus is not None:
+                    event_bus.publish("agent.cursor", {"state": "move", "x": tx, "y": ty, "label": "Desplazando"})
+                user32.mouse_event(0x0800, 0, 0, scroll_delta, 0)
+            elif action == "type_text":
+                if x is not None and y is not None:
+                    perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
+                    time.sleep(0.05)
+                if text:
+                    _send_unicode_text(text)
+            elif action == "hotkey":
+                if text and not send_vk_combo(text):
+                    safe = text.replace("'", "''")
+                    try:
+                        subprocess.run(
+                            [
+                                "powershell",
+                                "-NoProfile",
+                                "-Command",
+                                f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $w=New-Object -ComObject WScript.Shell; $w.SendKeys('{safe}')",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=5,
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+            else:
+                raise ValueError(f"Acción de teclado/ratón no válida: {action}")
+        finally:
             if event_bus is not None:
-                event_bus.publish("agent.cursor", {"state": "move", "x": tx, "y": ty, "label": "Desplazando"})
-            user32.mouse_event(0x0800, 0, 0, scroll_delta, 0)
-        elif action == "type_text":
-            if x is not None and y is not None:
-                perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
-                time.sleep(0.05)
-            _send_unicode_text(text)
-        elif action == "hotkey":
-            if not send_vk_combo(text):
-                safe = text.replace("'", "''")
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", f"$w=New-Object -ComObject WScript.Shell; $w.SendKeys('{safe}')"],
-                    capture_output=True,
-                    timeout=5,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-        else:
-            raise ValueError(f"Acción de teclado/ratón no válida: {action}")
+                event_bus.publish("agent.cursor", {"state": "idle", "x": tx, "y": ty, "label": ""})
 
-        if event_bus is not None:
-            event_bus.publish("agent.cursor", {"state": "idle", "x": tx, "y": ty, "label": ""})
         after_pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(after_pt))
         return {"action": action, "target_xy": [tx, ty], "actual_xy": [after_pt.x, after_pt.y], "text_len": len(text)}
@@ -457,6 +589,9 @@ def register_advanced_windows_tools(
         if action == "list":
             return {"count": len(wins), "windows": wins[:30]}
 
+        if os.name != "nt":
+            return {"ok": False, "found": False, "error": "Gestión Win32 de ventanas solo disponible en Windows."}
+
         match = next((w for w in wins if hint and hint in w["title"].lower()), None)
         if not match:
             return {"ok": False, "found": False, "error": f"No se encontró ventana que coincida con '{hint}'."}
@@ -472,11 +607,7 @@ def register_advanced_windows_tools(
         }
 
         if action == "focus":
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.keybd_event(VK_MENU, 0, 0, 0)
-            user32.SetForegroundWindow(hwnd)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            _focus_hwnd_win32(hwnd)
         elif action == "minimize":
             user32.ShowWindow(hwnd, SW_MINIMIZE)
         elif action == "maximize":
@@ -484,21 +615,26 @@ def register_advanced_windows_tools(
         elif action == "restore":
             user32.ShowWindow(hwnd, SW_RESTORE)
         elif action == "move":
-            x = int(args.get("x") or before_rect.left)
-            y = int(args.get("y") or before_rect.top)
+            x = before_rect.left if args.get("x") is None else int(args["x"])
+            y = before_rect.top if args.get("y") is None else int(args["y"])
             if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
         elif action == "resize":
-            w = max(200, int(args.get("width") or (before_rect.right - before_rect.left)))
-            h = max(150, int(args.get("height") or (before_rect.bottom - before_rect.top)))
+            w = max(200, (before_rect.right - before_rect.left) if args.get("width") is None else int(args["width"]))
+            h = max(150, (before_rect.bottom - before_rect.top) if args.get("height") is None else int(args["height"]))
             if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)
         elif action == "close":
             tl = match["title"].lower()
-            if any(p in tl for p in ("program manager", "windows input experience")):
-                return {"ok": False, "error": f"Ventana crítica del sistema protegida contra cierre: '{match['title']}'."}
+            prot_proc = _hwnd_belongs_to_protected_process(hwnd)
+            if any(p in tl for p in ("program manager", "windows input experience")) or prot_proc is not None:
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error": f"Ventana crítica del sistema protegida contra cierre: '{match['title']}'.",
+                }
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         else:
             raise ValueError(f"Acción de ventana desconocida: {action}")
@@ -540,69 +676,20 @@ def register_advanced_windows_tools(
         win_override = args.get("windows_override")
         wins = list(win_override) if isinstance(win_override, list) else _enum_visible_windows()
 
-        known_folders: dict[str, tuple[str, str]] = {
-            "descargas": ("Descargas", "Downloads"),
-            "descarga": ("Descargas", "Downloads"),
-            "downloads": ("Descargas", "Downloads"),
-            "documentos": ("Documentos", "Documents"),
-            "documento": ("Documentos", "Documents"),
-            "documents": ("Documentos", "Documents"),
-            "escritorio": ("Escritorio", "Desktop"),
-            "desktop": ("Escritorio", "Desktop"),
-            "imagenes": ("Imágenes", "Pictures"),
-            "imágenes": ("Imágenes", "Pictures"),
-            "pictures": ("Imágenes", "Pictures"),
-            "musica": ("Música", "Music"),
-            "música": ("Música", "Music"),
-            "music": ("Música", "Music"),
-            "videos": ("Videos", "Videos"),
-            "vídeos": ("Videos", "Videos"),
-        }
-        norm_key = app_name.lower()
-        if norm_key in known_folders:
-            label_es, sub_en = known_folders[norm_key]
-            home = Path.home()
-            folder_path = (home / sub_en) if (home / sub_en).exists() else ((home / label_es) if (home / label_es).exists() else (home / sub_en))
-            match_folder = _find_matching_desktop_window(label_es, wins) or _find_matching_desktop_window(sub_en, wins)
-            if match_folder is not None:
-                hwnd = int(match_folder.get("hwnd") or 0)
-                if not dry_run and os.name == "nt" and hwnd:
-                    user32 = ctypes.windll.user32
-                    if user32.IsIconic(hwnd):
-                        user32.ShowWindow(hwnd, SW_RESTORE)
-                    user32.keybd_event(VK_MENU, 0, 0, 0)
-                    user32.SetForegroundWindow(hwnd)
-                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-                return {
-                    "ok": True,
-                    "mode": "focused_existing_folder",
-                    "app": label_es,
-                    "folder_path": str(folder_path),
-                    "window": str(match_folder.get("title") or label_es),
-                    "hwnd": hwnd,
-                    "dry_run": dry_run,
-                }
-            if not dry_run and os.name == "nt" and win_override is None:
-                subprocess.Popen(["explorer.exe", str(folder_path)], shell=False)
-            return {
-                "ok": True,
-                "mode": "opened_folder",
-                "app": label_es,
-                "folder_path": str(folder_path),
-                "window": label_es,
-                "dry_run": dry_run,
-            }
+        folder_res = _open_or_focus_known_folder(
+            app_name.lower(),
+            wins,
+            dry_run=dry_run,
+            has_override=win_override is not None,
+        )
+        if folder_res is not None:
+            return folder_res
 
         match = _find_matching_desktop_window(app_name, wins)
         if match is not None:
             hwnd = int(match.get("hwnd") or 0)
-            if not dry_run and os.name == "nt" and hwnd:
-                user32 = ctypes.windll.user32
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.keybd_event(VK_MENU, 0, 0, 0)
-                user32.SetForegroundWindow(hwnd)
-                user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            if not dry_run and hwnd:
+                _focus_hwnd_win32(hwnd)
             return {
                 "ok": True,
                 "mode": "focused_existing_window",
@@ -630,10 +717,18 @@ def register_advanced_windows_tools(
         if target is not None:
             kind, path = target
             if not dry_run and os.name == "nt":
-                if kind == "lnk":
-                    os.startfile(path)
-                else:
-                    subprocess.Popen([path], shell=False)
+                try:
+                    if kind == "lnk":
+                        os.startfile(path)
+                    else:
+                        subprocess.Popen([path], shell=False)
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "found": True,
+                        "app": app_name,
+                        "error": f"No se pudo iniciar '{app_name}': {type(exc).__name__}",
+                    }
             return {
                 "ok": True,
                 "mode": "launched_application",
@@ -660,55 +755,105 @@ def register_advanced_windows_tools(
     def run_approved_shell(args: dict[str, Any]) -> dict[str, Any]:
         cmd_text = str(args.get("command") or "").strip()
         interp = str(args.get("interpreter") or "powershell").strip().lower()
-        timeout_s = min(30.0, max(2.0, float(args.get("timeout_s") or 12.0)))
+        if interp not in ("powershell", "cmd"):
+            interp = "powershell"
+        try:
+            raw_t = float(args.get("timeout_s") or 12.0)
+            timeout_s = min(30.0, max(2.0, raw_t)) if math.isfinite(raw_t) else 12.0
+        except (TypeError, ValueError):
+            timeout_s = 12.0
         if not cmd_text:
             raise ValueError("El comando no puede estar vacío.")
 
-        exe_args = ["cmd", "/c", cmd_text] if interp == "cmd" else ["powershell", "-NoProfile", "-Command", cmd_text]
-        p = subprocess.run(
-            exe_args,
-            cwd=str(workspace_root),
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        return {
-            "interpreter": interp,
-            "exit_code": p.returncode,
-            "stdout": (p.stdout or "")[-4000:],
-            "stderr": (p.stderr or "")[-2000:],
-        }
+        if interp == "cmd":
+            exe_args = ["cmd", "/c", cmd_text]
+        else:
+            ps_cmd = f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd_text}"
+            exe_args = ["powershell", "-NoProfile", "-Command", ps_cmd]
+        try:
+            p = subprocess.run(
+                exe_args,
+                cwd=str(workspace_root),
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            return {
+                "interpreter": interp,
+                "exit_code": p.returncode,
+                "stdout": (p.stdout or "")[-4000:],
+                "stderr": (p.stderr or "")[-2000:],
+            }
+        except subprocess.TimeoutExpired as exc:
+            out_s = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else "")
+            err_s = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else "")
+            return {
+                "ok": False,
+                "timeout": True,
+                "interpreter": interp,
+                "exit_code": -1,
+                "stdout": out_s[-4000:],
+                "stderr": (err_s or f"Tiempo de espera agotado ({timeout_s:.1f}s).")[-2000:],
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "interpreter": interp,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": f"Error lanzando intérprete '{interp}': {type(exc).__name__}",
+            }
 
     def verify_shell(_args: dict[str, Any], out: Any) -> VerificationResult:
-        ok = isinstance(out, dict) and "exit_code" in out
+        ok = isinstance(out, dict) and "exit_code" in out and not bool(out.get("timeout"))
         return VerificationResult(
             verified=ok,
             strategy="subprocess_exit_code",
-            evidence={"exit_code": (out or {}).get("exit_code")},
+            evidence={"exit_code": (out or {}).get("exit_code"), "timeout": (out or {}).get("timeout", False)},
         )
 
     def diagnose_system_errors(_args: dict[str, Any]) -> dict[str, Any]:
         if os.name != "nt":
             return {"ok": False, "errors": [], "recommendations": []}
         ps = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$errs = Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=2} "
             "-MaxEvents 6 -ErrorAction SilentlyContinue | "
             "Select-Object TimeCreated, ProviderName, Id, Message; "
             "$errs | ConvertTo-Json -Depth 3"
         )
-        p = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        try:
+            p = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "timeout": True,
+                "recent_errors_count": 0,
+                "events": [],
+                "recommendations": ["El Visor de Eventos de Windows excedió el tiempo límite; reintenta cuando baje la carga de disco."],
+                "error": "Timeout consultando Get-WinEvent.",
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "recent_errors_count": 0,
+                "events": [],
+                "recommendations": [],
+                "error": f"No se pudo consultar el Visor de Eventos: {type(exc).__name__}",
+            }
+
         raw_events: list[Any] = []
         try:
             parsed = json.loads(p.stdout or "[]")
@@ -723,6 +868,7 @@ def register_advanced_windows_tools(
                 "summary": str(e.get("Message") or "")[:220],
             }
             for e in raw_events
+            if isinstance(e, dict)
         ]
         recs = []
         if events:

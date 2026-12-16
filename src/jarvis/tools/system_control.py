@@ -4,6 +4,7 @@ import ctypes
 import os
 import subprocess
 import time
+import unicodedata
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -196,24 +197,31 @@ _HKCU_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _HKCU_STARTUP_APPROVED_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 
+def _fold_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    no_acc = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return " ".join(no_acc.split())
+
+
 def resolve_system_panel(query: str) -> tuple[str, str, str, str] | None:
     """Resolves a Spanish/English Windows panel name into `(panel_key, launch_kind, target, label_es)`."""
-    raw = " ".join((query or "").strip().lower().split())
+    raw = _fold_text(query)
     if not raw:
         return None
     if raw in WINDOWS_SYSTEM_PANELS:
         _aliases, kind, target, label = WINDOWS_SYSTEM_PANELS[raw]
         return raw, kind, target, label
-    # Exact alias match first
+    # Exact alias match first (accent-insensitive)
     for key, (aliases, kind, target, label) in WINDOWS_SYSTEM_PANELS.items():
-        if raw in aliases:
+        if any(raw == _fold_text(al) for al in aliases):
             return key, kind, target, label
     # Substring fallback ordered longest-alias-first so specific queries win
     ranked: list[tuple[int, str, str, str, str]] = []
     for key, (aliases, kind, target, label) in WINDOWS_SYSTEM_PANELS.items():
         for al in aliases:
-            if len(al) >= 4 and (al in raw or raw in al):
-                ranked.append((len(al), key, kind, target, label))
+            al_f = _fold_text(al)
+            if len(al_f) >= 4 and (al_f in raw or raw in al_f):
+                ranked.append((len(al_f), key, kind, target, label))
     if not ranked:
         return None
     ranked.sort(key=lambda item: item[0], reverse=True)
@@ -235,11 +243,21 @@ def launch_system_panel(query: str, *, dry_run: bool = False) -> dict[str, Any]:
     if not dry_run:
         if os.name != "nt":
             return {"ok": False, "panel": key, "error": "Los paneles nativos de Windows requieren Windows."}
-        if kind == "exe_args":
-            parts = target.split("|")
-            subprocess.Popen(parts, shell=False)
-        else:
-            os.startfile(target)
+        try:
+            if kind == "exe_args":
+                parts = target.split("|")
+                subprocess.Popen(parts, shell=False)
+            else:
+                os.startfile(target)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "found": True,
+                "panel": key,
+                "target": target,
+                "label": label,
+                "error": f"No se pudo abrir '{label}': {type(exc).__name__}",
+            }
     return {
         "ok": True,
         "found": True,
@@ -392,18 +410,23 @@ def _read_user_startup_apps() -> list[dict[str, Any]]:
     except OSError:
         pass
 
-    startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    if startup_dir.exists():
-        for item in sorted(startup_dir.iterdir()):
-            if item.is_file() and item.suffix.lower() in (".lnk", ".exe", ".bat", ".cmd"):
-                entries.append(
-                    {
-                        "name": item.stem,
-                        "command": str(item),
-                        "source": "StartupFolder",
-                        "enabled": True,
-                    }
-                )
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        if startup_dir.is_dir():
+            try:
+                for item in sorted(startup_dir.iterdir()):
+                    if item.is_file() and item.suffix.lower() in (".lnk", ".exe", ".bat", ".cmd"):
+                        entries.append(
+                            {
+                                "name": item.stem,
+                                "command": str(item),
+                                "source": "StartupFolder",
+                                "enabled": True,
+                            }
+                        )
+            except OSError:
+                pass
     return entries
 
 
@@ -435,8 +458,16 @@ def _set_user_startup_state(app_name: str, *, enabled: bool, dry_run: bool = Fal
     reg_name = target_entry["name"]
     if not dry_run and os.name == "nt" and winreg is not None:
         raw_val = (b"\x02" if enabled else b"\x03") + (b"\x00" * 11)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _HKCU_STARTUP_APPROVED_PATH, 0, winreg.KEY_SET_VALUE) as k_app:
-            winreg.SetValueEx(k_app, reg_name, 0, winreg.REG_BINARY, raw_val)
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _HKCU_STARTUP_APPROVED_PATH, 0, winreg.KEY_SET_VALUE) as k_app:
+                winreg.SetValueEx(k_app, reg_name, 0, winreg.REG_BINARY, raw_val)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "found": True,
+                "app_name": reg_name,
+                "error": f"No se pudo actualizar estado de inicio en registro HKCU: {type(exc).__name__}",
+            }
 
     return {
         "ok": True,
@@ -447,6 +478,104 @@ def _set_user_startup_state(app_name: str, *, enabled: bool, dry_run: bool = Fal
         "registry_key": f"HKCU\\{_HKCU_STARTUP_APPROVED_PATH}",
         "dry_run": dry_run,
     }
+
+
+def _build_pid_hwnd_map() -> dict[int, list[int]]:
+    pid_to_hwnds: dict[int, list[int]] = {}
+    if os.name != "nt":
+        return pid_to_hwnds
+    user32 = ctypes.windll.user32
+    for w in _enum_visible_windows():
+        hwnd = int(w.get("hwnd") or 0)
+        if not hwnd:
+            continue
+        p_dw = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p_dw))
+        pid_to_hwnds.setdefault(int(p_dw.value), []).append(hwnd)
+    return pid_to_hwnds
+
+
+def _find_close_candidates(
+    raw: str,
+    protected_names: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    own_pid = os.getpid()
+    parent_pid = os.getppid()
+    low = raw.lower()
+    is_pid_req = low.isdigit()
+    req_pid = int(low) if is_pid_req else -1
+    req_stem = low[:-4] if low.endswith(".exe") else low
+    protected_stems = {x[:-4] if x.endswith(".exe") else x for x in protected_names}
+
+    if is_pid_req and (req_pid <= 4 or req_pid in (own_pid, parent_pid)):
+        return [], [f"pid:{req_pid}"]
+
+    matched: list[dict[str, Any]] = []
+    blocked_names: list[str] = []
+    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            pid = int(proc.info["pid"])
+            pname = str(proc.info.get("name") or "")
+            p_low = pname.lower()
+            p_stem = p_low[:-4] if p_low.endswith(".exe") else p_low
+            if is_pid_req:
+                is_match = pid == req_pid
+            elif len(req_stem) < 3:
+                is_match = p_low == low or p_stem == req_stem
+            else:
+                is_match = p_low == low or p_stem == req_stem or req_stem in p_stem
+            if not is_match:
+                continue
+            if p_low in protected_names or p_stem in protected_stems or pid <= 4 or pid in (own_pid, parent_pid):
+                blocked_names.append(pname or str(pid))
+                continue
+            mi = proc.info.get("memory_info")
+            ram_mb = float(mi.rss) / (1024.0 * 1024.0) if mi else 0.0
+            matched.append({"pid": pid, "name": pname, "ram_mb": ram_mb})
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
+            continue
+    return matched, blocked_names
+
+
+def _terminate_matched_pids(
+    matched_pids: list[int],
+    pid_to_hwnds: dict[int, list[int]],
+) -> tuple[list[int], list[int], list[int]]:
+    if os.name == "nt":
+        user32 = ctypes.windll.user32
+        for pid in matched_pids:
+            for hwnd in pid_to_hwnds.get(pid, []):
+                try:
+                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+        if any(pid in pid_to_hwnds for pid in matched_pids):
+            time.sleep(0.25)
+
+    closed_pids: list[int] = []
+    remaining_pids: list[int] = []
+    access_denied_pids: list[int] = []
+    for pid in matched_pids:
+        if not psutil.pid_exists(pid):
+            closed_pids.append(pid)
+            continue
+        try:
+            proc_obj = psutil.Process(pid)
+            proc_obj.terminate()
+            try:
+                proc_obj.wait(timeout=2.0)
+            except psutil.TimeoutExpired:
+                proc_obj.kill()
+                proc_obj.wait(timeout=1.0)
+        except psutil.AccessDenied:
+            access_denied_pids.append(pid)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        if psutil.pid_exists(pid):
+            remaining_pids.append(pid)
+        else:
+            closed_pids.append(pid)
+    return closed_pids, remaining_pids, access_denied_pids
 
 
 def _close_non_critical_app(
@@ -460,45 +589,7 @@ def _close_non_critical_app(
     if not raw:
         return {"ok": False, "error": "Debes indicar qué aplicación o PID deseas cerrar."}
 
-    own_pid = os.getpid()
-    parent_pid = os.getppid()
-    win_pids = _collect_visible_window_pids()
-    pid_to_hwnds: dict[int, list[int]] = {}
-    if os.name == "nt":
-        user32 = ctypes.windll.user32
-        for w in _enum_visible_windows():
-            hwnd = int(w.get("hwnd") or 0)
-            if not hwnd:
-                continue
-            p_dw = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p_dw))
-            pid_to_hwnds.setdefault(int(p_dw.value), []).append(hwnd)
-
-    low = raw.lower()
-    is_pid_req = low.isdigit()
-    req_pid = int(low) if is_pid_req else -1
-    req_stem = low[:-4] if low.endswith(".exe") else low
-
-    matched: list[dict[str, Any]] = []
-    blocked_names: list[str] = []
-    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
-        try:
-            pid = int(proc.info["pid"])
-            pname = str(proc.info.get("name") or "")
-            p_low = pname.lower()
-            p_stem = p_low[:-4] if p_low.endswith(".exe") else p_low
-            is_match = (pid == req_pid) if is_pid_req else (p_low == low or p_stem == req_stem or req_stem in p_stem)
-            if not is_match:
-                continue
-            if p_low in protected_names or p_stem in {x[:-4] if x.endswith(".exe") else x for x in protected_names} or pid in (own_pid, parent_pid):
-                blocked_names.append(pname or str(pid))
-                continue
-            mi = proc.info.get("memory_info")
-            ram_mb = float(mi.rss) / (1024.0 * 1024.0) if mi else 0.0
-            matched.append({"pid": pid, "name": pname, "ram_mb": ram_mb})
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-
+    matched, blocked_names = _find_close_candidates(raw, protected_names)
     if blocked_names and not matched:
         return {
             "ok": False,
@@ -518,6 +609,7 @@ def _close_non_critical_app(
 
     est_ram = round(sum(m["ram_mb"] for m in matched), 1)
     matched_pids = [m["pid"] for m in matched]
+    win_pids = _collect_visible_window_pids()
     if dry_run:
         return {
             "ok": True,
@@ -529,40 +621,9 @@ def _close_non_critical_app(
             "has_windows": any(p in win_pids for p in matched_pids),
         }
 
-    # Try graceful WM_CLOSE on owned windows first, then terminate/kill remaining PIDs
-    if os.name == "nt":
-        user32 = ctypes.windll.user32
-        for pid in matched_pids:
-            for hwnd in pid_to_hwnds.get(pid, []):
-                try:
-                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
-        if any(pid in pid_to_hwnds for pid in matched_pids):
-            time.sleep(0.25)
-
-    closed_pids: list[int] = []
-    remaining_pids: list[int] = []
-    for pid in matched_pids:
-        if not psutil.pid_exists(pid):
-            closed_pids.append(pid)
-            continue
-        try:
-            proc_obj = psutil.Process(pid)
-            proc_obj.terminate()
-            try:
-                proc_obj.wait(timeout=2.0)
-            except psutil.TimeoutExpired:
-                proc_obj.kill()
-                proc_obj.wait(timeout=1.0)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-        if psutil.pid_exists(pid):
-            remaining_pids.append(pid)
-        else:
-            closed_pids.append(pid)
-
-    return {
+    pid_to_hwnds = _build_pid_hwnd_map()
+    closed_pids, remaining_pids, access_denied_pids = _terminate_matched_pids(matched_pids, pid_to_hwnds)
+    out: dict[str, Any] = {
         "ok": len(closed_pids) > 0 and len(remaining_pids) == 0,
         "dry_run": False,
         "target": raw,
@@ -571,6 +632,57 @@ def _close_non_critical_app(
         "remaining_pids": remaining_pids,
         "freed_ram_mb": est_ram if closed_pids else 0.0,
     }
+    if access_denied_pids:
+        out["access_denied_pids"] = access_denied_pids
+        out["reason"] = "Uno o más procesos protegidos/elevados de Windows denegaron el cierre."
+    return out
+
+
+def _compute_laptop_health_score(
+    hw: dict[str, Any],
+    procs: dict[str, Any],
+    startup_apps: list[dict[str, Any]],
+) -> tuple[int, str, list[str], list[str]]:
+    cpu_pct = float((hw.get("cpu") or {}).get("usage_percent") or 0.0)
+    ram_pct = float((hw.get("ram") or {}).get("used_percent") or 0.0)
+    ram_avail = float((hw.get("ram") or {}).get("available_gb") or 0.0)
+    disk_pct = float((hw.get("disk_c") or {}).get("used_percent") or 0.0)
+
+    bottlenecks: list[str] = []
+    recommendations: list[str] = []
+    score = 100
+    if ram_pct >= 88.0:
+        score -= 30
+        bottlenecks.append(f"RAM saturada al {ram_pct:.1f}% (solo {ram_avail:.2f} GB libres).")
+    elif ram_pct >= 76.0:
+        score -= 15
+        bottlenecks.append(f"Uso elevado de RAM ({ram_pct:.1f}%).")
+    if cpu_pct >= 80.0:
+        score -= 25
+        bottlenecks.append(f"CPU muy exigida ({cpu_pct:.1f}%).")
+    elif cpu_pct >= 55.0:
+        score -= 10
+    if disk_pct >= 90.0:
+        score -= 20
+        bottlenecks.append(f"Disco C casi lleno ({disk_pct:.1f}% usado).")
+
+    heavy_bg = [b for b in (procs.get("background_apps") or []) if float(b.get("ram_mb") or 0.0) >= 350.0]
+    if heavy_bg:
+        score -= min(15, 5 * len(heavy_bg))
+        names_bg = ", ".join(f"{b['name']} ({b['ram_mb']} MB)" for b in heavy_bg[:3])
+        bottlenecks.append(f"Apps pesadas en segundo plano sin ventana visible: {names_bg}.")
+        recommendations.append(f"Puedes cerrar o desactivar en segundo plano: {', '.join(b['name'] for b in heavy_bg[:3])}.")
+
+    enabled_startup = [s for s in startup_apps if s.get("enabled")]
+    if len(enabled_startup) >= 8:
+        score -= 5
+        recommendations.append(f"Hay {len(enabled_startup)} apps activas al inicio; conviene desactivar las que no necesites al arrancar.")
+
+    score = max(5, min(100, int(score)))
+    status = "Óptimo" if score >= 75 else ("Moderado" if score >= 50 else "Sobrecargado")
+    if not recommendations:
+        recommendations.append("El consumo general está equilibrado; puedes revisar o cerrar procesos en segundo plano si deseas liberar más RAM.")
+    return score, status, bottlenecks, recommendations
 
 
 def register_system_control_tools(
@@ -604,41 +716,7 @@ def register_system_control_tools(
         ram_pct = float((hw.get("ram") or {}).get("used_percent") or 0.0)
         ram_avail = float((hw.get("ram") or {}).get("available_gb") or 0.0)
         disk_pct = float((hw.get("disk_c") or {}).get("used_percent") or 0.0)
-
-        bottlenecks: list[str] = []
-        recommendations: list[str] = []
-        score = 100
-        if ram_pct >= 88.0:
-            score -= 30
-            bottlenecks.append(f"RAM saturada al {ram_pct:.1f}% (solo {ram_avail:.2f} GB libres).")
-        elif ram_pct >= 76.0:
-            score -= 15
-            bottlenecks.append(f"Uso elevado de RAM ({ram_pct:.1f}%).")
-        if cpu_pct >= 80.0:
-            score -= 25
-            bottlenecks.append(f"CPU muy exigida ({cpu_pct:.1f}%).")
-        elif cpu_pct >= 55.0:
-            score -= 10
-        if disk_pct >= 90.0:
-            score -= 20
-            bottlenecks.append(f"Disco C casi lleno ({disk_pct:.1f}% usado).")
-
-        heavy_bg = [b for b in procs["background_apps"] if float(b.get("ram_mb") or 0.0) >= 350.0]
-        if heavy_bg:
-            score -= min(15, 5 * len(heavy_bg))
-            names_bg = ", ".join(f"{b['name']} ({b['ram_mb']} MB)" for b in heavy_bg[:3])
-            bottlenecks.append(f"Apps pesadas en segundo plano sin ventana visible: {names_bg}.")
-            recommendations.append(f"Puedes cerrar o desactivar en segundo plano: {', '.join(b['name'] for b in heavy_bg[:3])}.")
-
-        enabled_startup = [s for s in startup_apps if s.get("enabled")]
-        if len(enabled_startup) >= 8:
-            score -= 5
-            recommendations.append(f"Hay {len(enabled_startup)} apps activas al inicio; conviene desactivar las que no necesites al arrancar.")
-
-        score = max(5, min(100, int(score)))
-        status = "Óptimo" if score >= 75 else ("Moderado" if score >= 50 else "Sobrecargado")
-        if not recommendations:
-            recommendations.append("El consumo general está equilibrado; puedes revisar o cerrar procesos en segundo plano si deseas liberar más RAM.")
+        score, status, bottlenecks, recommendations = _compute_laptop_health_score(hw, procs, startup_apps)
 
         top_fg = procs["foreground_apps"][0]["name"] if procs["foreground_apps"] else "ninguna"
         top_bg = procs["background_apps"][0] if procs["background_apps"] else None

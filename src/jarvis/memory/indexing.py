@@ -9,6 +9,9 @@ import numpy as np
 
 EMBEDDING_DIM = 384
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_FTS_RAW_TERM_RE = re.compile(r"[a-zA-Z0-9_áéíóúñüÁÉÍÓÚÑÜ]{2,}")
+_FTS_SINGLE_TERM_RE = re.compile(r"[a-zA-Z0-9_áéíóúñüÁÉÍÓÚÑÜ]+")
+_FTS_SAFE_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_áéíóúñüÁÉÍÓÚÑÜ]+")
 _STOP_WORDS = frozenset(
     {
         "de",
@@ -46,10 +49,13 @@ _STOP_WORDS = frozenset(
 )
 
 
+@lru_cache(maxsize=2048)
 def fold_accents(text: str) -> str:
     """Normalizes Unicode accents/diacritics to ASCII lowercase for robust Spanish/English matching."""
     if not text:
         return ""
+    if text.isascii():
+        return text.lower()
     decomposed = unicodedata.normalize("NFKD", text.lower())
     return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
 
@@ -61,6 +67,60 @@ def tokenize_normalized(text: str, *, drop_stopwords: bool = True) -> list[str]:
         return raw_tokens
     filtered = [t for t in raw_tokens if len(t) >= 2 and t not in _STOP_WORDS]
     return filtered or raw_tokens
+
+
+def sanitize_fts5_token(token: str) -> str:
+    """Strips every FTS5 syntax character (quotes, wildcards, parens, colons, hyphens, operators)."""
+    cleaned = _FTS_SAFE_TOKEN_RE.sub("", (token or "").replace("\x00", "")).strip()
+    return cleaned.lower()
+
+
+def build_safe_fts5_query(
+    query: str,
+    *,
+    max_terms: int = 12,
+    operator: str = "OR",
+    min_token_len: int = 2,
+) -> str:
+    """
+    Converts arbitrary user input into an injection-safe SQLite FTS5 MATCH expression.
+    Neutralizes `"`, `*`, `(`, `)`, `:`, `-`, `+`, `^`, boolean keywords (`AND`/`OR`/`NOT`/`NEAR`),
+    and control characters that otherwise raise `sqlite3.OperationalError`.
+    Returns an empty string when no searchable token remains.
+    """
+    q_clean = (query or "").replace("\x00", " ").strip()
+    if not q_clean:
+        return ""
+
+    cap = max(1, min(32, int(max_terms)))
+    min_len = max(1, int(min_token_len))
+    join_op = " AND " if str(operator).strip().upper() == "AND" else " OR "
+
+    folded_terms = [t for t in tokenize_normalized(q_clean, drop_stopwords=True) if len(t) >= min_len]
+    raw_terms = [t.lower() for t in _FTS_RAW_TERM_RE.findall(q_clean) if len(t) >= min_len]
+    candidates = [*folded_terms, *raw_terms]
+    if not candidates:
+        candidates = [
+            t.lower()
+            for t in _FTS_SINGLE_TERM_RE.findall(q_clean)
+            if len(t) >= min_len or (min_len > 1 and len(t) >= 1)
+        ]
+
+    safe_terms: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        tok = sanitize_fts5_token(raw)
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        safe_terms.append(tok)
+        if len(safe_terms) >= cap:
+            break
+
+    if not safe_terms:
+        return ""
+    # Individually double-quoted tokens prevent FTS5 operators (AND/OR/NOT/NEAR/column:term) from throwing syntax errors.
+    return join_op.join(f'"{t}"' for t in safe_terms)
 
 
 @lru_cache(maxsize=4096)

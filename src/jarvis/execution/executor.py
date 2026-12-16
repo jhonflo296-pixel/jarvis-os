@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from jarvis.core.contracts import (
@@ -42,6 +43,7 @@ class SafeToolExecutor:
         audit: AuditLog,
         event_bus: BoundedEventBus,
         metrics: MetricsRegistry,
+        max_idempotency_cache: int = 256,
     ) -> None:
         self.registry = registry
         self.policy = policy
@@ -49,7 +51,8 @@ class SafeToolExecutor:
         self.audit = audit
         self.event_bus = event_bus
         self.metrics = metrics
-        self._idempotency_cache: dict[str, ToolResult] = {}
+        self._max_idempotency_cache = max(16, int(max_idempotency_cache))
+        self._idempotency_cache: OrderedDict[str, ToolResult] = OrderedDict()
         self._cache_lock = threading.Lock()
 
     def execute_step(
@@ -89,6 +92,7 @@ class SafeToolExecutor:
             with self._cache_lock:
                 cached = self._idempotency_cache.get(idempotency_key)
                 if cached is not None:
+                    self._idempotency_cache.move_to_end(idempotency_key)
                     return cached, None, None
 
         reg = self.registry.get(tool_name)
@@ -201,6 +205,16 @@ class SafeToolExecutor:
 
         verification = verify_tool_execution(reg, arguments, raw_out)
         ok_flag = bool(verification.verified) if reg.verifier is not None else True
+        verify_err = (
+            None
+            if ok_flag
+            else JarvisError(
+                code="VERIFICATION_FAILED",
+                message=verification.message or f"Verificación fallida para '{tool_name}'.",
+                recoverable=False,
+                context={"strategy": verification.strategy},
+            )
+        )
 
         res = ToolResult(
             request_id=req.request_id,
@@ -210,11 +224,15 @@ class SafeToolExecutor:
             untrusted=untrusted,
             verified=verification.verified,
             verification=verification,
+            error=verify_err,
             duration_ms=dur,
         )
         if idempotency_key and ok_flag and not reg.spec.side_effects:
             with self._cache_lock:
                 self._idempotency_cache[idempotency_key] = res
+                self._idempotency_cache.move_to_end(idempotency_key)
+                while len(self._idempotency_cache) > self._max_idempotency_cache:
+                    self._idempotency_cache.popitem(last=False)
 
         self.audit.record(
             AuditEvent(

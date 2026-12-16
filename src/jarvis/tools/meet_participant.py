@@ -680,6 +680,13 @@ class MeetParticipantBridge:
             if self._cdp_alive(port):
                 return port
             time.sleep(0.25)
+        proc = self._proc
+        self._proc = None
+        self._cdp_port = None
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=2.0)
         raise RuntimeError(f"Chrome CDP del participante independiente no respondió en puerto {port}.")
 
     def _resolve_page_ws_url(self, port: int, url_hint: str = "") -> str:
@@ -774,8 +781,15 @@ class MeetParticipantBridge:
                 self._next_id += 1
                 fut: asyncio.Future[Any] = self._loop.create_future()  # type: ignore[union-attr]
                 self._pending[cid] = fut
-                await self._ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-            return await asyncio.wait_for(fut, timeout=timeout)
+                try:
+                    await self._ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+                except Exception:
+                    self._pending.pop(cid, None)
+                    raise
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            finally:
+                self._pending.pop(cid, None)
 
         return asyncio.run_coroutine_threadsafe(_send(), self._loop).result(timeout=timeout + 1.0)
 
@@ -793,10 +807,15 @@ class MeetParticipantBridge:
             evt = json.loads(payload_json)
         except Exception:
             return
+        if not isinstance(evt, dict):
+            return
         etype = evt.get("type")
         if etype == "remote_audio":
             b64 = evt.get("pcm16_b64") or ""
-            self.remote_tracks_count = int(evt.get("tracks") or 1)
+            try:
+                self.remote_tracks_count = max(0, int(evt.get("tracks") or 1))
+            except (TypeError, ValueError):
+                self.remote_tracks_count = 1
             if b64:
                 try:
                     pcm = base64.b64decode(b64)
@@ -1036,6 +1055,9 @@ class MeetParticipantBridge:
 
     def push_remote_pcm16k_for_test(self, pcm_bytes: bytes) -> None:
         if pcm_bytes:
+            if self._remote_pcm_q.full():
+                with contextlib.suppress(queue.Empty):
+                    self._remote_pcm_q.get_nowait()
             self._remote_pcm_q.put_nowait(pcm_bytes)
 
     def _persist_experience(self, notes: str = "") -> bool:
@@ -1151,3 +1173,7 @@ class MeetParticipantBridge:
         self.is_active_in_call = False
         self.waiting_host_admission = False
         self._stop_cdp_worker()
+        self._ws_url = ""
+        while not self._remote_pcm_q.empty():
+            with contextlib.suppress(queue.Empty):
+                self._remote_pcm_q.get_nowait()

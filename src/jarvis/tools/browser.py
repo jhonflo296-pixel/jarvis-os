@@ -95,10 +95,47 @@ DEFAULT_PROFILE_ALIASES: dict[str, str] = {
 }
 
 _CAPTCHA_MARKERS = ("captcha", "recaptcha", "turnstile", "verify you are human", "hcaptcha")
+_DISALLOWED_URL_SCHEMES = frozenset({"javascript", "vbscript", "data", "file", "about", "blob", "chrome", "edge"})
+_TRACKING_QUERY_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "yclid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "ref_url",
+        "si",
+        "spm",
+        "ved",
+        "usg",
+    }
+)
 
 _BROWSER_OPEN_LOCK = threading.Lock()
 _RECENT_BROWSER_OPENS: dict[tuple[str, str], tuple[float, int]] = {}
 _BROWSER_OPEN_DEDUP_WINDOW_S: float = 6.0
+
+
+def _safe_int(val: Any, default: int, *, low: int, high: int) -> int:
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, parsed))
+
+
+def _safe_timeout(val: Any, default: float = 4.5) -> float:
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not (parsed == parsed) or parsed in (float("inf"), float("-inf")):
+        return default
+    return max(0.5, min(30.0, parsed))
 
 
 def clear_recent_browser_opens() -> None:
@@ -113,31 +150,43 @@ def _normalize_browser_dedupe_url(url: str) -> str:
     netloc = (p.netloc or "").lower()
     if netloc.startswith("www."):
         netloc = netloc[4:]
+    if (scheme == "https" and netloc.endswith(":443")) or (scheme == "http" and netloc.endswith(":80")):
+        netloc = netloc.rsplit(":", 1)[0]
     path = (p.path or "").rstrip("/")
     query = f"?{p.query}" if p.query else ""
     return f"{scheme}://{netloc}{path}{query}"
 
 
 def list_chrome_profiles() -> dict[str, dict[str, str]]:
-    local_state = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Local State"
-    if not local_state.exists():
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        return {}
+    local_state = Path(local_app_data) / "Google" / "Chrome" / "User Data" / "Local State"
+    if not local_state.is_file():
         return {}
     try:
-        ic = json.loads(local_state.read_text(encoding="utf-8")).get("profile", {}).get("info_cache", {})
-        return {
-            dir_id: {
+        payload = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return {}
+        ic = (payload.get("profile") or {}).get("info_cache")
+        if not isinstance(ic, dict):
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        for dir_id, meta in ic.items():
+            if not isinstance(meta, dict):
+                continue
+            out[str(dir_id)] = {
                 "name": str(meta.get("name") or ""),
                 "user_name": str(meta.get("user_name") or ""),
                 "gaia_name": str(meta.get("gaia_name") or ""),
             }
-            for dir_id, meta in ic.items()
-        }
+        return out
     except Exception:
         return {}
 
 
 def _normalize_fuzzy_token(text: str) -> str:
-    return text.lower().strip().replace("john", "jhon")
+    return re.sub(r"\s+", " ", (text or "").lower().strip()).replace("john", "jhon")
 
 
 def resolve_chrome_profile(
@@ -150,16 +199,24 @@ def resolve_chrome_profile(
     Resolves spoken profile name, visual alias ('chanchito'), or email (with 'john'<->'jhon' normalization)
     to `(profile_directory, display_label)`.
     """
-    q = (profile_hint or "").strip().lower()
+    q = re.sub(r"\s+", " ", (profile_hint or "").strip().lower())
     if not q:
         return None
     profiles = profiles_map if profiles_map is not None else list_chrome_profiles()
     aliases = dict(DEFAULT_PROFILE_ALIASES)
     if extra_aliases:
-        aliases.update({k.lower(): v for k, v in extra_aliases.items()})
+        aliases.update({re.sub(r"\s+", " ", str(k).strip().lower()): str(v).strip() for k, v in extra_aliases.items() if str(k).strip()})
 
-    for alias, target_dir in aliases.items():
-        if alias == q or alias in q:
+    # Exact alias match first, then longest-alias substring match for deterministic precedence
+    if q in aliases:
+        target_dir = aliases[q]
+        meta = profiles.get(target_dir)
+        label = (meta or {}).get("user_name") or (meta or {}).get("name") or target_dir
+        return target_dir, label
+
+    for alias in sorted(aliases, key=len, reverse=True):
+        if alias and alias in q:
+            target_dir = aliases[alias]
             meta = profiles.get(target_dir)
             label = (meta or {}).get("user_name") or (meta or {}).get("name") or target_dir
             return target_dir, label
@@ -168,12 +225,16 @@ def resolve_chrome_profile(
         return None
 
     for dir_id, m in profiles.items():
+        if not isinstance(m, dict):
+            continue
         fields = [dir_id.lower(), m.get("name", "").lower(), m.get("gaia_name", "").lower(), m.get("user_name", "").lower()]
         if q in fields:
             return dir_id, m.get("user_name") or m.get("name") or dir_id
 
     q_norm = _normalize_fuzzy_token(q)
     for dir_id, m in profiles.items():
+        if not isinstance(m, dict):
+            continue
         blob = _normalize_fuzzy_token(f"{dir_id} {m.get('name', '')} {m.get('gaia_name', '')} {m.get('user_name', '')}")
         if q_norm in blob:
             return dir_id, m.get("user_name") or m.get("name") or dir_id
@@ -181,6 +242,8 @@ def resolve_chrome_profile(
     if "@" in q_norm:
         prefix = q_norm.split("@", 1)[0]
         for dir_id, m in profiles.items():
+            if not isinstance(m, dict):
+                continue
             u_norm = _normalize_fuzzy_token(m.get("user_name", ""))
             if prefix and prefix in u_norm:
                 return dir_id, m.get("user_name") or m.get("name") or dir_id
@@ -228,16 +291,21 @@ def _resolve_target_url(raw_url: str, query: str) -> str:
         if low in PLATFORM_SHORTCUTS:
             return PLATFORM_SHORTCUTS[low]
         parsed = urllib.parse.urlparse(candidate)
-        if parsed.scheme in ("http", "https"):
+        scheme = (parsed.scheme or "").lower()
+        if scheme in _DISALLOWED_URL_SCHEMES:
             return candidate
-        if "." in candidate and " " not in candidate and "@" not in candidate:
+        if scheme in ("http", "https"):
+            if parsed.netloc:
+                return candidate
+            return "https://www.google.com"
+        if "." in candidate and " " not in candidate and "@" not in candidate and "://" not in candidate:
             return "https://" + candidate
         for key in sorted(PLATFORM_SHORTCUTS, key=len, reverse=True):
             if re.search(rf"\b{re.escape(key)}\b", low):
                 return PLATFORM_SHORTCUTS[key]
         return "https://www.google.com/search?q=" + urllib.parse.quote_plus(candidate)
 
-    if query.strip():
+    if (query or "").strip():
         return "https://www.google.com/search?q=" + urllib.parse.quote_plus(query.strip())
     return "https://www.google.com"
 
@@ -306,8 +374,185 @@ def _clean_ddg_href(raw_href: str) -> str:
 
 
 def _strip_html_tags(raw: str) -> str:
-    no_tags = re.sub(r"<[^>]+>", " ", raw or "")
-    return re.sub(r"\s+", " ", html.unescape(no_tags)).strip()
+    text = raw or ""
+    if not text:
+        return ""
+    text = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    # Unescape once before tag stripping to catch RSS-encoded HTML (e.g. &lt;a href=...&gt;)
+    text = html.unescape(text)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    no_tags = re.sub(r"<[^>]+>", " ", text)
+    cleaned = html.unescape(no_tags).replace("\xa0", " ")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _normalize_search_result_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    p = urllib.parse.urlparse(raw)
+    netloc = (p.netloc or "").lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    if netloc.endswith(":443") or netloc.endswith(":80"):
+        netloc = netloc.rsplit(":", 1)[0]
+    path = urllib.parse.unquote(p.path or "").rstrip("/").lower()
+    kept_pairs: list[tuple[str, str]] = []
+    if p.query:
+        for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=False):
+            kl = k.lower()
+            if kl.startswith("utm_") or kl in _TRACKING_QUERY_PARAMS:
+                continue
+            kept_pairs.append((kl, v))
+        kept_pairs.sort()
+    query_norm = urllib.parse.urlencode(kept_pairs)
+    return f"{netloc}{path}" + (f"?{query_norm}" if query_norm else "")
+
+
+def _normalize_title_dedupe_key(title: str) -> str:
+    t = _strip_html_tags(title).lower()
+    t = re.sub(r"\s*\(wikipedia\)\s*$", "", t)
+    t = re.sub(r"[^\w\s]", " ", t, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _parse_ddg_html_results(text: str, max_results: int) -> tuple[list[dict[str, str]], bool]:
+    if any(m in text.lower() for m in _CAPTCHA_MARKERS):
+        return [], True
+    anchor_re = re.compile(
+        r'<a([^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*)>(.*?)</a>',
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    snippet_re = re.compile(
+        r'<(?:a|div|span)[^>]*class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</(?:a|div|span)>',
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    anchor_matches = list(anchor_re.finditer(text))
+    items: list[dict[str, str]] = []
+    for idx, m_anchor in enumerate(anchor_matches):
+        attrs = m_anchor.group(1)
+        m_href = re.search(r'href=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+        if not m_href:
+            continue
+        resolved_url = _clean_ddg_href(m_href.group(1))
+        low_u = resolved_url.lower()
+        if not resolved_url.startswith(("http://", "https://")) or "duckduckgo.com/y.js" in low_u or "bing.com/aclick" in low_u:
+            continue
+        title = _strip_html_tags(m_anchor.group(2))
+        if not title:
+            continue
+        next_start = anchor_matches[idx + 1].start() if idx + 1 < len(anchor_matches) else len(text)
+        block = text[m_anchor.end() : next_start]
+        m_snip = snippet_re.search(block)
+        snip = _strip_html_tags(m_snip.group(1)) if m_snip else ""
+        items.append({"title": title, "url": resolved_url, "snippet": snip[:320], "source": "duckduckgo"})
+        if len(items) >= max_results:
+            break
+    return items, False
+
+
+def _query_ddg_http(client: Any, q_clean: str, max_results: int, timeout_s: float) -> tuple[list[dict[str, str]], bool, str | None]:
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(q_clean)
+    try:
+        resp = client.get(url, timeout=timeout_s)
+        text = str(getattr(resp, "text", "") or "")
+        if any(m in text.lower() for m in _CAPTCHA_MARKERS):
+            return [], True, None
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status != 200 or not text:
+            return [], False, f"http_{status}" if status else "empty_response"
+        items, blocked = _parse_ddg_html_results(text, max_results)
+        return items, blocked, None
+    except Exception as exc:
+        return [], False, type(exc).__name__
+
+
+def _query_gnews_rss(client: Any, q_clean: str, timeout_s: float) -> tuple[list[dict[str, str]], str | None]:
+    rss_url = (
+        "https://news.google.com/rss/search?q="
+        + urllib.parse.quote_plus(q_clean)
+        + "&hl=es-419&gl=PE&ceid=PE:es-419"
+    )
+    try:
+        resp = client.get(rss_url, timeout=timeout_s)
+        text = str(getattr(resp, "text", "") or "")
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status != 200:
+            return [], f"http_{status}" if status else "empty_response"
+        if "<item" not in text.lower():
+            return [], None
+        root = ET.fromstring(text)
+        out_n: list[dict[str, str]] = []
+        for item_el in root.findall(".//item")[:5]:
+            title = _strip_html_tags(item_el.findtext("title") or "")
+            link = (item_el.findtext("link") or "").strip()
+            desc = _strip_html_tags(item_el.findtext("description") or "")
+            pub = (item_el.findtext("pubDate") or "").strip()
+            if not title or not link.startswith(("http://", "https://")):
+                continue
+            if desc and _normalize_title_dedupe_key(desc).startswith(_normalize_title_dedupe_key(title)):
+                desc = desc[len(title) :].strip(" -–—:|")
+            snip = f"{desc[:180]} ({pub})" if pub and desc else (desc[:180] or pub)
+            out_n.append({"title": title, "url": link, "snippet": snip[:240], "source": "google_news"})
+        return out_n, None
+    except Exception as exc:
+        return [], type(exc).__name__
+
+
+def _query_wikipedia_api(client: Any, q_clean: str, lang: str, timeout_s: float) -> tuple[list[dict[str, str]], str | None]:
+    api_url = (
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1"
+        f"&srlimit=3&srsearch={urllib.parse.quote_plus(q_clean)}"
+    )
+    try:
+        resp = client.get(api_url, timeout=timeout_s)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status != 200:
+            return [], f"http_{status}" if status else "empty_response"
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return [], "invalid_json"
+        hits = (payload.get("query") or {}).get("search") or []
+        out_w: list[dict[str, str]] = []
+        for h in hits[:3]:
+            if not isinstance(h, dict):
+                continue
+            title = _strip_html_tags(str(h.get("title") or ""))
+            if not title:
+                continue
+            page_url = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+            snip = _strip_html_tags(str(h.get("snippet") or ""))
+            out_w.append({"title": f"{title} (Wikipedia)", "url": page_url, "snippet": snip[:260], "source": f"wikipedia_{lang}"})
+        return out_w, None
+    except Exception as exc:
+        return [], type(exc).__name__
+
+
+def _deduplicate_search_results(candidates: list[dict[str, str]], max_results: int) -> list[dict[str, str]]:
+    combined: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    for item in candidates:
+        raw_url = str(item.get("url") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not raw_url.startswith(("http://", "https://")) or not title:
+            continue
+        u_key = _normalize_search_result_url(raw_url)
+        t_key = _normalize_title_dedupe_key(title)
+        if not u_key or u_key in seen_urls:
+            continue
+        if t_key and len(t_key) >= 12 and t_key in seen_titles:
+            continue
+        seen_urls.add(u_key)
+        if t_key:
+            seen_titles.add(t_key)
+        combined.append(item)
+        if len(combined) >= max_results:
+            break
+    return combined
 
 
 def _web_search_fast_http(
@@ -317,120 +562,54 @@ def _web_search_fast_http(
     timeout_s: float = 4.5,
     http_client: Any = None,
 ) -> dict[str, Any]:
-    """Fast zero-browser HTTP web search querying DuckDuckGo HTML and Wikipedia concurrently."""
-    q_clean = (query or "").strip()
+    """Fast zero-browser HTTP web search querying DuckDuckGo HTML, Google News RSS, and Wikipedia concurrently."""
+    q_clean = re.sub(r"\s+", " ", (query or "").strip())
     if not q_clean:
         return {"ok": False, "query": "", "count": 0, "results": [], "error": "Consulta vacía."}
 
+    lim = _safe_int(max_results, 6, low=1, high=25)
+    t_s = _safe_timeout(timeout_s, 4.5)
     headers = {
         "User-Agent": "NOVA-Assistant/4.0 (local-research-agent) httpx",
         "Accept-Language": "es-419,es;q=0.9,en;q=0.8",
     }
     own_client = http_client is None
-    client = http_client or httpx.Client(timeout=timeout_s, follow_redirects=True, headers=headers)
+    client = http_client or httpx.Client(timeout=t_s, follow_redirects=True, headers=headers)
 
-    def _query_ddg() -> tuple[list[dict[str, str]], bool]:
-        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(q_clean)
-        try:
-            resp = client.get(url, timeout=timeout_s)
-            text = str(getattr(resp, "text", "") or "")
-            if any(m in text.lower() for m in _CAPTCHA_MARKERS):
-                return [], True
-            if int(getattr(resp, "status_code", 0) or 0) != 200 or not text:
-                return [], False
-            anchors = re.findall(
-                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*>(.*?)</a>',
-                text,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            raw_anchor_tags = re.findall(
-                r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*>',
-                text,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            snippets = re.findall(
-                r'<(?:a|div|span)[^>]*class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</(?:a|div|span)>',
-                text,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            items: list[dict[str, str]] = []
-            for idx, tag in enumerate(raw_anchor_tags):
-                m_href = re.search(r'href=["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
-                if not m_href:
-                    continue
-                resolved_url = _clean_ddg_href(m_href.group(1))
-                low_u = resolved_url.lower()
-                if not resolved_url.startswith(("http://", "https://")) or "duckduckgo.com/y.js" in low_u or "bing.com/aclick" in low_u:
-                    continue
-                raw_title = anchors[idx] if idx < len(anchors) else ""
-                title = _strip_html_tags(raw_title)
-                snip = _strip_html_tags(snippets[idx]) if idx < len(snippets) else ""
-                if title:
-                    items.append({"title": title, "url": resolved_url, "snippet": snip, "source": "duckduckgo"})
-                    if len(items) >= max_results:
-                        break
-            return items, False
-        except Exception:
-            return [], False
-
-    def _query_gnews() -> list[dict[str, str]]:
-        rss_url = (
-            "https://news.google.com/rss/search?q="
-            + urllib.parse.quote_plus(q_clean)
-            + "&hl=es-419&gl=PE&ceid=PE:es-419"
-        )
-        try:
-            resp = client.get(rss_url, timeout=timeout_s)
-            text = str(getattr(resp, "text", "") or "")
-            if int(getattr(resp, "status_code", 0) or 0) != 200 or "<item>" not in text:
-                return []
-            root = ET.fromstring(text)
-            out_n: list[dict[str, str]] = []
-            for item_el in root.findall(".//item")[:4]:
-                title = _strip_html_tags(item_el.findtext("title") or "")
-                link = (item_el.findtext("link") or "").strip()
-                desc = _strip_html_tags(item_el.findtext("description") or "")
-                pub = (item_el.findtext("pubDate") or "").strip()
-                if title and link.startswith(("http://", "https://")):
-                    snip = f"{desc[:180]} ({pub})" if pub and desc else (desc[:180] or pub)
-                    out_n.append({"title": title, "url": link, "snippet": snip, "source": "google_news"})
-            return out_n
-        except Exception:
-            return []
-
-    def _query_wiki(lang: str) -> list[dict[str, str]]:
-        api_url = (
-            f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1"
-            f"&srlimit=3&srsearch={urllib.parse.quote_plus(q_clean)}"
-        )
-        try:
-            resp = client.get(api_url, timeout=timeout_s)
-            if int(getattr(resp, "status_code", 0) or 0) != 200:
-                return []
-            payload = resp.json()
-            hits = (payload.get("query") or {}).get("search") or []
-            out_w: list[dict[str, str]] = []
-            for h in hits[:3]:
-                title = str(h.get("title") or "").strip()
-                if not title:
-                    continue
-                page_url = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                snip = _strip_html_tags(str(h.get("snippet") or ""))
-                out_w.append({"title": f"{title} (Wikipedia)", "url": page_url, "snippet": snip, "source": f"wikipedia_{lang}"})
-            return out_w
-        except Exception:
-            return []
+    ddg_items: list[dict[str, str]] = []
+    gn_items: list[dict[str, str]] = []
+    es_items: list[dict[str, str]] = []
+    en_items: list[dict[str, str]] = []
+    blocked = False
+    source_errors: dict[str, str] = {}
+    wait_budget = max(1.0, t_s + 1.5)
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_ddg = pool.submit(_query_ddg)
-            f_gn = pool.submit(_query_gnews)
-            f_es = pool.submit(_query_wiki, "es")
-            f_en = pool.submit(_query_wiki, "en")
-            ddg_items, blocked = f_ddg.result()
-            gn_items = f_gn.result()
-            es_items = f_es.result()
-            en_items = f_en.result()
+            f_ddg = pool.submit(_query_ddg_http, client, q_clean, lim, t_s)
+            f_gn = pool.submit(_query_gnews_rss, client, q_clean, t_s)
+            f_es = pool.submit(_query_wikipedia_api, client, q_clean, "es", t_s)
+            f_en = pool.submit(_query_wikipedia_api, client, q_clean, "en", t_s)
+
+            try:
+                ddg_items, blocked, err_ddg = f_ddg.result(timeout=wait_budget)
+                if err_ddg:
+                    source_errors["duckduckgo"] = err_ddg
+            except Exception as exc:
+                source_errors["duckduckgo"] = type(exc).__name__
+
+            for src_key, fut, target_ref in (
+                ("google_news", f_gn, gn_items),
+                ("wikipedia_es", f_es, es_items),
+                ("wikipedia_en", f_en, en_items),
+            ):
+                try:
+                    items, err_s = fut.result(timeout=wait_budget)
+                    target_ref.extend(items)
+                    if err_s:
+                        source_errors[src_key] = err_s
+                except Exception as exc:
+                    source_errors[src_key] = type(exc).__name__
     finally:
         if own_client:
             try:
@@ -439,57 +618,82 @@ def _web_search_fast_http(
                 pass
 
     if blocked and not gn_items and not es_items and not en_items:
-        return {"ok": False, "blocked_by_captcha": True, "query": q_clean, "count": 0, "results": [], "engine": "fast_http"}
+        return {
+            "ok": False,
+            "blocked_by_captcha": True,
+            "query": q_clean,
+            "count": 0,
+            "results": [],
+            "engine": "fast_http",
+            "source_errors": source_errors,
+        }
 
-    combined: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-    for item in [*ddg_items, *gn_items, *es_items, *en_items]:
-        u_key = item["url"].rstrip("/").lower()
-        if u_key in seen_urls:
-            continue
-        seen_urls.add(u_key)
-        combined.append(item)
-        if len(combined) >= max_results:
-            break
+    combined = _deduplicate_search_results([*ddg_items, *gn_items, *es_items, *en_items], lim)
+    sources_used = sorted({str(item.get("source") or "") for item in combined if item.get("source")})
 
-    return {
+    out: dict[str, Any] = {
         "ok": len(combined) > 0,
         "query": q_clean,
         "count": len(combined),
         "results": combined,
         "blocked_by_captcha": blocked,
         "engine": "fast_http",
+        "sources_used": sources_used,
     }
+    if source_errors:
+        out["source_errors"] = source_errors
+    if not combined and source_errors:
+        out["error"] = "Sin resultados disponibles por errores o timeouts de red."
+    return out
 
 
 def _web_search_playwright(query: str, max_results: int = 6) -> dict[str, Any]:
-    from playwright.sync_api import sync_playwright
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return {"ok": False, "query": "", "count": 0, "results": [], "error": "Consulta vacía.", "engine": "playwright"}
+    lim = _safe_int(max_results, 6, low=1, high=25)
+    try:
+        from playwright.sync_api import sync_playwright
 
-    search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query.strip())
-    with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", headless=True)
-        try:
-            page = browser.new_page()
-            page.goto(search_url, wait_until="domcontentloaded", timeout=12000)
-            body_low = (page.locator("body").inner_text(timeout=3000) or "").lower()
-            if any(m in body_low for m in _CAPTCHA_MARKERS):
-                return {"ok": False, "blocked_by_captcha": True, "query": query, "results": []}
+        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(q_clean)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(search_url, wait_until="domcontentloaded", timeout=12000)
+                body_low = (page.locator("body").inner_text(timeout=3000) or "").lower()
+                if any(m in body_low for m in _CAPTCHA_MARKERS):
+                    return {"ok": False, "blocked_by_captcha": True, "query": q_clean, "count": 0, "results": [], "engine": "playwright"}
 
-            results = page.eval_on_selector_all(
-                ".result",
-                """els => els.slice(0, 10).map(e => {
-                    const a = e.querySelector('.result__a');
-                    const s = e.querySelector('.result__snippet');
-                    return {
-                        title: a ? (a.innerText || '').trim() : '',
-                        url: a ? a.href : '',
-                        snippet: s ? (s.innerText || '').trim() : ''
-                    };
-                }).filter(x => x.title && x.url)""",
-            )
-            return {"ok": True, "query": query, "count": len(results[:max_results]), "results": results[:max_results]}
-        finally:
-            browser.close()
+                raw_results = page.eval_on_selector_all(
+                    ".result",
+                    """els => els.slice(0, 12).map(e => {
+                        const a = e.querySelector('.result__a');
+                        const s = e.querySelector('.result__snippet');
+                        return {
+                            title: a ? (a.innerText || '').trim() : '',
+                            url: a ? a.href : '',
+                            snippet: s ? (s.innerText || '').trim() : '',
+                            source: 'duckduckgo_playwright'
+                        };
+                    }).filter(x => x.title && x.url)""",
+                )
+                cleaned = [
+                    {
+                        "title": _strip_html_tags(str(r.get("title") or "")),
+                        "url": _clean_ddg_href(str(r.get("url") or "")),
+                        "snippet": _strip_html_tags(str(r.get("snippet") or "")),
+                        "source": "duckduckgo_playwright",
+                    }
+                    for r in (raw_results or [])
+                    if isinstance(r, dict)
+                ]
+                deduped = _deduplicate_search_results(cleaned, lim)
+                return {"ok": len(deduped) > 0, "query": q_clean, "count": len(deduped), "results": deduped, "engine": "playwright"}
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {"ok": False, "query": q_clean, "count": 0, "results": [], "error": f"Error Playwright: {type(exc).__name__}", "engine": "playwright"}
 
 
 def _run_playwright_steps(
@@ -613,10 +817,16 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
     def verify_browser_open(_args: dict[str, Any], out: Any) -> VerificationResult:
         if not isinstance(out, dict):
             return VerificationResult(verified=False, strategy="chrome_process_active")
-        pid = int(out.get("pid") or 0)
-        chrome_running = psutil.pid_exists(pid) or any(
-            "chrome" in (p.info.get("name") or "").lower() for p in psutil.process_iter(["name"])
-        )
+        pid = _safe_int(out.get("pid"), 0, low=0, high=10_000_000)
+        chrome_running = pid > 0 and psutil.pid_exists(pid)
+        if not chrome_running:
+            for p in psutil.process_iter(["name"]):
+                try:
+                    if "chrome" in str(p.info.get("name") or "").lower():
+                        chrome_running = True
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
         return VerificationResult(
             verified=bool(chrome_running),
             strategy="chrome_process_active",
@@ -645,7 +855,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
 
     def web_search_handler(args: dict[str, Any]) -> dict[str, Any]:
         q = str(args.get("query") or "").strip()
-        lim = int(args.get("max_results") or 6)
+        lim = _safe_int(args.get("max_results"), 6, low=1, high=25)
         fast_res = _web_search_fast_http(q, max_results=lim)
         if fast_res.get("ok") or fast_res.get("blocked_by_captcha") or not bool(args.get("use_playwright_fallback", False)):
             return fast_res

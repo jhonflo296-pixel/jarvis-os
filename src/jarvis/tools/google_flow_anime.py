@@ -562,69 +562,32 @@ def _render_storyboard_markdown(plan: dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def build_anime_flow_production_plan(
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+        return max(0, int(round(num)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _build_anime_shots_list(
     *,
-    topic: str,
-    duration_seconds: int = 120,
-    clip_seconds: int = 8,
-    style: str = "auto",
-    aspect_ratio: str = "16:9",
-    character_notes: str = "",
-    audio_language: str = "es",
-    router: Any = None,
-    sandbox: PathSandbox | None = None,
-    output_root: str | Path | None = None,
-) -> dict[str, Any]:
-    """Builds a creative multi-act Google Flow anime production plan and saves JSON + Markdown storyboard."""
-    clean_topic = (topic or "Historia anime original cinematográfica").strip()
-    dur_s = max(16, min(600, int(duration_seconds or 120)))
-    clip_s = max(4, min(8, int(clip_seconds or 8)))
-    total_shots = max(2, int(math.ceil(dur_s / float(clip_s))))
-
-    chosen_style = (style or "auto").strip().lower()
-    if chosen_style not in ANIME_STYLE_PRESETS:
-        chosen_style = infer_anime_style(clean_topic)
-    preset = ANIME_STYLE_PRESETS[chosen_style]
-    ar = "9:16" if str(aspect_ratio).strip() == "9:16" else "16:9"
-
-    llm_data = _try_llm_creative_concept(
-        router=router,
-        topic=clean_topic,
-        total_shots=total_shots,
-        style_label=preset["label_es"],
-        character_notes=character_notes,
-        audio_language=audio_language,
-    )
-    fallback_data = _build_deterministic_creative_beats(
-        topic=clean_topic,
-        total_shots=total_shots,
-        preset=preset,
-        character_notes=character_notes,
-        audio_language=audio_language,
-    )
-
-    concept = llm_data or fallback_data
-    cv = concept.get("creative_vision") or fallback_data["creative_vision"]
-    protag_es = str(concept.get("protagonist_visual_es") or fallback_data["protagonist_visual_es"])
-    protag_en = str(concept.get("protagonist_visual_en") or fallback_data["protagonist_visual_en"])
-    env_en = str(concept.get("environment_en") or fallback_data["environment_en"])
-    raw_beats = list(concept.get("beats") or [])
-    while len(raw_beats) < total_shots:
-        raw_beats.append(fallback_data["beats"][min(len(fallback_data["beats"]) - 1, len(raw_beats))])
-
-    char_sheet_prompt = (
-        f"{preset['style_anchor']}, multi-angle anime character turnaround concept sheet of {protag_en}, "
-        f"front view, side profile, close-up expressive eyes, flat neutral light gray backdrop, consistent proportions, 4K"
-    )
-    env_sheet_prompt = (
-        f"{preset['style_anchor']}, wide establishing anime background key-art of {env_en}, "
-        f"lighting: {preset['palette_lock']}, no characters, painterly clouds and atmospheric depth"
-    )
-
+    raw_beats: list[Any],
+    fallback_beats: list[dict[str, Any]],
+    total_shots: int,
+    dur_s: int,
+    clip_s: int,
+    ar: str,
+    preset: dict[str, Any],
+    protag_en: str,
+    env_en: str,
+) -> list[dict[str, Any]]:
     shots: list[dict[str, Any]] = []
     prev_act = ""
     for i in range(total_shots):
-        b = raw_beats[i] if isinstance(raw_beats[i], dict) else fallback_data["beats"][i]
+        b = raw_beats[i] if i < len(raw_beats) and isinstance(raw_beats[i], dict) else fallback_beats[min(i, len(fallback_beats) - 1)]
         act_lbl = str(b.get("act") or "Acto 2 · Desarrollo")
         start_s = i * clip_s
         end_s = min(dur_s, (i + 1) * clip_s)
@@ -668,6 +631,79 @@ def build_anime_flow_production_plan(
                 "last_note": "",
             }
         )
+    return shots
+
+
+def build_anime_flow_production_plan(
+    *,
+    topic: str,
+    duration_seconds: int = 120,
+    clip_seconds: int = 8,
+    style: str = "auto",
+    aspect_ratio: str = "16:9",
+    character_notes: str = "",
+    audio_language: str = "es",
+    router: Any = None,
+    sandbox: PathSandbox | None = None,
+    output_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Builds a creative multi-act Google Flow anime production plan and saves JSON + Markdown storyboard."""
+    clean_topic = (topic or "Historia anime original cinematográfica").strip() or "Historia anime original cinematográfica"
+    dur_s = max(16, min(600, _safe_nonneg_int(duration_seconds, 120) or 120))
+    clip_s = max(4, min(8, _safe_nonneg_int(clip_seconds, 8) or 8))
+    total_shots = max(2, int(math.ceil(dur_s / float(clip_s))))
+
+    chosen_style = (style or "auto").strip().lower()
+    if chosen_style not in ANIME_STYLE_PRESETS:
+        chosen_style = infer_anime_style(clean_topic)
+    preset = ANIME_STYLE_PRESETS[chosen_style]
+    ar = "9:16" if str(aspect_ratio).strip() == "9:16" else "16:9"
+
+    llm_data = _try_llm_creative_concept(
+        router=router,
+        topic=clean_topic,
+        total_shots=total_shots,
+        style_label=preset["label_es"],
+        character_notes=character_notes,
+        audio_language=audio_language,
+    )
+    fallback_data = _build_deterministic_creative_beats(
+        topic=clean_topic,
+        total_shots=total_shots,
+        preset=preset,
+        character_notes=character_notes,
+        audio_language=audio_language,
+    )
+
+    concept = llm_data or fallback_data
+    cv = concept.get("creative_vision") or fallback_data["creative_vision"]
+    protag_es = str(concept.get("protagonist_visual_es") or fallback_data["protagonist_visual_es"])
+    protag_en = str(concept.get("protagonist_visual_en") or fallback_data["protagonist_visual_en"])
+    env_en = str(concept.get("environment_en") or fallback_data["environment_en"])
+    raw_beats = list(concept.get("beats") or [])
+    while len(raw_beats) < total_shots:
+        raw_beats.append(fallback_data["beats"][min(len(fallback_data["beats"]) - 1, len(raw_beats))])
+
+    char_sheet_prompt = (
+        f"{preset['style_anchor']}, multi-angle anime character turnaround concept sheet of {protag_en}, "
+        f"front view, side profile, close-up expressive eyes, flat neutral light gray backdrop, consistent proportions, 4K"
+    )
+    env_sheet_prompt = (
+        f"{preset['style_anchor']}, wide establishing anime background key-art of {env_en}, "
+        f"lighting: {preset['palette_lock']}, no characters, painterly clouds and atmospheric depth"
+    )
+
+    shots = _build_anime_shots_list(
+        raw_beats=raw_beats,
+        fallback_beats=fallback_data["beats"],
+        total_shots=total_shots,
+        dur_s=dur_s,
+        clip_s=clip_s,
+        ar=ar,
+        preset=preset,
+        protag_en=protag_en,
+        env_en=env_en,
+    )
 
     projects_root = _resolve_anime_projects_root(sandbox, output_root=output_root)
     slug = f"{_slugify(clean_topic, 32)}-{int(time.time()) % 100000}"
@@ -738,7 +774,7 @@ def analyze_google_flow_screen(
     }
 
     def _enrich(parsed_raw: dict[str, Any], raw_dict: dict[str, Any] | None = None) -> dict[str, Any]:
-        src = raw_dict or {}
+        src = raw_dict if isinstance(raw_dict, dict) else {}
         st = str(src.get("page_state") or parsed_raw.get("page_state") or "unknown").strip().lower()
         if st not in valid_states:
             st = "unknown"
@@ -746,7 +782,7 @@ def analyze_google_flow_screen(
             **parsed_raw,
             "page_state": st,
             "render_in_progress": bool(src.get("render_in_progress", st == "generating")),
-            "ready_clips_count": int(src.get("ready_clips_count") or 0),
+            "ready_clips_count": _safe_nonneg_int(src.get("ready_clips_count"), 0),
             "notes": str(src.get("notes") or parsed_raw.get("thought") or ""),
         }
 
@@ -758,7 +794,8 @@ def analyze_google_flow_screen(
             try:
                 m_js = re.search(r"\{.*\}", str(override_result), flags=re.DOTALL)
                 if m_js:
-                    raw_d = json.loads(m_js.group(0))
+                    loaded = json.loads(m_js.group(0))
+                    raw_d = loaded if isinstance(loaded, dict) else {}
             except Exception:
                 raw_d = {}
         parsed = parse_grounding_json(override_result, width, height)
@@ -983,6 +1020,52 @@ class GoogleFlowChromeDirector:
             "focused": focused,
         }
 
+    def _dispatch_post_click_action(
+        self,
+        *,
+        act: str,
+        prompt_text: str,
+        value: str,
+        width: int,
+        height: int,
+        api_key: str,
+        grounding_override: dict[str, Any] | str | None,
+    ) -> str:
+        if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text.strip():
+            input_method = _paste_prompt_text(prompt_text.strip())
+            time.sleep(0.15)
+            if grounding_override is None:
+                cap_gen = self.capture_service.capture_screen(with_local_ocr=False)
+                if cap_gen.get("ok") and api_key:
+                    loc_gen = analyze_google_flow_screen(
+                        cap_gen.get("jpeg_bytes") or b"",
+                        int(cap_gen.get("width") or width),
+                        int(cap_gen.get("height") or height),
+                        goal="Enviar el prompt y generar el clip de anime",
+                        target_description="Botón de enviar/generar (flecha derecha o botón 'Generate' / 'Create' junto al cuadro de prompt)",
+                        api_key=api_key,
+                    )
+                    if loc_gen.get("ok") and loc_gen.get("found"):
+                        perform_click_at(int(loc_gen["px"]), int(loc_gen["py"]), action="click", event_bus=self.event_bus, label="Generate")
+                        return input_method
+            send_vk_combo("ctrl+enter")
+            return input_method
+        if act == "select_mode" and value.strip() and grounding_override is None and api_key:
+            time.sleep(0.25)
+            cap_m = self.capture_service.capture_screen(with_local_ocr=False)
+            if cap_m.get("ok"):
+                loc_m = analyze_google_flow_screen(
+                    cap_m.get("jpeg_bytes") or b"",
+                    int(cap_m.get("width") or width),
+                    int(cap_m.get("height") or height),
+                    goal=f"Elegir la opción {value} en el menú desplegable de Google Flow",
+                    target_description=f"Elemento de menú '{value}' en el selector de modo de Google Flow",
+                    api_key=api_key,
+                )
+                if loc_m.get("ok") and loc_m.get("found"):
+                    perform_click_at(int(loc_m["px"]), int(loc_m["py"]), action="click", event_bus=self.event_bus, label=value)
+        return "click"
+
     def execute_action(
         self,
         action: str,
@@ -1034,123 +1117,96 @@ class GoogleFlowChromeDirector:
         target_str = target_description.strip() or spec[1].format(value=value or "Ingredients to Video", target="control principal")
 
         self._emit_cursor("thinking", label=f"Flow: {act}")
-        vision = analyze_google_flow_screen(
-            cap.get("jpeg_bytes") or b"",
-            w,
-            h,
-            goal=goal_str,
-            target_description=target_str,
-            api_key=api_key,
-            override_result=grounding_override,
-        )
+        final_xy: tuple[int, int] | None = None
+        try:
+            vision = analyze_google_flow_screen(
+                cap.get("jpeg_bytes") or b"",
+                w,
+                h,
+                goal=goal_str,
+                target_description=target_str,
+                api_key=api_key,
+                override_result=grounding_override,
+            )
 
-        page_state = str(vision.get("page_state") or "unknown")
-        if page_state in ("login_required", "captcha_blocked"):
-            self._emit_cursor("idle", label="")
-            reason = (
-                "Google Flow solicita inicio de sesión en tu cuenta de Google en Chrome. Inicia sesión manualmente y dime 'continúa'."
-                if page_state == "login_required"
-                else "Google Flow muestra un CAPTCHA o verificación humana en Chrome. Complétalo manualmente y dime 'continúa'."
+            page_state = str(vision.get("page_state") or "unknown")
+            if page_state in ("login_required", "captcha_blocked"):
+                reason = (
+                    "Google Flow solicita inicio de sesión en tu cuenta de Google en Chrome. Inicia sesión manualmente y dime 'continúa'."
+                    if page_state == "login_required"
+                    else "Google Flow muestra un CAPTCHA o verificación humana en Chrome. Complétalo manualmente y dime 'continúa'."
+                )
+                return {
+                    "ok": False,
+                    "action": act,
+                    "paused_for_user": True,
+                    "page_state": page_state,
+                    "reason": reason,
+                }
+
+            if act == "inspect_state":
+                return {
+                    "ok": bool(vision.get("ok")),
+                    "action": act,
+                    "page_state": page_state,
+                    "render_in_progress": bool(vision.get("render_in_progress")),
+                    "ready_clips_count": _safe_nonneg_int(vision.get("ready_clips_count"), 0),
+                    "thought": vision.get("thought", ""),
+                    "window_title": cap.get("window_title", ""),
+                }
+
+            if not vision.get("ok") or not vision.get("found"):
+                return {
+                    "ok": False,
+                    "found": False,
+                    "action": act,
+                    "page_state": page_state,
+                    "error": vision.get("error") or vision.get("thought") or f"No se ubicó el control para '{act}' en Google Flow.",
+                }
+
+            px, py = int(vision["px"]), int(vision["py"])
+            final_xy = (px, py)
+            label = str(vision.get("element_label") or act)
+            if dry_run:
+                self._emit_cursor("move", x=px, y=py, label=label)
+                self._emit_cursor("click", x=px, y=py, label=label)
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "action": act,
+                    "page_state": page_state,
+                    "element_label": label,
+                    "target_xy": [px, py],
+                    "thought": vision.get("thought", ""),
+                    "input_method": "clipboard_ctrl_v" if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text else "click",
+                }
+
+            perform_click_at(px, py, action="click", event_bus=self.event_bus, label=label)
+            time.sleep(0.2)
+            input_method = self._dispatch_post_click_action(
+                act=act,
+                prompt_text=prompt_text,
+                value=value,
+                width=w,
+                height=h,
+                api_key=api_key,
+                grounding_override=grounding_override,
             )
             return {
-                "ok": False,
-                "action": act,
-                "paused_for_user": True,
-                "page_state": page_state,
-                "reason": reason,
-            }
-
-        if act == "inspect_state":
-            self._emit_cursor("idle", label="")
-            return {
-                "ok": bool(vision.get("ok")),
-                "action": act,
-                "page_state": page_state,
-                "render_in_progress": bool(vision.get("render_in_progress")),
-                "ready_clips_count": int(vision.get("ready_clips_count") or 0),
-                "thought": vision.get("thought", ""),
-                "window_title": cap.get("window_title", ""),
-            }
-
-        if not vision.get("ok") or not vision.get("found"):
-            self._emit_cursor("idle", label="")
-            return {
-                "ok": False,
-                "found": False,
-                "action": act,
-                "page_state": page_state,
-                "error": vision.get("error") or vision.get("thought") or f"No se ubicó el control para '{act}' en Google Flow.",
-            }
-
-        px, py = int(vision["px"]), int(vision["py"])
-        label = str(vision.get("element_label") or act)
-        if dry_run:
-            self._emit_cursor("move", x=px, y=py, label=label)
-            self._emit_cursor("click", x=px, y=py, label=label)
-            self._emit_cursor("idle", x=px, y=py, label="")
-            return {
                 "ok": True,
-                "dry_run": True,
+                "dry_run": False,
                 "action": act,
                 "page_state": page_state,
                 "element_label": label,
                 "target_xy": [px, py],
+                "input_method": input_method,
                 "thought": vision.get("thought", ""),
-                "input_method": "clipboard_ctrl_v" if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text else "click",
             }
-
-        perform_click_at(px, py, action="click", event_bus=self.event_bus, label=label)
-        time.sleep(0.2)
-
-        input_method = "click"
-        if act in ("submit_prompt", "extend_clip", "jump_to_scene") and prompt_text.strip():
-            input_method = _paste_prompt_text(prompt_text.strip())
-            time.sleep(0.15)
-            # Trigger generation: try clicking Generate if visible, or Ctrl+Enter / Enter inside prompt field
-            if grounding_override is None:
-                cap_gen = self.capture_service.capture_screen(with_local_ocr=False)
-                if cap_gen.get("ok") and api_key:
-                    loc_gen = analyze_google_flow_screen(
-                        cap_gen.get("jpeg_bytes") or b"",
-                        int(cap_gen.get("width") or w),
-                        int(cap_gen.get("height") or h),
-                        goal="Enviar el prompt y generar el clip de anime",
-                        target_description="Botón de enviar/generar (flecha derecha o botón 'Generate' / 'Create' junto al cuadro de prompt)",
-                        api_key=api_key,
-                    )
-                    if loc_gen.get("ok") and loc_gen.get("found"):
-                        perform_click_at(int(loc_gen["px"]), int(loc_gen["py"]), action="click", event_bus=self.event_bus, label="Generate")
-                    else:
-                        send_vk_combo("ctrl+enter")
+        finally:
+            if final_xy is not None:
+                self._emit_cursor("idle", x=final_xy[0], y=final_xy[1], label="")
             else:
-                send_vk_combo("ctrl+enter")
-        elif act == "select_mode" and value.strip():
-            time.sleep(0.25)
-            if grounding_override is None and api_key:
-                cap_m = self.capture_service.capture_screen(with_local_ocr=False)
-                if cap_m.get("ok"):
-                    loc_m = analyze_google_flow_screen(
-                        cap_m.get("jpeg_bytes") or b"",
-                        int(cap_m.get("width") or w),
-                        int(cap_m.get("height") or h),
-                        goal=f"Elegir la opción {value} en el menú desplegable de Google Flow",
-                        target_description=f"Elemento de menú '{value}' en el selector de modo de Google Flow",
-                        api_key=api_key,
-                    )
-                    if loc_m.get("ok") and loc_m.get("found"):
-                        perform_click_at(int(loc_m["px"]), int(loc_m["py"]), action="click", event_bus=self.event_bus, label=value)
-
-        self._emit_cursor("idle", x=px, y=py, label="")
-        return {
-            "ok": True,
-            "dry_run": False,
-            "action": act,
-            "page_state": page_state,
-            "element_label": label,
-            "target_xy": [px, py],
-            "input_method": input_method,
-            "thought": vision.get("thought", ""),
-        }
+                self._emit_cursor("idle", label="")
 
     def _wait_for_render(
         self,
@@ -1269,30 +1325,142 @@ class GoogleFlowProductionManager:
 
     def _load_plan(self, plan_or_slug: str = "") -> dict[str, Any] | None:
         q = (plan_or_slug or "").strip()
+
+        def _read_plan_file(path: Path) -> dict[str, Any] | None:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) and isinstance(data.get("shots"), list) else None
+            except Exception:
+                return None
+
         if q:
             p = Path(q)
             if p.is_file():
-                try:
-                    return json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    return None
+                if self.sandbox is not None:
+                    try:
+                        p = self.sandbox.validate(p, require_exists=True)
+                    except Exception:
+                        return None
+                return _read_plan_file(p)
         root = _resolve_anime_projects_root(self.sandbox)
         if q and (root / q / "production_plan.json").is_file():
-            try:
-                return json.loads((root / q / "production_plan.json").read_text(encoding="utf-8"))
-            except Exception:
-                return None
+            return _read_plan_file(root / q / "production_plan.json")
         if root.exists():
             candidates = sorted(root.glob("*/production_plan.json"), key=lambda x: x.stat().st_mtime, reverse=True)
-            if candidates:
-                try:
-                    return json.loads(candidates[0].read_text(encoding="utf-8"))
-                except Exception:
-                    return None
+            for cand in candidates:
+                loaded = _read_plan_file(cand)
+                if loaded is not None:
+                    return loaded
         return None
 
     def _is_cancelled(self) -> bool:
         return self._stop_event.is_set() or (self.cancel_token is not None and self.cancel_token.is_cancelled())
+
+    def _pause_for_user(
+        self,
+        plan: dict[str, Any],
+        res: dict[str, Any],
+        *,
+        shot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        st_label = "paused_needs_login" if res.get("page_state") == "login_required" else "paused_captcha"
+        reason = str(res.get("reason") or "")
+        if shot is not None:
+            shot["last_note"] = reason
+        plan["production_status"] = st_label
+        self._save_plan(plan)
+        self._emit_progress(st_label, plan, reason)
+        return {
+            "ok": False,
+            "paused_for_user": True,
+            "status": st_label,
+            "page_state": res.get("page_state"),
+            "reason": reason,
+            "plan_path": plan["plan_path"],
+            "completed_shots": plan["completed_shots"],
+        }
+
+    def _execute_single_shot(
+        self,
+        plan: dict[str, Any],
+        sh: dict[str, Any],
+        total_shots: int,
+        *,
+        dry_run: bool,
+        grounding_override: dict[str, Any] | str | None,
+    ) -> dict[str, Any] | None:
+        s_num = int(sh["shot_number"])
+        plan["current_shot"] = s_num
+        plan["production_status"] = "running"
+        self._emit_progress("running", plan, f"Dirigiendo plano {s_num}/{total_shots}: {sh['title_es']}")
+
+        flow_mode = str(sh.get("flow_mode") or "Ingredients to Video")
+        if s_num == 1:
+            self.director.execute_action(
+                "select_mode",
+                value=flow_mode,
+                dry_run=dry_run,
+                grounding_override=grounding_override,
+            )
+            step_act = "submit_prompt"
+        elif flow_mode == "Extend":
+            step_act = "extend_clip"
+        elif flow_mode == "Jump to":
+            step_act = "jump_to_scene"
+        else:
+            step_act = "submit_prompt"
+
+        act_res = self.director.execute_action(
+            step_act,
+            prompt_text=str(sh.get("veo_prompt_en") or ""),
+            dry_run=dry_run,
+            grounding_override=grounding_override,
+        )
+        if act_res.get("paused_for_user"):
+            return self._pause_for_user(plan, act_res, shot=sh)
+
+        if not act_res.get("ok"):
+            sh["status"] = "failed"
+            sh["attempts"] = int(sh.get("attempts") or 0) + 1
+            sh["last_note"] = str(act_res.get("error") or "Error ejecutando plano en Chrome.")
+            plan["production_status"] = "paused_error"
+            self._save_plan(plan)
+            self._emit_progress("paused_error", plan, sh["last_note"])
+            return {
+                "ok": False,
+                "status": "paused_error",
+                "error": sh["last_note"],
+                "failed_shot": s_num,
+                "plan_path": plan["plan_path"],
+            }
+
+        wait_res = self.director.execute_action(
+            "wait_for_render",
+            dry_run=dry_run,
+            grounding_override=grounding_override,
+        )
+        if not wait_res.get("ok"):
+            sh["status"] = "failed"
+            sh["attempts"] = int(sh.get("attempts") or 0) + 1
+            sh["last_note"] = str(wait_res.get("reason") or wait_res.get("error") or "Render incompleto")
+            plan["production_status"] = "paused_needs_login" if wait_res.get("paused_for_user") else "paused_error"
+            self._save_plan(plan)
+            self._emit_progress(plan["production_status"], plan, sh["last_note"])
+            return {"ok": False, "status": plan["production_status"], "error": sh["last_note"], "plan_path": plan["plan_path"]}
+
+        if s_num == 1:
+            self.director.execute_action(
+                "add_to_scene",
+                dry_run=dry_run,
+                grounding_override=grounding_override,
+            )
+
+        sh["status"] = "completed"
+        sh["attempts"] = int(sh.get("attempts") or 0) + 1
+        sh["last_note"] = f"Generado vía {step_act} ({act_res.get('input_method', 'ok')})"
+        self._save_plan(plan)
+        self._emit_progress("running", plan, f"Plano {s_num}/{total_shots} completado en Scenebuilder.")
+        return None
 
     def _run_production_loop(
         self,
@@ -1318,18 +1486,7 @@ class GoogleFlowProductionManager:
                 grounding_override=grounding_override,
             )
             if state_res.get("paused_for_user"):
-                st_label = "paused_needs_login" if state_res.get("page_state") == "login_required" else "paused_captcha"
-                plan["production_status"] = st_label
-                self._save_plan(plan)
-                self._emit_progress(st_label, plan, str(state_res.get("reason") or ""))
-                return {
-                    "ok": False,
-                    "paused_for_user": True,
-                    "status": st_label,
-                    "page_state": state_res.get("page_state"),
-                    "reason": state_res.get("reason"),
-                    "plan_path": plan["plan_path"],
-                }
+                return self._pause_for_user(plan, state_res)
 
             if str(state_res.get("page_state") or "") == "dashboard":
                 np_res = self.director.execute_action(
@@ -1338,11 +1495,7 @@ class GoogleFlowProductionManager:
                     grounding_override=grounding_override,
                 )
                 if np_res.get("paused_for_user"):
-                    st_label = "paused_needs_login" if np_res.get("page_state") == "login_required" else "paused_captcha"
-                    plan["production_status"] = st_label
-                    self._save_plan(plan)
-                    self._emit_progress(st_label, plan, str(np_res.get("reason") or ""))
-                    return {"ok": False, "paused_for_user": True, "status": st_label, "reason": np_res.get("reason"), "plan_path": plan["plan_path"]}
+                    return self._pause_for_user(plan, np_res)
 
             shots: list[dict[str, Any]] = list(plan.get("shots") or [])
             processed_now = 0
@@ -1360,91 +1513,16 @@ class GoogleFlowProductionManager:
                 if not dry_run and should_yield_to_human():
                     time.sleep(0.45)
 
-                s_num = int(sh["shot_number"])
-                plan["current_shot"] = s_num
-                plan["production_status"] = "running"
-                self._emit_progress("running", plan, f"Dirigiendo plano {s_num}/{len(shots)}: {sh['title_es']}")
-
-                flow_mode = str(sh.get("flow_mode") or "Ingredients to Video")
-                if s_num == 1:
-                    self.director.execute_action(
-                        "select_mode",
-                        value=flow_mode,
-                        dry_run=dry_run,
-                        grounding_override=grounding_override,
-                    )
-                    step_act = "submit_prompt"
-                elif flow_mode == "Extend":
-                    step_act = "extend_clip"
-                elif flow_mode == "Jump to":
-                    step_act = "jump_to_scene"
-                else:
-                    step_act = "submit_prompt"
-
-                act_res = self.director.execute_action(
-                    step_act,
-                    prompt_text=str(sh.get("veo_prompt_en") or ""),
+                err_or_pause = self._execute_single_shot(
+                    plan,
+                    sh,
+                    len(shots),
                     dry_run=dry_run,
                     grounding_override=grounding_override,
                 )
-                if act_res.get("paused_for_user"):
-                    st_label = "paused_needs_login" if act_res.get("page_state") == "login_required" else "paused_captcha"
-                    sh["last_note"] = str(act_res.get("reason") or "")
-                    plan["production_status"] = st_label
-                    self._save_plan(plan)
-                    self._emit_progress(st_label, plan, sh["last_note"])
-                    return {
-                        "ok": False,
-                        "paused_for_user": True,
-                        "status": st_label,
-                        "page_state": act_res.get("page_state"),
-                        "reason": act_res.get("reason"),
-                        "plan_path": plan["plan_path"],
-                        "completed_shots": plan["completed_shots"],
-                    }
-
-                if not act_res.get("ok"):
-                    sh["status"] = "failed"
-                    sh["attempts"] = int(sh.get("attempts") or 0) + 1
-                    sh["last_note"] = str(act_res.get("error") or "Error ejecutando plano en Chrome.")
-                    plan["production_status"] = "paused_error"
-                    self._save_plan(plan)
-                    self._emit_progress("paused_error", plan, sh["last_note"])
-                    return {
-                        "ok": False,
-                        "status": "paused_error",
-                        "error": sh["last_note"],
-                        "failed_shot": s_num,
-                        "plan_path": plan["plan_path"],
-                    }
-
-                wait_res = self.director.execute_action(
-                    "wait_for_render",
-                    dry_run=dry_run,
-                    grounding_override=grounding_override,
-                )
-                if not wait_res.get("ok"):
-                    sh["status"] = "failed"
-                    sh["attempts"] = int(sh.get("attempts") or 0) + 1
-                    sh["last_note"] = str(wait_res.get("reason") or wait_res.get("error") or "Render incompleto")
-                    plan["production_status"] = "paused_needs_login" if wait_res.get("paused_for_user") else "paused_error"
-                    self._save_plan(plan)
-                    self._emit_progress(plan["production_status"], plan, sh["last_note"])
-                    return {"ok": False, "status": plan["production_status"], "error": sh["last_note"], "plan_path": plan["plan_path"]}
-
-                if s_num == 1:
-                    self.director.execute_action(
-                        "add_to_scene",
-                        dry_run=dry_run,
-                        grounding_override=grounding_override,
-                    )
-
-                sh["status"] = "completed"
-                sh["attempts"] = int(sh.get("attempts") or 0) + 1
-                sh["last_note"] = f"Generado vía {step_act} ({act_res.get('input_method', 'ok')})"
+                if err_or_pause is not None:
+                    return err_or_pause
                 processed_now += 1
-                self._save_plan(plan)
-                self._emit_progress("running", plan, f"Plano {s_num}/{len(shots)} completado en Scenebuilder.")
 
             all_done = all(s.get("status") == "completed" for s in shots)
             export_res: dict[str, Any] | None = None
@@ -1476,6 +1554,15 @@ class GoogleFlowProductionManager:
                 "storyboard_path": plan["storyboard_path"],
                 "dry_run": dry_run,
             }
+        except Exception as exc:
+            err_msg = f"Error inesperado en bucle de producción: {type(exc).__name__}"
+            plan["production_status"] = "failed"
+            try:
+                self._save_plan(plan)
+            except Exception:
+                pass
+            self._emit_progress("failed", plan, err_msg)
+            return {"ok": False, "status": "failed", "error": err_msg, "plan_path": str(plan.get("plan_path") or "")}
         finally:
             with self._lock:
                 self._state["running"] = False
@@ -1495,8 +1582,9 @@ class GoogleFlowProductionManager:
         if plan is None:
             return {"ok": False, "error": "No se encontró ningún proyecto anime en Google Flow para iniciar o reanudar."}
 
+        run_sync = False
         with self._lock:
-            if self._worker is not None and self._worker.is_alive():
+            if (self._worker is not None and self._worker.is_alive()) or self._state.get("running"):
                 return {
                     "ok": True,
                     "already_running": True,
@@ -1504,35 +1592,36 @@ class GoogleFlowProductionManager:
                     "plan_path": str(plan.get("plan_path") or ""),
                 }
             self._stop_event.clear()
-
-            if not run_in_background:
-                self._state["running"] = True
-                return self._run_production_loop(
-                    plan,
-                    max_shots=max_shots,
-                    profile_hint=profile_hint,
-                    auto_export=auto_export,
-                    dry_run=dry_run,
-                    grounding_override=grounding_override,
-                )
-
             self._state["running"] = True
-            self._emit_progress("starting", plan, f"Iniciando dirección autónoma en Chrome ({plan['total_shots']} planos)...")
-            worker = threading.Thread(
-                target=self._run_production_loop,
-                args=(plan,),
-                kwargs={
-                    "max_shots": max_shots,
-                    "profile_hint": profile_hint,
-                    "auto_export": auto_export,
-                    "dry_run": dry_run,
-                    "grounding_override": grounding_override,
-                },
-                daemon=True,
-                name=f"google-flow-director-{plan['project_slug']}",
+            if not run_in_background:
+                run_sync = True
+            else:
+                self._emit_progress("starting", plan, f"Iniciando dirección autónoma en Chrome ({plan['total_shots']} planos)...")
+                worker = threading.Thread(
+                    target=self._run_production_loop,
+                    args=(plan,),
+                    kwargs={
+                        "max_shots": max_shots,
+                        "profile_hint": profile_hint,
+                        "auto_export": auto_export,
+                        "dry_run": dry_run,
+                        "grounding_override": grounding_override,
+                    },
+                    daemon=True,
+                    name=f"google-flow-director-{plan['project_slug']}",
+                )
+                self._worker = worker
+                worker.start()
+
+        if run_sync:
+            return self._run_production_loop(
+                plan,
+                max_shots=max_shots,
+                profile_hint=profile_hint,
+                auto_export=auto_export,
+                dry_run=dry_run,
+                grounding_override=grounding_override,
             )
-            self._worker = worker
-            worker.start()
 
         return {
             "ok": True,
@@ -1592,12 +1681,18 @@ class GoogleFlowProductionManager:
             return {"ok": False, "error": f"Número de plano fuera de rango (1..{len(shots)})."}
         sh = shots[idx]
         if new_direction.strip():
-            sh["director_notes_es"] = new_direction.strip()
-            sh["veo_prompt_en"] = re.sub(
-                r"\[Action \([^)]+\): [^\]]+\]",
-                f"[Action ({sh['duration_s']}s): {new_direction.strip()}]",
-                str(sh.get("veo_prompt_en") or ""),
-            )
+            clean_dir = new_direction.strip()
+            sh["director_notes_es"] = clean_dir
+            cur_prompt = str(sh.get("veo_prompt_en") or "")
+            action_tag = f"[Action ({sh['duration_s']}s): {clean_dir}]"
+            if re.search(r"\[Action \([^)]+\): [^\]]+\]", cur_prompt):
+                sh["veo_prompt_en"] = re.sub(
+                    r"\[Action \([^)]+\): [^\]]+\]",
+                    lambda _m: action_tag,
+                    cur_prompt,
+                )
+            else:
+                sh["veo_prompt_en"] = f"{cur_prompt} {action_tag}".strip()
             sh["status"] = "pending"
         if new_flow_mode.strip():
             sh["flow_mode"] = new_flow_mode.strip()

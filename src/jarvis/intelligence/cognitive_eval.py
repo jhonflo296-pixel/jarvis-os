@@ -78,11 +78,19 @@ def evaluate_jarvis_cognitive_maturity(
     # 8. OOD Fault-Tolerance & Robustness: unsafe AST rejected + invalid data handled gracefully + resource governor
     ast_rejected = False
     try:
-        run_neuro_symbolic_core(mode="math", args={"expression": "__import__('os').system('echo x')"})
+        ast_probe = run_neuro_symbolic_core(mode="math", args={"expression": "__import__('os').system('echo x')"})
+        ast_rejected = isinstance(ast_probe, dict) and ast_probe.get("ok") is False
     except Exception:
         ast_rejected = True
     ood_clean = detect_fraud_and_anomalies([1.0, 2.0]).get("ok") is False
     scores["ood_fault_tolerance_robustness"] = 100 if (ast_rejected and ood_clean and governor is not None) else 50
+
+    gov_snapshot: dict[str, Any] = {}
+    if governor is not None and hasattr(governor, "snapshot"):
+        try:
+            gov_snapshot = governor.snapshot()
+        except Exception:
+            gov_snapshot = {}
 
     overall = round(sum(scores.values()) / max(1, len(scores)), 1)
     if overall >= 90.0 and n_tools >= 66 and n_roles >= 25:
@@ -99,7 +107,7 @@ def evaluate_jarvis_cognitive_maturity(
         "benchmark_axes": scores,
         "tools_registered": n_tools,
         "multiagent_roles": n_roles,
-        "resource_governor": governor.snapshot() if governor is not None else {},
+        "resource_governor": gov_snapshot,
         "gap_to_level_07_agi": (
             "L07 requiere validación prolongada en tareas abiertas multidiarias y modelos locales cuantizados dedicados en NPU/GPU externa; "
             "L01–L06 operan verificados localmente + nube híbrida en este equipo."

@@ -29,6 +29,23 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def _clean_finite_series(values: Any) -> list[float] | None:
+    if not isinstance(values, (list, tuple)):
+        return None
+    out: list[float] = []
+    for v in values:
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fv):
+            return None
+        out.append(fv)
+    return out
+
+
 def execute_10_step_scientific_cycle(
     *,
     problem: str,
@@ -54,19 +71,39 @@ def execute_10_step_scientific_cycle(
     if not prob_clean:
         return {"ok": False, "error": "Se requiere 'problem' para iniciar el método científico."}
 
+    try:
+        alpha_f = float(alpha)
+        eff_f = float(effect_size_sim)
+        seed_i = int(seed)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Parámetros numéricos inválidos (`alpha`, `effect_size_sim` o `seed`)."}
+    if not math.isfinite(alpha_f) or alpha_f <= 0.0 or alpha_f >= 1.0:
+        return {"ok": False, "error": "El nivel de significancia `alpha` debe ser finito y estar entre 0 y 1."}
+    if not math.isfinite(eff_f):
+        return {"ok": False, "error": "El parámetro `effect_size_sim` debe ser un número finito."}
+
     h0 = redact_secrets(null_hypothesis.strip()) or f"H0: No existe diferencia significativa respecto a '{prob_clean[:80]}'."
     h1 = redact_secrets(alt_hypothesis.strip()) or f"H1: El tratamiento/hipótesis alternativa produce un cambio medible en '{prob_clean[:80]}'."
-    rng = np.random.default_rng(int(seed))
+    rng = np.random.default_rng(max(0, seed_i))
 
-    if control_values and treatment_values and len(control_values) >= 4 and len(treatment_values) >= 4:
-        ctrl = np.asarray(control_values, dtype=np.float64)
-        trt = np.asarray(treatment_values, dtype=np.float64)
+    if control_values is not None or treatment_values is not None:
+        clean_ctrl = _clean_finite_series(control_values)
+        clean_trt = _clean_finite_series(treatment_values)
+        if clean_ctrl is None or clean_trt is None or len(clean_ctrl) < 4 or len(clean_trt) < 4:
+            return {
+                "ok": False,
+                "error": "Los grupos empíricos `control_values` y `treatment_values` deben incluir al menos 4 valores numéricos finitos cada uno.",
+            }
+        ctrl = np.asarray(clean_ctrl, dtype=np.float64)
+        trt = np.asarray(clean_trt, dtype=np.float64)
         exp_mode = "observed_empirical_data"
     else:
-        n_s = max(12, min(5000, int(n_samples)))
-        eff = float(effect_size_sim)
+        try:
+            n_s = max(12, min(5000, int(n_samples)))
+        except (TypeError, ValueError):
+            n_s = 80
         ctrl = rng.normal(loc=0.0, scale=1.0, size=n_s)
-        trt = rng.normal(loc=eff, scale=1.0, size=n_s)
+        trt = rng.normal(loc=eff_f, scale=1.0, size=n_s)
         exp_mode = "monte_carlo_controlled_simulation"
 
     m_c, s_c = float(np.mean(ctrl)), float(np.std(ctrl, ddof=1))
@@ -74,11 +111,16 @@ def execute_10_step_scientific_cycle(
     n_c, n_t = int(ctrl.size), int(trt.size)
     diff_mean = m_t - m_c
 
-    # Welch t-statistic + pooled SD Cohen's d
-    se_diff = max(1e-9, math.sqrt((s_c * s_c) / n_c + (s_t * s_t) / n_t))
-    welch_t = diff_mean / se_diff
-    pooled_sd = max(1e-9, math.sqrt(((n_c - 1) * (s_c**2) + (n_t - 1) * (s_t**2)) / max(1, n_c + n_t - 2)))
-    cohens_d = diff_mean / pooled_sd
+    # Welch t-statistic + pooled SD Cohen's d (guard zero-variance degenerate groups)
+    zero_var = s_c <= 1e-12 and s_t <= 1e-12
+    if zero_var:
+        welch_t = 0.0 if abs(diff_mean) <= 1e-12 else (999.0 if diff_mean > 0 else -999.0)
+        cohens_d = 0.0 if abs(diff_mean) <= 1e-12 else (99.0 if diff_mean > 0 else -99.0)
+    else:
+        se_diff = max(1e-9, math.sqrt((s_c * s_c) / n_c + (s_t * s_t) / n_t))
+        welch_t = diff_mean / se_diff
+        pooled_sd = max(1e-9, math.sqrt(((n_c - 1) * (s_c**2) + (n_t - 1) * (s_t**2)) / max(1, n_c + n_t - 2)))
+        cohens_d = diff_mean / pooled_sd
 
     # Exact Monte Carlo permutation test (1,000 shuffles -> assumption-free two-sided p-value)
     combined = np.concatenate([ctrl, trt])
@@ -98,6 +140,8 @@ def execute_10_step_scientific_cycle(
     ci_lo, ci_hi = [float(x) for x in np.percentile(boot_diffs, [2.5, 97.5])]
 
     biases_and_caveats: list[str] = []
+    if zero_var:
+        biases_and_caveats.append("Varianza cero en ambos grupos: estadísticos paramétricos acotados; interpretar principalmente el p-valor por permutación.")
     if n_c < 30 or n_t < 30:
         biases_and_caveats.append("Tamaño muestral moderado/bajo (<30 por grupo): potencia estadística limitada.")
     if exp_mode == "monte_carlo_controlled_simulation":
@@ -105,11 +149,11 @@ def execute_10_step_scientific_cycle(
     if not biases_and_caveats:
         biases_and_caveats.append("Sin déficit muestral severo; controlar posibles variables confusoras externas.")
 
-    reject_h0 = p_value < float(alpha)
+    reject_h0 = p_value < alpha_f
     decision = (
-        f"RECHAZAR H0 (p={round(p_value, 4)} < {alpha}, Cohen d={round(cohens_d, 3)}): evidencia a favor de H1."
+        f"RECHAZAR H0 (p={round(p_value, 4)} < {alpha_f}, Cohen d={round(cohens_d, 3)}): evidencia a favor de H1."
         if reject_h0
-        else f"NO RECHAZAR H0 (p={round(p_value, 4)} >= {alpha}): evidencia insuficiente para afirmar efecto."
+        else f"NO RECHAZAR H0 (p={round(p_value, 4)} >= {alpha_f}): evidencia insuficiente para afirmar efecto."
     )
     reformulation = (
         "Siguiente paso: replicar fuera de muestra y evaluar análisis de sensibilidad por subgrupos."
@@ -123,7 +167,7 @@ def execute_10_step_scientific_cycle(
             "1_problem": prob_clean,
             "2_prior_knowledge": list(prior_literature or [])[:5],
             "3_hypotheses": {"H0": h0, "H1": h1},
-            "4_design": {"mode": exp_mode, "n_control": n_c, "n_treatment": n_t, "alpha": alpha, "seed": int(seed)},
+            "4_design": {"mode": exp_mode, "n_control": n_c, "n_treatment": n_t, "alpha": alpha_f, "seed": seed_i},
         },
         "steps_5_to_7_analysis": {
             "control": {"n": n_c, "mean": round(m_c, 4), "std": round(s_c, 4), "median": round(float(np.median(ctrl)), 4)},
@@ -165,16 +209,24 @@ def register_scientific_method_tool(
         export_raw = str(args.get("export_report_path") or "").strip()
         safe_export = sandbox.validate(export_raw) if export_raw else None
 
+        try:
+            n_samples_v = int(args.get("n_samples") if args.get("n_samples") is not None else 80)
+            eff_v = float(args.get("effect_size_sim", 0.6))
+            seed_v = int(args.get("seed") if args.get("seed") is not None else 42)
+            alpha_v = float(args.get("alpha") if args.get("alpha") is not None else 0.05)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Parámetros numéricos inválidos para el experimento científico."}
+
         res = execute_10_step_scientific_cycle(
             problem=problem,
             null_hypothesis=str(args.get("null_hypothesis") or ""),
             alt_hypothesis=str(args.get("alt_hypothesis") or ""),
             control_values=args.get("control_values"),
             treatment_values=args.get("treatment_values"),
-            n_samples=int(args.get("n_samples") or 80),
-            effect_size_sim=float(args.get("effect_size_sim", 0.6)),
-            seed=int(args.get("seed") or 42),
-            alpha=float(args.get("alpha") or 0.05),
+            n_samples=n_samples_v,
+            effect_size_sim=eff_v,
+            seed=seed_v,
+            alpha=alpha_v,
             prior_literature=prior,
         )
         if res.get("ok") and learning is not None:

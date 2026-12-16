@@ -69,39 +69,86 @@ DISCIPLINE_FRAMEWORKS: dict[str, dict[str, str]] = {
 }
 
 
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def safe_eval_math_ast(expr: str, variables: dict[str, float] | None = None) -> float:
     """Strictly evaluates numeric math expressions via AST allowlist (never calls Python eval())."""
     clean = (expr or "").replace("^", "**").strip()
     if not clean or len(clean) > 220:
         raise ValueError("Expresión matemática vacía o demasiado larga.")
-    tree = ast.parse(clean, mode="eval")
+    try:
+        tree = ast.parse(clean, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Expresión matemática con sintaxis inválida: {exc.msg}") from exc
     env = dict(_SAFE_CONSTS)
     if variables:
-        env.update({str(k): float(v) for k, v in variables.items()})
+        for k, v in variables.items():
+            fv = _finite_float(v)
+            if fv is None:
+                raise ValueError(f"Valor numérico inválido para la variable '{k}'.")
+            env[str(k)] = fv
 
     def _visit(node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
             return _visit(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            return float(node.value)
+            fv = float(node.value)
+            if not math.isfinite(fv):
+                raise ValueError("Constante numérica no finita no permitida.")
+            return fv
         if isinstance(node, ast.Name):
             if node.id in env:
                 return float(env[node.id])
             raise ValueError(f"Símbolo no permitido: {node.id}")
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-            return float(_UNARY_OPS[type(node.op)](_visit(node.operand)))
+            res_u = float(_UNARY_OPS[type(node.op)](_visit(node.operand)))
+            if not math.isfinite(res_u):
+                raise ValueError("Resultado numérico fuera de rango finito.")
+            return res_u
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            left = _visit(node.left)
             right = _visit(node.right)
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and abs(right) == 0.0:
+                raise ValueError("División por cero en la expresión matemática.")
             if isinstance(node.op, ast.Pow) and abs(right) > 100.0:
                 raise ValueError("Exponente fuera de rango seguro.")
-            return float(_BIN_OPS[type(node.op)](_visit(node.left), right))
+            try:
+                res_b = float(_BIN_OPS[type(node.op)](left, right))
+            except ZeroDivisionError as exc:
+                raise ValueError("División por cero en la expresión matemática.") from exc
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise ValueError(f"Error numérico al evaluar operación: {exc}") from exc
+            if not math.isfinite(res_b):
+                raise ValueError("Resultado numérico fuera de rango finito.")
+            return res_b
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
-            fn = _SAFE_FUNCS[node.func.id]
+            fn_name = node.func.id
+            fn = _SAFE_FUNCS[fn_name]
             args = [_visit(a) for a in node.args]
-            return float(fn(*args))
+            try:
+                if fn_name == "round" and len(args) == 2:
+                    res_c = float(fn(args[0], int(args[1])))
+                else:
+                    res_c = float(fn(*args))
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise ValueError(f"Error de dominio o argumentos en función '{fn_name}': {exc}") from exc
+            if not math.isfinite(res_c):
+                raise ValueError(f"Resultado no finito en función '{fn_name}'.")
+            return res_c
         raise ValueError(f"Nodo AST no permitido en evaluador seguro: {type(node).__name__}")
 
-    return _visit(tree)
+    out = _visit(tree)
+    if not math.isfinite(out):
+        raise ValueError("Resultado numérico no finito.")
+    return out
 
 
 def detect_social_tone(text: str) -> dict[str, Any]:
@@ -165,10 +212,16 @@ def run_neuro_symbolic_core(
     if m == "math":
         expr = str(args.get("expression") or "").strip()
         vars_in = args.get("variables") if isinstance(args.get("variables"), dict) else {}
-        if args.get("quadratic") and isinstance(args.get("quadratic"), (list, tuple)) and len(args["quadratic"]) == 3:
-            a, b, c = [float(x) for x in args["quadratic"]]
+        if args.get("quadratic") is not None:
+            raw_q = args.get("quadratic")
+            if not isinstance(raw_q, (list, tuple)) or len(raw_q) != 3:
+                return {"ok": False, "mode": "math", "error": "Se requieren exactamente 3 coeficientes numéricos `[a, b, c]` para resolver la cuadrática."}
+            parsed_q = [_finite_float(x) for x in raw_q]
+            if any(v is None for v in parsed_q):
+                return {"ok": False, "mode": "math", "error": "Los coeficientes cuadráticos deben ser números finitos."}
+            a, b, c = float(parsed_q[0]), float(parsed_q[1]), float(parsed_q[2])
             if abs(a) < 1e-12:
-                roots = [-c / b] if abs(b) > 1e-12 else []
+                roots = [round(-c / b, 6)] if abs(b) > 1e-12 else []
                 return {"ok": True, "mode": "math", "equation": f"{b}x + {c} = 0", "real_roots": roots}
             disc = b * b - 4.0 * a * c
             if disc >= 0:
@@ -181,11 +234,17 @@ def run_neuro_symbolic_core(
 
         val = safe_eval_math_ast(expr, vars_in)
         res: dict[str, Any] = {"ok": True, "mode": "math", "expression": expr, "result": round(val, 8)}
-        if args.get("integrate_bounds") and len(args["integrate_bounds"]) == 2 and str(args.get("var_name") or "x"):
+        raw_bounds = args.get("integrate_bounds")
+        if raw_bounds is not None:
+            if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 2:
+                return {"ok": False, "mode": "math", "error": "El parámetro `integrate_bounds` debe contener exactamente `[inicio, fin]`."}
+            lo_b = _finite_float(raw_bounds[0])
+            hi_b = _finite_float(raw_bounds[1])
+            if lo_b is None or hi_b is None:
+                return {"ok": False, "mode": "math", "error": "Los límites de integración deben ser números finitos."}
             import numpy as np
 
             v_name = str(args.get("var_name") or "x")
-            lo_b, hi_b = float(args["integrate_bounds"][0]), float(args["integrate_bounds"][1])
             xs = np.linspace(lo_b, hi_b, 201)
             ys = np.array([safe_eval_math_ast(expr, {**vars_in, v_name: float(xv)}) for xv in xs], dtype=np.float64)
             trap = float(np.trapezoid(ys, xs) if hasattr(np, "trapezoid") else np.trapz(ys, xs))
@@ -193,9 +252,14 @@ def run_neuro_symbolic_core(
         return res
 
     if m == "bayes":
-        prior = max(1e-6, min(1.0 - 1e-6, float(args.get("prior_h", 0.5))))
-        p_e_h = max(0.0, min(1.0, float(args.get("likelihood_e_given_h", 0.8))))
-        p_e_not_h = max(0.0, min(1.0, float(args.get("likelihood_e_given_not_h", 0.2))))
+        prior_raw = _finite_float(args.get("prior_h", 0.5))
+        lh_raw = _finite_float(args.get("likelihood_e_given_h", 0.8))
+        lnh_raw = _finite_float(args.get("likelihood_e_given_not_h", 0.2))
+        if prior_raw is None or lh_raw is None or lnh_raw is None:
+            return {"ok": False, "mode": "bayes", "error": "Los parámetros bayesianos deben ser números finitos."}
+        prior = max(1e-6, min(1.0 - 1e-6, prior_raw))
+        p_e_h = max(0.0, min(1.0, lh_raw))
+        p_e_not_h = max(0.0, min(1.0, lnh_raw))
         denom = p_e_h * prior + p_e_not_h * (1.0 - prior)
         posterior = (p_e_h * prior / denom) if denom > 1e-12 else prior
         bf = (p_e_h / p_e_not_h) if p_e_not_h > 1e-9 else float("inf")
@@ -209,8 +273,11 @@ def run_neuro_symbolic_core(
         }
 
     if m == "logic":
-        premises = [str(p).strip() for p in (args.get("premises") or []) if str(p).strip()]
-        facts = {str(k).strip().lower(): bool(v) for k, v in (args.get("facts") or {}).items()}
+        raw_prem = args.get("premises")
+        prem_list = [raw_prem] if isinstance(raw_prem, str) else (raw_prem if isinstance(raw_prem, list) else [])
+        premises = [str(p).strip() for p in prem_list if p is not None and str(p).strip()]
+        raw_facts = args.get("facts")
+        facts = {str(k).strip().lower(): bool(v) for k, v in (raw_facts if isinstance(raw_facts, dict) else {}).items()}
         target_prop = str(args.get("conclusion") or "").strip().lower()
         derived = dict(facts)
         contradictions: list[str] = []
@@ -259,9 +326,14 @@ def run_neuro_symbolic_core(
     if m == "temporal":
         start_s = str(args.get("start_date") or "").strip()
         end_s = str(args.get("end_date") or "").strip()
-        d1 = datetime.fromisoformat(start_s)
-        d2 = datetime.fromisoformat(end_s)
-        delta = d2 - d1
+        if not start_s or not end_s:
+            return {"ok": False, "mode": "temporal", "error": "Se requieren fechas ISO válidas en 'start_date' y 'end_date'."}
+        try:
+            d1 = datetime.fromisoformat(start_s)
+            d2 = datetime.fromisoformat(end_s)
+            delta = d2 - d1
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "mode": "temporal", "error": f"Fechas temporales inválidas o incompatibles: {exc}"}
         return {
             "ok": True,
             "mode": "temporal",
@@ -273,19 +345,33 @@ def run_neuro_symbolic_core(
         }
 
     if m == "spatial":
-        p1 = [float(x) for x in (args.get("point_a") or [0, 0])]
-        p2 = [float(x) for x in (args.get("point_b") or [0, 0])]
+        raw_a = args.get("point_a")
+        raw_b = args.get("point_b")
+        pts_a = raw_a if isinstance(raw_a, (list, tuple)) else [0, 0]
+        pts_b = raw_b if isinstance(raw_b, (list, tuple)) else [0, 0]
+        p1_opt = [_finite_float(x) for x in pts_a]
+        p2_opt = [_finite_float(x) for x in pts_b]
+        if not p1_opt or not p2_opt or any(v is None for v in p1_opt) or any(v is None for v in p2_opt):
+            return {"ok": False, "mode": "spatial", "error": "Las coordenadas `point_a` y `point_b` deben ser listas no vacías de números finitos."}
+        p1 = [float(v) for v in p1_opt]
+        p2 = [float(v) for v in p2_opt]
         dims = min(len(p1), len(p2))
         dist = math.sqrt(sum((p1[i] - p2[i]) ** 2 for i in range(dims)))
         overlap = None
         box_a = args.get("box_a")
         box_b = args.get("box_b")
-        if box_a and box_b and len(box_a) == 4 and len(box_b) == 4:
+        if box_a is not None or box_b is not None:
+            if not isinstance(box_a, (list, tuple)) or not isinstance(box_b, (list, tuple)) or len(box_a) != 4 or len(box_b) != 4:
+                return {"ok": False, "mode": "spatial", "error": "Las cajas `box_a` y `box_b` deben tener 4 coordenadas `[x1, y1, x2, y2]`."}
+            ba = [_finite_float(x) for x in box_a]
+            bb = [_finite_float(x) for x in box_b]
+            if any(v is None for v in ba) or any(v is None for v in bb):
+                return {"ok": False, "mode": "spatial", "error": "Las coordenadas de `box_a` y `box_b` deben ser números finitos."}
             overlap = not (
-                float(box_a[2]) < float(box_b[0])
-                or float(box_a[0]) > float(box_b[2])
-                or float(box_a[3]) < float(box_b[1])
-                or float(box_a[1]) > float(box_b[3])
+                float(ba[2]) < float(bb[0])
+                or float(ba[0]) > float(bb[2])
+                or float(ba[3]) < float(bb[1])
+                or float(ba[1]) > float(bb[3])
             )
         return {
             "ok": True,
@@ -296,7 +382,11 @@ def run_neuro_symbolic_core(
 
     if m == "audit_hallucination":
         candidate = str(args.get("candidate_text") or "").strip()
-        evidence_list = [str(e) for e in (args.get("evidence_texts") or []) if str(e).strip()]
+        if not candidate:
+            return {"ok": False, "mode": "audit_hallucination", "error": "Se requiere 'candidate_text' no vacío para auditar alucinaciones."}
+        raw_ev = args.get("evidence_texts")
+        ev_iter = [raw_ev] if isinstance(raw_ev, str) else (raw_ev if isinstance(raw_ev, list) else [])
+        evidence_list = [str(e) for e in ev_iter if e is not None and str(e).strip()]
         if rag_retriever is not None and candidate:
             try:
                 for h in rag_retriever.search(candidate[:200], top_k=3):

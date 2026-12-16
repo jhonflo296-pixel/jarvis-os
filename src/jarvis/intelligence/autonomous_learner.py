@@ -211,6 +211,15 @@ def _extract_key_principles(sources: list[dict[str, Any]], fallback_insight: str
     return principles[:max_items]
 
 
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        if isinstance(value, bool) or value is None:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _score_source_relevance(query: str, title: str, snippet: str) -> float:
     """Scores a fetched background source by query term coverage and information density."""
     q_tokens = {t for t in re.findall(r"[^\W_]{3,}", (query or "").lower(), flags=re.UNICODE)}
@@ -340,7 +349,7 @@ class AutonomousWebLearner:
             return ""
 
     def select_topics(self, topic_hint: str = "", max_topics: int = 2) -> list[dict[str, str]]:
-        k = max(1, min(3, int(max_topics or 2)))
+        k = max(1, min(3, _safe_int(max_topics, 2)))
         hint = (topic_hint or "").strip()
         if hint:
             dom = "finanzas" if any(w in hint.lower() for w in ("trad", "btc", "mercad", "finan", "inver", "cvar")) else "general"
@@ -501,7 +510,7 @@ class AutonomousWebLearner:
             return []
         collected: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
-        limit = max(1, min(5, int(max_sources)))
+        limit = max(1, min(5, _safe_int(max_sources, 3)))
 
         def _append(source_type: str, title: str, url: str, raw_snippet: str) -> None:
             if len(collected) >= limit or not url or url in seen_urls:
@@ -670,8 +679,10 @@ class AutonomousWebLearner:
             query = item["query"]
 
             raw_sources: list[dict[str, Any]] = []
-            if source_overrides is not None:
+            if isinstance(source_overrides, list):
                 for ov in source_overrides[:4]:
+                    if not isinstance(ov, dict):
+                        continue
                     u = str(ov.get("url") or "https://example.org/override")
                     t = str(ov.get("title") or t_name)
                     raw_txt = str(ov.get("snippet") or ov.get("text") or "")
@@ -830,13 +841,21 @@ def register_autonomous_learner_tool(
 
     def handler(args: dict[str, Any]) -> dict[str, Any]:
         act = str(args.get("action") or "investigate").strip().lower()
+        max_t = _safe_int(args.get("max_topics"), 2)
         if act == "propose" or bool(args.get("propose_only", False)):
             return learner.propose_topics(
                 topic_hint=str(args.get("topic_hint") or ""),
-                max_topics=int(args.get("max_topics") or 2),
+                max_topics=max_t,
             )
         if act == "reject":
             return learner.reject_pending_topics(reason=str(args.get("reason") or ""))
+        if act not in ("investigate", "approve"):
+            return {
+                "ok": False,
+                "action": act,
+                "browser_opened": False,
+                "error": f"Acción de aprendizaje autónomo no soportada: '{act}'. Usa 'propose', 'approve', 'reject' o 'investigate'.",
+            }
         hint = str(args.get("topic_hint") or "")
         if act == "approve" and not hint.strip():
             pending = learner.get_pending_proposals()
@@ -846,10 +865,10 @@ def register_autonomous_learner_tool(
             learner._pending_proposals.clear()
         return learner.learn_autonomously(
             topic_hint=hint,
-            max_topics=int(args.get("max_topics") or 2),
+            max_topics=max_t,
             use_web=bool(args.get("use_web", True)),
             dry_run=bool(args.get("dry_run", False)),
-            source_overrides=args.get("source_overrides"),
+            source_overrides=args.get("source_overrides") if isinstance(args.get("source_overrides"), list) else None,
         )
 
     def verify(_args: dict[str, Any], out: Any) -> VerificationResult:

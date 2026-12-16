@@ -1,6 +1,7 @@
 """Cognitive Reasoning Engine: non-authorized anticipation, Monte Carlo simulation, creative alternatives, cross-domain transfer validation, and tool contract checks."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -8,6 +9,36 @@ import numpy as np
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.memory.indexing import fold_accents
 from jarvis.tools.registry import InMemoryToolRegistry
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if x is not None and str(x).strip()]
+    return []
 
 _PYTHON_TYPES: dict[str, type | tuple[type, ...]] = {
     "str": str,
@@ -34,17 +65,19 @@ class CognitiveReasoningEngine:
         *,
         feedback_stats: dict[str, tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
-        ctx = context or {}
+        ctx = context if isinstance(context, dict) else {}
         app = fold_accents(str(ctx.get("active_app") or ""))
         title = fold_accents(str(ctx.get("active_title") or ""))
-        goals = fold_accents(" ".join(str(g) for g in (ctx.get("recent_goals") or [])))
-        errors = fold_accents(" ".join(str(e) for e in (ctx.get("recent_errors") or [])))
-        cpu_pct = float(ctx.get("cpu_pct") or 0.0)
-        ram_pct = float(ctx.get("ram_pct") or 0.0)
-        fb = feedback_stats or {}
+        goals = fold_accents(" ".join(_as_str_list(ctx.get("recent_goals"))))
+        errors = fold_accents(" ".join(_as_str_list(ctx.get("recent_errors"))))
+        cpu_pct = max(0.0, min(100.0, _safe_float(ctx.get("cpu_pct"), 0.0)))
+        ram_pct = max(0.0, min(100.0, _safe_float(ctx.get("ram_pct"), 0.0)))
+        fb = feedback_stats if isinstance(feedback_stats, dict) else {}
 
         def _calibrated_score(prop_id: str, base_rel: float, base_conf: float) -> tuple[float, float]:
-            acc, total = fb.get(prop_id, (0, 0))
+            raw_acc, raw_tot = fb.get(prop_id, (0, 0))
+            total = max(0, _safe_int(raw_tot, 0))
+            acc = max(0, min(total, _safe_int(raw_acc, 0)))
             if total > 0:
                 # Beta-Binomial Bayesian posterior centered at prior 0.5 (alpha=2, beta=2)
                 posterior = (acc + 2.0) / (total + 4.0)
@@ -149,11 +182,18 @@ class CognitiveReasoningEngine:
         trials: int = 200,
         seed: int = 42,
     ) -> dict[str, Any]:
-        base = {str(k): float(v) for k, v in (baseline_metrics or {"success_prob": 0.85, "cost": 10.0}).items()}
-        base_score = float(base.get("score", base.get("success_prob", 0.85) * 100.0))
-        factors = [r for r in (risk_factors or []) if isinstance(r, dict)]
-        n_trials = max(20, min(2000, int(trials)))
-        rng = np.random.default_rng(int(seed))
+        raw_base = baseline_metrics if isinstance(baseline_metrics, dict) and baseline_metrics else {"success_prob": 0.85, "cost": 10.0}
+        base: dict[str, float] = {}
+        for k, v in raw_base.items():
+            fv = _safe_float(v, float("nan"))
+            if math.isfinite(fv):
+                base[str(k)] = fv
+        if not base:
+            base = {"success_prob": 0.85, "cost": 10.0}
+        base_score = _safe_float(base.get("score"), _safe_float(base.get("success_prob"), 0.85) * 100.0)
+        factors = [r for r in (risk_factors if isinstance(risk_factors, list) else []) if isinstance(r, dict)]
+        n_trials = max(20, min(2000, _safe_int(trials, 200)))
+        rng = np.random.default_rng(max(0, _safe_int(seed, 42)))
 
         sim_scores = base_score + rng.normal(0.0, 2.5, size=n_trials)
         sim_costs = np.zeros(n_trials, dtype=np.float64)
@@ -161,9 +201,9 @@ class CognitiveReasoningEngine:
 
         if factors:
             names = [str(f.get("name") or f"risk_{i}") for i, f in enumerate(factors)]
-            probs = np.array([max(0.0, min(1.0, float(f.get("probability", 0.15)))) for f in factors], dtype=np.float64)
-            impacts = np.array([base_score * float(f.get("impact_pct", -15.0)) / 100.0 for f in factors], dtype=np.float64)
-            cost_deltas = np.array([float(f.get("cost_delta", 0.0)) for f in factors], dtype=np.float64)
+            probs = np.array([max(0.0, min(1.0, _safe_float(f.get("probability", 0.15), 0.15))) for f in factors], dtype=np.float64)
+            impacts = np.array([base_score * _safe_float(f.get("impact_pct", -15.0), -15.0) / 100.0 for f in factors], dtype=np.float64)
+            cost_deltas = np.array([_safe_float(f.get("cost_delta", 0.0), 0.0) for f in factors], dtype=np.float64)
 
             hits = rng.random(size=(n_trials, len(factors))) < probs
             sim_scores = sim_scores + np.sum(hits * impacts, axis=1)
@@ -215,7 +255,7 @@ class CognitiveReasoningEngine:
         prob = (problem or "").strip()
         if not prob:
             return {"ok": False, "error": "Se requiere describir el problema."}
-        cons = [str(c).strip() for c in (constraints or []) if str(c).strip()]
+        cons = _as_str_list(constraints)
         strict_safety = any(w in " ".join(cons).lower() for w in ("segur", "sin riesgo", "produccion", "producción", "financ", "critico", "crítico"))
 
         specs = [
@@ -270,7 +310,7 @@ class CognitiveReasoningEngine:
         src = (source_domain or "").strip().lower()
         tgt = (target_domain or "").strip().lower()
         pat = (pattern or "").strip()
-        cons = [str(c).strip().lower() for c in (target_constraints or []) if str(c).strip()]
+        cons = [c.lower() for c in _as_str_list(target_constraints)]
 
         conflicts: list[str] = []
         adaptations: list[str] = []
@@ -332,11 +372,13 @@ class CognitiveReasoningEngine:
                     errors.append(f"{label}: tipo desconocido '{expected_t}' para '{key}'.")
                     continue
                 val = sample[key]
-                # En Python bool es subclase de int; evitar falso positivo int==bool
-                if t_norm in ("int", "integer") and isinstance(val, bool):
-                    errors.append(f"{label}: '{key}' recibió bool cuando esperaba int.")
+                # En Python bool es subclase de int; evitar falso positivo bool como int/float/number
+                if t_norm in ("int", "integer", "float", "number") and isinstance(val, bool):
+                    errors.append(f"{label}: '{key}' recibió bool cuando esperaba {expected_t}.")
                 elif not isinstance(val, py_t):
                     errors.append(f"{label}: '{key}' recibió {type(val).__name__} cuando esperaba {expected_t}.")
+                elif t_norm in ("float", "number") and not math.isfinite(float(val)):
+                    errors.append(f"{label}: '{key}' recibió un número no finito ({val}).")
 
         _check("input", input_schema, sample_input if isinstance(sample_input, dict) else {})
         _check("output", output_schema, sample_output if isinstance(sample_output, dict) else {})
@@ -364,10 +406,10 @@ def register_cognitive_engine_tools(registry: InMemoryToolRegistry) -> Cognitive
     def simulate_tool(args: dict[str, Any]) -> dict[str, Any]:
         return engine.simulate_scenario(
             action_name=str(args.get("action_name") or "accion_propuesta"),
-            baseline_metrics=args.get("baseline_metrics"),
-            risk_factors=args.get("risk_factors"),
-            trials=int(args.get("trials") or 200),
-            seed=int(args.get("seed") or 42),
+            baseline_metrics=args.get("baseline_metrics") if isinstance(args.get("baseline_metrics"), dict) else None,
+            risk_factors=args.get("risk_factors") if isinstance(args.get("risk_factors"), list) else None,
+            trials=_safe_int(args.get("trials"), 200),
+            seed=_safe_int(args.get("seed"), 42),
         )
 
     def compare_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -388,10 +430,10 @@ def register_cognitive_engine_tools(registry: InMemoryToolRegistry) -> Cognitive
     def contract_tool(args: dict[str, Any]) -> dict[str, Any]:
         return engine.validate_tool_contract(
             tool_name=str(args.get("tool_name") or "custom_tool"),
-            input_schema=dict(args.get("input_schema") or {}),
-            output_schema=dict(args.get("output_schema") or {}),
-            sample_input=dict(args.get("sample_input") or {}),
-            sample_output=dict(args.get("sample_output") or {}),
+            input_schema=dict(args["input_schema"]) if isinstance(args.get("input_schema"), dict) else {},
+            output_schema=dict(args["output_schema"]) if isinstance(args.get("output_schema"), dict) else {},
+            sample_input=dict(args["sample_input"]) if isinstance(args.get("sample_input"), dict) else {},
+            sample_output=dict(args["sample_output"]) if isinstance(args.get("sample_output"), dict) else {},
             requested_risk=str(args.get("requested_risk") or "R2"),
         )
 

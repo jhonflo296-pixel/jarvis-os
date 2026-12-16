@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -46,8 +47,15 @@ def inspect_window_uia_tree(window_hint: str = "", max_controls: int = 35) -> di
     Uses Windows UI Automation (`System.Windows.Automation`) via fixed parameterized script (no model-generated code)
     to extract semantic UI controls (`Name`, `AutomationId`, `ControlType`, `BoundingRectangle`).
     """
-    safe_hint = window_hint.replace("'", "")[:60]
+    if os.name != "nt":
+        return {"found": False, "controls": []}
+    safe_hint = re.sub(r"[\r\n\x00`'\[\]\*\?]", "", str(window_hint or ""))[:60]
+    try:
+        limit_val = max(1, min(100, int(max_controls)))
+    except (TypeError, ValueError):
+        limit_val = 35
     ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
@@ -63,7 +71,7 @@ if (-not $targetWin) {{
 }}
 $ctrls = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 $list = @()
-$limit = {int(max_controls)}
+$limit = {limit_val}
 foreach ($c in $ctrls) {{
     if ($list.Count -ge $limit) {{ break }}
     $rect = $c.Current.BoundingRectangle
@@ -77,21 +85,26 @@ foreach ($c in $ctrls) {{
 }}
 @{{ found = $true; window_title = $targetWin.Current.Name; controls = $list }} | ConvertTo-Json -Depth 5
 """
-    if os.name != "nt":
-        return {"found": False, "controls": []}
-    p = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=8,
-        creationflags=CREATE_NO_WINDOW,
-    )
     try:
-        return json.loads(p.stdout or "{}")
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return {"found": False, "controls": [], "timeout": True, "error": "Tiempo de espera agotado al inspeccionar UIA."}
+    except OSError as exc:
+        return {"found": False, "controls": [], "error": f"Error lanzando PowerShell UIA: {type(exc).__name__}"}
+
+    try:
+        parsed = json.loads(p.stdout or "{}")
+        return parsed if isinstance(parsed, dict) else {"found": False, "controls": []}
     except Exception:
-        return {"found": False, "raw": (p.stdout or "")[:500]}
+        return {"found": False, "controls": [], "raw": (p.stdout or "")[:500]}
 
 
 def register_windows_tools(
@@ -103,9 +116,13 @@ def register_windows_tools(
     permission_checker: Callable[[str], bool] | None = None,
 ) -> None:
     allowed_set = {a.lower() for a in allowed_applications}
+    norm_protected = {p.lower() for p in protected_processes}
+    protected_stems = {p[:-4] if p.endswith(".exe") else p for p in norm_protected}
 
     def open_application(args: dict[str, Any]) -> dict[str, Any]:
         raw = str(args.get("app") or "").strip().lower()
+        if not raw:
+            raise ValueError("Debes indicar el nombre de la aplicación a abrir.")
         target = APP_ALIASES.get(raw, raw)
         exe_name = Path(target).name.lower()
         dynamically_allowed = bool(
@@ -127,9 +144,12 @@ def register_windows_tools(
                 time.sleep(0.35)
                 found_pid = 0
                 for p in psutil.process_iter(["pid", "name"]):
-                    if (p.info.get("name") or "").lower() == exe_name:
-                        found_pid = int(p.info["pid"])
-                        break
+                    try:
+                        if (p.info.get("name") or "").lower() == exe_name:
+                            found_pid = int(p.info["pid"])
+                            break
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        continue
                 return {
                     "app": raw,
                     "executable": target,
@@ -149,9 +169,16 @@ def register_windows_tools(
             return VerificationResult(verified=False, strategy="pid_exists")
         pid = int(out.get("pid") or 0)
         exe = Path(str(out.get("executable") or "")).stem.lower()
-        pid_live = psutil.pid_exists(pid)
-        # Note: Windows UWP apps (e.g. calc.exe) hand off to ApplicationFrameHost/CalculatorApp
-        proc_found = pid_live or any(exe in (p.info.get("name") or "").lower() for p in psutil.process_iter(["name"]))
+        pid_live = pid > 0 and psutil.pid_exists(pid)
+        proc_found = pid_live
+        if not proc_found and exe:
+            for p in psutil.process_iter(["name"]):
+                try:
+                    if exe in str(p.info.get("name") or "").lower():
+                        proc_found = True
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
         return VerificationResult(
             verified=bool(proc_found),
             strategy="psutil_pid_or_process_table",
@@ -166,7 +193,7 @@ def register_windows_tools(
                 mi = p.info.get("memory_info")
                 rss_mb = round(mi.rss / (1024 * 1024), 1) if mi else 0.0
                 procs.append({"pid": p.info["pid"], "name": p.info["name"], "ram_mb": rss_mb})
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
         procs.sort(key=lambda x: x["ram_mb"], reverse=True)
         return {"processes": procs[:limit]}
@@ -176,19 +203,39 @@ def register_windows_tools(
         return VerificationResult(verified=ok, strategy="process_count", evidence={"count": len((out or {}).get("processes", []))})
 
     def terminate_process(args: dict[str, Any]) -> dict[str, Any]:
-        pid = int(args.get("pid") or 0)
-        pname = str(args.get("process_name") or "").lower()
-        if not pid:
-            raise ValueError("Se requiere PID válido")
-        proc = psutil.Process(pid)
-        actual_name = proc.name().lower()
-        if actual_name in protected_processes or pname in protected_processes:
-            raise PermissionError(f"Proceso crítico protegido: {actual_name}")
-        proc.terminate()
         try:
-            proc.wait(timeout=3.0)
-        except psutil.TimeoutExpired:
-            proc.kill()
+            pid = int(args.get("pid") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("Se requiere PID válido") from None
+        pname = str(args.get("process_name") or "").strip().lower()
+        p_stem = pname[:-4] if pname.endswith(".exe") else pname
+        if pid <= 0:
+            raise ValueError("Se requiere PID válido")
+        if pid <= 4 or pid in (os.getpid(), os.getppid()):
+            raise PermissionError(f"Proceso crítico del sistema o del propio agente protegido: PID {pid}")
+        if pname in norm_protected or (p_stem and p_stem in protected_stems):
+            raise PermissionError(f"Proceso crítico protegido: {pname}")
+        try:
+            proc = psutil.Process(pid)
+            actual_name = proc.name().lower()
+        except psutil.NoSuchProcess:
+            raise ValueError(f"El proceso con PID {pid} no existe o ya finalizó.") from None
+        except psutil.AccessDenied:
+            raise PermissionError(f"Acceso denegado por Windows al proceso protegido PID {pid}.") from None
+        actual_stem = actual_name[:-4] if actual_name.endswith(".exe") else actual_name
+        if actual_name in norm_protected or actual_stem in protected_stems:
+            raise PermissionError(f"Proceso crítico protegido: {actual_name}")
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        except psutil.AccessDenied:
+            raise PermissionError(f"Windows bloqueó el cierre del proceso protegido: {actual_name}") from None
+        except psutil.NoSuchProcess:
+            pass
         return {"terminated_pid": pid, "name": actual_name, "alive_after": psutil.pid_exists(pid)}
 
     def verify_terminate(_args: dict[str, Any], out: Any) -> VerificationResult:
@@ -204,16 +251,21 @@ def register_windows_tools(
         return VerificationResult(verified=ok, strategy="uia_controls_found", evidence={"controls_count": len((out or {}).get("controls", []))})
 
     def get_active_window(_args: dict[str, Any]) -> dict[str, Any]:
-        u = ctypes.windll.user32
-        hwnd = u.GetForegroundWindow()
-        title = ""
-        if hwnd:
-            ln = u.GetWindowTextLengthW(hwnd)
-            if ln > 0:
-                buf = ctypes.create_unicode_buffer(ln + 1)
-                u.GetWindowTextW(hwnd, buf, ln + 1)
-                title = buf.value
-        return {"hwnd": int(hwnd), "title": title}
+        if os.name != "nt":
+            return {"hwnd": 0, "title": ""}
+        try:
+            u = ctypes.windll.user32
+            hwnd = u.GetForegroundWindow()
+            title = ""
+            if hwnd:
+                ln = u.GetWindowTextLengthW(hwnd)
+                if ln > 0:
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    u.GetWindowTextW(hwnd, buf, ln + 1)
+                    title = buf.value
+            return {"hwnd": int(hwnd), "title": title}
+        except Exception:
+            return {"hwnd": 0, "title": ""}
 
     registry.register(
         ToolSpec(

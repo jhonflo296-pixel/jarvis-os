@@ -4,7 +4,8 @@ import re
 import time
 from typing import Any
 
-from jarvis.core.contracts import MemoryRecord, RiskLevel, ToolSpec, VerificationResult
+from jarvis.core.contracts import MemoryRecord, RiskLevel, ToolSpec, VerificationResult, new_id, utc_now
+from jarvis.memory.indexing import fold_accents, tokenize_normalized
 from jarvis.observability.logging import redact_secrets
 from jarvis.tools.registry import InMemoryToolRegistry
 
@@ -35,7 +36,10 @@ class MemoryLifecycleEngine:
 
     def graph_query(self, query: str, *, limit: int = 8) -> dict[str, Any]:
         q_clean = redact_secrets((query or "").strip())
-        tokens = set(re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean.lower()))
+        safe_limit = max(1, min(50, int(limit)))
+        tokens = set(tokenize_normalized(q_clean, drop_stopwords=True))
+        if not tokens and q_clean:
+            tokens = set(re.findall(r"[a-z0-9_]{2,}", fold_accents(q_clean)))
 
         graph_nodes: list[str] = []
         graph_edges: list[dict[str, Any]] = []
@@ -43,7 +47,7 @@ class MemoryLifecycleEngine:
             try:
                 g = self.world_model._ensure_graph()
                 for edge in g.get("causal_edges") or []:
-                    blob = f"{edge.get('cause', '')} {edge.get('effect', '')} {edge.get('domain', '')}".lower()
+                    blob = fold_accents(f"{edge.get('cause', '')} {edge.get('effect', '')} {edge.get('domain', '')}")
                     if not tokens or any(t in blob for t in tokens):
                         graph_edges.append(edge)
                         graph_nodes.extend([str(edge.get("cause") or ""), str(edge.get("effect") or "")])
@@ -58,14 +62,31 @@ class MemoryLifecycleEngine:
                 "confidence": m.confidence,
                 "source": m.source,
             }
-            for m in self.store.query_memory(q_clean, limit=limit)
+            for m in self.store.query_memory(q_clean, limit=safe_limit)
         ]
 
         rag_hits: list[dict[str, Any]] = []
         if self.retriever is not None and q_clean:
             try:
-                for h in self.retriever.search(q_clean, top_k=min(5, limit)):
-                    rag_hits.append({"source": h.source_path, "score": round(h.score, 4), "snippet": h.snippet[:200]})
+                search_res = self.retriever.search(q_clean, top_k=min(5, safe_limit))
+                raw_hits = search_res.get("hits") if isinstance(search_res, dict) else search_res
+                for h in raw_hits or []:
+                    if isinstance(h, dict):
+                        rag_hits.append(
+                            {
+                                "source": str(h.get("path") or h.get("source") or ""),
+                                "score": round(float(h.get("score") or 0.0), 4),
+                                "snippet": str(h.get("text") or h.get("snippet") or "")[:200],
+                            }
+                        )
+                    else:
+                        rag_hits.append(
+                            {
+                                "source": str(getattr(h, "source_path", "")),
+                                "score": round(float(getattr(h, "score", 0.0)), 4),
+                                "snippet": str(getattr(h, "snippet", ""))[:200],
+                            }
+                        )
             except Exception:
                 pass
 
@@ -94,7 +115,7 @@ class MemoryLifecycleEngine:
         clean = redact_secrets((event_summary or "").strip())
         if not clean:
             return {"ok": False, "error": "Se requiere 'event_summary' para el registro autobiográfico."}
-        key = f"autobio:{int(time.time())}"
+        key = f"autobio:{int(time.time())}_{new_id('ab')[3:9]}"
         rec = MemoryRecord(
             layer="autobiographical",
             key=key,
@@ -185,7 +206,7 @@ class MemoryLifecycleEngine:
         }
 
     def prune_stale(self, *, min_confidence: float = 0.25) -> dict[str, Any]:
-        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        now_iso = utc_now().isoformat()
         thresh = max(0.0, min(0.95, float(min_confidence)))
         with self.store._lock:
             cur = self.store.conn.execute(

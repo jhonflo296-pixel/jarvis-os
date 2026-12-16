@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -38,31 +39,48 @@ def register_coding_tools(
             if not k.startswith("COV_CORE") and not k.startswith("PYTEST_")
         }
         clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        p = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            env=clean_env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=25,
-            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        return {
-            "command": " ".join(cmd),
-            "cwd": str(repo),
-            "exit_code": p.returncode,
-            "passed": p.returncode == 0,
-            "stdout": (p.stdout or "")[-4000:],
-            "stderr": (p.stderr or "")[-2000:],
-            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
+        clean_env["PYTHONIOENCODING"] = "utf-8"
+        clean_env["PYTHONUTF8"] = "1"
+        try:
+            p = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                env=clean_env,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=25,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            return {
+                "command": " ".join(cmd),
+                "cwd": str(repo),
+                "exit_code": p.returncode,
+                "passed": p.returncode == 0,
+                "stdout": (p.stdout or "")[-4000:],
+                "stderr": (p.stderr or "")[-2000:],
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+        except subprocess.TimeoutExpired as exc:
+            out_s = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else "")
+            err_s = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else "")
+            return {
+                "command": " ".join(cmd),
+                "cwd": str(repo),
+                "exit_code": -1,
+                "passed": False,
+                "timeout": True,
+                "stdout": out_s[-4000:],
+                "stderr": (err_s or "Tiempo de espera agotado ejecutando pytest (25s).")[-2000:],
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
 
     def verify_checks(_args: dict[str, Any], out: Any) -> VerificationResult:
-        ok = isinstance(out, dict) and "exit_code" in out
+        ok = isinstance(out, dict) and "exit_code" in out and not bool(out.get("timeout"))
         return VerificationResult(
             verified=ok,
             strategy="pytest_exit_code",
@@ -74,13 +92,18 @@ def register_coding_tools(
         )
 
     def patch_file_diff(args: dict[str, Any]) -> dict[str, Any]:
-        target = sandbox.validate(str(args.get("path") or ""), require_exists=True)
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Debes indicar la ruta del archivo a parchear.")
+        target = sandbox.validate(raw_path, require_exists=True)
+        if not target.is_file():
+            raise IsADirectoryError(f"La ruta no es un archivo regular: {target}")
         old_snippet = str(args.get("target") or "")
         new_snippet = str(args.get("replacement") or "")
         if not old_snippet:
             raise ValueError("El fragmento `target` no puede estar vacío.")
 
-        original = target.read_text(encoding="utf-8")
+        original = target.read_bytes().decode("utf-8")
         if old_snippet not in original:
             raise ValueError("El fragmento `target` no coincide con el contenido actual (posible cambio externo).")
 
@@ -97,9 +120,17 @@ def register_coding_tools(
         backup = versions_dir / f"{target.name}.{stamp}.codebak"
         shutil.copy2(target, backup)
 
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(updated, encoding="utf-8")
-        os.replace(tmp, target)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(updated.encode("utf-8"))
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return {"path": str(target), "diff": diff, "backup_path": str(backup)}
 
     def verify_patch(args: dict[str, Any], out: Any) -> VerificationResult:

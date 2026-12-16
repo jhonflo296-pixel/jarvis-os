@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 from jarvis.core.contracts import (
@@ -419,9 +420,46 @@ class MissionOrchestrator:
         self.self_improver = self_improver
         self._tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
+        self._latency_ms: deque[float] = deque(maxlen=120)
+        self._wave_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="jarvis-wave")
         self._bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-bg")
         self._bg_futures: list[concurrent.futures.Future[Any]] = []
         self._bg_lock = threading.Lock()
+
+    def _get_or_create_token(self, task_id: str) -> CancellationToken:
+        with self._lock:
+            return self._tokens.setdefault(task_id, CancellationToken())
+
+    def _release_token(self, task_id: str) -> None:
+        with self._lock:
+            self._tokens.pop(task_id, None)
+
+    def _record_latency(self, bucket: str, started_at: float) -> float:
+        elapsed_ms = round(max(0.0, (time.perf_counter() - started_at) * 1000.0), 2)
+        if bucket == "orchestrator.mission":
+            with self._lock:
+                self._latency_ms.append(elapsed_ms)
+        metrics = getattr(self.executor, "metrics", None)
+        if metrics is not None:
+            try:
+                metrics.record_latency(bucket, elapsed_ms)
+            except Exception:
+                pass
+        return elapsed_ms
+
+    def latency_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            vals = sorted(self._latency_ms)
+        if not vals:
+            return {"count": 0, "avg_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0}
+        p50 = vals[max(0, min(len(vals) - 1, (len(vals) - 1) // 2))]
+        p95 = vals[max(0, min(len(vals) - 1, int(len(vals) * 0.95) - 1))]
+        return {
+            "count": len(vals),
+            "avg_ms": round(sum(vals) / len(vals), 2),
+            "p50_ms": round(p50, 2),
+            "p95_ms": round(p95, 2),
+        }
 
     def _record_mission_dialogue(self, req: UserRequest, response_text: str) -> None:
         if self.store is None or req.source in ("voice", "bench"):
@@ -436,7 +474,13 @@ class MissionOrchestrator:
             pass
 
     def _schedule_post_mission(self, task: TaskState) -> None:
-        if self.learning is None and self.hermes is None and self.self_improver is None:
+        if (
+            self.learning is None
+            and self.hermes is None
+            and self.world_model is None
+            and self.adaptive_learner is None
+            and self.self_improver is None
+        ):
             return
         snap = task.model_copy(deep=True)
 
@@ -494,10 +538,11 @@ class MissionOrchestrator:
 
     def shutdown(self) -> None:
         self.flush_background(timeout=5.0)
-        try:
-            self._bg_pool.shutdown(wait=True, cancel_futures=False)
-        except Exception:
-            pass
+        for pool in (self._wave_pool, self._bg_pool):
+            try:
+                pool.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
 
     def _persist(self, task: TaskState) -> None:
         task.updated_at = utc_now()
@@ -574,29 +619,26 @@ class MissionOrchestrator:
             )
         return None
 
-    def run_mission(
+    def _handle_stop_request(self, req: UserRequest) -> TaskState:
+        res = self.stop_all()
+        t = TaskState(
+            correlation_id=req.correlation_id,
+            source=req.source,
+            scope=req.scope,
+            goal=req.text,
+            mode=req.mode,
+            status=TaskStatus.CANCELLED,
+            cancelled=True,
+            response_text=f"Detenido de inmediato. Tareas canceladas: {res['cancelled_tasks']}.",
+        )
+        self._persist(t)
+        return t
+
+    def _resolve_voice_repair(
         self,
         req: UserRequest,
-        *,
-        approval_id: str | None = None,
-        existing_task: TaskState | None = None,
-    ) -> TaskState:
-        # Handle STOP intent directly
-        if req.text.strip().lower() in ("detente", "para", "stop", "cancela", "cancelar"):
-            res = self.stop_all()
-            t = TaskState(
-                correlation_id=req.correlation_id,
-                source=req.source,
-                scope=req.scope,
-                goal=req.text,
-                mode=req.mode,
-                status=TaskStatus.CANCELLED,
-                cancelled=True,
-                response_text=f"Detenido de inmediato. Tareas canceladas: {res['cancelled_tasks']}.",
-            )
-            self._persist(t)
-            return t
-
+        existing_task: TaskState | None,
+    ) -> tuple[str, str, TaskState | None, Any]:
         repair_note = ""
         effective_goal = req.text
         v_sub = getattr(self, "voice", None)
@@ -616,11 +658,380 @@ class MissionOrchestrator:
                 )
                 self._persist(q_task)
                 self._record_mission_dialogue(req, q_task.response_text)
-                return q_task
+                return effective_goal, repair_note, q_task, ledger
             if rep.get("effective_text"):
                 effective_goal = str(rep["effective_text"])
             if rep.get("repaired"):
                 repair_note = str(rep.get("acknowledgment_prefix") or "").strip()
+        return effective_goal, repair_note, None, ledger
+
+    def _collect_planning_context(self, req: UserRequest, task: TaskState) -> tuple[Any, dict[str, Any]]:
+        facts = self.perceive_world()
+        intent = self.planner.classify_intent(task.goal)
+        learned_hints = self.learning.recall_for_prompt(task.goal, limit=4) if self.learning is not None else []
+        hermes_skills = self.hermes.progressive_disclosure_index(limit=12) if self.hermes is not None else []
+        user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
+        recent_conv = self.store.format_recent_dialogue_context(limit=10) if self.store is not None else ""
+        wm_hints = self.world_model.compact_prompt_summary(limit=5) if self.world_model is not None else []
+        ctx = {
+            "mode": req.mode.value,
+            "facts": facts,
+            "learned_knowledge": learned_hints,
+            "world_model": wm_hints,
+            "hermes_skills_index": hermes_skills,
+            "user_profile": user_profile,
+            "recent_conversation": recent_conv,
+        }
+        return intent, ctx
+
+    def _run_conversational_turn(
+        self,
+        req: UserRequest,
+        task: TaskState,
+        plan_ctx: dict[str, Any],
+        started_at: float,
+    ) -> TaskState:
+        t_conv = time.perf_counter()
+        wm_hints = list(plan_ctx.get("world_model") or [])
+        recent_conv = str(plan_ctx.get("recent_conversation") or "")
+        wm_ctx = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_hints)) if wm_hints else ""
+        web_ctx = ""
+        use_google_search = False
+        if (
+            not self.router.offline_only
+            and req.sensitivity.value != "private"
+            and _should_verify_question_online(req.text)
+        ):
+            use_google_search = True
+            try:
+                w_res = _web_search_fast_http(req.text, max_results=5, timeout_s=4.0)
+                hits = list(w_res.get("results") or [])
+                if hits:
+                    raw_snips = "\n".join(
+                        f"- {h.get('title', '')} ({h.get('url', '')}): {h.get('snippet', '')}"
+                        for h in hits[:5]
+                    )
+                    web_ctx = "\nEVIDENCIA WEB VERIFICADA EN TIEMPO REAL:\n" + PromptInjectionGuard.wrap_untrusted(
+                        "web_search", raw_snips
+                    )
+            except Exception:
+                pass
+
+        conv_prompt = (
+            f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}{web_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
+            if (recent_conv or wm_ctx or web_ctx)
+            else req.text
+        )
+        reply = self.router.route_and_generate(
+            conv_prompt,
+            sensitivity=req.sensitivity,
+            enable_web_search=use_google_search,
+            system=(
+                "Eres NOVA, agente autónomo con criterio propio, razonamiento causal profundo, meta-evaluación reflexiva "
+                "y comprensión práctica y humana del contexto en español. "
+                "REGLA DE VERIFICACIÓN WEB OBLIGATORIA: Antes de responder cualquier pregunta factual, técnica, de actualidad "
+                "o sobre si algo existe, consulta primero Google Search y la evidencia web verificada. "
+                "PROHIBIDO responder de memoria 'eso no existe' o inventar y luego disculparte sin haber buscado primero en la web. "
+                "Cuando te pidan opinión, consejo o decisión, toma postura clara en primera persona; "
+                "PROHIBIDO responder 'como inteligencia artificial no puedo dar opiniones'. No inventes ejecuciones de herramientas."
+            ),
+        )
+        task.status = TaskStatus.SUCCEEDED
+        task.response_text = str(reply.get("text") or "Operando en modo conversación local.")
+        self._persist(task)
+        self._record_mission_dialogue(req, task.response_text)
+        self._release_token(task.task_id)
+        self._record_latency("orchestrator.conversation", t_conv)
+        self._record_latency("orchestrator.mission", started_at)
+        return task
+
+    @staticmethod
+    def _register_ledger_steps(ledger: Any, all_steps: list[Any], effective_goal: str) -> dict[str, str]:
+        ledger_ids: dict[str, str] = {}
+        if ledger is None:
+            return ledger_ids
+        for st in all_steps:
+            if st.tool_name in ("open_or_focus_app", "open_application"):
+                targ = str(st.arguments.get("app_name") or st.arguments.get("app") or "").strip()
+                verb_guess = "abre la carpeta" if "carpeta" in effective_goal.lower() else "abre"
+                entry = ledger.register_command(
+                    raw_text=effective_goal,
+                    verb=verb_guess,
+                    target=targ,
+                    tool_name=st.tool_name,
+                    status="executing",
+                )
+                ledger_ids[st.step_id] = str(entry["command_id"])
+        return ledger_ids
+
+    @staticmethod
+    def _compute_step_retry_backoff(retry_index: int) -> float:
+        return min(0.25, 0.03 * (2 ** max(0, int(retry_index) - 1)))
+
+    def _execute_step_with_retry(
+        self,
+        step: Any,
+        task: TaskState,
+        req: UserRequest,
+        cur_approval: str | None,
+        tok: CancellationToken,
+        retry_state: dict[str, int],
+        retry_lock: threading.Lock,
+    ) -> tuple[Any, Any, Any]:
+        res, pause_status, apr_req = self.executor.execute_step(
+            task_id=task.task_id,
+            step_id=step.step_id,
+            correlation_id=task.correlation_id,
+            tool_name=step.tool_name,
+            arguments=step.arguments,
+            mode=req.mode,
+            approval_id=cur_approval,
+            resource_key=step.resource_key,
+            idempotency_key=step.idempotency_key,
+            cancel_token=tok,
+        )
+        max_retries = int(task.plan.max_retries) if task.plan is not None else 2
+        while (
+            not res.ok
+            and not tok.is_cancelled()
+            and pause_status not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED)
+            and res.error
+            and res.error.recoverable
+        ):
+            retry_idx = 0
+            with retry_lock:
+                if retry_state["used"] < max_retries:
+                    retry_state["used"] += 1
+                    retry_idx = retry_state["used"]
+            if retry_idx <= 0:
+                break
+            time.sleep(self._compute_step_retry_backoff(retry_idx))
+            if tok.is_cancelled():
+                break
+            res, pause_status, apr_req = self.executor.execute_step(
+                task_id=task.task_id,
+                step_id=step.step_id,
+                correlation_id=task.correlation_id,
+                tool_name=step.tool_name,
+                arguments=step.arguments,
+                mode=req.mode,
+                approval_id=cur_approval,
+                resource_key=step.resource_key,
+                cancel_token=tok,
+            )
+        return res, pause_status, apr_req
+
+    def _execute_ready_wave(
+        self,
+        runnable: list[Any],
+        task: TaskState,
+        req: UserRequest,
+        approval_id: str | None,
+        tok: CancellationToken,
+        retry_state: dict[str, int],
+        retry_lock: threading.Lock,
+    ) -> tuple[list[Any], list[tuple[Any, Any, Any]], str | None]:
+        if len(runnable) == 1 or approval_id is not None:
+            wave = [runnable[0]]
+            wave[0].status = TaskStatus.RUNNING
+            outcomes = [
+                self._execute_step_with_retry(wave[0], task, req, approval_id, tok, retry_state, retry_lock)
+            ]
+            return wave, outcomes, None  # single-use approval consumed
+
+        max_wave = 6
+        if self.governor is not None:
+            try:
+                max_wave = max(1, min(6, int(self.governor.recommend_execution_tier()["max_concurrent_workers"])))
+            except Exception:
+                max_wave = 2
+        wave = runnable[:max_wave]
+        for s in wave:
+            s.status = TaskStatus.RUNNING
+        if max_wave == 1:
+            outcomes = [
+                self._execute_step_with_retry(wave[0], task, req, None, tok, retry_state, retry_lock)
+            ]
+        else:
+            try:
+                futs = [
+                    self._wave_pool.submit(
+                        self._execute_step_with_retry, s, task, req, None, tok, retry_state, retry_lock
+                    )
+                    for s in wave
+                ]
+                outcomes = [f.result() for f in futs]
+            except RuntimeError:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_wave, len(wave))) as pool:
+                    futs = [
+                        pool.submit(
+                            self._execute_step_with_retry, s, task, req, None, tok, retry_state, retry_lock
+                        )
+                        for s in wave
+                    ]
+                    outcomes = [f.result() for f in futs]
+        return wave, outcomes, approval_id
+
+    def _apply_wave_outcomes(
+        self,
+        wave: list[Any],
+        outcomes: list[tuple[Any, Any, Any]],
+        task: TaskState,
+        req: UserRequest,
+        tok: CancellationToken,
+        ledger: Any,
+        ledger_ids: dict[str, str],
+        started_at: float,
+    ) -> TaskState | None:
+        recovered_outcomes: list[tuple[Any, Any, Any]] = []
+        for s, outcome in zip(wave, outcomes):
+            res, ps, apr = outcome
+            if not res.ok and ps not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED):
+                fb = self._try_robust_fallback(s, res, task)
+                if fb is not None and fb[0].ok:
+                    res, ps, apr = fb
+            recovered_outcomes.append((res, ps, apr))
+
+        for s, (res, _ps, _apr) in zip(wave, recovered_outcomes):
+            task.step_results[s.step_id] = res.model_dump(mode="json")
+            task.evidence.append(summarize_step_evidence(s.step_id, res))
+            if res.ok:
+                s.status = TaskStatus.SUCCEEDED
+                task.completed_steps.append(s.step_id)
+                if ledger is not None and s.step_id in ledger_ids:
+                    done_targ = str(res.output.get("app") or "") if isinstance(res.output, dict) else ""
+                    ledger.mark_status(ledger_ids[s.step_id], "completed", target=done_targ or None)
+
+        for s, (res, pause_status, apr_req) in zip(wave, recovered_outcomes):
+            if pause_status == TaskStatus.AWAITING_APPROVAL:
+                task.status = TaskStatus.AWAITING_APPROVAL
+                task.pending_approval = apr_req
+                s.status = TaskStatus.AWAITING_APPROVAL
+                task.response_text = f"Se requiere autorización ({apr_req.risk_level.value}) para '{s.tool_name}': {apr_req.reason}"
+                self._persist(task)
+                return task
+            if pause_status == TaskStatus.CANCELLED or tok.is_cancelled():
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
+                s.status = TaskStatus.CANCELLED
+                task.response_text = "Misión cancelada mediante STOP."
+                self._persist(task)
+                self._release_token(task.task_id)
+                self._record_latency("orchestrator.mission", started_at)
+                return task
+            if not res.ok:
+                s.status = TaskStatus.FAILED
+                task.status = TaskStatus.FAILED
+                task.error = res.error
+                task.response_text = f"Falló el paso '{s.title}': {res.error.message if res.error else 'Error desconocido'}"
+                self._persist(task)
+                self._record_mission_dialogue(req, task.response_text)
+                self._schedule_post_mission(task)
+                self._release_token(task.task_id)
+                self._record_latency("orchestrator.mission", started_at)
+                return task
+        return None
+
+    def _finalize_mission_success(
+        self,
+        req: UserRequest,
+        task: TaskState,
+        repair_note: str,
+        started_at: float,
+    ) -> TaskState:
+        task.status = TaskStatus.SUCCEEDED
+        verified_count = sum(1 for e in task.evidence if e.get("verified"))
+        total_steps = len(task.plan.steps) if task.plan is not None else len(task.completed_steps)
+        base_msg = (
+            f"Misión completada: {len(task.completed_steps)}/{total_steps} pasos ejecutados "
+            f"({verified_count} verificados con evidencia real)."
+        )
+        summary = _format_mission_results(task)
+        core_reply = f"{base_msg}\n{summary}" if summary else base_msg
+        task.response_text = f"{repair_note}\n{core_reply}" if repair_note else core_reply
+        self._persist(task)
+        self._record_mission_dialogue(req, task.response_text)
+        self._schedule_post_mission(task)
+        self._release_token(task.task_id)
+        self._record_latency("orchestrator.mission", started_at)
+        self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
+        return task
+
+    def _execute_dag_waves(
+        self,
+        req: UserRequest,
+        task: TaskState,
+        tok: CancellationToken,
+        approval_id: str | None,
+        ledger: Any,
+        effective_goal: str,
+        started_at: float,
+    ) -> TaskState | None:
+        task.status = TaskStatus.RUNNING
+        self._persist(task)
+
+        retry_state = {"used": 0}
+        retry_lock = threading.Lock()
+        all_steps = list(task.plan.steps) if task.plan is not None else []
+        ledger_ids = self._register_ledger_steps(ledger, all_steps, effective_goal)
+
+        while len(task.completed_steps) < len(all_steps):
+            if tok.is_cancelled():
+                task.status = TaskStatus.CANCELLED
+                task.cancelled = True
+                self._persist(task)
+                self._release_token(task.task_id)
+                return task
+
+            completed_set = set(task.completed_steps)
+            ready = [
+                s
+                for s in all_steps
+                if s.step_id not in completed_set and all(d in completed_set for d in s.depends_on)
+            ]
+            if not ready:
+                pending_names = [s.title for s in all_steps if s.step_id not in completed_set]
+                task.status = TaskStatus.FAILED
+                task.response_text = f"Dependencias no satisfechas para pasos pendientes: {pending_names}"
+                self._persist(task)
+                self._release_token(task.task_id)
+                self._record_latency("orchestrator.mission", started_at)
+                return task
+
+            for s in ready:
+                if not s.tool_name:
+                    s.status = TaskStatus.SUCCEEDED
+                    task.completed_steps.append(s.step_id)
+            runnable = [s for s in ready if s.tool_name]
+            if not runnable:
+                continue
+
+            wave, outcomes, approval_id = self._execute_ready_wave(
+                runnable, task, req, approval_id, tok, retry_state, retry_lock
+            )
+            halted = self._apply_wave_outcomes(
+                wave, outcomes, task, req, tok, ledger, ledger_ids, started_at
+            )
+            if halted is not None:
+                return halted
+        return None
+
+    def run_mission(
+        self,
+        req: UserRequest,
+        *,
+        approval_id: str | None = None,
+        existing_task: TaskState | None = None,
+    ) -> TaskState:
+        started_at = time.perf_counter()
+
+        # Handle STOP intent directly
+        if req.text.strip().lower() in ("detente", "para", "stop", "cancela", "cancelar"):
+            return self._handle_stop_request(req)
+
+        effective_goal, repair_note, clarif_task, ledger = self._resolve_voice_repair(req, existing_task)
+        if clarif_task is not None:
+            return clarif_task
 
         # Interrupt current active mission safely if a new urgent mission arrives
         paused = self.session.pause_active_for_interrupt()
@@ -636,262 +1047,45 @@ class MissionOrchestrator:
             status=TaskStatus.PLANNING,
         )
         self.session.push_objective(task)
-        tok = self._tokens.setdefault(task.task_id, CancellationToken())
+        tok = self._get_or_create_token(task.task_id)
         self._persist(task)
         self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
 
-        facts = self.perceive_world()
-        intent = self.planner.classify_intent(task.goal)
-        learned_hints = self.learning.recall_for_prompt(task.goal, limit=4) if self.learning is not None else []
-        hermes_skills = self.hermes.progressive_disclosure_index(limit=12) if self.hermes is not None else []
-        user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
-        recent_conv = self.store.format_recent_dialogue_context(limit=10) if self.store is not None else ""
-        wm_hints = self.world_model.compact_prompt_summary(limit=5) if self.world_model is not None else []
-
+        t_plan = time.perf_counter()
+        plan_ctx: dict[str, Any] | None = None
+        intent: Any = None
+        if task.plan is None and type(self.planner).build_plan is CognitivePlanner.build_plan:
+            fast_plan = self.planner.try_fast_build_plan(task.task_id, task.goal)
+            if fast_plan is not None:
+                self.perceive_world()
+                task.plan = fast_plan
         if task.plan is None:
+            intent, plan_ctx = self._collect_planning_context(req, task)
             task.plan = self.planner.build_plan(
                 task.task_id,
                 task.goal,
-                {
-                    "mode": req.mode.value,
-                    "facts": facts,
-                    "learned_knowledge": learned_hints,
-                    "world_model": wm_hints,
-                    "hermes_skills_index": hermes_skills,
-                    "user_profile": user_profile,
-                    "recent_conversation": recent_conv,
-                },
+                plan_ctx,
                 sensitivity=req.sensitivity,
             )
+        self._record_latency("orchestrator.plan", t_plan)
 
         if tok.is_cancelled():
             task.status = TaskStatus.CANCELLED
             task.cancelled = True
             self._persist(task)
+            self._release_token(task.task_id)
             return task
 
-        if not task.plan.steps or not intent.requires_tools and len(task.plan.steps) == 0:
-            # Pure conversational turn with human-like world comprehension + web-first factual verification
-            wm_ctx = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_hints)) if wm_hints else ""
-            web_ctx = ""
-            use_google_search = False
-            if (
-                not self.router.offline_only
-                and req.sensitivity.value != "private"
-                and _should_verify_question_online(req.text)
-            ):
-                use_google_search = True
-                try:
-                    w_res = _web_search_fast_http(req.text, max_results=5, timeout_s=4.0)
-                    hits = list(w_res.get("results") or [])
-                    if hits:
-                        raw_snips = "\n".join(
-                            f"- {h.get('title', '')} ({h.get('url', '')}): {h.get('snippet', '')}"
-                            for h in hits[:5]
-                        )
-                        web_ctx = "\nEVIDENCIA WEB VERIFICADA EN TIEMPO REAL:\n" + PromptInjectionGuard.wrap_untrusted(
-                            "web_search", raw_snips
-                        )
-                except Exception:
-                    pass
+        if not task.plan.steps or (intent is not None and not intent.requires_tools and len(task.plan.steps) == 0):
+            if plan_ctx is None:
+                _intent, plan_ctx = self._collect_planning_context(req, task)
+            return self._run_conversational_turn(req, task, plan_ctx, started_at)
 
-            conv_prompt = (
-                f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}{web_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
-                if (recent_conv or wm_ctx or web_ctx)
-                else req.text
-            )
-            reply = self.router.route_and_generate(
-                conv_prompt,
-                sensitivity=req.sensitivity,
-                enable_web_search=use_google_search,
-                system=(
-                    "Eres NOVA, agente autónomo con criterio propio, razonamiento causal profundo, meta-evaluación reflexiva "
-                    "y comprensión práctica y humana del contexto en español. "
-                    "REGLA DE VERIFICACIÓN WEB OBLIGATORIA: Antes de responder cualquier pregunta factual, técnica, de actualidad "
-                    "o sobre si algo existe, consulta primero Google Search y la evidencia web verificada. "
-                    "PROHIBIDO responder de memoria 'eso no existe' o inventar y luego disculparte sin haber buscado primero en la web. "
-                    "Cuando te pidan opinión, consejo o decisión, toma postura clara en primera persona; "
-                    "PROHIBIDO responder 'como inteligencia artificial no puedo dar opiniones'. No inventes ejecuciones de herramientas."
-                ),
-            )
-            task.status = TaskStatus.SUCCEEDED
-            task.response_text = str(reply.get("text") or "Operando en modo conversación local.")
-            self._persist(task)
-            self._record_mission_dialogue(req, task.response_text)
-            return task
+        halted = self._execute_dag_waves(req, task, tok, approval_id, ledger, effective_goal, started_at)
+        if halted is not None:
+            return halted
 
-        task.status = TaskStatus.RUNNING
-        self._persist(task)
-
-        # Execute DAG in topological parallel waves respecting dependencies
-        retries_used = 0
-        retry_lock = threading.Lock()
-        all_steps = list(task.plan.steps)
-
-        ledger_ids: dict[str, str] = {}
-        if ledger is not None:
-            for st in all_steps:
-                if st.tool_name in ("open_or_focus_app", "open_application"):
-                    targ = str(st.arguments.get("app_name") or st.arguments.get("app") or "").strip()
-                    verb_guess = "abre la carpeta" if "carpeta" in effective_goal.lower() else "abre"
-                    entry = ledger.register_command(
-                        raw_text=effective_goal,
-                        verb=verb_guess,
-                        target=targ,
-                        tool_name=st.tool_name,
-                        status="executing",
-                    )
-                    ledger_ids[st.step_id] = str(entry["command_id"])
-
-        def _exec_step_with_retry(step: Any, cur_approval: str | None) -> tuple[Any, Any, Any]:
-            res, pause_status, apr_req = self.executor.execute_step(
-                task_id=task.task_id,
-                step_id=step.step_id,
-                correlation_id=task.correlation_id,
-                tool_name=step.tool_name,
-                arguments=step.arguments,
-                mode=req.mode,
-                approval_id=cur_approval,
-                resource_key=step.resource_key,
-                idempotency_key=step.idempotency_key,
-                cancel_token=tok,
-            )
-            if (
-                not res.ok
-                and pause_status not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED)
-                and res.error
-                and res.error.recoverable
-            ):
-                do_retry = False
-                with retry_lock:
-                    nonlocal retries_used
-                    if retries_used < task.plan.max_retries:
-                        retries_used += 1
-                        do_retry = True
-                if do_retry:
-                    time.sleep(0.03)
-                    return self.executor.execute_step(
-                        task_id=task.task_id,
-                        step_id=step.step_id,
-                        correlation_id=task.correlation_id,
-                        tool_name=step.tool_name,
-                        arguments=step.arguments,
-                        mode=req.mode,
-                        approval_id=cur_approval,
-                        resource_key=step.resource_key,
-                        cancel_token=tok,
-                    )
-            return res, pause_status, apr_req
-
-        while len(task.completed_steps) < len(all_steps):
-            if tok.is_cancelled():
-                task.status = TaskStatus.CANCELLED
-                task.cancelled = True
-                self._persist(task)
-                return task
-
-            completed_set = set(task.completed_steps)
-            ready = [
-                s
-                for s in all_steps
-                if s.step_id not in completed_set and all(d in completed_set for d in s.depends_on)
-            ]
-            if not ready:
-                pending_names = [s.title for s in all_steps if s.step_id not in completed_set]
-                task.status = TaskStatus.FAILED
-                task.response_text = f"Dependencias no satisfechas para pasos pendientes: {pending_names}"
-                self._persist(task)
-                return task
-
-            noop_steps = [s for s in ready if not s.tool_name]
-            for s in noop_steps:
-                s.status = TaskStatus.SUCCEEDED
-                task.completed_steps.append(s.step_id)
-            runnable = [s for s in ready if s.tool_name]
-            if not runnable:
-                continue
-
-            if len(runnable) == 1 or approval_id is not None:
-                wave = [runnable[0]]
-                wave[0].status = TaskStatus.RUNNING
-                outcomes = [_exec_step_with_retry(wave[0], approval_id)]
-                approval_id = None  # single-use approval consumed
-            else:
-                max_wave = 6
-                if self.governor is not None:
-                    try:
-                        max_wave = max(1, min(6, int(self.governor.recommend_execution_tier()["max_concurrent_workers"])))
-                    except Exception:
-                        max_wave = 2
-                wave = runnable[:max_wave]
-                for s in wave:
-                    s.status = TaskStatus.RUNNING
-                if max_wave == 1:
-                    outcomes = [_exec_step_with_retry(wave[0], None)]
-                else:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_wave, len(wave))) as pool:
-                        futs = [pool.submit(_exec_step_with_retry, s, None) for s in wave]
-                        outcomes = [f.result() for f in futs]
-
-            recovered_outcomes: list[tuple[Any, Any, Any]] = []
-            for s, outcome in zip(wave, outcomes):
-                res, ps, apr = outcome
-                if not res.ok and ps not in (TaskStatus.AWAITING_APPROVAL, TaskStatus.CANCELLED):
-                    fb = self._try_robust_fallback(s, res, task)
-                    if fb is not None and fb[0].ok:
-                        res, ps, apr = fb
-                recovered_outcomes.append((res, ps, apr))
-            outcomes = recovered_outcomes
-
-            for s, (res, _ps, _apr) in zip(wave, outcomes):
-                task.step_results[s.step_id] = res.model_dump(mode="json")
-                task.evidence.append(summarize_step_evidence(s.step_id, res))
-                if res.ok:
-                    s.status = TaskStatus.SUCCEEDED
-                    task.completed_steps.append(s.step_id)
-                    if ledger is not None and s.step_id in ledger_ids:
-                        done_targ = str(res.output.get("app") or "") if isinstance(res.output, dict) else ""
-                        ledger.mark_status(ledger_ids[s.step_id], "completed", target=done_targ or None)
-
-            for s, (res, pause_status, apr_req) in zip(wave, outcomes):
-                if pause_status == TaskStatus.AWAITING_APPROVAL:
-                    task.status = TaskStatus.AWAITING_APPROVAL
-                    task.pending_approval = apr_req
-                    s.status = TaskStatus.AWAITING_APPROVAL
-                    task.response_text = f"Se requiere autorización ({apr_req.risk_level.value}) para '{s.tool_name}': {apr_req.reason}"
-                    self._persist(task)
-                    return task
-                if pause_status == TaskStatus.CANCELLED or tok.is_cancelled():
-                    task.status = TaskStatus.CANCELLED
-                    task.cancelled = True
-                    s.status = TaskStatus.CANCELLED
-                    task.response_text = "Misión cancelada mediante STOP."
-                    self._persist(task)
-                    return task
-                if not res.ok:
-                    s.status = TaskStatus.FAILED
-                    task.status = TaskStatus.FAILED
-                    task.error = res.error
-                    task.response_text = f"Falló el paso '{s.title}': {res.error.message if res.error else 'Error desconocido'}"
-                    self._persist(task)
-                    self._record_mission_dialogue(req, task.response_text)
-                    self._schedule_post_mission(task)
-                    return task
-
-        task.status = TaskStatus.SUCCEEDED
-        verified_count = sum(1 for e in task.evidence if e.get("verified"))
-        base_msg = (
-            f"Misión completada: {len(task.completed_steps)}/{len(task.plan.steps)} pasos ejecutados "
-            f"({verified_count} verificados con evidencia real)."
-        )
-        summary = _format_mission_results(task)
-        core_reply = f"{base_msg}\n{summary}" if summary else base_msg
-        task.response_text = f"{repair_note}\n{core_reply}" if repair_note else core_reply
-        self._persist(task)
-        self._record_mission_dialogue(req, task.response_text)
-        self._schedule_post_mission(task)
-        self.event_bus.publish("task.updated", {"task_id": task.task_id, "status": task.status.value})
-        return task
+        return self._finalize_mission_success(req, task, repair_note, started_at)
 
     async def run_mission_async(
         self,

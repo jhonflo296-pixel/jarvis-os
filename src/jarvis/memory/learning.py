@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -53,13 +54,27 @@ def _strip_accents(text: str) -> str:
 def _slugify(text: str, max_len: int = 44) -> str:
     ascii_low = _strip_accents(text).lower()
     slug = re.sub(r"[^a-z0-9]+", "_", ascii_low).strip("_")
-    return (slug[:max_len].strip("_")) or f"nota_{int(time.time())}"
+    if not slug:
+        return f"nota_{int(time.time())}"
+    if len(slug) <= max_len:
+        return slug
+    digest = hashlib.blake2b(slug.encode("utf-8"), digest_size=4).hexdigest()
+    prefix_budget = max(1, max_len - len(digest) - 1)
+    prefix = slug[:prefix_budget].strip("_")
+    return f"{prefix}_{digest}" if prefix else digest[:max_len]
+
+
+def _matches_category_token(low: str, tok: str) -> bool:
+    clean_tok = tok.strip()
+    if len(clean_tok) <= 4 and " " not in clean_tok:
+        return bool(re.search(rf"\b{re.escape(clean_tok)}\b", low))
+    return tok in low
 
 
 def infer_learning_category(text: str) -> str:
     low = _strip_accents(text).lower()
     for category, tokens in _CATEGORY_KEYWORDS:
-        if any(tok in low for tok in tokens):
+        if any(_matches_category_token(low, tok) for tok in tokens):
             return category
     return "general"
 
@@ -115,6 +130,7 @@ class ContinuousLearningEngine:
         self.ingestion = ingestion
         self.retriever = retriever
         self.knowledge_dir = knowledge_dir or _resolve_knowledge_dir(ingestion.sandbox)
+        self._write_lock = threading.RLock()
 
     def learn(
         self,
@@ -144,58 +160,59 @@ class ContinuousLearningEngine:
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
         nb_path = self.knowledge_dir / f"{_slugify(cat, 24)}.md"
 
-        with self.store._lock:
-            existing_mem = self.store.conn.execute(
-                "SELECT content FROM memories WHERE layer = ? AND key = ? ORDER BY updated_at DESC LIMIT 1",
-                (layer, mem_key),
-            ).fetchone()
-        if existing_mem is not None and str(existing_mem["content"]) == stored_value and nb_path.exists():
-            return {
-                "ok": True,
-                "topic": clean_topic,
-                "category": cat,
-                "layer": layer,
-                "memory_key": mem_key,
-                "contradictions": [],
-                "notebook_path": str(nb_path),
-                "rag_status": "unchanged",
-                "learned_preview": stored_value[:200],
-            }
+        with self._write_lock:
+            with self.store._lock:
+                existing_mem = self.store.conn.execute(
+                    "SELECT content FROM memories WHERE layer = ? AND key = ? ORDER BY updated_at DESC LIMIT 1",
+                    (layer, mem_key),
+                ).fetchone()
+            if existing_mem is not None and str(existing_mem["content"]) == stored_value and nb_path.exists():
+                return {
+                    "ok": True,
+                    "topic": clean_topic,
+                    "category": cat,
+                    "layer": layer,
+                    "memory_key": mem_key,
+                    "contradictions": [],
+                    "notebook_path": str(nb_path),
+                    "rag_status": "unchanged",
+                    "learned_preview": stored_value[:200],
+                }
 
-        rec = MemoryRecord(
-            layer=layer,
-            key=mem_key,
-            content=stored_value,
-            source=source,
-            confidence=max(0.1, min(1.0, float(confidence))),
-            is_fact=True,
-            project_id=f"knowledge_{cat}",
-            acl="owner",
-        )
-        contradictions = self.store.put_memory(rec)
+            rec = MemoryRecord(
+                layer=layer,
+                key=mem_key,
+                content=stored_value,
+                source=source,
+                confidence=max(0.1, min(1.0, float(confidence))),
+                is_fact=True,
+                project_id=f"knowledge_{cat}",
+                acl="owner",
+            )
+            contradictions = self.store.put_memory(rec)
 
-        entry_body = f"## {clean_topic}\n- **Fecha**: {time.strftime('%Y-%m-%d %H:%M')}\n- **Fuente**: {source}\n- **Conocimiento**: {clean_knowledge}{tag_line}\n\n"
-        if not nb_path.exists():
-            header = f"# Base de Conocimiento Aprendido: {cat}\n\n"
-            nb_path.write_bytes((header + entry_body).encode("utf-8"))
-            rag_res = self.ingestion.ingest_file(nb_path, acl="owner", project_id=f"knowledge_{cat}")
-        else:
-            existing_bytes = nb_path.read_bytes()
-            existing_text = existing_bytes.decode("utf-8", errors="replace")
-            if clean_knowledge not in existing_text:
-                appended_bytes = entry_body.encode("utf-8")
-                with nb_path.open("ab") as fh:
-                    fh.write(appended_bytes)
-                full_sha = hashlib.sha256(redact_secrets((existing_text + entry_body)).encode("utf-8")).hexdigest()
-                rag_res = self.ingestion.ingest_incremental_append(
-                    nb_path,
-                    entry_body,
-                    full_text_sha256=full_sha,
-                    acl="owner",
-                    project_id=f"knowledge_{cat}",
-                )
+            entry_body = f"## {clean_topic}\n- **Fecha**: {time.strftime('%Y-%m-%d %H:%M')}\n- **Fuente**: {source}\n- **Conocimiento**: {clean_knowledge}{tag_line}\n\n"
+            if not nb_path.exists():
+                header = f"# Base de Conocimiento Aprendido: {cat}\n\n"
+                nb_path.write_bytes((header + entry_body).encode("utf-8"))
+                rag_res = self.ingestion.ingest_file(nb_path, acl="owner", project_id=f"knowledge_{cat}")
             else:
-                rag_res = {"ok": True, "status": "unchanged"}
+                existing_bytes = nb_path.read_bytes()
+                existing_text = existing_bytes.decode("utf-8", errors="replace")
+                if clean_knowledge not in existing_text:
+                    appended_bytes = entry_body.encode("utf-8")
+                    with nb_path.open("ab") as fh:
+                        fh.write(appended_bytes)
+                    full_sha = hashlib.sha256(redact_secrets((existing_text + entry_body)).encode("utf-8")).hexdigest()
+                    rag_res = self.ingestion.ingest_incremental_append(
+                        nb_path,
+                        entry_body,
+                        full_text_sha256=full_sha,
+                        acl="owner",
+                        project_id=f"knowledge_{cat}",
+                    )
+                else:
+                    rag_res = {"ok": True, "status": "unchanged"}
 
         return {
             "ok": True,
@@ -211,8 +228,9 @@ class ContinuousLearningEngine:
 
     def recall(self, query: str = "", *, category: str | None = None, top_k: int = 6) -> dict[str, Any]:
         q_clean = (query or "").strip()
-        all_learned = self.store.query_memory("", limit=300)
+        safe_top_k = max(1, min(100, int(top_k)))
         cat_prefix = f"learn:{category.strip().lower()}:" if category and category.strip() else "learn:"
+        all_learned = self.store.query_memories_by_prefix(cat_prefix, limit=500)
         norm_tokens = tokenize_normalized(q_clean, drop_stopwords=True) if q_clean else []
         if not norm_tokens and q_clean:
             norm_tokens = [fold_accents(t).lower() for t in re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean)]
@@ -264,8 +282,8 @@ class ContinuousLearningEngine:
                 },
             ))
 
-        if q_clean and len(scored_lessons) < top_k:
-            for m in self.store.query_memory(q_clean, limit=max(4, top_k)):
+        if q_clean and len(scored_lessons) < safe_top_k:
+            for m in self.store.query_memory(q_clean, limit=max(4, safe_top_k)):
                 if m.key in seen_keys:
                     continue
                 if category and category.strip():
@@ -286,11 +304,11 @@ class ContinuousLearningEngine:
                 ))
 
         scored_lessons.sort(key=lambda x: x[0], reverse=True)
-        lessons = [item for _s, item in scored_lessons[: max(1, int(top_k))]]
+        lessons = [item for _s, item in scored_lessons[:safe_top_k]]
 
         rag_hits: list[dict[str, Any]] = []
         if q_clean:
-            rag_res = self.retriever.search(q_clean, top_k=max(1, int(top_k)))
+            rag_res = self.retriever.search(q_clean, top_k=safe_top_k)
             rag_hits = [
                 {
                     "path": h.get("path"),
@@ -299,10 +317,11 @@ class ContinuousLearningEngine:
                 }
                 for h in (rag_res.get("hits") or [])
                 if "knowledge" in str(h.get("path") or "").lower() or float(h.get("score") or 0) >= 0.08
-            ][:top_k]
+            ][:safe_top_k]
 
         if not lessons and not rag_hits and not norm_tokens:
             # Fallback empty query: list latest general/semantic memories if no learn: prefix yet
+            fallback_mems = self.store.query_memory("", limit=safe_top_k)
             lessons = [
                 {
                     "key": m.key,
@@ -312,7 +331,7 @@ class ContinuousLearningEngine:
                     "source": m.source,
                     "confidence": m.confidence,
                 }
-                for m in all_learned[:top_k]
+                for m in fallback_mems[:safe_top_k]
             ]
 
         summary_lines = [f"[{x['category']}] {x['content']}" for x in lessons[:4]]
@@ -351,10 +370,10 @@ class ContinuousLearningEngine:
         return self.learn(topic, combined, category=category, source="experiential_memory", confidence=confidence)
 
     def status(self) -> dict[str, Any]:
-        learned = [m for m in self.store.query_memory("", limit=200) if m.key.startswith("learn:")]
+        learned_count = self.store.count_memories(key_prefix="learn:")
         return {
             "experiential_memory_not_weight_training": True,
-            "learned_records": len(learned),
+            "learned_records": learned_count,
             "storage_backends": ["sqlite_wal", "hybrid_rag_fts5_markdown"],
             "knowledge_dir": str(self.knowledge_dir),
         }

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import threading
 import time
@@ -10,12 +12,30 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+_ATOMIC_WRITE_LOCK = threading.RLock()
+
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    with _ATOMIC_WRITE_LOCK:
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 def _pct(sorted_vals: list[float], q: float) -> float:
@@ -93,7 +113,13 @@ class VoiceLatencyTelemetry:
         }
 
     def record(self, stage: str, value_ms: float) -> None:
-        val = max(0.0, float(value_ms))
+        try:
+            raw_val = float(value_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(raw_val):
+            return
+        val = max(0.0, raw_val)
         with self._lock:
             bucket = self._samples.setdefault(stage, deque(maxlen=200))
             bucket.append(val)
@@ -147,7 +173,13 @@ class AsyncRuntimeProfiler:
         self._max_active_async_tasks = 0
 
     def record_loop_lag(self, lag_ms: float) -> None:
-        val = max(0.0, float(lag_ms))
+        try:
+            raw = float(lag_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(raw):
+            return
+        val = max(0.0, raw)
         with self._lock:
             self._loop_lags.append(val)
             self._last_loop_lag_ms = round(val, 3)
@@ -155,7 +187,13 @@ class AsyncRuntimeProfiler:
             self._latency_telemetry.record("loop_lag_ms", val)
 
     def record_ui_dispatch(self, dispatch_ms: float) -> None:
-        val = max(0.0, float(dispatch_ms))
+        try:
+            raw = float(dispatch_ms)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(raw):
+            return
+        val = max(0.0, raw)
         with self._lock:
             self._ui_dispatches.append(val)
             self._last_ui_dispatch_ms = round(val, 3)
@@ -164,7 +202,11 @@ class AsyncRuntimeProfiler:
 
     def record_offloaded_io(self, label: str, duration_ms: float = 0.0, *, ok: bool = True) -> None:
         key = str(label or "io").strip() or "io"
-        dur = max(0.0, float(duration_ms))
+        try:
+            raw_dur = float(duration_ms)
+        except (TypeError, ValueError):
+            raw_dur = 0.0
+        dur = max(0.0, raw_dur) if math.isfinite(raw_dur) else 0.0
         with self._lock:
             self._offloaded_total += 1
             if not ok:
@@ -240,6 +282,7 @@ class PronunciationDictionary:
         self._lock = threading.RLock()
         self._path = Path(prefs_path) if prefs_path is not None else None
         self._entries: dict[str, str] = dict(self.DEFAULT_ENTRIES)
+        self._compiled: list[tuple[re.Pattern[str], str]] = []
         if self._path is not None and self._path.exists():
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
@@ -250,6 +293,14 @@ class PronunciationDictionary:
                             self._entries[ks] = vs
             except Exception:
                 pass
+        self._rebuild_compiled()
+
+    def _rebuild_compiled(self) -> None:
+        items = sorted(self._entries.items(), key=lambda kv: len(kv[0]), reverse=True)
+        self._compiled = [
+            (re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", flags=re.IGNORECASE), spoken)
+            for term, spoken in items
+        ]
 
     def _save(self) -> None:
         if self._path is not None:
@@ -265,6 +316,7 @@ class PronunciationDictionary:
             raise ValueError("Se requieren 'term' y 'spoken' no vacíos.")
         with self._lock:
             self._entries[t] = s
+            self._rebuild_compiled()
             self._save()
             return dict(self._entries)
 
@@ -275,6 +327,7 @@ class PronunciationDictionary:
             if match is None:
                 return False
             del self._entries[match]
+            self._rebuild_compiled()
             self._save()
             return True
 
@@ -283,13 +336,12 @@ class PronunciationDictionary:
             return dict(self._entries)
 
     def apply(self, text: str) -> str:
-        if not text:
-            return text
+        if not isinstance(text, str) or not text:
+            return "" if text is None else str(text)
         with self._lock:
-            items = sorted(self._entries.items(), key=lambda kv: len(kv[0]), reverse=True)
+            compiled = list(self._compiled)
         out = text
-        for term, spoken in items:
-            pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", flags=re.IGNORECASE)
+        for pattern, spoken in compiled:
             out = pattern.sub(spoken, out)
         return out
 
@@ -336,8 +388,12 @@ class SemanticTurnDetector:
         return False
 
     def evaluate(self, transcript: str, silence_ms: float) -> dict[str, Any]:
-        clean = (transcript or "").strip()
-        sil = max(0.0, float(silence_ms))
+        clean = str(transcript or "").strip()
+        try:
+            raw_sil = float(silence_ms)
+        except (TypeError, ValueError):
+            raw_sil = 0.0
+        sil = max(0.0, raw_sil) if math.isfinite(raw_sil) else 0.0
         base_wait, thinking_wait = self._SENSITIVITY_WAIT_MS[self.sensitivity]
 
         if not clean:

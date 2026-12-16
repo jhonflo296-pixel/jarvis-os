@@ -77,10 +77,12 @@ class ContextStore:
     def update_window_state(
         self,
         *,
-        active_window: dict[str, Any],
+        active_window: dict[str, Any] | None,
         open_windows: list[dict[str, Any]] | None = None,
         source: str = "win32",
     ) -> None:
+        if not isinstance(active_window, dict):
+            return
         clean_active = _redact_obj(dict(active_window))
         clean_active.setdefault("timestamp", time.time())
         clean_active.setdefault("source", source)
@@ -88,8 +90,8 @@ class ContextStore:
             prev_hwnd = self._active_window.get("hwnd")
             prev_title = self._active_window.get("title")
             self._active_window = clean_active
-            if open_windows is not None:
-                self._open_windows = _redact_obj(list(open_windows[:80]))
+            if isinstance(open_windows, list):
+                self._open_windows = _redact_obj([w for w in open_windows[:80] if isinstance(w, dict)])
             if clean_active.get("hwnd") != prev_hwnd or clean_active.get("title") != prev_title:
                 self.record_event(
                     "window.focus_changed",
@@ -103,7 +105,9 @@ class ContextStore:
                     },
                 )
 
-    def update_browser_state(self, browser_state: dict[str, Any]) -> None:
+    def update_browser_state(self, browser_state: dict[str, Any] | None) -> None:
+        if not isinstance(browser_state, dict):
+            return
         clean = _redact_obj(dict(browser_state))
         clean.setdefault("timestamp", time.time())
         with self._lock:
@@ -113,7 +117,9 @@ class ContextStore:
             if new_tab and new_tab != prev_tab:
                 self.record_event("browser.tab_changed", {"active_tab": new_tab, "browser": clean.get("active_app", "")})
 
-    def update_screen_observation(self, obs: dict[str, Any]) -> None:
+    def update_screen_observation(self, obs: dict[str, Any] | None) -> None:
+        if not isinstance(obs, dict):
+            return
         # Never retain raw image bytes inside ContextStore metadata history
         meta = {k: v for k, v in obs.items() if k != "jpeg_bytes"}
         clean = _redact_obj(meta)
@@ -132,7 +138,9 @@ class ContextStore:
                     },
                 )
 
-    def update_telemetry(self, telemetry: dict[str, Any]) -> None:
+    def update_telemetry(self, telemetry: dict[str, Any] | None) -> None:
+        if not isinstance(telemetry, dict):
+            return
         clean = _redact_obj(dict(telemetry))
         now = time.time()
         clean.setdefault("timestamp", now)
@@ -140,7 +148,9 @@ class ContextStore:
             self._telemetry = clean
             self._last_telemetry_update_ts = now
 
-    def update_android_state(self, android_state: dict[str, Any]) -> None:
+    def update_android_state(self, android_state: dict[str, Any] | None) -> None:
+        if not isinstance(android_state, dict):
+            return
         clean = _redact_obj(dict(android_state))
         clean.setdefault("timestamp", time.time())
         with self._lock:
@@ -156,6 +166,7 @@ class ContextStore:
         now = time.time()
         with self._lock:
             aw = dict(self._active_window)
+            open_wins = list(self._open_windows)
             scr = dict(self._screen_observation)
             tel = dict(self._telemetry)
             brw = dict(self._active_browser)
@@ -174,14 +185,16 @@ class ContextStore:
         tel_age = round(max(0.0, now - tel_ts), 2) if tel_ts else None
 
         unknown: list[str] = []
+        temps = tel.get("temperatures") if isinstance(tel.get("temperatures"), dict) else {}
+        gpu = tel.get("gpu") if isinstance(tel.get("gpu"), dict) else {}
         if not aw:
             unknown.append("Ventana activa aún no observada")
         if not scr or scr.get("blocked"):
             reason = scr.get("block_reason") or scr.get("reason") or "Observación visual no disponible o pausada"
             unknown.append(f"Pantalla: {reason}")
-        if tel.get("temperatures", {}).get("available") is False:
+        if temps.get("available") is False:
             unknown.append("Sensores de temperatura CPU/GPU no expuestos por hardware/SO Windows")
-        if tel.get("gpu", {}).get("cuda_vram_available") is False and not tel.get("gpu", {}).get("vram_available"):
+        if gpu.get("cuda_vram_available") is False and not gpu.get("vram_available"):
             unknown.append("VRAM GPU dedicada no disponible")
         if not andr.get("devices"):
             unknown.append("Ningún dispositivo o emulador Android conectado por ADB")
@@ -204,8 +217,8 @@ class ContextStore:
             "captured_at": now,
             "direct_observations": {
                 "active_window": aw,
-                "open_windows_count": len(self._open_windows),
-                "open_windows": list(self._open_windows[:25]),
+                "open_windows_count": len(open_wins),
+                "open_windows": open_wins[:25],
                 "browser": brw,
                 "screen": scr,
                 "telemetry": tel,
@@ -239,8 +252,8 @@ class ContextStore:
                 f"- Visión pantalla: {'BLOQUEADA: ' + str(scr.get('block_reason') or '') if scr.get('blocked') else str(scr.get('resolution', '')) + f' (hace {age}s)'}"
             )
         if tel:
-            ram = tel.get("ram", {})
-            cpu = tel.get("cpu", {})
+            ram = tel.get("ram") if isinstance(tel.get("ram"), dict) else {}
+            cpu = tel.get("cpu") if isinstance(tel.get("cpu"), dict) else {}
             lines.append(
                 f"- Hardware: CPU {cpu.get('usage_percent', '?')}% | RAM {ram.get('used_percent', '?')}% ({ram.get('available_gb', '?')}/{ram.get('total_gb', '?')} GB libres)"
             )

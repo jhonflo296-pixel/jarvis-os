@@ -13,11 +13,39 @@ from jarvis.tools.trading import (
 )
 
 
+def _clean_positive_series(values: Any) -> list[float] | None:
+    if not isinstance(values, (list, tuple)):
+        return None
+    out: list[float] = []
+    for x in values:
+        if isinstance(x, bool) or x is None:
+            return None
+        try:
+            fx = float(x)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fx) or fx <= 0.0:
+            return None
+        out.append(fx)
+    return out
+
+
 def compute_hurst_exponent(prices: list[float]) -> float:
     """Computes Rescaled Range (R/S) Hurst exponent (<0.45 mean-reverting, ~0.5 random walk, >0.55 trending)."""
     import numpy as np
 
-    arr = np.asarray(prices, dtype=np.float64)
+    clean_vals: list[float] = []
+    for p in prices or []:
+        if isinstance(p, bool) or p is None:
+            continue
+        try:
+            fp = float(p)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fp) and fp > 0.0:
+            clean_vals.append(fp)
+
+    arr = np.asarray(clean_vals, dtype=np.float64)
     if arr.size < 32:
         return 0.5
     rets = np.diff(np.log(np.maximum(arr, 1e-9)))
@@ -31,13 +59,18 @@ def compute_hurst_exponent(prices: list[float]) -> float:
         # Sub-window variance of lagged price differences (fast, stable R/S proxy)
         diffs = arr[lag:] - arr[:-lag]
         sd = float(np.std(diffs))
-        if sd > 1e-12:
+        if math.isfinite(sd) and sd > 1e-12:
             tau.append(math.sqrt(sd))
             valid_lags.append(lag)
     if len(valid_lags) < 2:
         return 0.5
-    poly = np.polyfit(np.log(valid_lags), np.log(tau), 1)
-    h_est = float(poly[0] * 2.0)
+    try:
+        poly = np.polyfit(np.log(valid_lags), np.log(tau), 1)
+        h_est = float(poly[0] * 2.0)
+    except Exception:
+        return 0.5
+    if not math.isfinite(h_est):
+        return 0.5
     return round(max(0.1, min(0.92, h_est)), 3)
 
 
@@ -62,24 +95,45 @@ def compute_institutional_quant_forecast(
     """
     import numpy as np
 
-    if len(closes_1d) < 35:
-        return {"ok": False, "error": "Se requieren al menos 35 velas diarias para modelado cuantitativo robusto."}
+    clean_c = _clean_positive_series(closes_1d)
+    if clean_c is None or len(clean_c) < 35:
+        return {
+            "ok": False,
+            "error": "Se requieren al menos 35 velas diarias positivas y finitas para modelado cuantitativo robusto.",
+        }
+    clean_h = _clean_positive_series(highs_1d)
+    clean_l = _clean_positive_series(lows_1d)
+    if clean_h is None or clean_l is None or len(clean_h) != len(clean_c) or len(clean_l) != len(clean_c):
+        return {
+            "ok": False,
+            "error": "Las series `highs_1d` y `lows_1d` deben tener valores positivos finitos y la misma longitud que `closes_1d`.",
+        }
+    if isinstance(capital_usd, bool) or not math.isfinite(float(capital_usd)) or float(capital_usd) <= 0.0:
+        return {"ok": False, "error": "El parámetro `capital_usd` debe ser un número finito positivo."}
+    if isinstance(risk_percent, bool) or not math.isfinite(float(risk_percent)) or float(risk_percent) <= 0.0:
+        return {"ok": False, "error": "El parámetro `risk_percent` debe ser un porcentaje finito positivo."}
 
     sym = normalize_ticker_symbol(symbol)
-    h_days = max(5, min(90, int(horizon_days)))
-    c = np.asarray(closes_1d, dtype=np.float64)
-    h = np.asarray(highs_1d, dtype=np.float64)
-    lo = np.asarray(lows_1d, dtype=np.float64)
+    try:
+        h_days = max(5, min(90, int(horizon_days)))
+    except (TypeError, ValueError):
+        h_days = 21
+    c = np.asarray(clean_c, dtype=np.float64)
+    h_raw = np.asarray(clean_h, dtype=np.float64)
+    lo_raw = np.asarray(clean_l, dtype=np.float64)
+    h = np.maximum(h_raw, lo_raw)
+    lo = np.minimum(h_raw, lo_raw)
     last_px = float(c[-1])
 
-    ind_1d = compute_technical_indicators(closes_1d, highs_1d, lows_1d, volumes_1d)
+    ind_1d = compute_technical_indicators(clean_c, h.tolist(), lo.tolist(), volumes_1d)
+    clean_1h = _clean_positive_series(closes_1h) if closes_1h is not None else None
     ind_1h = (
         compute_technical_indicators(
-            closes_1h,
-            [x * 1.005 for x in closes_1h],
-            [x * 0.995 for x in closes_1h],
+            clean_1h,
+            [x * 1.005 for x in clean_1h],
+            [x * 0.995 for x in clean_1h],
         )
-        if closes_1h and len(closes_1h) >= 35
+        if clean_1h and len(clean_1h) >= 35
         else None
     )
 
@@ -109,13 +163,17 @@ def compute_institutional_quant_forecast(
     else:
         vol_regime = "VOLATILIDAD NORMAL"
 
-    # Skewness & Excess Kurtosis
-    z_ret = (rets - mu_hist) / max(vol_hist, 1e-6)
-    skewness = round(float(np.mean(z_ret ** 3)), 3) if n_ret >= 10 else 0.0
-    excess_kurtosis = round(float(np.mean(z_ret ** 4)) - 3.0, 3) if n_ret >= 10 else 0.0
+    # Skewness & Excess Kurtosis (guard zero-variance flat series)
+    if n_ret >= 10 and vol_hist > 1e-12:
+        z_ret = (rets - mu_hist) / vol_hist
+        skewness = round(float(np.mean(z_ret ** 3)), 3)
+        excess_kurtosis = round(float(np.mean(z_ret ** 4)) - 3.0, 3)
+    else:
+        skewness = 0.0
+        excess_kurtosis = 0.0
 
     # Hurst Exponent & Structural Dynamics
-    hurst = compute_hurst_exponent(closes_1d)
+    hurst = compute_hurst_exponent(clean_c)
     if hurst >= 0.57:
         dynamics = "PERSISTENT_TREND"
     elif hurst <= 0.43:
@@ -125,15 +183,20 @@ def compute_institutional_quant_forecast(
 
     # AR(3) Ridge prediction on returns
     ar_pred = 0.0
-    if n_ret >= 20:
+    if n_ret >= 20 and vol_hist > 1e-12:
         x_mat = np.column_stack([rets[2:-1], rets[1:-2], rets[:-3], np.ones(n_ret - 3)])
         y_vec = rets[3:]
         # Ridge penalty on linear system
         reg = np.eye(4) * 1e-4
         reg[3, 3] = 0.0
-        coef = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_vec)
-        latest_vec = np.array([rets[-1], rets[-2], rets[-3], 1.0])
-        ar_pred = float(np.clip(latest_vec @ coef, -0.02, 0.02))
+        try:
+            coef = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_vec)
+            latest_vec = np.array([rets[-1], rets[-2], rets[-3], 1.0])
+            raw_ar = float(latest_vec @ coef)
+            if math.isfinite(raw_ar):
+                ar_pred = float(np.clip(raw_ar, -0.02, 0.02))
+        except np.linalg.LinAlgError:
+            ar_pred = 0.0
 
     ema_slope = ((ind_1d["ema_9"] - ind_1d["ema_21"]) / max(ind_1d["ema_21"], 1e-9)) * 0.08
     bb_mid = float((ind_1d["bollinger_upper"] + ind_1d["bollinger_lower"]) / 2.0)
@@ -288,17 +351,27 @@ def register_quant_forecaster_tool(
 ) -> None:
     def quant_forecast_handler(args: dict[str, Any]) -> dict[str, Any]:
         sym = str(args.get("symbol") or "BTC-USD")
-        horizon_days = int(args.get("horizon_days") or 21)
-        default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
-        cap = float(args.get("capital_usd") or default_cap or 10000.0)
-        risk_pct = float(args.get("risk_percent") or 1.5)
+        try:
+            horizon_days = int(args.get("horizon_days") or 21)
+            default_cap = float(paper_engine.report().get("cash_usd", 10000.0)) if paper_engine else 10000.0
+            cap = float(args.get("capital_usd") if args.get("capital_usd") is not None else (default_cap or 10000.0))
+            risk_pct = float(args.get("risk_percent") if args.get("risk_percent") is not None else 1.5)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Parámetros numéricos inválidos en pronóstico cuantitativo."}
 
         closes_ov = args.get("closes_1d")
-        if closes_ov:
-            c1d = [float(x) for x in closes_ov]
-            h1d = [float(x) for x in (args.get("highs_1d") or [x * 1.01 for x in c1d])]
-            l1d = [float(x) for x in (args.get("lows_1d") or [x * 0.99 for x in c1d])]
-            c1h = [float(x) for x in args["closes_1h"]] if args.get("closes_1h") else None
+        if closes_ov is not None:
+            c1d = _clean_positive_series(closes_ov)
+            if c1d is None:
+                return {"ok": False, "error": "La serie `closes_1d` contiene valores inválidos o no positivos."}
+            h1d_raw = args.get("highs_1d")
+            l1d_raw = args.get("lows_1d")
+            h1d = _clean_positive_series(h1d_raw) if h1d_raw is not None else [x * 1.01 for x in c1d]
+            l1d = _clean_positive_series(l1d_raw) if l1d_raw is not None else [x * 0.99 for x in c1d]
+            if h1d is None or l1d is None:
+                return {"ok": False, "error": "Las series `highs_1d` o `lows_1d` contienen valores inválidos."}
+            c1h_raw = args.get("closes_1h")
+            c1h = _clean_positive_series(c1h_raw) if c1h_raw is not None else None
         else:
             d1 = fetch_market_analysis(sym, interval="1d", range_period="6mo")
             if not d1.get("ok"):

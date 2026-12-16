@@ -6,7 +6,6 @@ import ctypes.wintypes as wt
 import os
 import queue
 import threading
-import time
 from typing import Any
 
 import numpy as np
@@ -84,7 +83,11 @@ class _WAVEFORMATEXTENSIBLE(ctypes.Structure):
 
 
 def _vtable_fn(obj_ptr: ctypes.c_void_p, index: int, restype: Any, *argtypes: Any) -> Any:
+    if not obj_ptr or not obj_ptr.value:
+        raise ValueError("Null COM interface pointer")
     vtbl = ctypes.cast(obj_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    if not vtbl:
+        raise ValueError("Null COM vtable pointer")
     return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
 
 
@@ -107,7 +110,9 @@ def convert_and_resample_to_pcm16_16k(
     Converts raw Windows WASAPI loopback audio (float32/int16/int32, mono/stereo/multi-ch,
     any sample rate such as 44.1 kHz or 48 kHz) into clean 16 kHz mono int16 PCM bytes.
     """
-    if not raw_bytes or channels <= 0 or sample_rate <= 0:
+    if not raw_bytes or not channels or not sample_rate or not bits_per_sample:
+        return b""
+    if int(channels) <= 0 or int(sample_rate) <= 0 or int(bits_per_sample) <= 0:
         return b""
 
     ch = max(1, int(channels))
@@ -115,11 +120,20 @@ def convert_and_resample_to_pcm16_16k(
     bps = int(bits_per_sample)
 
     if is_float and bps == 32:
-        arr = np.frombuffer(raw_bytes, dtype=np.float32)
+        usable_bytes = (len(raw_bytes) // 4) * 4
+        if usable_bytes <= 0:
+            return b""
+        arr = np.frombuffer(raw_bytes[:usable_bytes], dtype=np.float32)
     elif bps == 16:
-        arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        usable_bytes = (len(raw_bytes) // 2) * 2
+        if usable_bytes <= 0:
+            return b""
+        arr = np.frombuffer(raw_bytes[:usable_bytes], dtype=np.int16).astype(np.float32) / 32768.0
     elif bps == 32:
-        arr = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+        usable_bytes = (len(raw_bytes) // 4) * 4
+        if usable_bytes <= 0:
+            return b""
+        arr = np.frombuffer(raw_bytes[:usable_bytes], dtype=np.int32).astype(np.float32) / 2147483648.0
     else:
         return b""
 
@@ -140,19 +154,20 @@ def convert_and_resample_to_pcm16_16k(
     else:
         resampled = mono
 
-    clipped = np.clip(resampled * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    finite = np.nan_to_num(resampled, nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(finite * 32767.0, -32768.0, 32767.0).astype(np.int16)
     return clipped.tobytes()
 
 
 def mix_pcm16_frames(frame_a: bytes, frame_b: bytes) -> bytes:
     """Saturation-safe int16 PCM mixer for combining microphone + PC call audio into one 16 kHz stream."""
-    if not frame_a:
-        return frame_b
-    if not frame_b:
+    if not frame_a or len(frame_a) < 2:
+        return frame_b if (frame_b and len(frame_b) >= 2) else b""
+    if not frame_b or len(frame_b) < 2:
         return frame_a
     n = min(len(frame_a), len(frame_b)) // 2
     if n <= 0:
-        return frame_a or frame_b
+        return b""
     a = np.frombuffer(frame_a[: n * 2], dtype=np.int16).astype(np.int32)
     b = np.frombuffer(frame_b[: n * 2], dtype=np.int16).astype(np.int32)
     mixed = np.clip(a + b, -32768, 32767).astype(np.int16)
@@ -204,7 +219,7 @@ def detect_active_pc_call(
         candidates.extend(window_titles)
 
     for raw in candidates:
-        low = (raw or "").strip().lower()
+        low = str(raw or "").strip().lower()
         if not low:
             continue
         for kw, label in _CALL_WINDOW_PATTERNS:
@@ -285,15 +300,18 @@ class WindowsWasapiLoopbackCapture:
             self.captured_frames_total += 1
 
     def _capture_loop(self) -> None:
-        ole32 = ctypes.OleDLL("ole32")
-        clsid_enum = _GUID.from_string("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
-        iid_enum = _GUID.from_string("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
-        iid_audio_client = _GUID.from_string("{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}")
-        iid_capture_client = _GUID.from_string("{C8ADBD64-E71E-48a0-A4DE-185C395CD317}")
-
-        hr_init = ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
-        com_inited = hr_init in (0, 1)
+        ole32: Any = None
+        com_inited = False
         try:
+            ole32 = ctypes.OleDLL("ole32")
+            clsid_enum = _GUID.from_string("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+            iid_enum = _GUID.from_string("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            iid_audio_client = _GUID.from_string("{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}")
+            iid_capture_client = _GUID.from_string("{C8ADBD64-E71E-48a0-A4DE-185C395CD317}")
+
+            hr_init = ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+            com_inited = hr_init in (0, 1)
+
             while not self._stop_ev.is_set():
                 enum_ptr = ctypes.c_void_p()
                 dev_ptr = ctypes.c_void_p()
@@ -309,26 +327,33 @@ class WindowsWasapiLoopbackCapture:
                         ctypes.byref(iid_enum),
                         ctypes.byref(enum_ptr),
                     )
+                    if not enum_ptr.value:
+                        self.last_error = "WASAPI enumerator nulo"
+                        self._stop_ev.wait(0.4)
+                        continue
                     # IMMDeviceEnumerator::GetDefaultAudioEndpoint (index 4): eRender=0, eConsole=0
                     get_default = _vtable_fn(
                         enum_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
                     )
-                    if get_default(enum_ptr, 0, 0, ctypes.byref(dev_ptr)) != 0:
-                        time.sleep(0.4)
+                    if get_default(enum_ptr, 0, 0, ctypes.byref(dev_ptr)) != 0 or not dev_ptr.value:
+                        self._stop_ev.wait(0.4)
                         continue
 
                     # IMMDevice::Activate (index 3)
                     activate = _vtable_fn(
                         dev_ptr, 3, ctypes.c_long, ctypes.POINTER(_GUID), wt.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
                     )
-                    if activate(dev_ptr, ctypes.byref(iid_audio_client), _CLSCTX_ALL, None, ctypes.byref(client_ptr)) != 0:
-                        time.sleep(0.4)
+                    if (
+                        activate(dev_ptr, ctypes.byref(iid_audio_client), _CLSCTX_ALL, None, ctypes.byref(client_ptr)) != 0
+                        or not client_ptr.value
+                    ):
+                        self._stop_ev.wait(0.4)
                         continue
 
                     # IAudioClient::GetMixFormat (index 8)
                     get_mix = _vtable_fn(client_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.POINTER(_WAVEFORMATEX)))
                     if get_mix(client_ptr, ctypes.byref(pwfx)) != 0 or not pwfx:
-                        time.sleep(0.4)
+                        self._stop_ev.wait(0.4)
                         continue
 
                     wfx = pwfx.contents
@@ -336,6 +361,10 @@ class WindowsWasapiLoopbackCapture:
                     sample_rate = int(wfx.nSamplesPerSec)
                     bits_per_sample = int(wfx.wBitsPerSample)
                     block_align = int(wfx.nBlockAlign)
+                    if channels <= 0 or sample_rate <= 0 or block_align <= 0:
+                        self.last_error = "Formato WASAPI inválido"
+                        self._stop_ev.wait(0.4)
+                        continue
                     is_float = wfx.wFormatTag == _WAVE_FORMAT_IEEE_FLOAT
                     if wfx.wFormatTag == _WAVE_FORMAT_EXTENSIBLE:
                         ext = ctypes.cast(pwfx, ctypes.POINTER(_WAVEFORMATEXTENSIBLE)).contents
@@ -367,15 +396,15 @@ class WindowsWasapiLoopbackCapture:
                     )
                     if hr != 0:
                         self.last_error = f"WASAPI Initialize hr={hex(hr & 0xFFFFFFFF)}"
-                        time.sleep(0.5)
+                        self._stop_ev.wait(0.5)
                         continue
 
                     # IAudioClient::GetService (index 14)
                     get_svc = _vtable_fn(
                         client_ptr, 14, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
                     )
-                    if get_svc(client_ptr, ctypes.byref(iid_capture_client), ctypes.byref(cap_ptr)) != 0:
-                        time.sleep(0.4)
+                    if get_svc(client_ptr, ctypes.byref(iid_capture_client), ctypes.byref(cap_ptr)) != 0 or not cap_ptr.value:
+                        self._stop_ev.wait(0.4)
                         continue
 
                     start_fn = _vtable_fn(client_ptr, 10, ctypes.c_long)
@@ -394,7 +423,7 @@ class WindowsWasapiLoopbackCapture:
                     rel_buf = _vtable_fn(cap_ptr, 4, ctypes.c_long, wt.UINT)
 
                     if start_fn(client_ptr) != 0:
-                        time.sleep(0.4)
+                        self._stop_ev.wait(0.4)
                         continue
                     started = True
                     self.last_error = ""
@@ -406,7 +435,8 @@ class WindowsWasapiLoopbackCapture:
                         if hr_pkt == _AUDCLNT_E_DEVICE_INVALIDATED or hr_pkt < 0:
                             break
                         if pkt_len.value == 0:
-                            time.sleep(0.01)
+                            if self._stop_ev.wait(0.01):
+                                break
                             continue
                         while pkt_len.value > 0 and not self._stop_ev.is_set():
                             data_ptr = ctypes.c_void_p()
@@ -440,7 +470,8 @@ class WindowsWasapiLoopbackCapture:
                                             self._enqueue_frame(bytes(pcm_accum[:FRAME_BYTES_20MS]))
                                             del pcm_accum[:FRAME_BYTES_20MS]
                             finally:
-                                rel_buf(cap_ptr, num_frames.value)
+                                with contextlib.suppress(Exception):
+                                    rel_buf(cap_ptr, num_frames.value)
                             hr_pkt = get_next_pkt(cap_ptr, ctypes.byref(pkt_len))
                             if hr_pkt != 0:
                                 break
@@ -449,17 +480,19 @@ class WindowsWasapiLoopbackCapture:
                             stop_fn(client_ptr)
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
-                    time.sleep(0.4)
+                    self._stop_ev.wait(0.4)
                 finally:
-                    if pwfx:
+                    if pwfx and ole32 is not None:
                         with contextlib.suppress(Exception):
                             ole32.CoTaskMemFree(pwfx)
                     _com_release(cap_ptr)
                     _com_release(client_ptr)
                     _com_release(dev_ptr)
                     _com_release(enum_ptr)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
         finally:
             self.running = False
-            if com_inited:
+            if com_inited and ole32 is not None:
                 with contextlib.suppress(Exception):
                     ole32.CoUninitialize()

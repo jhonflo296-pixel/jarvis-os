@@ -5,6 +5,7 @@ import base64
 import ctypes
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -144,12 +145,17 @@ SOCIAL_PLATFORM_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 
 
 def resolve_social_platform(raw: str) -> tuple[str, str, tuple[str, ...]]:
-    clean = (raw or "active").strip().lower()
+    clean = re.sub(r"\s+", " ", (raw or "active").strip().lower())
     if clean in SOCIAL_PLATFORM_SPECS:
         return SOCIAL_PLATFORM_SPECS[clean]
-    for key, spec in SOCIAL_PLATFORM_SPECS.items():
-        if key != "active" and key in clean:
-            return spec
+    for key in sorted(SOCIAL_PLATFORM_SPECS, key=len, reverse=True):
+        if key == "active":
+            continue
+        if len(key) <= 2:
+            if re.search(rf"\b{re.escape(key)}\b", clean):
+                return SOCIAL_PLATFORM_SPECS[key]
+        elif key in clean:
+            return SOCIAL_PLATFORM_SPECS[key]
     return ("active", "", ())
 
 
@@ -193,13 +199,18 @@ def list_chrome_tab_strip(max_tabs: int = 25) -> list[str]:
     """Reads all open Chrome/Edge tab strip names via Windows UI Automation (TabItem controls)."""
     if os.name != "nt":
         return []
+    try:
+        limit_val = max(1, min(100, int(max_tabs)))
+    except (TypeError, ValueError):
+        limit_val = 25
     ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
 $tabs = New-Object System.Collections.Generic.List[string]
 $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-$limit = {max(1, int(max_tabs))}
+$limit = {limit_val}
 $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
 foreach ($w in $wins) {{
     if ($tabs.Count -ge $limit) {{ break }}
@@ -294,7 +305,7 @@ def normalize_chart_symbol(raw: str) -> str:
 
 def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int) -> dict[str, Any]:
     """Extracts 0..1000 normalized bounding center coordinates and scales safely to screen pixels."""
-    data: dict[str, Any]
+    data: Any
     if isinstance(raw_text, dict):
         data = dict(raw_text)
     else:
@@ -311,6 +322,9 @@ def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int
         except Exception:
             return {"ok": False, "found": False, "thought": "No se pudo interpretar JSON de coordenadas.", "raw": raw_text}
 
+    if not isinstance(data, dict):
+        return {"ok": False, "found": False, "thought": "JSON de grounding debe ser un objeto.", "raw": raw_text}
+
     found = bool(data.get("found", True))
     thought = str(data.get("thought") or "").strip()
     label = str(data.get("element_label") or data.get("label") or "").strip()
@@ -318,8 +332,16 @@ def parse_grounding_json(raw_text: str | dict[str, Any], width: int, height: int
     if not found or data.get("x_norm") is None or data.get("y_norm") is None:
         return {"ok": True, "found": False, "thought": thought, "element_label": label, "suggested_action": sug}
 
-    xn = max(0, min(1000, int(round(float(data["x_norm"])))))
-    yn = max(0, min(1000, int(round(float(data["y_norm"])))))
+    try:
+        xf = float(data["x_norm"])
+        yf = float(data["y_norm"])
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            raise ValueError("non-finite")
+        xn = max(0, min(1000, int(round(xf))))
+        yn = max(0, min(1000, int(round(yf))))
+    except (TypeError, ValueError, OverflowError):
+        return {"ok": False, "found": False, "thought": "Coordenadas normalizadas inválidas en JSON de grounding.", "element_label": label}
+
     w = max(10, int(width))
     h = max(10, int(height))
     px = max(2, min(w - 2, int(round((xn / 1000.0) * w))))
@@ -396,6 +418,237 @@ def locate_element_on_screen(
         return {"ok": False, "found": False, "error": f"Error grounding visual: {type(exc).__name__}"}
 
 
+def _cleanup_old_voice_notes(output_dir: Path, keep: int = 20) -> None:
+    entries: list[tuple[float, Path]] = []
+    for p in output_dir.glob("jarvis_note_*"):
+        try:
+            entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    if len(entries) > keep:
+        for _mt, old_f in entries[: len(entries) - keep]:
+            try:
+                old_f.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _transcode_to_opus_ogg(src_path: Path, ogg_path: Path, ffmpeg_bin: str | None, cflags: int) -> bool:
+    if not ffmpeg_bin or not src_path.is_file():
+        return False
+    try:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(src_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
+            capture_output=True,
+            timeout=15,
+            creationflags=cflags,
+        )
+        if ogg_path.is_file() and ogg_path.stat().st_size > 200:
+            src_path.unlink(missing_ok=True)
+            return True
+    except Exception:
+        pass
+    try:
+        if ogg_path.is_file() and ogg_path.stat().st_size <= 200:
+            ogg_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+def _try_synthesize_gemini_tts(
+    clean: str,
+    style_clean: str,
+    api_key: str,
+    wav_path: Path,
+    ogg_path: Path,
+    dur_s: float,
+    ffmpeg_bin: str | None,
+    cflags: int,
+) -> dict[str, Any] | None:
+    if not (style_clean and api_key):
+        return None
+    try:
+        r_tts = _VISION_HTTP.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": "gemini-3.8-flash-tts",
+                "store": False,
+                "input": [
+                    {
+                        "type": "user_input",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": clean,
+                                "annotations": [
+                                    {
+                                        "type": "speech_metadata",
+                                        "speaker": "NOVA",
+                                        "style": style_clean,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "response_format": {"type": "audio"},
+                "generation_config": {"speech_config": [{"voice": "Kore"}]},
+            },
+        )
+        if r_tts.status_code != 200:
+            return None
+        payload_tts = r_tts.json()
+        if not isinstance(payload_tts, dict):
+            return None
+        b64_audio = str((payload_tts.get("output_audio") or {}).get("data") or "")
+        if not b64_audio:
+            for st in payload_tts.get("steps") or payload_tts.get("outputs") or []:
+                if isinstance(st, dict) and st.get("type") == "audio" and st.get("data"):
+                    b64_audio = str(st["data"])
+                    break
+                for cc in (st.get("content") or []) if isinstance(st, dict) else []:
+                    if isinstance(cc, dict) and cc.get("type") == "audio" and cc.get("data"):
+                        b64_audio = str(cc["data"])
+                        break
+                if b64_audio:
+                    break
+        if not b64_audio:
+            return None
+        wav_path.write_bytes(base64.b64decode(b64_audio))
+        if wav_path.is_file() and wav_path.stat().st_size > 200:
+            if _transcode_to_opus_ogg(wav_path, ogg_path, ffmpeg_bin, cflags):
+                return {
+                    "ok": True,
+                    "audio_path": str(ogg_path),
+                    "format": "ogg",
+                    "voice": "Kore",
+                    "emotion_style": style_clean,
+                    "duration_estimate_s": dur_s,
+                    "engine": "gemini-3.8-flash-tts+opus",
+                }
+            return {
+                "ok": True,
+                "audio_path": str(wav_path),
+                "format": "wav",
+                "voice": "Kore",
+                "emotion_style": style_clean,
+                "duration_estimate_s": dur_s,
+                "engine": "gemini-3.8-flash-tts",
+            }
+        wav_path.unlink(missing_ok=True)
+    except Exception:
+        wav_path.unlink(missing_ok=True)
+    return None
+
+
+def _try_synthesize_edge_tts(
+    clean: str,
+    chosen_voice: str,
+    mp3_path: Path,
+    ogg_path: Path,
+    dur_s: float,
+    ffmpeg_bin: str | None,
+    cflags: int,
+) -> dict[str, Any] | None:
+    try:
+        import edge_tts
+
+        async def _save_edge() -> None:
+            comm = edge_tts.Communicate(clean, voice=chosen_voice)
+            await comm.save(str(mp3_path))
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_save_edge())
+        finally:
+            loop.close()
+
+        if mp3_path.is_file() and mp3_path.stat().st_size > 200:
+            if _transcode_to_opus_ogg(mp3_path, ogg_path, ffmpeg_bin, cflags):
+                return {
+                    "ok": True,
+                    "audio_path": str(ogg_path),
+                    "format": "ogg",
+                    "voice": chosen_voice,
+                    "duration_estimate_s": dur_s,
+                    "engine": "edge_tts+opus",
+                }
+            return {
+                "ok": True,
+                "audio_path": str(mp3_path),
+                "format": "mp3",
+                "voice": chosen_voice,
+                "duration_estimate_s": dur_s,
+                "engine": "edge_tts",
+            }
+        mp3_path.unlink(missing_ok=True)
+    except Exception:
+        mp3_path.unlink(missing_ok=True)
+    return None
+
+
+def _try_synthesize_sapi_tts(
+    clean: str,
+    wav_path: Path,
+    ogg_path: Path,
+    dur_s: float,
+    ffmpeg_bin: str | None,
+    cflags: int,
+) -> dict[str, Any] | None:
+    if os.name != "nt":
+        return None
+    try:
+        safe_txt = clean.replace("'", "''")[:1200]
+        safe_wav = str(wav_path).replace("'", "''")
+        ps = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "try { "
+            "$esv = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es-*' -and $_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1; "
+            "if ($esv) { $s.SelectVoice($esv.VoiceInfo.Name) } else { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } "
+            "} catch {}; "
+            "try { "
+            f"$s.SetOutputToWaveFile('{safe_wav}'); "
+            f"$s.Speak('{safe_txt}'); "
+            "} finally { $s.Dispose() }"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=cflags,
+        )
+        if wav_path.is_file() and wav_path.stat().st_size > 200:
+            if _transcode_to_opus_ogg(wav_path, ogg_path, ffmpeg_bin, cflags):
+                return {
+                    "ok": True,
+                    "audio_path": str(ogg_path),
+                    "format": "ogg",
+                    "voice": "windows_sapi",
+                    "duration_estimate_s": dur_s,
+                    "engine": "sapi+opus",
+                }
+            return {
+                "ok": True,
+                "audio_path": str(wav_path),
+                "format": "wav",
+                "voice": "windows_sapi",
+                "duration_estimate_s": dur_s,
+                "engine": "sapi",
+            }
+        wav_path.unlink(missing_ok=True)
+    except Exception:
+        wav_path.unlink(missing_ok=True)
+    return None
+
+
 def synthesize_voice_note_file(
     text: str,
     output_dir: Path,
@@ -424,13 +677,7 @@ def synthesize_voice_note_file(
         }
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(output_dir.glob("jarvis_note_*"), key=lambda p: p.stat().st_mtime)
-    if len(existing) > 20:
-        for old_f in existing[: len(existing) - 20]:
-            try:
-                old_f.unlink(missing_ok=True)
-            except Exception:
-                pass
+    _cleanup_old_voice_notes(output_dir, keep=20)
 
     stem = f"jarvis_note_{int(time.time() * 1000)}"
     mp3_path = output_dir / f"{stem}.mp3"
@@ -439,177 +686,13 @@ def synthesize_voice_note_file(
     cflags = 0x08000000 if os.name == "nt" else 0
     ffmpeg_bin = shutil.which("ffmpeg")
 
-    # 0) Optional expressive Gemini 3.8 TTS when emotion_style & api_key are supplied
-    if style_clean and api_key:
-        try:
-            r_tts = _VISION_HTTP.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json={
-                    "model": "gemini-3.8-flash-tts",
-                    "store": False,
-                    "input": [
-                        {
-                            "type": "user_input",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": clean,
-                                    "annotations": [
-                                        {
-                                            "type": "speech_metadata",
-                                            "speaker": "NOVA",
-                                            "style": style_clean,
-                                        }
-                                    ],
-                                }
-                            ],
-                        }
-                    ],
-                    "response_format": {"type": "audio"},
-                    "generation_config": {"speech_config": [{"voice": "Kore"}]},
-                },
-            )
-            if r_tts.status_code == 200:
-                payload_tts = r_tts.json()
-                b64_audio = str((payload_tts.get("output_audio") or {}).get("data") or "")
-                if not b64_audio:
-                    for st in payload_tts.get("steps") or payload_tts.get("outputs") or []:
-                        if isinstance(st, dict) and st.get("type") == "audio" and st.get("data"):
-                            b64_audio = str(st["data"])
-                            break
-                        for cc in st.get("content") or [] if isinstance(st, dict) else []:
-                            if isinstance(cc, dict) and cc.get("type") == "audio" and cc.get("data"):
-                                b64_audio = str(cc["data"])
-                                break
-                        if b64_audio:
-                            break
-                if b64_audio:
-                    wav_path.write_bytes(base64.b64decode(b64_audio))
-                    if wav_path.exists() and wav_path.stat().st_size > 200:
-                        if ffmpeg_bin:
-                            subprocess.run(
-                                [ffmpeg_bin, "-y", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
-                                capture_output=True,
-                                timeout=15,
-                                creationflags=cflags,
-                            )
-                            if ogg_path.exists() and ogg_path.stat().st_size > 200:
-                                wav_path.unlink(missing_ok=True)
-                                return {
-                                    "ok": True,
-                                    "audio_path": str(ogg_path),
-                                    "format": "ogg",
-                                    "voice": "Kore",
-                                    "emotion_style": style_clean,
-                                    "duration_estimate_s": dur_s,
-                                    "engine": "gemini-3.8-flash-tts+opus",
-                                }
-                        return {
-                            "ok": True,
-                            "audio_path": str(wav_path),
-                            "format": "wav",
-                            "voice": "Kore",
-                            "emotion_style": style_clean,
-                            "duration_estimate_s": dur_s,
-                            "engine": "gemini-3.8-flash-tts",
-                        }
-        except Exception:
-            pass
-
-    # 1) Primary neural Spanish TTS via edge-tts
-    try:
-        import edge_tts
-
-        async def _save_edge() -> None:
-            comm = edge_tts.Communicate(clean, voice=chosen_voice)
-            await comm.save(str(mp3_path))
-
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(_save_edge())
-        finally:
-            loop.close()
-
-        if mp3_path.exists() and mp3_path.stat().st_size > 200:
-            if ffmpeg_bin:
-                subprocess.run(
-                    [ffmpeg_bin, "-y", "-i", str(mp3_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
-                    capture_output=True,
-                    timeout=15,
-                    creationflags=cflags,
-                )
-                if ogg_path.exists() and ogg_path.stat().st_size > 200:
-                    mp3_path.unlink(missing_ok=True)
-                    return {
-                        "ok": True,
-                        "audio_path": str(ogg_path),
-                        "format": "ogg",
-                        "voice": chosen_voice,
-                        "duration_estimate_s": dur_s,
-                        "engine": "edge_tts+opus",
-                    }
-            return {
-                "ok": True,
-                "audio_path": str(mp3_path),
-                "format": "mp3",
-                "voice": chosen_voice,
-                "duration_estimate_s": dur_s,
-                "engine": "edge_tts",
-            }
-    except Exception:
-        pass
-
-    # 2) Offline Windows SAPI fallback
-    if os.name == "nt":
-        try:
-            safe_txt = clean.replace("'", "''")[:1200]
-            safe_wav = str(wav_path).replace("'", "''")
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "try { "
-                "$esv = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'es-*' -and $_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1; "
-                "if ($esv) { $s.SelectVoice($esv.VoiceInfo.Name) } else { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } "
-                "} catch {}; "
-                f"$s.SetOutputToWaveFile('{safe_wav}'); "
-                f"$s.Speak('{safe_txt}'); "
-                "$s.Dispose()"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True,
-                timeout=15,
-                creationflags=cflags,
-            )
-            if wav_path.exists() and wav_path.stat().st_size > 200:
-                if ffmpeg_bin:
-                    subprocess.run(
-                        [ffmpeg_bin, "-y", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(ogg_path)],
-                        capture_output=True,
-                        timeout=15,
-                        creationflags=cflags,
-                    )
-                    if ogg_path.exists() and ogg_path.stat().st_size > 200:
-                        wav_path.unlink(missing_ok=True)
-                        return {
-                            "ok": True,
-                            "audio_path": str(ogg_path),
-                            "format": "ogg",
-                            "voice": "windows_sapi",
-                            "duration_estimate_s": dur_s,
-                            "engine": "sapi+opus",
-                        }
-                return {
-                    "ok": True,
-                    "audio_path": str(wav_path),
-                    "format": "wav",
-                    "voice": "windows_sapi",
-                    "duration_estimate_s": dur_s,
-                    "engine": "sapi",
-                }
-        except Exception:
-            pass
+    for res in (
+        _try_synthesize_gemini_tts(clean, style_clean, api_key, wav_path, ogg_path, dur_s, ffmpeg_bin, cflags),
+        _try_synthesize_edge_tts(clean, chosen_voice, mp3_path, ogg_path, dur_s, ffmpeg_bin, cflags),
+        _try_synthesize_sapi_tts(clean, wav_path, ogg_path, dur_s, ffmpeg_bin, cflags),
+    ):
+        if res is not None:
+            return res
 
     return {"ok": False, "error": "No se pudo sintetizar audio TTS para la nota de voz."}
 
@@ -704,8 +787,8 @@ def register_visual_agent_tools(
             send_vk_combo(hotkey)
         elif action == "scroll":
             perform_click_at(px, py, action="click", event_bus=event_bus, label=label)
-            import ctypes
-            ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(args.get("scroll_delta") or -360), 0)
+            if os.name == "nt":
+                ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(args.get("scroll_delta") or -360), 0)
         elif action == "type_text" or text_to_type:
             perform_click_at(px, py, action="click", event_bus=event_bus, label=label)
             time.sleep(0.14)
@@ -1103,6 +1186,50 @@ def register_visual_agent_tools(
             },
         )
 
+    def _open_chrome_for_social(url: str, profile_dir: str, *, wait_s: float = 1.2) -> None:
+        if not CHROME_EXE.exists():
+            raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+        cmd = [str(CHROME_EXE)]
+        if profile_dir:
+            cmd.append(f"--profile-directory={profile_dir}")
+        cmd.append(url)
+        subprocess.Popen(cmd, shell=False)
+        time.sleep(wait_s)
+        focus_chrome_foreground()
+        time.sleep(0.35)
+
+    def _locate_and_open_social_chat(
+        *,
+        norm_plat: str,
+        recipient: str,
+        api_key: str,
+        grounding_ov: Any,
+    ) -> tuple[bool, str]:
+        _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
+        cap_rec = capture_service.capture_screen(with_local_ocr=False)
+        if not cap_rec.get("ok"):
+            return False, str(cap_rec.get("reason") or "Pantalla no disponible para localizar chat.")
+        loc_rec = locate_element_on_screen(
+            cap_rec.get("jpeg_bytes") or b"",
+            int(cap_rec.get("width") or 1920),
+            int(cap_rec.get("height") or 1080),
+            f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en {norm_plat}",
+            api_key=api_key,
+            goal=f"Abrir conversación con {recipient} en {norm_plat}",
+            override_result=grounding_ov,
+        )
+        if not loc_rec.get("ok") or not loc_rec.get("found"):
+            return False, str(loc_rec.get("thought") or "Chat o barra de búsqueda no localizada.")
+        perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
+        time.sleep(0.15)
+        lbl_low = str(loc_rec.get("element_label") or "").lower()
+        if any(w in lbl_low for w in ("busc", "search")):
+            send_unicode_text(recipient)
+            time.sleep(0.65)
+            send_vk_combo("enter")
+        time.sleep(0.55)
+        return True, ""
+
     def send_social_message(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         message = str(args.get("message") or args.get("text") or "").strip()
@@ -1160,65 +1287,72 @@ def register_visual_agent_tools(
                 "dry_run": True,
             }
 
-        with _OUTBOUND_MSG_LOCK:
-            if not force_resend:
-                age_s = _check_outbound_duplicate(target_key, message)
-                if age_s is not None:
-                    _emit_cursor("idle", label="")
+        try:
+            with _OUTBOUND_MSG_LOCK:
+                if not force_resend:
+                    age_s = _check_outbound_duplicate(target_key, message)
+                    if age_s is not None:
+                        return {
+                            "ok": True,
+                            "mode": "deduplicated_guard",
+                            "deduplicated": True,
+                            "sent": False,
+                            "already_sent_ago_s": round(age_s, 2),
+                            "platform": norm_plat,
+                            "recipient": recipient,
+                            "note": "Mensaje duplicado bloqueado automáticamente: ya se envió un mensaje equivalente hace unos segundos.",
+                        }
+
+                if already_in_platform and (not recipient or recipient_already_open):
+                    _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
+                    send_unicode_text(message)
+                    if send_flag:
+                        time.sleep(0.04)
+                        send_vk_combo("enter")
+                        _record_outbound_send(target_key, message)
                     return {
                         "ok": True,
-                        "mode": "deduplicated_guard",
-                        "deduplicated": True,
-                        "sent": False,
-                        "already_sent_ago_s": round(age_s, 2),
+                        "mode": "instant_active_social",
                         "platform": norm_plat,
-                        "recipient": recipient,
-                        "note": "Mensaje duplicado bloqueado automáticamente: ya se envió un mensaje equivalente hace unos segundos.",
+                        "opened_chrome": False,
+                        "sent": send_flag,
+                        "typed_chars": len(message),
+                        "window_title": cur_title,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "dry_run": False,
                     }
 
-            # Fast path: chat ya abierto en pantalla (platform="active" o destinatario ya en título)
-            if already_in_platform and (not recipient or recipient_already_open):
-                _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
-                send_unicode_text(message)
-                if send_flag:
-                    time.sleep(0.04)
-                    send_vk_combo("enter")
-                    _record_outbound_send(target_key, message)
-                _emit_cursor("idle", label="")
-                return {
-                    "ok": True,
-                    "mode": "instant_active_social",
-                    "platform": norm_plat,
-                    "opened_chrome": False,
-                    "sent": send_flag,
-                    "typed_chars": len(message),
-                    "window_title": cur_title,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "dry_run": False,
-                }
+                opened_chrome = False
+                if not already_in_platform:
+                    if not target_url:
+                        return {"ok": False, "reason": "No se especificó plataforma social ni ventana activa."}
+                    _open_chrome_for_social(target_url, profile_dir, wait_s=1.2)
+                    opened_chrome = True
 
-            opened_chrome = False
-            if not already_in_platform:
-                if not target_url:
-                    return {"ok": False, "reason": "No se especificó plataforma social ni ventana activa."}
-                if not CHROME_EXE.exists():
-                    raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
-                cmd = [str(CHROME_EXE)]
-                if profile_dir:
-                    cmd.append(f"--profile-directory={profile_dir}")
-                cmd.append(target_url)
-                subprocess.Popen(cmd, shell=False)
-                opened_chrome = True
-                time.sleep(1.2)
-                focus_chrome_foreground()
-                time.sleep(0.35)
+                api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+                if recipient:
+                    chat_ok, chat_reason = _locate_and_open_social_chat(
+                        norm_plat=norm_plat,
+                        recipient=recipient,
+                        api_key=api_key,
+                        grounding_ov=grounding_ov,
+                    )
+                    if not chat_ok:
+                        return {
+                            "ok": True,
+                            "opened_chrome": opened_chrome,
+                            "sent": False,
+                            "needs_user_chat_or_login": True,
+                            "platform": norm_plat,
+                            "url": target_url,
+                            "recipient": recipient,
+                            "message_ready": message,
+                            "reason": chat_reason,
+                        }
 
-            api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-            if recipient:
-                _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
-                cap_rec = capture_service.capture_screen(with_local_ocr=False)
-                if not cap_rec.get("ok"):
-                    _emit_cursor("idle", label="")
+                _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
+                cap_msg = capture_service.capture_screen(with_local_ocr=False)
+                if not cap_msg.get("ok"):
                     return {
                         "ok": True,
                         "opened_chrome": opened_chrome,
@@ -1226,21 +1360,18 @@ def register_visual_agent_tools(
                         "needs_user_chat_or_login": True,
                         "platform": norm_plat,
                         "url": target_url,
-                        "recipient": recipient,
                         "message_ready": message,
-                        "reason": cap_rec.get("reason", "Pantalla no disponible para localizar chat."),
                     }
-                loc_rec = locate_element_on_screen(
-                    cap_rec.get("jpeg_bytes") or b"",
-                    int(cap_rec.get("width") or 1920),
-                    int(cap_rec.get("height") or 1080),
-                    f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en {norm_plat}",
+                loc_msg = locate_element_on_screen(
+                    cap_msg.get("jpeg_bytes") or b"",
+                    int(cap_msg.get("width") or 1920),
+                    int(cap_msg.get("height") or 1080),
+                    f"La caja de texto inferior para escribir mensaje o comentario en {norm_plat}",
                     api_key=api_key,
-                    goal=f"Abrir conversación con {recipient} en {norm_plat}",
+                    goal=f"Escribir mensaje en {norm_plat}",
                     override_result=grounding_ov,
                 )
-                if not loc_rec.get("ok") or not loc_rec.get("found"):
-                    _emit_cursor("idle", label="")
+                if not loc_msg.get("ok") or not loc_msg.get("found"):
                     return {
                         "ok": True,
                         "opened_chrome": opened_chrome,
@@ -1251,71 +1382,29 @@ def register_visual_agent_tools(
                         "recipient": recipient,
                         "message_ready": message,
                     }
-                perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
-                time.sleep(0.15)
-                lbl_low = str(loc_rec.get("element_label") or "").lower()
-                if any(w in lbl_low for w in ("busc", "search")):
-                    send_unicode_text(recipient)
-                    time.sleep(0.65)
-                    send_vk_combo("enter")
-                time.sleep(0.55)
 
-            _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
-            cap_msg = capture_service.capture_screen(with_local_ocr=False)
-            if not cap_msg.get("ok"):
-                _emit_cursor("idle", label="")
+                px, py = int(loc_msg["px"]), int(loc_msg["py"])
+                perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
+                time.sleep(0.1)
+                send_unicode_text(message)
+                if send_flag:
+                    time.sleep(0.05)
+                    send_vk_combo("enter")
+                    _record_outbound_send(target_key, message)
                 return {
                     "ok": True,
-                    "opened_chrome": opened_chrome,
-                    "sent": False,
-                    "needs_user_chat_or_login": True,
-                    "platform": norm_plat,
-                    "url": target_url,
-                    "message_ready": message,
-                }
-            loc_msg = locate_element_on_screen(
-                cap_msg.get("jpeg_bytes") or b"",
-                int(cap_msg.get("width") or 1920),
-                int(cap_msg.get("height") or 1080),
-                f"La caja de texto inferior para escribir mensaje o comentario en {norm_plat}",
-                api_key=api_key,
-                goal=f"Escribir mensaje en {norm_plat}",
-                override_result=grounding_ov,
-            )
-            if not loc_msg.get("ok") or not loc_msg.get("found"):
-                _emit_cursor("idle", label="")
-                return {
-                    "ok": True,
-                    "opened_chrome": opened_chrome,
-                    "sent": False,
-                    "needs_user_chat_or_login": True,
+                    "mode": "user_chrome_social_grounded",
                     "platform": norm_plat,
                     "url": target_url,
                     "recipient": recipient,
-                    "message_ready": message,
+                    "opened_chrome": opened_chrome,
+                    "sent": send_flag,
+                    "target_xy": [px, py],
+                    "typed_chars": len(message),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
-
-            px, py = int(loc_msg["px"]), int(loc_msg["py"])
-            perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
-            time.sleep(0.1)
-            send_unicode_text(message)
-            if send_flag:
-                time.sleep(0.05)
-                send_vk_combo("enter")
-                _record_outbound_send(target_key, message)
-            _emit_cursor("idle", x=px, y=py, label="")
-            return {
-                "ok": True,
-                "mode": "user_chrome_social_grounded",
-                "platform": norm_plat,
-                "url": target_url,
-                "recipient": recipient,
-                "opened_chrome": opened_chrome,
-                "sent": send_flag,
-                "target_xy": [px, py],
-                "typed_chars": len(message),
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+        finally:
+            _emit_cursor("idle", label="")
 
     def verify_social_message(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -1329,6 +1418,18 @@ def register_visual_agent_tools(
                 "mode": (out or {}).get("mode"),
             },
         )
+
+    def _wa_audio_needs_login(synth: dict[str, Any], recipient: str, reason: str) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "sent": False,
+            "needs_user_chat_or_login": True,
+            "audio_path": synth["audio_path"],
+            "format": synth["format"],
+            "platform": "whatsapp",
+            "recipient": recipient,
+            "reason": reason,
+        }
 
     def send_whatsapp_voice_note(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -1369,186 +1470,117 @@ def register_visual_agent_tools(
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-        with _OUTBOUND_MSG_LOCK:
-            if not force_resend:
-                age_s = _check_outbound_duplicate(target_key, message)
-                if age_s is not None:
-                    _emit_cursor("idle", label="")
-                    return {
-                        "ok": True,
-                        "mode": "deduplicated_guard",
-                        "deduplicated": True,
-                        "sent": False,
-                        "already_sent_ago_s": round(age_s, 2),
-                        "platform": "whatsapp",
-                        "recipient": recipient,
-                        "note": "Nota de voz duplicada bloqueada automáticamente: ya se envió una equivalente hace unos segundos.",
-                    }
+        default_login_msg = "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio."
+        try:
+            with _OUTBOUND_MSG_LOCK:
+                if not force_resend:
+                    age_s = _check_outbound_duplicate(target_key, message)
+                    if age_s is not None:
+                        return {
+                            "ok": True,
+                            "mode": "deduplicated_guard",
+                            "deduplicated": True,
+                            "sent": False,
+                            "already_sent_ago_s": round(age_s, 2),
+                            "platform": "whatsapp",
+                            "recipient": recipient,
+                            "note": "Nota de voz duplicada bloqueada automáticamente: ya se envió una equivalente hace unos segundos.",
+                        }
 
-            _emit_cursor("thinking", label="Sintetizando audio WhatsApp")
-            synth = synthesize_voice_note_file(
-                message,
-                voice_notes_dir,
-                voice=voice_name,
-                emotion_style=emotion_style,
-                api_key=secrets.get_secret("GEMINI_API_KEY") or "",
-                dry_run=False,
-            )
-            if not synth.get("ok"):
-                _emit_cursor("idle", label="")
-                return {"ok": False, "platform": "whatsapp", "error": synth.get("error", "Error sintetizando nota de voz.")}
+                _emit_cursor("thinking", label="Sintetizando audio WhatsApp")
+                synth = synthesize_voice_note_file(
+                    message,
+                    voice_notes_dir,
+                    voice=voice_name,
+                    emotion_style=emotion_style,
+                    api_key=secrets.get_secret("GEMINI_API_KEY") or "",
+                    dry_run=False,
+                )
+                if not synth.get("ok"):
+                    return {"ok": False, "platform": "whatsapp", "error": synth.get("error", "Error sintetizando nota de voz.")}
 
-            cur_title = str(args.get("window_title_override") or get_foreground_window_title())
-            cur_low = cur_title.lower()
-            opened_chrome = False
-            if "whatsapp" not in cur_low:
-                if not CHROME_EXE.exists():
-                    raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
-                profile_dir = ""
-                if profile_hint:
-                    matched = resolve_chrome_profile(profile_hint)
-                    if matched:
-                        profile_dir = matched[0]
-                cmd = [str(CHROME_EXE)]
-                if profile_dir:
-                    cmd.append(f"--profile-directory={profile_dir}")
-                cmd.append("https://web.whatsapp.com")
-                subprocess.Popen(cmd, shell=False)
-                opened_chrome = True
-                time.sleep(1.3)
-                focus_chrome_foreground()
-                time.sleep(0.4)
+                cur_title = str(args.get("window_title_override") or get_foreground_window_title())
+                cur_low = cur_title.lower()
+                opened_chrome = False
+                if "whatsapp" not in cur_low:
+                    profile_dir = ""
+                    if profile_hint:
+                        matched = resolve_chrome_profile(profile_hint)
+                        if matched:
+                            profile_dir = matched[0]
+                    _open_chrome_for_social("https://web.whatsapp.com", profile_dir, wait_s=1.3)
+                    opened_chrome = True
 
-            api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-            if recipient and recipient.lower() not in cur_low:
-                _emit_cursor("thinking", label=f"Abriendo chat '{recipient}' en WhatsApp")
-                cap_rec = capture_service.capture_screen(with_local_ocr=False)
-                if not cap_rec.get("ok"):
-                    _emit_cursor("idle", label="")
-                    return {
-                        "ok": True,
-                        "sent": False,
-                        "needs_user_chat_or_login": True,
-                        "audio_path": synth["audio_path"],
-                        "format": synth["format"],
-                        "platform": "whatsapp",
-                        "recipient": recipient,
-                        "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
-                    }
-                loc_rec = locate_element_on_screen(
-                    cap_rec.get("jpeg_bytes") or b"",
-                    int(cap_rec.get("width") or 1920),
-                    int(cap_rec.get("height") or 1080),
-                    f"El chat de '{recipient}' o la barra de búsqueda de chats/mensajes en whatsapp",
+                api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+                if recipient and recipient.lower() not in cur_low:
+                    chat_ok, _ = _locate_and_open_social_chat(
+                        norm_plat="whatsapp",
+                        recipient=recipient,
+                        api_key=api_key,
+                        grounding_ov=grounding_ov,
+                    )
+                    if not chat_ok:
+                        return _wa_audio_needs_login(synth, recipient, default_login_msg)
+
+                _emit_cursor("thinking", label="Adjuntando audio en WhatsApp")
+                cap_att = capture_service.capture_screen(with_local_ocr=False)
+                if not cap_att.get("ok"):
+                    return _wa_audio_needs_login(synth, recipient, default_login_msg)
+                loc_att = locate_element_on_screen(
+                    cap_att.get("jpeg_bytes") or b"",
+                    int(cap_att.get("width") or 1920),
+                    int(cap_att.get("height") or 1080),
+                    "El botón '+' o icono de clip para adjuntar archivos/audio junto a la caja de mensaje en WhatsApp Web",
                     api_key=api_key,
-                    goal=f"Abrir conversación con {recipient} en WhatsApp Web",
+                    goal="Abrir menú de adjuntar en WhatsApp Web",
                     override_result=grounding_ov,
                 )
-                if not loc_rec.get("ok") or not loc_rec.get("found"):
-                    _emit_cursor("idle", label="")
-                    return {
-                        "ok": True,
-                        "sent": False,
-                        "needs_user_chat_or_login": True,
-                        "audio_path": synth["audio_path"],
-                        "format": synth["format"],
-                        "platform": "whatsapp",
-                        "recipient": recipient,
-                        "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
-                    }
-                perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
-                time.sleep(0.15)
-                lbl_low = str(loc_rec.get("element_label") or "").lower()
-                if any(w in lbl_low for w in ("busc", "search")):
-                    send_unicode_text(recipient)
-                    time.sleep(0.65)
-                    send_vk_combo("enter")
-                time.sleep(0.55)
+                if not loc_att.get("ok") or not loc_att.get("found"):
+                    return _wa_audio_needs_login(synth, recipient, default_login_msg)
+                perform_click_at(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
+                time.sleep(0.35)
 
-            _emit_cursor("thinking", label="Adjuntando audio en WhatsApp")
-            cap_att = capture_service.capture_screen(with_local_ocr=False)
-            if not cap_att.get("ok"):
-                _emit_cursor("idle", label="")
-                return {
-                    "ok": True,
-                    "sent": False,
-                    "needs_user_chat_or_login": True,
-                    "audio_path": synth["audio_path"],
-                    "format": synth["format"],
-                    "platform": "whatsapp",
-                    "recipient": recipient,
-                    "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
-                }
-            loc_att = locate_element_on_screen(
-                cap_att.get("jpeg_bytes") or b"",
-                int(cap_att.get("width") or 1920),
-                int(cap_att.get("height") or 1080),
-                "El botón '+' o icono de clip para adjuntar archivos/audio junto a la caja de mensaje en WhatsApp Web",
-                api_key=api_key,
-                goal="Abrir menú de adjuntar en WhatsApp Web",
-                override_result=grounding_ov,
-            )
-            if not loc_att.get("ok") or not loc_att.get("found"):
-                _emit_cursor("idle", label="")
-                return {
-                    "ok": True,
-                    "sent": False,
-                    "needs_user_chat_or_login": True,
-                    "audio_path": synth["audio_path"],
-                    "format": synth["format"],
-                    "platform": "whatsapp",
-                    "recipient": recipient,
-                    "reason": "Abre el chat o inicia sesión en WhatsApp Web para adjuntar el audio.",
-                }
-            perform_click_at(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
-            time.sleep(0.35)
-
-            cap_menu = capture_service.capture_screen(with_local_ocr=False)
-            loc_opt = locate_element_on_screen(
-                (cap_menu.get("jpeg_bytes") or b"") if cap_menu.get("ok") else b"",
-                int(cap_menu.get("width") or 1920),
-                int(cap_menu.get("height") or 1080),
-                "La opción 'Audio' o 'Documento' en el menú de adjuntar de WhatsApp Web",
-                api_key=api_key,
-                goal="Seleccionar Audio o Documento para subir nota de voz",
-                override_result=grounding_ov,
-            )
-            if not loc_opt.get("ok") or not loc_opt.get("found"):
-                _emit_cursor("idle", label="")
-                return {
-                    "ok": True,
-                    "sent": False,
-                    "needs_user_chat_or_login": True,
-                    "audio_path": synth["audio_path"],
-                    "format": synth["format"],
-                    "platform": "whatsapp",
-                    "recipient": recipient,
-                    "reason": "Selecciona Audio/Documento en WhatsApp Web para adjuntar el archivo generado.",
-                }
-            perform_click_at(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
-            time.sleep(0.65)
-            send_unicode_text(str(Path(synth["audio_path"]).resolve()))
-            time.sleep(0.1)
-            send_vk_combo("enter")
-            time.sleep(0.9)
-            if send_flag:
+                cap_menu = capture_service.capture_screen(with_local_ocr=False)
+                loc_opt = locate_element_on_screen(
+                    (cap_menu.get("jpeg_bytes") or b"") if cap_menu.get("ok") else b"",
+                    int(cap_menu.get("width") or 1920),
+                    int(cap_menu.get("height") or 1080),
+                    "La opción 'Audio' o 'Documento' en el menú de adjuntar de WhatsApp Web",
+                    api_key=api_key,
+                    goal="Seleccionar Audio o Documento para subir nota de voz",
+                    override_result=grounding_ov,
+                )
+                if not loc_opt.get("ok") or not loc_opt.get("found"):
+                    return _wa_audio_needs_login(
+                        synth,
+                        recipient,
+                        "Selecciona Audio/Documento en WhatsApp Web para adjuntar el archivo generado.",
+                    )
+                perform_click_at(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
+                time.sleep(0.65)
+                send_unicode_text(str(Path(synth["audio_path"]).resolve()))
+                time.sleep(0.1)
                 send_vk_combo("enter")
-                _record_outbound_send(target_key, message)
+                time.sleep(0.9)
+                if send_flag:
+                    send_vk_combo("enter")
+                    _record_outbound_send(target_key, message)
+                return {
+                    "ok": True,
+                    "mode": "whatsapp_voice_note_attached",
+                    "platform": "whatsapp",
+                    "recipient": recipient,
+                    "audio_path": synth["audio_path"],
+                    "format": synth["format"],
+                    "voice": synth["voice"],
+                    "emotion_style": emotion_style,
+                    "duration_estimate_s": synth["duration_estimate_s"],
+                    "opened_chrome": opened_chrome,
+                    "sent": send_flag,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+        finally:
             _emit_cursor("idle", label="")
-            return {
-                "ok": True,
-                "mode": "whatsapp_voice_note_attached",
-                "platform": "whatsapp",
-                "recipient": recipient,
-                "audio_path": synth["audio_path"],
-                "format": synth["format"],
-                "voice": synth["voice"],
-                "emotion_style": emotion_style,
-                "duration_estimate_s": synth["duration_estimate_s"],
-                "opened_chrome": opened_chrome,
-                "sent": send_flag,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
 
     def verify_whatsapp_voice_note(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))

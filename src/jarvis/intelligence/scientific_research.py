@@ -172,7 +172,10 @@ def synthesize_scientific_corpus(
     online_papers: list[dict[str, Any]],
     router: Any = None,
 ) -> dict[str, Any]:
-    all_docs = [*local_docs, *online_papers]
+    all_docs = [
+        d for d in [*(local_docs if isinstance(local_docs, list) else []), *(online_papers if isinstance(online_papers, list) else [])]
+        if isinstance(d, dict)
+    ]
     if not all_docs:
         return {
             "ok": False,
@@ -282,9 +285,18 @@ def register_scientific_research_tool(
 ) -> None:
     def research_handler(args: dict[str, Any]) -> dict[str, Any]:
         topic = redact_secrets(str(args.get("query_or_topic") or args.get("topic") or "").strip())
-        local_raw = list(args.get("local_paths") or [])
+        raw_local_arg = args.get("local_paths")
+        if isinstance(raw_local_arg, str):
+            local_raw = [raw_local_arg] if raw_local_arg.strip() else []
+        elif isinstance(raw_local_arg, (list, tuple)):
+            local_raw = [x for x in raw_local_arg if x is not None and str(x).strip()]
+        else:
+            local_raw = []
         include_online = bool(args.get("include_online", True))
-        max_papers = max(1, min(15, int(args.get("max_papers") or 8)))
+        try:
+            max_papers = max(1, min(15, int(args.get("max_papers") or 8)))
+        except (TypeError, ValueError):
+            max_papers = 8
         save_to_rag = bool(args.get("save_to_rag", True))
         export_raw = str(args.get("export_path") or "").strip()
         online_override = args.get("online_papers_override")
@@ -301,8 +313,8 @@ def register_scientific_research_tool(
         safe_export = sandbox.validate(export_raw) if export_raw else None
 
         online_papers: list[dict[str, Any]] = []
-        if online_override is not None:
-            online_papers = list(online_override)[:max_papers]
+        if isinstance(online_override, list):
+            online_papers = [p for p in online_override if isinstance(p, dict)][:max_papers]
         elif include_online and not offline_only and topic:
             online_papers = _fetch_online_papers(topic, max_papers=max_papers)
 

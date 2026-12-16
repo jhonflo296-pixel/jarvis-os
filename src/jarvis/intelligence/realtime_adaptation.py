@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import tempfile
 import threading
 import time
 from collections import deque
@@ -52,11 +55,39 @@ _ENTHUSIASTIC_RE = re.compile(
 )
 
 
+def _safe_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    raw = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".rta_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
 
 
 class EmotionalToneAdapter:
@@ -146,8 +177,8 @@ class ResilienceGuard:
         cooldown_seconds: float = 30.0,
     ) -> None:
         self._audit = audit
-        self.failure_threshold = max(1, int(failure_threshold))
-        self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self.failure_threshold = max(1, _safe_int(failure_threshold, 3))
+        self.cooldown_seconds = max(0.05, _safe_float(cooldown_seconds, 30.0))
         self._lock = threading.RLock()
         self._injection_hits: int = 0
         self._quarantined_events: deque[dict[str, Any]] = deque(maxlen=50)
@@ -255,10 +286,10 @@ class ResilienceGuard:
         max_events: int = 30,
         window_s: float = 10.0,
     ) -> dict[str, Any]:
-        key = (actor or "anonymous").strip().lower()
+        key = (actor or "anonymous").strip().lower() or "anonymous"
         now = time.monotonic()
-        limit = max(1, int(max_events))
-        win = max(0.5, float(window_s))
+        limit = max(1, _safe_int(max_events, 30))
+        win = max(0.5, _safe_float(window_s, 10.0))
         with self._lock:
             q = self._rate_windows.setdefault(key, deque())
             cutoff = now - win
@@ -306,7 +337,7 @@ class ProactiveAnticipationCoordinator:
     def __init__(self, *, event_bus: Any = None, cooldown_s: float = 45.0) -> None:
         self._engine = CognitiveReasoningEngine()
         self._event_bus = event_bus
-        self.cooldown_s = max(1.0, float(cooldown_s))
+        self.cooldown_s = max(0.0, _safe_float(cooldown_s, 45.0))
         self._lock = threading.RLock()
         self._last_emitted: dict[str, float] = {}
         self._feedback_counts: dict[str, list[int]] = {}
@@ -339,17 +370,19 @@ class ProactiveAnticipationCoordinator:
         cooldown_s: float | None = None,
         min_relevance: float = 0.0,
     ) -> dict[str, Any]:
+        safe_ctx = context if isinstance(context, dict) else {}
         with self._lock:
             fb_snapshot = {k: (v[0], v[1]) for k, v in self._feedback_counts.items()}
-        raw = self._engine.anticipate_needs(context or {}, feedback_stats=fb_snapshot)
-        eff_cooldown = self.cooldown_s if cooldown_s is None else max(0.0, float(cooldown_s))
+        raw = self._engine.anticipate_needs(safe_ctx, feedback_stats=fb_snapshot)
+        eff_cooldown = self.cooldown_s if cooldown_s is None else max(0.0, _safe_float(cooldown_s, self.cooldown_s))
+        eff_min_rel = max(0.0, _safe_float(min_relevance, 0.0))
         now = time.monotonic()
         fresh: list[dict[str, Any]] = []
         suppressed = 0
 
         with self._lock:
             for prop in raw.get("proposals", []):
-                if float(prop.get("relevance_score", 1.0)) < float(min_relevance):
+                if _safe_float(prop.get("relevance_score", 1.0), 1.0) < eff_min_rel:
                     suppressed += 1
                     continue
                 sig = f"{prop.get('id', 'prop')}:{prop.get('recommended_tool', '')}"
@@ -450,7 +483,23 @@ class RealtimeAdaptationEngine:
             try:
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    default_state.update(loaded)
+                    default_state["interactions_observed"] = max(0, _safe_int(loaded.get("interactions_observed"), 0))
+                    default_state["tone_counts"] = (
+                        {str(k): max(0, _safe_int(v, 0)) for k, v in loaded["tone_counts"].items()}
+                        if isinstance(loaded.get("tone_counts"), dict)
+                        else {}
+                    )
+                    default_state["positive_feedback_count"] = max(0, _safe_int(loaded.get("positive_feedback_count"), 0))
+                    default_state["negative_feedback_count"] = max(0, _safe_int(loaded.get("negative_feedback_count"), 0))
+                    default_state["last_tone"] = str(loaded.get("last_tone") or "neutral")
+                    default_state["last_style"] = (
+                        dict(loaded["last_style"])
+                        if isinstance(loaded.get("last_style"), dict)
+                        else dict(EmotionalToneAdapter.TONE_STYLE_MAP["neutral"])
+                    )
+                    default_state["user_locked_mood"] = bool(loaded.get("user_locked_mood", False))
+                    if loaded.get("updated_at"):
+                        default_state["updated_at"] = str(loaded["updated_at"])
             except Exception:
                 pass
         return default_state
@@ -651,7 +700,8 @@ def register_realtime_adaptation_tools(
         if act == "proactive_check":
             ctx = args.get("context") if isinstance(args.get("context"), dict) else {}
             cooldown = args.get("cooldown_s")
-            return engine.proactive.evaluate(ctx, cooldown_s=float(cooldown) if cooldown is not None else None)
+            cd_val = _safe_float(cooldown, engine.proactive.cooldown_s) if cooldown is not None else None
+            return engine.proactive.evaluate(ctx, cooldown_s=cd_val)
         if act == "resilience_inspect":
             txt = str(args.get("text") or "")
             insp = engine.resilience.inspect_input(txt, source=str(args.get("channel") or "tool")) if txt else None

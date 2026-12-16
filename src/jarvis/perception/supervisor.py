@@ -32,10 +32,11 @@ class HealthMonitor:
         *,
         running: bool,
         paused: bool,
-        window_tracker: WindowTracker,
-        vision_service: ContinuousVisionService,
-        telemetry_service: SystemTelemetryService,
+        window_tracker: WindowTracker | None,
+        vision_service: ContinuousVisionService | None,
+        telemetry_service: SystemTelemetryService | None,
     ) -> dict[str, Any]:
+        empty_lat = {"count": 0, "p50_ms": 0.0, "p95_ms": 0.0}
         return {
             "running": running,
             "paused": paused,
@@ -45,16 +46,16 @@ class HealthMonitor:
             "last_recovery_ts": self.last_recovery_ts,
             "last_error": self.last_error,
             "threads": {
-                "window_hook_alive": bool(window_tracker._hook_thread and window_tracker._hook_thread.is_alive()),
-                "window_reconcile_alive": bool(window_tracker._reconcile_thread and window_tracker._reconcile_thread.is_alive()),
-                "vision_loop_alive": bool(vision_service._thread and vision_service._thread.is_alive()),
-                "telemetry_loop_alive": bool(telemetry_service._thread and telemetry_service._thread.is_alive()),
+                "window_hook_alive": bool(window_tracker and window_tracker._hook_thread and window_tracker._hook_thread.is_alive()),
+                "window_reconcile_alive": bool(window_tracker and window_tracker._reconcile_thread and window_tracker._reconcile_thread.is_alive()),
+                "vision_loop_alive": bool(vision_service and vision_service._thread and vision_service._thread.is_alive()),
+                "telemetry_loop_alive": bool(telemetry_service and telemetry_service._thread and telemetry_service._thread.is_alive()),
             },
-            "vision_backends": vision_service.backend_capabilities(),
+            "vision_backends": vision_service.backend_capabilities() if vision_service is not None else {},
             "latency_ms": {
-                "focus_detection": window_tracker.latency_stats(),
-                "screen_capture": vision_service.latency_stats(),
-                "telemetry_sample": telemetry_service.latency_stats(),
+                "focus_detection": window_tracker.latency_stats() if window_tracker is not None else empty_lat,
+                "screen_capture": vision_service.latency_stats() if vision_service is not None else empty_lat,
+                "telemetry_sample": telemetry_service.latency_stats() if telemetry_service is not None else empty_lat,
             },
         }
 
@@ -90,45 +91,64 @@ class PerceptionSupervisor:
         )
         self.android_adapter = AndroidAdapter(context_store=self.context_store)
         self.health = HealthMonitor()
+        self._lock = threading.RLock()
         self._running = False
         self._stop_evt = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
     def start_background(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._stop_evt.clear()
-        self.health.started_at = time.time()
-        self.window_tracker.start()
-        self.vision_service.start()
-        self.telemetry_service.start()
-        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name="jarvis-perception-watchdog")
-        self._watchdog_thread.start()
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._stop_evt.clear()
+            self.health.started_at = time.time()
+            self.window_tracker.start()
+            self.vision_service.start()
+            self.telemetry_service.start()
+            self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name="jarvis-perception-watchdog")
+            self._watchdog_thread.start()
 
     def stop(self) -> None:
-        self._running = False
-        self._stop_evt.set()
-        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
-            self._watchdog_thread.join(timeout=1.5)
-        self._watchdog_thread = None
-        self.vision_service.stop()
-        self.telemetry_service.stop()
-        self.window_tracker.stop()
+        with self._lock:
+            self._running = False
+            self._stop_evt.set()
+            wd = self._watchdog_thread
+        if wd is not None and wd.is_alive():
+            wd.join(timeout=1.5)
+        with self._lock:
+            self._watchdog_thread = None
+        for svc in (self.vision_service, self.telemetry_service, self.window_tracker):
+            try:
+                svc.stop()
+            except Exception as exc:
+                self.health.last_error = f"{type(exc).__name__}: {exc}"
 
     def pause(self) -> dict[str, Any]:
         paused = self.context_store.set_paused(True)
         if self.event_bus is not None:
-            self.event_bus.publish("perception.state", {"paused": True})
+            try:
+                self.event_bus.publish("perception.state", {"paused": True})
+            except Exception:
+                pass
         return {"ok": True, "paused": paused}
 
     def resume(self) -> dict[str, Any]:
         paused = self.context_store.set_paused(False)
-        self.window_tracker.reconcile_once(source="resume")
-        self.telemetry_service.sample_live_telemetry()
-        self.vision_service.capture_once(source="resume")
+        for fn in (
+            lambda: self.window_tracker.reconcile_once(source="resume"),
+            lambda: self.telemetry_service.sample_live_telemetry(),
+            lambda: self.vision_service.capture_once(source="resume"),
+        ):
+            try:
+                fn()
+            except Exception as exc:
+                self.health.last_error = f"{type(exc).__name__}: {exc}"
         if self.event_bus is not None:
-            self.event_bus.publish("perception.state", {"paused": False})
+            try:
+                self.event_bus.publish("perception.state", {"paused": False})
+            except Exception:
+                pass
         return {"ok": True, "paused": paused}
 
     def emergency_stop(self) -> dict[str, Any]:
@@ -144,9 +164,21 @@ class PerceptionSupervisor:
         self.health.suspend_recoveries += 1
         self.health.last_recovery_ts = time.time()
         self.context_store.record_event("system.suspend_recovery", {"reason": reason})
-        w = self.window_tracker.reconcile_once(source="suspend_recovery")
-        t = self.telemetry_service.sample_live_telemetry()
-        v = self.vision_service.capture_once(source="suspend_recovery") if not self.context_store.paused else {"skipped": True}
+        try:
+            w = self.window_tracker.reconcile_once(source="suspend_recovery")
+        except Exception as exc:
+            self.health.last_error = f"{type(exc).__name__}: {exc}"
+            w = {}
+        try:
+            t = self.telemetry_service.sample_live_telemetry()
+        except Exception as exc:
+            self.health.last_error = f"{type(exc).__name__}: {exc}"
+            t = {}
+        try:
+            v = self.vision_service.capture_once(source="suspend_recovery") if not self.context_store.paused else {"skipped": True}
+        except Exception as exc:
+            self.health.last_error = f"{type(exc).__name__}: {exc}"
+            v = {"ok": False, "error": str(exc)}
         return {"ok": True, "reason": reason, "window": w.get("active_window", {}), "telemetry_ok": bool(t.get("ram")), "vision": v}
 
     def get_live_context(
@@ -157,15 +189,30 @@ class PerceptionSupervisor:
         include_tabs: bool = False,
     ) -> dict[str, Any]:
         if not self.context_store.paused:
-            self.window_tracker.reconcile_once(source="live_query")
-            self.browser_adapter.inspect_context(include_tab_strip=include_tabs)
+            try:
+                self.window_tracker.reconcile_once(source="live_query")
+            except Exception as exc:
+                self.health.last_error = f"{type(exc).__name__}: {exc}"
+            try:
+                self.browser_adapter.inspect_context(include_tab_strip=include_tabs)
+            except Exception as exc:
+                self.health.last_error = f"{type(exc).__name__}: {exc}"
             snap_pre = self.context_store.snapshot()
             tel_age = snap_pre["direct_observations"].get("telemetry_age_seconds")
             if tel_age is None or tel_age > 3.0:
-                self.telemetry_service.sample_live_telemetry()
+                try:
+                    self.telemetry_service.sample_live_telemetry()
+                except Exception as exc:
+                    self.health.last_error = f"{type(exc).__name__}: {exc}"
             scr = snap_pre["direct_observations"].get("screen") or {}
             if refresh_vision or with_ocr or not scr or scr.get("is_stale"):
-                self.vision_service.get_fresh_observation(max_age_s=0.0 if (refresh_vision or with_ocr) else 2.0, with_ocr=with_ocr)
+                try:
+                    self.vision_service.get_fresh_observation(
+                        max_age_s=0.0 if (refresh_vision or with_ocr) else 2.0,
+                        with_ocr=with_ocr,
+                    )
+                except Exception as exc:
+                    self.health.last_error = f"{type(exc).__name__}: {exc}"
 
         snap = self.context_store.snapshot()
         snap["human_idle_ms"] = round(human_idle_ms(), 1)
@@ -191,24 +238,30 @@ class PerceptionSupervisor:
     def _watchdog_loop(self) -> None:
         prev_wall = time.time()
         while not self._stop_evt.wait(2.0):
-            now_wall = time.time()
-            delta = now_wall - prev_wall
-            prev_wall = now_wall
-            if delta > 15.0:
-                try:
-                    self.trigger_suspend_recovery(f"wall_jump_{round(delta, 1)}s")
-                except Exception as exc:
-                    self.health.last_error = f"{type(exc).__name__}: {exc}"
-            if self._running and not self.context_store.paused:
-                try:
-                    if not (self.vision_service._thread and self.vision_service._thread.is_alive()):
-                        self.vision_service.start()
-                        self.health.restarts_count += 1
-                    if not (self.telemetry_service._thread and self.telemetry_service._thread.is_alive()):
-                        self.telemetry_service.start()
-                        self.health.restarts_count += 1
-                except Exception as exc:
-                    self.health.last_error = f"{type(exc).__name__}: {exc}"
+            try:
+                now_wall = time.time()
+                delta = now_wall - prev_wall
+                prev_wall = now_wall
+                if delta > 15.0:
+                    try:
+                        self.trigger_suspend_recovery(f"wall_jump_{round(delta, 1)}s")
+                    except Exception as exc:
+                        self.health.last_error = f"{type(exc).__name__}: {exc}"
+                if self._running and not self.context_store.paused:
+                    try:
+                        if not (self.vision_service._thread and self.vision_service._thread.is_alive()):
+                            self.vision_service.start()
+                            self.health.restarts_count += 1
+                        if not (self.telemetry_service._thread and self.telemetry_service._thread.is_alive()):
+                            self.telemetry_service.start()
+                            self.health.restarts_count += 1
+                        if not (self.window_tracker._reconcile_thread and self.window_tracker._reconcile_thread.is_alive()):
+                            self.window_tracker.start()
+                            self.health.restarts_count += 1
+                    except Exception as exc:
+                        self.health.last_error = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                self.health.last_error = f"{type(exc).__name__}: {exc}"
 
 
 def register_perception_tools(
@@ -302,11 +355,16 @@ def register_perception_tools(
             return supervisor.android_adapter.list_devices()
         if act == "status":
             return supervisor.android_adapter.get_device_context(serial=serial)
+        try:
+            coord_x = int(args.get("x") or 0)
+            coord_y = int(args.get("y") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Coordenadas x/y inválidas para interacción Android."}
         return supervisor.android_adapter.interact(
             action=act,
             serial=serial,
-            x=int(args.get("x") or 0),
-            y=int(args.get("y") or 0),
+            x=coord_x,
+            y=coord_y,
             text=str(args.get("text") or ""),
             keyevent=str(args.get("keyevent") or ""),
             package_or_apk=str(args.get("package_or_apk") or ""),

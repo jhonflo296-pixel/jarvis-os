@@ -137,25 +137,37 @@ class AndroidAdapter:
         keyevent: str = "",
         package_or_apk: str = "",
     ) -> dict[str, Any]:
-        act = (action or "").strip().lower()
+        act = str(action or "").strip().lower()
         devs = self.list_devices()
-        active_devs = [d for d in devs.get("devices", []) if d.get("state") == "device"]
+        raw_devs = devs.get("devices") if isinstance(devs, dict) else []
+        active_devs = [d for d in (raw_devs or []) if isinstance(d, dict) and d.get("state") == "device"]
         if not active_devs:
             return {
                 "ok": False,
-                "adb_available": devs.get("adb_available", False),
+                "adb_available": bool(devs.get("adb_available", False)) if isinstance(devs, dict) else False,
                 "error": "No hay dispositivo o emulador Android autorizado en estado 'device'.",
             }
-        target_serial = serial or active_devs[0]["serial"]
+        target_serial = str(serial or "").strip() or active_devs[0]["serial"]
         if act == "tap":
-            return self._run_adb(["shell", "input", "tap", str(int(x)), str(int(y))], serial=target_serial)
+            try:
+                xi = int(x)
+                yi = int(y)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Coordenadas x/y inválidas."}
+            if xi < 0 or yi < 0:
+                return {"ok": False, "error": "Coordenadas x/y deben ser no negativas."}
+            return self._run_adb(["shell", "input", "tap", str(xi), str(yi)], serial=target_serial)
         if act == "text":
-            safe_txt = (text or "").replace(" ", "%s").replace("'", "").replace('"', "")
+            cleaned = re.sub(r"[;&|`$<>()\r\n'\"]", "", str(text or ""))
+            safe_txt = cleaned.replace(" ", "%s")
+            if not safe_txt:
+                return {"ok": False, "error": "Texto vacío tras sanitización."}
             return self._run_adb(["shell", "input", "text", safe_txt], serial=target_serial)
         if act == "keyevent":
-            return self._run_adb(["shell", "input", "keyevent", str(keyevent or "KEYCODE_HOME")], serial=target_serial)
+            safe_key = re.sub(r"[^A-Za-z0-9_]", "", str(keyevent or "KEYCODE_HOME")) or "KEYCODE_HOME"
+            return self._run_adb(["shell", "input", "keyevent", safe_key], serial=target_serial)
         if act == "launch_app":
-            pkg = re.sub(r"[^a-zA-Z0-9_.]", "", package_or_apk)
+            pkg = re.sub(r"[^a-zA-Z0-9_.]", "", str(package_or_apk or ""))
             if not pkg:
                 return {"ok": False, "error": "Nombre de paquete Android inválido."}
             return self._run_adb(
@@ -163,7 +175,8 @@ class AndroidAdapter:
                 serial=target_serial,
             )
         if act in ("install", "install_apk"):
-            if not package_or_apk:
+            apk = str(package_or_apk or "").strip()
+            if not apk:
                 return {"ok": False, "error": "Ruta APK requerida."}
-            return self._run_adb(["install", "-r", package_or_apk], serial=target_serial, timeout_s=20.0)
+            return self._run_adb(["install", "-r", apk], serial=target_serial, timeout_s=20.0)
         return {"ok": False, "error": f"Acción Android no soportada: {act}"}

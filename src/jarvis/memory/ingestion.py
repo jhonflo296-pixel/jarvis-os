@@ -17,17 +17,19 @@ SUPPORTED_TEXT_EXTENSIONS = {".md", ".txt", ".py", ".json", ".csv", ".log", ".to
 def segment_text_with_offsets(text: str, *, chunk_size: int = 420, overlap: int = 80) -> list[tuple[int, int, str]]:
     if not text:
         return []
+    safe_chunk = max(1, int(chunk_size))
+    safe_overlap = max(0, min(safe_chunk - 1, int(overlap)))
     chunks: list[tuple[int, int, str]] = []
     start = 0
     n = len(text)
     while start < n:
-        end = min(n, start + chunk_size)
+        end = min(n, start + safe_chunk)
         snippet = text[start:end].strip()
         if snippet:
             chunks.append((start, end, snippet))
         if end >= n:
             break
-        start = max(start + 1, end - overlap)
+        start = max(start + 1, end - safe_overlap)
     return chunks
 
 
@@ -63,36 +65,40 @@ class RagIngestionPipeline:
             if existing and existing["sha256"] == sha:
                 return {"ok": True, "status": "unchanged", "doc_id": existing["doc_id"], "version": existing["version"]}
 
-            if existing:
-                doc_id = existing["doc_id"]
-                new_ver = int(existing["version"]) + 1
-                self.store.conn.execute("DELETE FROM rag_chunks_fts WHERE doc_id = ?", (doc_id,))
-                self.store.conn.execute("DELETE FROM rag_chunks WHERE doc_id = ?", (doc_id,))
-                self.store.conn.execute(
-                    "UPDATE rag_documents SET sha256 = ?, version = ?, acl = ?, project_id = ?, ingested_at = ? WHERE doc_id = ?",
-                    (sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S"), doc_id),
-                )
-            else:
-                doc_id = new_id("doc")
-                new_ver = 1
-                self.store.conn.execute(
-                    "INSERT INTO rag_documents(doc_id, path, sha256, version, acl, project_id, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (doc_id, norm_path, sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S")),
-                )
+            try:
+                if existing:
+                    doc_id = existing["doc_id"]
+                    new_ver = int(existing["version"]) + 1
+                    self.store.conn.execute("DELETE FROM rag_chunks_fts WHERE doc_id = ?", (doc_id,))
+                    self.store.conn.execute("DELETE FROM rag_chunks WHERE doc_id = ?", (doc_id,))
+                    self.store.conn.execute(
+                        "UPDATE rag_documents SET sha256 = ?, version = ?, acl = ?, project_id = ?, ingested_at = ? WHERE doc_id = ?",
+                        (sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S"), doc_id),
+                    )
+                else:
+                    doc_id = new_id("doc")
+                    new_ver = 1
+                    self.store.conn.execute(
+                        "INSERT INTO rag_documents(doc_id, path, sha256, version, acl, project_id, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (doc_id, norm_path, sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S")),
+                    )
 
-            segments = segment_text_with_offsets(clean_text)
-            for idx, (c_start, c_end, snippet) in enumerate(segments):
-                cid = new_id("chk")
-                emb = local_hash_embedding(snippet)
-                self.store.conn.execute(
-                    "INSERT INTO rag_chunks(chunk_id, doc_id, chunk_index, char_start, char_end, text, embedding_blob) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (cid, doc_id, idx, c_start, c_end, snippet, emb),
-                )
-                self.store.conn.execute(
-                    "INSERT INTO rag_chunks_fts(chunk_id, doc_id, text) VALUES (?, ?, ?)",
-                    (cid, doc_id, snippet),
-                )
-            self.store.conn.commit()
+                segments = segment_text_with_offsets(clean_text)
+                for idx, (c_start, c_end, snippet) in enumerate(segments):
+                    cid = new_id("chk")
+                    emb = local_hash_embedding(snippet)
+                    self.store.conn.execute(
+                        "INSERT INTO rag_chunks(chunk_id, doc_id, chunk_index, char_start, char_end, text, embedding_blob) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (cid, doc_id, idx, c_start, c_end, snippet, emb),
+                    )
+                    self.store.conn.execute(
+                        "INSERT INTO rag_chunks_fts(chunk_id, doc_id, text) VALUES (?, ?, ?)",
+                        (cid, doc_id, snippet),
+                    )
+                self.store.conn.commit()
+            except Exception:
+                self.store.conn.rollback()
+                raise
         return {"ok": True, "status": "indexed", "doc_id": doc_id, "version": new_ver, "chunks": len(segments), "path": norm_path}
 
     def ingest_incremental_append(
@@ -143,23 +149,27 @@ class RagIngestionPipeline:
             base_end = int(pos_row["max_end"]) if pos_row else 0
 
             segments = segment_text_with_offsets(clean_appended)
-            for offset_idx, (c_start, c_end, snippet) in enumerate(segments):
-                cid = new_id("chk")
-                emb = local_hash_embedding(snippet)
-                self.store.conn.execute(
-                    "INSERT INTO rag_chunks(chunk_id, doc_id, chunk_index, char_start, char_end, text, embedding_blob) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (cid, doc_id, base_idx + offset_idx, base_end + c_start, base_end + c_end, snippet, emb),
-                )
-                self.store.conn.execute(
-                    "INSERT INTO rag_chunks_fts(chunk_id, doc_id, text) VALUES (?, ?, ?)",
-                    (cid, doc_id, snippet),
-                )
+            try:
+                for offset_idx, (c_start, c_end, snippet) in enumerate(segments):
+                    cid = new_id("chk")
+                    emb = local_hash_embedding(snippet)
+                    self.store.conn.execute(
+                        "INSERT INTO rag_chunks(chunk_id, doc_id, chunk_index, char_start, char_end, text, embedding_blob) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (cid, doc_id, base_idx + offset_idx, base_end + c_start, base_end + c_end, snippet, emb),
+                    )
+                    self.store.conn.execute(
+                        "INSERT INTO rag_chunks_fts(chunk_id, doc_id, text) VALUES (?, ?, ?)",
+                        (cid, doc_id, snippet),
+                    )
 
-            self.store.conn.execute(
-                "UPDATE rag_documents SET sha256 = ?, version = ?, acl = ?, project_id = ?, ingested_at = ? WHERE doc_id = ?",
-                (sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S"), doc_id),
-            )
-            self.store.conn.commit()
+                self.store.conn.execute(
+                    "UPDATE rag_documents SET sha256 = ?, version = ?, acl = ?, project_id = ?, ingested_at = ? WHERE doc_id = ?",
+                    (sha, new_ver, acl, project_id, time.strftime("%Y-%m-%dT%H:%M:%S"), doc_id),
+                )
+                self.store.conn.commit()
+            except Exception:
+                self.store.conn.rollback()
+                raise
 
         return {
             "ok": True,

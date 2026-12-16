@@ -14,8 +14,11 @@ def register_vision_tools(
     capture_service: ScreenCaptureService,
 ) -> None:
     def analyze_screen(args: dict[str, Any]) -> dict[str, Any]:
-        hint = str(args.get("window_hint") or "")
-        mon_idx = int(args.get("monitor_index") or 1)
+        hint = str(args.get("window_hint") or "").strip()
+        try:
+            mon_idx = max(0, int(args.get("monitor_index") if args.get("monitor_index") is not None else 1))
+        except (TypeError, ValueError):
+            mon_idx = 1
         run_ocr = bool(args.get("with_ocr", True))
         cap = capture_service.capture_screen(
             monitor_index=mon_idx,
@@ -24,7 +27,10 @@ def register_vision_tools(
         )
         if cap.get("blocked"):
             return {"ok": False, "blocked": True, "reason": cap.get("reason")}
-        uia = inspect_window_uia_tree(hint, max_controls=25)
+        try:
+            uia = inspect_window_uia_tree(hint, max_controls=25)
+        except Exception as exc:
+            uia = {"found": False, "controls": [], "error": type(exc).__name__}
         return {
             "ok": bool(cap.get("ok") or uia.get("found")),
             "capture_meta": {

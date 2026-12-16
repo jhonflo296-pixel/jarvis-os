@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
+import time
 from ctypes import wintypes
 from typing import Any
 
@@ -32,9 +34,23 @@ def should_yield_to_human(threshold_ms: float = 350.0) -> bool:
     return human_idle_ms() < threshold_ms
 
 
+def _open_clipboard_with_retry(win32clipboard: Any, attempts: int = 3, delay_s: float = 0.015) -> None:
+    last_exc: Exception | None = None
+    for idx in range(max(1, attempts)):
+        try:
+            win32clipboard.OpenClipboard()
+            return
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                time.sleep(delay_s)
+    if last_exc is not None:
+        raise last_exc
+
+
 def manage_clipboard(*, action: str = "read", text: str = "") -> dict[str, Any]:
     """Structured Windows clipboard read/write using win32clipboard cleanly with secret redaction on logs."""
-    act = (action or "read").strip().lower()
+    act = str(action or "read").strip().lower()
     if os.name != "nt":
         return {"ok": False, "error": "Portapapeles nativo solo disponible en Windows."}
     try:
@@ -45,14 +61,15 @@ def manage_clipboard(*, action: str = "read", text: str = "") -> dict[str, Any]:
 
     if act == "read":
         try:
-            win32clipboard.OpenClipboard()
+            _open_clipboard_with_retry(win32clipboard)
             try:
                 if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
                     data = str(win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT) or "")
                 else:
                     data = ""
             finally:
-                win32clipboard.CloseClipboard()
+                with contextlib.suppress(Exception):
+                    win32clipboard.CloseClipboard()
             return {
                 "ok": True,
                 "action": "read",
@@ -67,12 +84,13 @@ def manage_clipboard(*, action: str = "read", text: str = "") -> dict[str, Any]:
         if not isinstance(text, str):
             return {"ok": False, "action": "write", "error": "Se requiere cadena de texto."}
         try:
-            win32clipboard.OpenClipboard()
+            _open_clipboard_with_retry(win32clipboard)
             try:
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
             finally:
-                win32clipboard.CloseClipboard()
+                with contextlib.suppress(Exception):
+                    win32clipboard.CloseClipboard()
             return {
                 "ok": True,
                 "action": "write",

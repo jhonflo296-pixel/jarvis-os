@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,54 @@ from jarvis.tools.registry import InMemoryToolRegistry
 
 
 def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _unique_backup_path(versions_dir: Path, filename: str, suffix: str) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    cand = versions_dir / f"{filename}.{stamp}.{suffix}"
+    if not cand.exists():
+        return cand
+    for idx in range(1, 1000):
+        alt = versions_dir / f"{filename}.{stamp}_{idx}.{suffix}"
+        if not alt.exists():
+            return alt
+    return versions_dir / f"{filename}.{stamp}_{time.time_ns()}.{suffix}"
+
+
+def _atomic_write_utf8_bytes(target: Path, raw_bytes: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _collision_safe_dest(dest_dir: Path, filename: str) -> Path:
+    cand = dest_dir / filename
+    if not cand.exists():
+        return cand
+    stem = Path(filename).stem
+    ext = Path(filename).suffix
+    for idx in range(1, 10000):
+        alt = dest_dir / f"{stem}_{idx}{ext}"
+        if not alt.exists():
+            return alt
+    return dest_dir / f"{stem}_{time.time_ns()}{ext}"
 
 
 def register_file_tools(
@@ -30,10 +78,15 @@ def register_file_tools(
             raise NotADirectoryError(f"No es un directorio: {target}")
         items = []
         for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:200]:
+            try:
+                is_d = entry.is_dir()
+                sz = entry.stat().st_size if entry.is_file() else 0
+            except OSError:
+                continue
             items.append({
                 "name": entry.name,
-                "is_dir": entry.is_dir(),
-                "size": entry.stat().st_size if entry.is_file() else 0,
+                "is_dir": is_d,
+                "size": sz,
             })
         return {"path": str(target), "items": items}
 
@@ -42,8 +95,15 @@ def register_file_tools(
         return VerificationResult(verified=ok, strategy="dir_exists", evidence={"count": len((out or {}).get("items", []))})
 
     def read_text(args: dict[str, Any]) -> dict[str, Any]:
-        target = sandbox.validate(str(args.get("path") or ""), require_exists=True)
-        raw = target.read_text(encoding="utf-8", errors="replace")[:50000]
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Debes indicar la ruta del archivo a leer.")
+        target = sandbox.validate(raw_path, require_exists=True)
+        if not target.is_file():
+            raise IsADirectoryError(f"La ruta no es un archivo regular: {target}")
+        with target.open("rb") as fh:
+            raw_chunk = fh.read(200_000)
+        raw = raw_chunk.decode("utf-8", errors="replace")[:50000]
         return {
             "path": str(target),
             "sha256": _sha256_file(target),
@@ -56,21 +116,23 @@ def register_file_tools(
         return VerificationResult(verified=ok, strategy="file_sha256", evidence={"sha256": (out or {}).get("sha256")})
 
     def write_text(args: dict[str, Any]) -> dict[str, Any]:
-        target = sandbox.validate(str(args.get("path") or ""))
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Debes indicar la ruta del archivo a escribir.")
+        target = sandbox.validate(raw_path)
+        if target.exists() and target.is_dir():
+            raise IsADirectoryError(f"No se puede sobrescribir un directorio como archivo: {target}")
         content = str(args.get("content") or "")
         target.parent.mkdir(parents=True, exist_ok=True)
 
         backup_path = None
         if target.exists() and target.is_file():
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            backup_path = versions_dir / f"{target.name}.{stamp}.bak"
+            backup_path = _unique_backup_path(versions_dir, target.name, "bak")
             shutil.copy2(target, backup_path)
 
         # Atomic UTF-8 byte write (preserving LF so SHA-256 readback matches verbatim on Windows)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         raw_bytes = content.encode("utf-8")
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, target)
+        _atomic_write_utf8_bytes(target, raw_bytes)
         return {
             "path": str(target),
             "bytes": len(raw_bytes),
@@ -93,9 +155,13 @@ def register_file_tools(
         )
 
     def delete_file(args: dict[str, Any]) -> dict[str, Any]:
-        target = sandbox.validate(str(args.get("path") or ""), require_exists=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        backup = versions_dir / f"{target.name}.{stamp}.deleted.bak"
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Debes indicar la ruta del archivo a eliminar.")
+        target = sandbox.validate(raw_path, require_exists=True)
+        if not target.is_file():
+            raise IsADirectoryError(f"Solo se permite eliminar archivos regulares, no directorios: {target}")
+        backup = _unique_backup_path(versions_dir, target.name, "deleted.bak")
         shutil.copy2(target, backup)
         target.unlink()
         return {"deleted": str(target), "backup_path": str(backup)}
@@ -188,13 +254,24 @@ def register_file_tools(
 
     def search_files(args: dict[str, Any]) -> dict[str, Any]:
         root_dir = sandbox.validate(str(args.get("root_path") or "."), require_exists=True)
-        pattern = str(args.get("pattern") or "*").strip()
-        limit = min(100, max(5, int(args.get("max_results") or 30)))
+        if not root_dir.is_dir():
+            raise NotADirectoryError(f"No es un directorio: {root_dir}")
+        pattern = str(args.get("pattern") or "*").strip() or "*"
+        try:
+            limit = min(100, max(5, int(args.get("max_results") or 30)))
+        except (TypeError, ValueError):
+            limit = 30
         matches = []
         for p in root_dir.rglob(pattern):
             if ".git" in p.parts or "__pycache__" in p.parts:
                 continue
-            matches.append({"path": str(p), "is_dir": p.is_dir(), "size": p.stat().st_size if p.is_file() else 0})
+            try:
+                safe_p = sandbox.validate(p, require_exists=True)
+                is_d = safe_p.is_dir()
+                sz = safe_p.stat().st_size if safe_p.is_file() else 0
+            except Exception:
+                continue
+            matches.append({"path": str(safe_p), "is_dir": is_d, "size": sz})
             if len(matches) >= limit:
                 break
         return {"root": str(root_dir), "pattern": pattern, "count": len(matches), "matches": matches}
@@ -209,12 +286,16 @@ def register_file_tools(
             raise NotADirectoryError(f"No es un directorio: {target_dir}")
         dry_run = bool(args.get("dry_run", False))
         moved: list[dict[str, str]] = []
+        planned_dests: set[Path] = set()
         for item in sorted(target_dir.iterdir()):
             if not item.is_file() or item.name.startswith("."):
                 continue
             cat = EXT_CATEGORIES.get(item.suffix.lower(), "Otros")
             dest_dir = target_dir / cat
-            dest_path = dest_dir / item.name
+            dest_path = _collision_safe_dest(dest_dir, item.name)
+            while dest_path in planned_dests:
+                dest_path = _collision_safe_dest(dest_dir, f"{dest_path.stem}_dup{dest_path.suffix}")
+            planned_dests.add(dest_path)
             if not dry_run:
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 os.replace(item, dest_path)

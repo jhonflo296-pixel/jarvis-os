@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import unicodedata
@@ -25,6 +27,45 @@ from jarvis.memory.store import SQLiteMemoryStore
 from jarvis.observability.logging import redact_secrets
 from jarvis.security.sandbox import PathSandbox
 from jarvis.tools.registry import InMemoryToolRegistry
+
+MAX_SKILL_BODY_CHARS = 32_000
+MAX_SKILL_DESC_CHARS = 300
+MAX_SKILL_TRIGGERS = 20
+MAX_PROFILE_TRAITS_PER_SECTION = 100
+
+
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _atomic_write_bytes(path: Path, raw: bytes, prefix: str = ".hermes_") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
+
+
+def _is_corrupt_skill_bytes(raw: bytes) -> bool:
+    if not raw or b"\x00" in raw:
+        return True
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return not text.strip()
 
 
 def _slugify_skill(name: str, max_len: int = 44) -> str:
@@ -65,12 +106,13 @@ def parse_skill_markdown(raw_text: str, fallback_name: str = "") -> dict[str, An
                 v_clean = v.strip().strip('"').strip("'")
                 if k_clean in ("version", "usage_count"):
                     try:
-                        meta[k_clean] = int(v_clean)
+                        parsed_n = int(v_clean)
+                        meta[k_clean] = max(1, parsed_n) if k_clean == "version" else max(0, parsed_n)
                     except ValueError:
                         pass
                 elif k_clean == "triggers":
                     raw_items = v_clean.strip("[]")
-                    meta["triggers"] = [x.strip().strip('"').strip("'") for x in raw_items.split(",") if x.strip()]
+                    meta["triggers"] = [x.strip().strip('"').strip("'") for x in raw_items.split(",") if x.strip()][:MAX_SKILL_TRIGGERS]
                 elif k_clean in meta:
                     meta[k_clean] = v_clean
     meta["body"] = body.strip()
@@ -138,18 +180,22 @@ class HermesUserProfile:
             try:
                 loaded = json.loads(self.profile_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    for k in base:
-                        if k in loaded:
-                            base[k] = loaded[k]
+                    for sec in self.DEFAULT_SECTIONS:
+                        if isinstance(loaded.get(sec), dict):
+                            base[sec] = {str(k): str(v) for k, v in list(loaded[sec].items())[:MAX_PROFILE_TRAITS_PER_SECTION]}
+                    base["interaction_count"] = max(0, _safe_int(loaded.get("interaction_count"), 0))
+                    if loaded.get("updated_at"):
+                        base["updated_at"] = str(loaded["updated_at"])
             except Exception:
                 pass
         return base
 
     def _save(self) -> None:
-        self.profile_path.parent.mkdir(parents=True, exist_ok=True)
         self._data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        self.profile_path.write_bytes(
-            json.dumps(self._data, indent=2, ensure_ascii=False).encode("utf-8")
+        _atomic_write_bytes(
+            self.profile_path,
+            json.dumps(self._data, indent=2, ensure_ascii=False).encode("utf-8"),
+            prefix=".profile_",
         )
 
     def snapshot(self) -> dict[str, Any]:
@@ -157,11 +203,11 @@ class HermesUserProfile:
             return json.loads(json.dumps(self._data))
 
     def update_trait(self, section: str, key: str, value: str, *, source: str = "hermes_profile") -> dict[str, Any]:
-        sec = section.strip().lower()
+        sec = (section or "preferences").strip().lower()
         if sec not in self.DEFAULT_SECTIONS:
             sec = "preferences"
-        clean_key = redact_secrets(key.strip())[:64]
-        clean_val = redact_secrets(value.strip())[:240]
+        clean_key = redact_secrets((key or "").strip())[:64]
+        clean_val = redact_secrets((value or "").strip())[:240]
         if not clean_key or not clean_val:
             return {"ok": False, "error": "Se requieren clave y valor para actualizar el perfil."}
         with self._lock:
@@ -170,6 +216,9 @@ class HermesUserProfile:
                 bucket = {}
                 self._data[sec] = bucket
             prev = bucket.get(clean_key)
+            if clean_key not in bucket and len(bucket) >= MAX_PROFILE_TRAITS_PER_SECTION:
+                oldest_key = next(iter(bucket))
+                bucket.pop(oldest_key, None)
             bucket[clean_key] = clean_val
             self._save()
         contradictions = self.store.put_memory(
@@ -206,6 +255,9 @@ class HermesUserProfile:
             self._save()
 
     def compact_summary(self, max_items: int = 8) -> list[str]:
+        lim = max(0, min(50, _safe_int(max_items, 8)))
+        if lim == 0:
+            return []
         snap = self.snapshot()
         lines: list[str] = []
         for sec in self.DEFAULT_SECTIONS:
@@ -213,7 +265,7 @@ class HermesUserProfile:
             if isinstance(bucket, dict):
                 for k, v in bucket.items():
                     lines.append(f"[{sec}] {k}: {v}")
-                    if len(lines) >= max_items:
+                    if len(lines) >= lim:
                         return lines
         return lines
 
@@ -418,7 +470,7 @@ class HermesCoreEngine:
                     version=1,
                     usage_count=0,
                 )
-                md_path.write_bytes(content.encode("utf-8"))
+                _atomic_write_bytes(md_path, content.encode("utf-8"), prefix=".skill_")
                 created += 1
             if created > 0:
                 self._skills_cache = None
@@ -436,7 +488,12 @@ class HermesCoreEngine:
             items: list[dict[str, Any]] = []
             for md in sorted(self.skills_dir.glob("*/SKILL.md")):
                 try:
-                    parsed = parse_skill_markdown(md.read_text(encoding="utf-8", errors="replace"), fallback_name=md.parent.name)
+                    raw_bytes = md.read_bytes()
+                    if _is_corrupt_skill_bytes(raw_bytes):
+                        continue
+                    parsed = parse_skill_markdown(raw_bytes.decode("utf-8"), fallback_name=md.parent.name)
+                    if not parsed.get("body") and not parsed.get("description"):
+                        continue
                     items.append({
                         "name": parsed["name"] or md.parent.name,
                         "description": parsed["description"],
@@ -454,28 +511,50 @@ class HermesCoreEngine:
 
     def progressive_disclosure_index(self, limit: int = 16) -> list[str]:
         """Compact 1-line index injected into system prompts so token cost stays flat."""
+        lim = max(0, min(100, _safe_int(limit, 16)))
+        if lim == 0:
+            return []
         skills = self.list_skills()
         skills.sort(key=lambda x: (int(x.get("usage_count", 0)), int(x.get("version", 1))), reverse=True)
         return [
             f"{s['name']} (v{s['version']}, {s['category']}): {s['description'][:120]}"
-            for s in skills[:limit]
+            for s in skills[:lim]
         ]
 
     def view_skill(self, name: str) -> dict[str, Any]:
         """On-demand full `SKILL.md` reader; increments `usage_count`."""
-        slug = _slugify_skill(name)
-        md_path = self.skills_dir / slug / "SKILL.md"
-        if not md_path.exists():
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {
+                "ok": False,
+                "error": "Se requiere especificar el nombre de la skill a consultar.",
+                "available": [s["name"] for s in self.list_skills()],
+            }
+        slug = _slugify_skill(clean_name)
+        base_dir = self.skills_dir.resolve()
+        md_path = (self.skills_dir / slug / "SKILL.md").resolve()
+        if not md_path.is_relative_to(base_dir) or not md_path.exists():
+            md_path = Path("")
             for candidate in self.list_skills():
-                if slug in _slugify_skill(candidate["name"]) or name.strip().lower() in candidate["description"].lower():
-                    md_path = Path(candidate["path"])
-                    slug = md_path.parent.name
-                    break
-        if not md_path.exists():
+                if slug in _slugify_skill(candidate["name"]) or clean_name.lower() in candidate["description"].lower():
+                    cand_p = Path(candidate["path"]).resolve()
+                    if cand_p.is_relative_to(base_dir) and cand_p.is_file():
+                        md_path = cand_p
+                        slug = md_path.parent.name
+                        break
+        if not md_path or not md_path.is_file():
             return {"ok": False, "error": f"Skill no encontrada: '{name}'", "available": [s["name"] for s in self.list_skills()]}
 
         with self._lock:
-            parsed = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
+            try:
+                raw_bytes = md_path.read_bytes()
+            except OSError as exc:
+                return {"ok": False, "corrupted": True, "error": f"No se pudo leer la skill '{slug}': {exc}"}
+            if _is_corrupt_skill_bytes(raw_bytes):
+                return {"ok": False, "corrupted": True, "error": f"La skill '{slug}' está vacía o corrupta y no puede cargarse."}
+            parsed = parse_skill_markdown(raw_bytes.decode("utf-8"), fallback_name=slug)
+            if not parsed.get("body"):
+                return {"ok": False, "corrupted": True, "error": f"La skill '{slug}' no contiene instrucciones válidas."}
             parsed["usage_count"] = int(parsed.get("usage_count", 0)) + 1
             updated_md = render_skill_markdown(
                 name=parsed["name"] or slug,
@@ -486,7 +565,7 @@ class HermesCoreEngine:
                 version=int(parsed.get("version", 1)),
                 usage_count=parsed["usage_count"],
             )
-            md_path.write_bytes(updated_md.encode("utf-8"))
+            _atomic_write_bytes(md_path, updated_md.encode("utf-8"), prefix=".skill_")
             self._skills_cache = None
         return {
             "ok": True,
@@ -513,9 +592,22 @@ class HermesCoreEngine:
         if act == "list":
             items = self.list_skills()
             return {"ok": True, "action": "list", "count": len(items), "skills": items}
+        if act not in ("create", "patch", "delete"):
+            return {
+                "ok": False,
+                "action": act,
+                "error": f"Acción de skill no soportada: '{act}'. Usa 'list', 'create', 'patch' o 'delete'.",
+            }
 
-        slug = _slugify_skill(name)
-        skill_dir = self.skills_dir / slug
+        raw_name = (name or "").strip()
+        if not raw_name:
+            return {"ok": False, "action": act, "error": "Se requiere un nombre válido para la skill."}
+
+        slug = _slugify_skill(raw_name)
+        base_dir = self.skills_dir.resolve()
+        skill_dir = (self.skills_dir / slug).resolve()
+        if not skill_dir.is_relative_to(base_dir) or skill_dir == base_dir:
+            return {"ok": False, "action": act, "error": f"Ruta de skill inválida o fuera del directorio permitido: '{raw_name}'."}
         md_path = skill_dir / "SKILL.md"
 
         if act == "delete":
@@ -531,25 +623,43 @@ class HermesCoreEngine:
                 self._skills_cache = None
             return {"ok": True, "action": "delete", "name": slug, "deleted": True}
 
-        clean_desc = redact_secrets((description or "").strip())
-        clean_body = redact_secrets((instructions or "").strip())
+        clean_desc = redact_secrets((description or "").strip())[:MAX_SKILL_DESC_CHARS]
+        clean_body = redact_secrets((instructions or "").strip())[:MAX_SKILL_BODY_CHARS]
+        clean_cat = (category or "general").strip()[:48] or "general"
+        clean_triggers = [
+            redact_secrets(str(t).strip())[:48]
+            for t in (triggers if isinstance(triggers, list) else [])
+            if t is not None and str(t).strip()
+        ][:MAX_SKILL_TRIGGERS]
         if not clean_body:
             return {"ok": False, "action": act, "error": "Se requieren instrucciones/procedimiento para guardar la skill."}
 
         with self._lock:
             skill_dir.mkdir(parents=True, exist_ok=True)
-            if act == "patch" and md_path.exists():
-                existing = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
+            existing: dict[str, Any] | None = None
+            if md_path.exists():
+                try:
+                    raw_ex = md_path.read_bytes()
+                    if not _is_corrupt_skill_bytes(raw_ex):
+                        existing = parse_skill_markdown(raw_ex.decode("utf-8"), fallback_name=slug)
+                except Exception:
+                    existing = None
+
+            if act == "patch" and existing is not None:
                 new_ver = int(existing.get("version", 1)) + 1
                 merged_desc = clean_desc or existing.get("description") or f"Procedimiento autónomo {slug}"
-                merged_cat = category if category != "general" else existing.get("category", "general")
-                merged_trigs = list(dict.fromkeys([*(existing.get("triggers") or []), *(triggers or [])]))
+                merged_cat = clean_cat if clean_cat != "general" else existing.get("category", "general")
+                merged_trigs = list(dict.fromkeys([*(existing.get("triggers") or []), *clean_triggers]))[:MAX_SKILL_TRIGGERS]
                 prev_body = existing.get("body", "")
                 merged_body = (
                     prev_body
                     if clean_body in prev_body
-                    else f"{prev_body}\n\n### Refinamiento v{new_ver} ({time.strftime('%Y-%m-%d %H:%M')})\n{clean_body}"
-                )
+                    else (
+                        f"{prev_body}\n\n### Refinamiento v{new_ver} ({time.strftime('%Y-%m-%d %H:%M')})\n{clean_body}"
+                        if prev_body
+                        else clean_body
+                    )
+                )[:MAX_SKILL_BODY_CHARS]
                 md_text = render_skill_markdown(
                     name=slug,
                     description=merged_desc,
@@ -560,21 +670,18 @@ class HermesCoreEngine:
                     usage_count=int(existing.get("usage_count", 0)),
                 )
             else:
-                new_ver = 1
-                if md_path.exists():
-                    existing = parse_skill_markdown(md_path.read_text(encoding="utf-8", errors="replace"), fallback_name=slug)
-                    new_ver = int(existing.get("version", 1)) + 1
-                merged_desc = clean_desc or f"Procedimiento reutilizable para {name or slug}"
+                new_ver = int(existing.get("version", 1)) + 1 if existing is not None else 1
+                merged_desc = clean_desc or f"Procedimiento reutilizable para {raw_name or slug}"
                 md_text = render_skill_markdown(
                     name=slug,
                     description=merged_desc,
                     body=clean_body,
-                    category=category,
-                    triggers=triggers or [slug.replace("-", " ")],
+                    category=clean_cat,
+                    triggers=clean_triggers or [slug.replace("-", " ")],
                     version=new_ver,
                     usage_count=0,
                 )
-            md_path.write_bytes(md_text.encode("utf-8"))
+            _atomic_write_bytes(md_path, md_text.encode("utf-8"), prefix=".skill_")
             self._skills_cache = None
             rag_res = self.ingestion.ingest_file(md_path, acl="owner", project_id="hermes_skills")
 
@@ -623,6 +730,7 @@ class HermesCoreEngine:
 
     def search_sessions(self, query: str = "", *, limit: int = 8) -> dict[str, Any]:
         """Cross-session recall across historical missions, memories, preference shifts, and skills."""
+        lim = max(1, min(50, _safe_int(limit, 8)))
         q_clean = (query or "").strip().lower()
         terms = [t for t in re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean)]
         past_tasks = self.store.load_tasks(limit=80)
@@ -637,14 +745,14 @@ class HermesCoreEngine:
                     "response": (t.response_text or "")[:200],
                     "updated_at": t.updated_at.isoformat(),
                 })
-            if len(matched_missions) >= limit:
+            if len(matched_missions) >= lim:
                 break
 
         mems = [
             {"key": m.key, "layer": m.layer, "content": m.content, "source": m.source}
-            for m in self.store.query_memory(q_clean, limit=limit)
+            for m in self.store.query_memory(q_clean, limit=lim)
         ]
-        rag_hits = self.retriever.search(q_clean, top_k=min(5, limit)).get("hits", []) if q_clean else []
+        rag_hits = self.retriever.search(q_clean, top_k=min(5, lim)).get("hits", []) if q_clean else []
         matching_skills: list[dict[str, Any]] = []
         for s in self.list_skills():
             if not terms:
@@ -657,10 +765,10 @@ class HermesCoreEngine:
                 skill_hay = f"{s['name']} {s['description']} {' '.join(s.get('triggers') or [])} {raw_body}".lower()
                 if any(term in skill_hay for term in terms):
                     matching_skills.append(s)
-            if len(matching_skills) >= limit:
+            if len(matching_skills) >= lim:
                 break
 
-        conv_turns = self.store.search_conversation_turns(q_clean, limit=limit)
+        conv_turns = self.store.search_conversation_turns(q_clean, limit=lim)
 
         summary_bits: list[str] = []
         if conv_turns:
@@ -696,29 +804,35 @@ class HermesCoreEngine:
         task_id: str = "hermes_subagent",
     ) -> dict[str, Any]:
         """Delegates a bounded specialist call via `SupervisorAgent` without privilege escalation."""
+        clean_role = (role or "").strip()
+        clean_tool = (tool_name or "").strip()
+        if not clean_role or not clean_tool:
+            return {"ok": False, "role": clean_role, "tool_name": clean_tool, "error": "Se requieren 'role' y 'tool_name' para delegar una subtarea."}
+        if arguments is not None and not isinstance(arguments, dict):
+            return {"ok": False, "role": clean_role, "tool_name": clean_tool, "error": "Los argumentos de delegación deben ser un objeto JSON."}
         try:
             res, pause_status, apr = self.supervisor.delegate_action(
-                role=role,
+                role=clean_role,
                 task_id=task_id,
                 step_id=f"sub_{int(time.time() * 1000) % 100000}",
                 correlation_id="hermes_delegation",
-                tool_name=tool_name,
+                tool_name=clean_tool,
                 arguments=dict(arguments or {}),
                 mode=mode,
                 depth=1,
             )
             return {
                 "ok": res.ok,
-                "role": role,
-                "tool_name": tool_name,
+                "role": clean_role,
+                "tool_name": clean_tool,
                 "verified": res.verified,
                 "pause_status": pause_status.value if pause_status else None,
                 "approval_required": apr.approval_id if apr else None,
                 "output": res.output,
                 "error": res.error.message if res.error else "",
             }
-        except (KeyError, PermissionError, RecursionError) as exc:
-            return {"ok": False, "role": role, "tool_name": tool_name, "error": str(exc)}
+        except (KeyError, PermissionError, RecursionError, ValueError) as exc:
+            return {"ok": False, "role": clean_role, "tool_name": clean_tool, "error": str(exc)}
 
 
 def register_hermes_tools(
@@ -754,7 +868,7 @@ def register_hermes_tools(
         )
 
     def session_search_tool(args: dict[str, Any]) -> dict[str, Any]:
-        return engine.search_sessions(str(args.get("query") or ""), limit=int(args.get("limit") or 8))
+        return engine.search_sessions(str(args.get("query") or ""), limit=_safe_int(args.get("limit"), 8))
 
     def verify_session_search(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -779,10 +893,11 @@ def register_hermes_tools(
         return VerificationResult(verified=ok, strategy="hermes_user_profile_state", evidence={"ok": ok})
 
     def delegate_tool(args: dict[str, Any]) -> dict[str, Any]:
+        raw_args = args.get("arguments")
         return engine.delegate_subtask(
             role=str(args.get("role") or "memory"),
             tool_name=str(args.get("tool_name") or ""),
-            arguments=dict(args.get("arguments") or {}),
+            arguments=dict(raw_args) if isinstance(raw_args, dict) else (None if raw_args is None else raw_args),
         )
 
     def verify_delegate(_args: dict[str, Any], out: Any) -> VerificationResult:

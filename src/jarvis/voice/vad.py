@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import array
 import math
+import threading
 import time
 from collections import deque
 
 
 def rms_int16(raw: bytes) -> float:
+    if not raw:
+        return 0.0
     n = len(raw) // 2
     if n <= 0:
         return 0.0
@@ -59,6 +62,7 @@ class AdaptiveVoiceGate:
         self._non_vocal_rejected = 0
         self._barge_in_count = 0
         self._echo_suppressed_frames = 0
+        self._preroll_lock = threading.Lock()
         self._preroll: deque[bytes] = deque(maxlen=18)  # 360 ms @ 20 ms frames (RAM-only, never persisted)
         self._speech_active = False
 
@@ -103,6 +107,8 @@ class AdaptiveVoiceGate:
         return crest, zcr
 
     def telemetry(self) -> dict[str, float | int | bool]:
+        with self._preroll_lock:
+            preroll_n = len(self._preroll)
         return {
             "ambient_floor_rms": round(self.ambient_floor, 2),
             "echo_ref_rms": round(self._echo_ref_rms, 2),
@@ -111,28 +117,52 @@ class AdaptiveVoiceGate:
             "non_vocal_rejected": self._non_vocal_rejected,
             "barge_in_count": self._barge_in_count,
             "echo_suppressed_frames": self._echo_suppressed_frames,
-            "preroll_frames_buffered": len(self._preroll),
+            "preroll_frames_buffered": preroll_n,
             "is_speaking": self.is_speaking,
             "output_level": round(self.output_level, 3),
             "muted": self.muted,
         }
 
+    def reset(self) -> None:
+        """Cleanly resets transient VAD filter/streak state without clearing cumulative counters."""
+        self._hp_x = 0.0
+        self._hp_y = 0.0
+        self._barge_streak = 0
+        self._speech_active = False
+        self.level = 0.0
+        with self._preroll_lock:
+            self._preroll.clear()
+
     def drain_preroll(self) -> list[bytes]:
         """Returns buffered pre-onset PCM frames so the very first word on barge-in/onset is preserved."""
-        frames = list(self._preroll)
-        self._preroll.clear()
+        with self._preroll_lock:
+            frames = list(self._preroll)
+            self._preroll.clear()
         return frames
 
+    def _append_preroll(self, frame: bytes) -> None:
+        with self._preroll_lock:
+            self._preroll.append(frame)
+
+    def _clear_preroll(self) -> None:
+        with self._preroll_lock:
+            self._preroll.clear()
+
     def _apply_hp_agc(self, raw_pcm16: bytes, rms: float) -> bytes:
+        n = len(raw_pcm16) // 2
+        if n <= 0:
+            return b""
+        safe_rms = rms if math.isfinite(rms) and rms > 0.0 else 1.0
         max_gain = 2.6 if self.ambient_floor > 110.0 else 4.2
-        base_gain = min(max_gain, max(1.35, 4800.0 / max(rms, 1.0)))
+        base_gain = min(max_gain, max(1.35, 4800.0 / max(safe_rms, 1.0)))
         snr_scale = 1.0
-        if rms < (self.ambient_floor * 1.65):
-            snr_scale = max(0.68, min(1.0, (rms - self.ambient_floor * 0.70) / max(self.min_speech_rms, 1.0)))
+        if safe_rms < (self.ambient_floor * 1.65):
+            snr_scale = max(0.68, min(1.0, (safe_rms - self.ambient_floor * 0.70) / max(self.min_speech_rms, 1.0)))
         gain = base_gain * snr_scale
         samples = array.array("h")
-        samples.frombytes(raw_pcm16)
-        px, py = self._hp_x, self._hp_y
+        samples.frombytes(raw_pcm16[: n * 2])
+        px = self._hp_x if math.isfinite(self._hp_x) else 0.0
+        py = self._hp_y if math.isfinite(self._hp_y) else 0.0
         for i in range(len(samples)):
             x = float(samples[i])
             y = x - px + 0.945 * py
@@ -147,12 +177,12 @@ class AdaptiveVoiceGate:
         Returns `(filtered_pcm, speech_detected, barge_in_triggered)`.
         """
         ts = now if now is not None else time.monotonic()
-        if self.muted or not raw_pcm16:
+        if self.muted or not raw_pcm16 or len(raw_pcm16) < 2:
             self.level = 0.0
             self.last_frame_ts = ts
-            self._preroll.clear()
+            self._clear_preroll()
             self._speech_active = False
-            return b"\x00" * len(raw_pcm16), False, False
+            return b"\x00" * (len(raw_pcm16) if raw_pcm16 else 0), False, False
 
         rms = rms_int16(raw_pcm16)
         self.level = min(1.0, rms / 3200.0)
@@ -172,7 +202,7 @@ class AdaptiveVoiceGate:
                 # Reject coughs, desk knocks, and sharp impulsive transients during JARVIS speech
                 self._barge_streak = 0
                 self._non_vocal_rejected += 1
-                self._preroll.clear()
+                self._clear_preroll()
                 return b"\x00" * len(raw_pcm16), False, False
 
             if rms < effective_barge_in:
@@ -182,7 +212,7 @@ class AdaptiveVoiceGate:
             self._barge_streak += 1
             filtered_candidate = self._apply_hp_agc(raw_pcm16, rms)
             if self._barge_streak < self.barge_in_frames_required:
-                self._preroll.append(filtered_candidate)
+                self._append_preroll(filtered_candidate)
                 return b"\x00" * len(raw_pcm16), False, False
             # Sustained user barge-in detected -> stop TTS & clear echo tail immediately
             self._barge_streak = 0
@@ -214,5 +244,5 @@ class AdaptiveVoiceGate:
 
         self._speech_active = False
         if rms >= max(18.0, self.ambient_floor * 0.85):
-            self._preroll.append(self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)))
+            self._append_preroll(self._apply_hp_agc(raw_pcm16, max(rms, self.ambient_floor)))
         return b"\x00" * len(raw_pcm16), False, False

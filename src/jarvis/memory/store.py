@@ -6,13 +6,27 @@ import shutil
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from jarvis.core.contracts import AuditEvent, MemoryRecord, TaskState, new_id
-from jarvis.memory.indexing import fold_accents, tokenize_normalized
+from jarvis.core.contracts import AuditEvent, MemoryRecord, TaskState, new_id, utc_now
+from jarvis.memory.indexing import build_safe_fts5_query, fold_accents, tokenize_normalized
 from jarvis.memory.migrations import run_migrations
 from jarvis.observability.logging import redact_dict, redact_secrets
+
+
+def _escape_like(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw))
+    except Exception:
+        return None
 
 
 class SQLiteMemoryStore:
@@ -27,6 +41,7 @@ class SQLiteMemoryStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self.schema_version = run_migrations(self._conn)
 
     @property
@@ -77,7 +92,7 @@ class SQLiteMemoryStore:
         contradictions: list[str] = []
         with self._lock:
             existing = self._conn.execute(
-                "SELECT record_id, content FROM memories WHERE layer = ? AND key = ? LIMIT 1",
+                "SELECT record_id, content FROM memories WHERE layer = ? AND key = ? ORDER BY updated_at DESC LIMIT 1",
                 (record.layer, record.key),
             ).fetchone()
             if existing and existing["content"] != record.content:
@@ -89,14 +104,26 @@ class SQLiteMemoryStore:
                     (record.key, existing["content"], record.content, record.updated_at.isoformat()),
                 )
 
+            # Prevent stale duplicate rows for the same (layer, key) while honoring the caller's record_id
+            if existing and str(existing["record_id"]) != record.record_id:
+                self._conn.execute(
+                    "DELETE FROM memories WHERE layer = ? AND key = ? AND record_id != ?",
+                    (record.layer, record.key, record.record_id),
+                )
+
             self._conn.execute(
                 """
                 INSERT INTO memories(record_id, layer, key, content, source, confidence, is_fact, project_id, acl, created_at, updated_at, expires_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(record_id) DO UPDATE SET
                     content=excluded.content,
+                    source=excluded.source,
                     confidence=excluded.confidence,
-                    updated_at=excluded.updated_at
+                    is_fact=excluded.is_fact,
+                    project_id=excluded.project_id,
+                    acl=excluded.acl,
+                    updated_at=excluded.updated_at,
+                    expires_at=excluded.expires_at
                 """,
                 (
                     record.record_id,
@@ -125,8 +152,9 @@ class SQLiteMemoryStore:
         acl: str | None = None,
         limit: int = 20,
     ) -> list[MemoryRecord]:
+        safe_limit = max(1, min(1000, int(limit)))
         base_sql = "SELECT * FROM memories WHERE (expires_at IS NULL OR expires_at > ?)"
-        base_params: list[Any] = [time.strftime("%Y-%m-%dT%H:%M:%S")]
+        base_params: list[Any] = [utc_now().isoformat()]
         if layer:
             base_sql += " AND layer = ?"
             base_params.append(layer)
@@ -142,22 +170,24 @@ class SQLiteMemoryStore:
             with self._lock:
                 rows = self._conn.execute(
                     base_sql + " ORDER BY updated_at DESC LIMIT ?",
-                    [*base_params, limit],
+                    [*base_params, safe_limit],
                 ).fetchall()
             return [self._row_to_memory(r) for r in rows]
 
-        exact_q = f"%{q_clean.lower()}%"
+        exact_q = f"%{_escape_like(q_clean.lower())}%"
         with self._lock:
             exact_rows = self._conn.execute(
-                base_sql + " AND (LOWER(key) LIKE ? OR LOWER(content) LIKE ?) ORDER BY updated_at DESC LIMIT ?",
-                [*base_params, exact_q, exact_q, limit],
+                base_sql
+                + " AND (LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\') "
+                "ORDER BY updated_at DESC LIMIT ?",
+                [*base_params, exact_q, exact_q, safe_limit],
             ).fetchall()
             cand_rows = (
                 self._conn.execute(
                     base_sql + " ORDER BY updated_at DESC LIMIT ?",
-                    [*base_params, max(200, limit * 10)],
+                    [*base_params, max(200, safe_limit * 10)],
                 ).fetchall()
-                if len(exact_rows) < limit
+                if len(exact_rows) < safe_limit
                 else exact_rows
             )
 
@@ -176,8 +206,8 @@ class SQLiteMemoryStore:
             key_f = fold_accents(str(r["key"]))
             content_f = fold_accents(str(r["content"]))
             exact_key = key_f == q_folded
-            substr_key = q_folded in key_f
-            substr_content = q_folded in content_f
+            substr_key = bool(q_folded) and q_folded in key_f
+            substr_content = bool(q_folded) and q_folded in content_f
 
             tok_ratio = 0.0
             if q_tok_set:
@@ -187,7 +217,7 @@ class SQLiteMemoryStore:
                     matched = sum(1 for qt in q_tok_set if qt in key_f or qt in content_f)
                 tok_ratio = matched / float(len(q_tok_set))
 
-            if not (exact_key or substr_key or substr_content or tok_ratio >= min_match_ratio):
+            if not (exact_key or substr_key or substr_content or (q_tok_set and tok_ratio >= min_match_ratio)):
                 continue
 
             score = (
@@ -201,21 +231,64 @@ class SQLiteMemoryStore:
             scored.append((score, -rank_idx, r))
 
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [self._row_to_memory(r) for _s, _o, r in scored[:limit]]
+        return [self._row_to_memory(r) for _s, _o, r in scored[:safe_limit]]
+
+    def query_memories_by_prefix(
+        self,
+        key_prefix: str,
+        *,
+        layer: str | None = None,
+        limit: int = 500,
+    ) -> list[MemoryRecord]:
+        """Efficiently loads non-expired memories matching a key prefix directly in SQLite."""
+        safe_limit = max(1, min(2000, int(limit)))
+        sql = "SELECT * FROM memories WHERE (expires_at IS NULL OR expires_at > ?) AND key LIKE ? ESCAPE '\\'"
+        params: list[Any] = [utc_now().isoformat(), f"{_escape_like(key_prefix)}%"]
+        if layer:
+            sql += " AND layer = ?"
+            params.append(layer)
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(safe_limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def count_memories(self, *, key_prefix: str = "", layer: str | None = None) -> int:
+        sql = "SELECT COUNT(*) FROM memories WHERE (expires_at IS NULL OR expires_at > ?)"
+        params: list[Any] = [utc_now().isoformat()]
+        if key_prefix:
+            sql += " AND key LIKE ? ESCAPE '\\'"
+            params.append(f"{_escape_like(key_prefix)}%")
+        if layer:
+            sql += " AND layer = ?"
+            params.append(layer)
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
 
     @staticmethod
     def _row_to_memory(r: Any) -> MemoryRecord:
-        return MemoryRecord(
-            record_id=r["record_id"],
-            layer=r["layer"],
-            key=r["key"],
-            content=r["content"],
-            source=r["source"],
-            confidence=float(r["confidence"]),
-            is_fact=bool(r["is_fact"]),
-            project_id=r["project_id"],
-            acl=r["acl"],
-        )
+        kwargs: dict[str, Any] = {
+            "record_id": r["record_id"],
+            "layer": r["layer"],
+            "key": r["key"],
+            "content": r["content"],
+            "source": r["source"],
+            "confidence": float(r["confidence"]),
+            "is_fact": bool(r["is_fact"]),
+            "project_id": r["project_id"],
+            "acl": r["acl"],
+        }
+        created_dt = _parse_iso_dt(r["created_at"])
+        updated_dt = _parse_iso_dt(r["updated_at"])
+        expires_dt = _parse_iso_dt(r["expires_at"])
+        if created_dt is not None:
+            kwargs["created_at"] = created_dt
+        if updated_dt is not None:
+            kwargs["updated_at"] = updated_dt
+        if expires_dt is not None:
+            kwargs["expires_at"] = expires_dt
+        return MemoryRecord(**kwargs)
 
     def delete_memory(self, record_id: str) -> bool:
         with self._lock:
@@ -235,7 +308,18 @@ class SQLiteMemoryStore:
         dest = backup_dir / f"jarvis_{time.strftime('%Y%m%d_%H%M%S')}.db"
         with self._lock:
             self._conn.commit()
-            shutil.copy2(self.db_path, dest)
+            dst_conn: sqlite3.Connection | None = None
+            try:
+                dst_conn = sqlite3.connect(str(dest))
+                self._conn.backup(dst_conn)
+            except Exception:
+                shutil.copy2(self.db_path, dest)
+            finally:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except Exception:
+                        pass
         return dest
 
     def save_task(self, state: TaskState) -> None:
@@ -343,13 +427,15 @@ class SQLiteMemoryStore:
         if not q_clean:
             return self.get_recent_conversation_turns(limit=limit)
         safe_limit = max(1, min(100, int(limit)))
-        terms = re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean.lower())
+        fts_q = build_safe_fts5_query(q_clean, max_terms=10, min_token_len=2)
+        terms = tokenize_normalized(q_clean, drop_stopwords=True)
+        raw_terms = re.findall(r"[a-zA-Záéíóúñü0-9_]{2,}", q_clean.lower())
+        like_terms = list(dict.fromkeys([*raw_terms, *terms]))[:6]
         seen_ids: set[str] = set()
         hits: list[dict[str, Any]] = []
 
         with self._lock:
-            if terms:
-                fts_q = " OR ".join(f'"{t}"' for t in terms[:10])
+            if fts_q:
                 try:
                     fts_rows = self._conn.execute(
                         """
@@ -367,26 +453,49 @@ class SQLiteMemoryStore:
                         if tid not in seen_ids:
                             seen_ids.add(tid)
                             hits.append(dict(r))
-                except Exception:
+                except sqlite3.OperationalError:
                     pass
 
-            like_patterns = [f"%{t}%" for t in terms[:6]] or [f"%{q_clean.lower()}%"]
-            where_like = " OR ".join("LOWER(content) LIKE ?" for _ in like_patterns)
-            like_rows = self._conn.execute(
-                f"""
-                SELECT turn_id, session_id, channel, role, speaker, content, created_at
-                FROM conversation_turns
-                WHERE {where_like}
-                ORDER BY rowid DESC
-                LIMIT ?
-                """,
-                [*like_patterns, safe_limit],
-            ).fetchall()
-            for r in like_rows:
-                tid = str(r["turn_id"])
-                if tid not in seen_ids:
-                    seen_ids.add(tid)
-                    hits.append(dict(r))
+            if len(hits) < safe_limit:
+                like_patterns = [f"%{_escape_like(t)}%" for t in like_terms] or [f"%{_escape_like(q_clean.lower())}%"]
+                where_like = " OR ".join("LOWER(content) LIKE ? ESCAPE '\\'" for _ in like_patterns)
+                like_rows = self._conn.execute(
+                    f"""
+                    SELECT turn_id, session_id, channel, role, speaker, content, created_at
+                    FROM conversation_turns
+                    WHERE {where_like}
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                    """,
+                    [*like_patterns, safe_limit],
+                ).fetchall()
+                for r in like_rows:
+                    tid = str(r["turn_id"])
+                    if tid not in seen_ids:
+                        seen_ids.add(tid)
+                        hits.append(dict(r))
+
+            if len(hits) < safe_limit and terms:
+                recent_rows = self._conn.execute(
+                    """
+                    SELECT turn_id, session_id, channel, role, speaker, content, created_at
+                    FROM conversation_turns
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                    """,
+                    (max(100, safe_limit * 8),),
+                ).fetchall()
+                term_set = frozenset(terms)
+                for r in recent_rows:
+                    tid = str(r["turn_id"])
+                    if tid in seen_ids:
+                        continue
+                    folded_c = fold_accents(str(r["content"]))
+                    if any(t in folded_c for t in term_set):
+                        seen_ids.add(tid)
+                        hits.append(dict(r))
+                        if len(hits) >= safe_limit:
+                            break
 
         return hits[:safe_limit]
 

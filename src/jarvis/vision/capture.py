@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import time
 from typing import Any
 
@@ -17,6 +18,8 @@ except Exception:
 
 
 def enable_dpi_awareness() -> None:
+    if os.name != "nt":
+        return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -27,6 +30,8 @@ def enable_dpi_awareness() -> None:
 
 
 def _foreground_title() -> str:
+    if os.name != "nt":
+        return ""
     try:
         u = ctypes.windll.user32
         hwnd = u.GetForegroundWindow()
@@ -135,13 +140,23 @@ class ScreenCaptureService:
             return {"ok": False, "blocked": False, "reason": "Backend mss no disponible."}
 
         try:
+            mon_req = int(monitor_index)
+        except (TypeError, ValueError):
+            mon_req = 1
+
+        try:
             from PIL import Image
 
             with _open_sct() as sct:
-                idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else (1 if len(sct.monitors) > 1 else 0)
-                mon = sct.monitors[idx]
+                monitors = list(sct.monitors or [])
+                if not monitors:
+                    self.last_capture_ok = False
+                    return {"ok": False, "blocked": False, "reason": "No se detectaron monitores activos."}
+                idx = mon_req if 0 <= mon_req < len(monitors) else (1 if len(monitors) > 1 else 0)
+                mon = monitors[idx]
                 raw = sct.grab(mon)
                 img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                monitors_count = max(1, len(monitors) - 1)
 
             changed, diff_ratio = self._compute_change_ratio(img)
             buf = io.BytesIO()
@@ -159,7 +174,7 @@ class ScreenCaptureService:
                 "ok": True,
                 "blocked": False,
                 "monitor_index": idx,
-                "monitors_count": max(1, len(self.list_monitors()) - 1),
+                "monitors_count": monitors_count,
                 "window_title": title,
                 "width": raw.width,
                 "height": raw.height,
@@ -197,18 +212,30 @@ class ScreenCaptureService:
             return {"ok": False, "blocked": False, "reason": "Backend mss no disponible."}
 
         try:
+            mon_req = int(monitor_index)
+        except (TypeError, ValueError):
+            mon_req = 1
+        safe_w = max(64, int(max_w or 1280))
+        safe_h = max(64, int(max_h or 720))
+        safe_q = max(10, min(95, int(quality or 75)))
+
+        try:
             from PIL import Image
 
             with _open_sct() as sct:
-                idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else (1 if len(sct.monitors) > 1 else 0)
-                mon = sct.monitors[idx]
+                monitors = list(sct.monitors or [])
+                if not monitors:
+                    self.last_capture_ok = False
+                    return {"ok": False, "blocked": False, "reason": "No se detectaron monitores activos."}
+                idx = mon_req if 0 <= mon_req < len(monitors) else (1 if len(monitors) > 1 else 0)
+                mon = monitors[idx]
                 raw = sct.grab(mon)
                 img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
             changed, diff_ratio = self._compute_change_ratio(img)
-            img.thumbnail((max_w, max_h), Image.Resampling.BILINEAR)
+            img.thumbnail((safe_w, safe_h), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=quality)
+            img.save(buf, format="JPEG", quality=safe_q)
             self.last_capture_ok = True
             self.last_window_title = title
             return {

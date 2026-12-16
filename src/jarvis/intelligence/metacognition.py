@@ -41,6 +41,35 @@ def _has_negation(text: str) -> bool:
     return any(n in tokens for n in _NEGATIONS)
 
 
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if x is not None and str(x).strip()]
+    return []
+
+
 class MetacognitiveVerifier:
     """Verifies candidate answers against evidence, tracks calibrated confidence, and detects stale or biased claims."""
 
@@ -54,9 +83,15 @@ class MetacognitiveVerifier:
         max_age_days: int = 365,
     ) -> dict[str, Any]:
         cand = (candidate_text or "").strip()
-        ev_list = [str(e).strip() for e in (evidence_texts or []) if str(e).strip()]
-        fact_list = [str(f).strip() for f in (known_facts or []) if str(f).strip()]
+        if not cand:
+            return {
+                "ok": False,
+                "error": "Se requiere 'candidate_text' no vacío para auditar la respuesta.",
+            }
+        ev_list = _as_str_list(evidence_texts)
+        fact_list = _as_str_list(known_facts)
         combined_ev = ev_list + fact_list
+        safe_max_age = max(0, _safe_int(max_age_days, 365))
 
         contradictions: list[dict[str, str]] = []
         verified_facts: list[str] = []
@@ -71,7 +106,7 @@ class MetacognitiveVerifier:
                 try:
                     parsed = dt.date.fromisoformat(str(iso_str).strip()[:10])
                     age_days = (today - parsed).days
-                    if age_days > int(max_age_days):
+                    if age_days > safe_max_age:
                         stale_sources.append({
                             "source": str(src_name),
                             "date": parsed.isoformat(),
@@ -147,7 +182,7 @@ class MetacognitiveVerifier:
             limitations.append(f"Se detectaron {len(contradictions)} contradicción(es) directa(s) con la evidencia.")
         if stale_sources:
             conf -= min(0.20, 0.08 * len(stale_sources))
-            limitations.append(f"Hay {len(stale_sources)} fuente(s) potencialmente desactualizada(s) (> {max_age_days} días).")
+            limitations.append(f"Hay {len(stale_sources)} fuente(s) potencialmente desactualizada(s) (> {safe_max_age} días).")
         if inferences and not verified_facts and combined_ev:
             conf -= 0.15
         if any(m in cand.lower() for m in _BIAS_MARKERS):
@@ -184,7 +219,9 @@ class MetacognitiveVerifier:
         *,
         max_age_days: int = 365,
     ) -> dict[str, Any]:
-        cleaned = [s for s in (sources or []) if isinstance(s, dict) and str(s.get("claim") or "").strip()]
+        raw_sources = sources if isinstance(sources, list) else []
+        cleaned = [s for s in raw_sources if isinstance(s, dict) and str(s.get("claim") or "").strip()]
+        safe_max_age = max(0, _safe_int(max_age_days, 365))
         if not cleaned:
             return {
                 "ok": False,
@@ -209,7 +246,7 @@ class MetacognitiveVerifier:
                 try:
                     parsed = dt.date.fromisoformat(raw_date[:10])
                     age = (today - parsed).days
-                    if age > int(max_age_days):
+                    if age > safe_max_age:
                         stale_sources.append({"source": name, "date": parsed.isoformat(), "age_days": age})
                 except Exception:
                     stale_sources.append({"source": name, "date": raw_date, "reason": "unparseable_date"})
@@ -319,36 +356,38 @@ class ReflexiveMetaReasoner:
 
         if isinstance(statistical_metrics, list):
             for x in statistical_metrics:
-                if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)):
-                    sigmas.append(abs(float(x)))
+                fx = _safe_finite_float(x)
+                if fx is not None:
+                    sigmas.append(abs(fx))
         elif isinstance(statistical_metrics, dict):
             raw_sigmas = statistical_metrics.get("sigma_values")
             if isinstance(raw_sigmas, list):
                 for x in raw_sigmas:
-                    if isinstance(x, (int, float)) and not isinstance(x, bool):
-                        sigmas.append(abs(float(x)))
-            win_rate = statistical_metrics.get("win_rate")
-            if isinstance(win_rate, (int, float)) and not isinstance(win_rate, bool):
-                wr = float(win_rate) / 100.0 if float(win_rate) > 1.0 else float(win_rate)
+                    fx = _safe_finite_float(x)
+                    if fx is not None:
+                        sigmas.append(abs(fx))
+            wr_raw = _safe_finite_float(statistical_metrics.get("win_rate"))
+            if wr_raw is not None:
+                wr = wr_raw / 100.0 if wr_raw > 1.0 else wr_raw
                 numeric_ratios.append(max(0.0, min(1.0, wr)))
-                notes.append(f"tasa de acierto observada={round(wr * 100, 1)}%")
-            p_val = statistical_metrics.get("p_value")
-            if isinstance(p_val, (int, float)) and not isinstance(p_val, bool):
-                pv = max(0.0, min(1.0, float(p_val)))
+                notes.append(f"tasa de acierto observada={round(max(0.0, min(1.0, wr)) * 100, 1)}%")
+            pv_raw = _safe_finite_float(statistical_metrics.get("p_value"))
+            if pv_raw is not None:
+                pv = max(0.0, min(1.0, pv_raw))
                 numeric_ratios.append(max(0.0, min(1.0, 1.0 - min(pv * 4.0, 0.95))))
                 notes.append(f"p-valor={round(pv, 4)}")
-            cvar = statistical_metrics.get("cvar_pct", statistical_metrics.get("cvar"))
-            if isinstance(cvar, (int, float)) and not isinstance(cvar, bool):
-                cv = abs(float(cvar))
+            cvar_raw = _safe_finite_float(statistical_metrics.get("cvar_pct", statistical_metrics.get("cvar")))
+            if cvar_raw is not None:
+                cv = abs(cvar_raw)
                 risk_penalty += min(0.35, cv / 100.0 if cv > 1.0 else cv * 0.5)
                 notes.append(f"CVaR={round(cv, 3)}")
-            conf = statistical_metrics.get("confidence")
-            if isinstance(conf, (int, float)) and not isinstance(conf, bool):
-                cf = float(conf) / 100.0 if float(conf) > 1.0 else float(conf)
+            conf_raw = _safe_finite_float(statistical_metrics.get("confidence"))
+            if conf_raw is not None:
+                cf = conf_raw / 100.0 if conf_raw > 1.0 else conf_raw
                 numeric_ratios.append(max(0.0, min(1.0, cf)))
-            sample_n = statistical_metrics.get("sample_size")
-            if isinstance(sample_n, (int, float)) and not isinstance(sample_n, bool):
-                n_val = max(0, int(sample_n))
+            sample_raw = _safe_finite_float(statistical_metrics.get("sample_size"))
+            if sample_raw is not None:
+                n_val = max(0, int(sample_raw))
                 notes.append(f"muestra n={n_val}")
                 if 0 < n_val < 15:
                     risk_penalty += 0.12
@@ -549,10 +588,10 @@ def register_metacognition_tools(
 
     def audit_tool(args: dict[str, Any]) -> dict[str, Any]:
         cand = str(args.get("candidate_text") or "").strip()
-        ev = [str(x) for x in (args.get("evidence_texts") or [])]
-        facts = [str(x) for x in (args.get("known_facts") or [])]
+        ev = _as_str_list(args.get("evidence_texts"))
+        facts = _as_str_list(args.get("known_facts"))
         ts_map = args.get("source_timestamps") if isinstance(args.get("source_timestamps"), dict) else None
-        max_age = int(args.get("max_age_days") or 365)
+        max_age = _safe_int(args.get("max_age_days"), 365)
         if not ev and not facts and retriever is not None and cand:
             try:
                 hits = (retriever.search(cand[:200], top_k=3) or {}).get("hits") or []
@@ -600,9 +639,10 @@ def register_metacognition_tools(
     )
 
     def cross_check_tool(args: dict[str, Any]) -> dict[str, Any]:
+        raw_src = args.get("sources")
         return verifier.cross_check_sources(
-            list(args.get("sources") or []),
-            max_age_days=int(args.get("max_age_days") or 365),
+            list(raw_src) if isinstance(raw_src, list) else [],
+            max_age_days=_safe_int(args.get("max_age_days"), 365),
         )
 
     def verify_cross(_args: dict[str, Any], out: Any) -> VerificationResult:
@@ -635,8 +675,8 @@ def register_metacognition_tools(
             or args.get("problem")
             or ""
         ).strip()
-        notes = [str(x) for x in (args.get("context_notes") or [])]
-        ev = [str(x) for x in (args.get("evidence_items") or args.get("evidence_texts") or [])]
+        notes = _as_str_list(args.get("context_notes"))
+        ev = _as_str_list(args.get("evidence_items") or args.get("evidence_texts"))
         if not ev and retriever is not None and topic:
             try:
                 hits = (retriever.search(topic[:200], top_k=3) or {}).get("hits") or []

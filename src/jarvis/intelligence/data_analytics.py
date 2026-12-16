@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
 import sqlite3
@@ -39,16 +40,37 @@ def _try_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val) if val == val else None
+        f = float(val)
+        return f if math.isfinite(f) else None
     s = str(val).strip()
     if not s or s.lower() in _MISSING_STRINGS:
         return None
     s_clean = s.replace(",", "") if s.count(",") <= 1 and "." in s else s
     try:
         f = float(s_clean)
-        return f if f == f else None
+        return f if math.isfinite(f) else None
     except ValueError:
         return None
+
+
+def _dedupe_columns(raw_cols: list[str]) -> list[str]:
+    counts: dict[str, int] = {}
+    out: list[str] = []
+    for i, c in enumerate(raw_cols):
+        base = str(c).strip() if c is not None and str(c).strip() else f"col_{i}"
+        n = counts.get(base, 0) + 1
+        counts[base] = n
+        out.append(base if n == 1 else f"{base}_{n}")
+    return out
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _stream_columns(
@@ -78,7 +100,7 @@ def _stream_columns(
             header = next(reader, None)
             if not header:
                 return [], {}, 0, 0
-            cols = [str(c).strip() if c is not None else f"col_{i}" for i, c in enumerate(header)]
+            cols = _dedupe_columns([str(c) if c is not None else "" for c in header])
             buckets: list[list[Any]] = [[] for _ in cols]
             n_cols = len(cols)
             for row in reader:
@@ -99,7 +121,10 @@ def _stream_columns(
                     continue
                 total_seen += 1
                 if len(raw_objs) < max_rows:
-                    obj = json.loads(s)
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
                     if isinstance(obj, dict):
                         raw_objs.append(obj)
                         for k in obj:
@@ -110,7 +135,10 @@ def _stream_columns(
         n_rows = len(raw_objs)
         col_data = {c: [obj.get(c) for obj in raw_objs] for c in cols}
     elif ext == ".json":
-        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON malformado en '{path.name}': {exc.msg}") from exc
         if isinstance(loaded, dict):
             for k in ("rows", "data", "records", "items"):
                 if isinstance(loaded.get(k), list):
@@ -171,11 +199,14 @@ def analyze_dataset_core(
     """Vectorized large-scale dataset profiling, anomaly detection, correlation, trend & GCV-Ridge drivers."""
     import numpy as np
 
-    cols, col_data, n_rows, total_seen = _stream_columns(
-        path,
-        max_rows=max(10, min(500000, int(max_rows))),
-        sqlite_table=sqlite_table,
-    )
+    try:
+        cols, col_data, n_rows, total_seen = _stream_columns(
+            path,
+            max_rows=max(10, min(500000, _safe_int(max_rows, 250000))),
+            sqlite_table=sqlite_table,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     if n_rows == 0 or not cols:
         return {"ok": False, "error": "El conjunto de datos está vacío o sin columnas válidas."}
 
@@ -213,8 +244,10 @@ def analyze_dataset_core(
         if likely_numeric:
             try:
                 arr_fast = np.asarray(vals_raw, dtype=np.float64)
-                nan_fast = np.isnan(arr_fast)
-                missing = int(np.count_nonzero(nan_fast))
+                bad_fast = ~np.isfinite(arr_fast)
+                if np.any(bad_fast):
+                    arr_fast = np.where(bad_fast, np.nan, arr_fast)
+                missing = int(np.count_nonzero(bad_fast))
                 valid_count = int(n_rows - missing)
                 parsed_arr = arr_fast
             except (ValueError, TypeError):
@@ -225,9 +258,11 @@ def analyze_dataset_core(
                         continue
                     if isinstance(v, (int, float)) and not isinstance(v, bool):
                         fv = float(v)
-                        if fv == fv:
+                        if math.isfinite(fv):
                             arr_full[idx_r] = fv
                             valid_count += 1
+                        else:
+                            missing += 1
                         continue
                     sv = str(v).strip()
                     if not sv:
@@ -237,6 +272,8 @@ def analyze_dataset_core(
                     if fval is not None:
                         arr_full[idx_r] = fval
                         valid_count += 1
+                    else:
+                        missing += 1
                 parsed_arr = arr_full
         else:
             missing = sum(1 for v in vals_raw if v is None or (not isinstance(v, (int, float)) and not str(v).strip()))
@@ -378,8 +415,9 @@ def analyze_dataset_core(
             pred_z = x_z @ best_beta
             pred_y = pred_z * y_std + y_mean
             ss_res = float(np.sum((y_arr - pred_y) ** 2))
-            ss_tot = max(float(np.sum((y_arr - y_mean) ** 2)), 1e-9)
-            r2 = round(max(-1.0, min(1.0, 1.0 - (ss_res / ss_tot))), 4)
+            raw_ss_tot = float(np.sum((y_arr - y_mean) ** 2))
+            constant_target = raw_ss_tot <= 1e-12
+            r2 = 0.0 if constant_target else round(max(-1.0, min(1.0, 1.0 - (ss_res / raw_ss_tot))), 4)
             rmse = round(float(np.sqrt(ss_res / max(1, n_rows))), 4)
             weights = sorted(
                 [{"feature": nm, "standardized_weight": round(float(w), 4)} for nm, w in zip(feat_names, best_beta)],
@@ -391,6 +429,7 @@ def analyze_dataset_core(
                 "r2_score": r2,
                 "rmse": rmse,
                 "ridge_alpha": best_alpha,
+                "constant_target": constant_target,
                 "top_drivers": weights[:8],
             }
 
@@ -426,7 +465,7 @@ def register_data_analytics_tool(registry: InMemoryToolRegistry, *, sandbox: Pat
             safe_path,
             target_column=str(args.get("target_column") or ""),
             sqlite_table=str(args.get("sqlite_table") or ""),
-            max_rows=int(args.get("max_rows") or 250000),
+            max_rows=_safe_int(args.get("max_rows"), 250000),
         )
         if res.get("ok") and safe_export is not None:
             md_lines = [

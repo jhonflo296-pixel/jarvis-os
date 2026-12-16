@@ -1489,6 +1489,8 @@ class LiveVoiceBridge:
         self._model_turn_active: bool = False
         self._model_thinking: bool = False
         self._active_tool_calls = 0
+        self._active_tool_tasks: set[asyncio.Task[Any]] = set()
+        self._last_tool_finished_ts: float = 0.0
         self._stall_timeout_s = 10.0
         self._hard_stall_timeout_s = 12.0
         self._stall_detected = False
@@ -1505,10 +1507,16 @@ class LiveVoiceBridge:
         )
         self._pending_io_futures: set[concurrent.futures.Future[Any]] = set()
         self._bg_announce_lock: asyncio.Lock | None = None
+        self._local_tts_lock = threading.Lock()
         self._local_tts_proc: subprocess.Popen[Any] | None = None
         self._inquiry_started_in_turn: bool = False
         self._reconnecting_until: float = 0.0
+        self._consecutive_failures: int = 0
+        self._last_error_category: str = ""
+        self._last_backoff_s: float = 0.0
+        self._reconnect_counts: dict[str, int] = {}
         self._last_active_voice_label: str = ""
+        self._http_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
         # Native GoogleSearch in Gemini Live requires a paid search quota; default off so voice never hits 1011 quota errors
         self._enable_google_search_grounding: bool = os.environ.get("NOVA_LIVE_NATIVE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
@@ -1541,12 +1549,13 @@ class LiveVoiceBridge:
 
     @property
     def _http(self) -> httpx.Client:
-        if self._http_client is None:
-            self._http_client = httpx.Client(
-                timeout=8.0,
-                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
-            )
-        return self._http_client
+        with self._http_lock:
+            if self._http_client is None:
+                self._http_client = httpx.Client(
+                    timeout=8.0,
+                    limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+                )
+            return self._http_client
 
     def _resume_handle_path(self) -> Path | None:
         data_dir = getattr(self.runtime, "data_dir", None)
@@ -1685,38 +1694,91 @@ class LiveVoiceBridge:
             return
 
         async def _push_evt() -> None:
-            if self._session and self._send_lock:
-                async with self._send_lock:
-                    await self._session.send_client_content(
-                        turns=types.Content(role="user", parts=[types.Part(text=msg)]),
-                        turn_complete=turn_done,
-                    )
+            try:
+                if self._session and self._send_lock:
+                    async with self._send_lock:
+                        await self._session.send_client_content(
+                            turns=types.Content(role="user", parts=[types.Part(text=msg)]),
+                            turn_complete=turn_done,
+                        )
+            except Exception:
+                pass
 
         try:
-            asyncio.run_coroutine_threadsafe(_push_evt(), self._loop)
+            if self._loop is not None and not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_push_evt(), self._loop)
         except Exception:
             pass
+
+    def _signal_stop_event(self) -> None:
+        evt = self._stop_evt
+        if evt is None:
+            return
+        loop = self._loop
+        if loop is not None and loop.is_running() and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                evt.set()
+            else:
+                try:
+                    loop.call_soon_threadsafe(evt.set)
+                except RuntimeError:
+                    pass
+        else:
+            evt.set()
 
     def start(self) -> None:
         if self.running or sd is None:
             return
         self.running = True
-        self.runtime.logger.info("Iniciando LiveVoiceBridge full-duplex con visión continua", extra={"extra_data": {"model": self.model}})
-        self.runtime.audit.record(
-            AuditEvent(
-                category="voice",
-                action="live_voice_started",
-                risk_level=RiskLevel.R0,
-                decision="started",
-                details={"model": self.model, "continuous_vision": self.runtime.capture.screen_enabled},
+        if getattr(self, "_io_pool", None) is None or getattr(self._io_pool, "_shutdown", False):
+            self._io_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="jarvis-voice-io",
             )
-        )
-        threading.Thread(target=self._speaker_worker, daemon=True).start()
-        if self.runtime.secrets.get_secret("GEMINI_API_KEY") and not self.runtime.router.offline_only:
-            threading.Thread(target=self._run_asyncio_loop, daemon=True).start()
+        logger = getattr(self.runtime, "logger", None)
+        if logger is not None:
+            logger.info(
+                "Iniciando LiveVoiceBridge full-duplex con visión continua",
+                extra={"extra_data": {"model": self.model}},
+            )
+        audit = getattr(self.runtime, "audit", None)
+        capture = getattr(self.runtime, "capture", None)
+        if audit is not None:
+            try:
+                audit.record(
+                    AuditEvent(
+                        category="voice",
+                        action="live_voice_started",
+                        risk_level=RiskLevel.R0,
+                        decision="started",
+                        details={
+                            "model": self.model,
+                            "continuous_vision": bool(getattr(capture, "screen_enabled", False)),
+                        },
+                    )
+                )
+            except Exception:
+                pass
+        threading.Thread(target=self._speaker_worker, daemon=True, name="jarvis-speaker-worker").start()
+        secrets = getattr(self.runtime, "secrets", None)
+        router = getattr(self.runtime, "router", None)
+        has_key = bool(secrets.get_secret("GEMINI_API_KEY")) if secrets is not None else False
+        offline_only = bool(getattr(router, "offline_only", False)) if router is not None else False
+        if has_key and not offline_only:
+            threading.Thread(target=self._run_asyncio_loop, daemon=True, name="jarvis-live-voice-loop").start()
         else:
-            name_mems = self.runtime.store.query_memory("user_name", limit=1)
-            uname = name_mems[0].content if name_mems else ""
+            store = getattr(self.runtime, "store", None)
+            uname = ""
+            if store is not None:
+                try:
+                    name_mems = store.query_memory("user_name", limit=1)
+                    uname = name_mems[0].content if name_mems else ""
+                except Exception:
+                    uname = ""
             repeat_same_period, _band, _hour = self._consume_startup_greeting_repeat_flag()
             greet = build_local_fallback_greeting(
                 uname,
@@ -1730,31 +1792,28 @@ class LiveVoiceBridge:
         self._resume_handle = None
         self._save_persisted_resume_handle(None)
         self._go_away_received = True
-        if self._stop_evt is not None:
-            if self._loop is not None and self._loop.is_running():
-                try:
-                    running_loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    running_loop = None
-                if running_loop is self._loop:
-                    self._stop_evt.set()
-                else:
-                    self._loop.call_soon_threadsafe(self._stop_evt.set)
-            else:
-                self._stop_evt.set()
+        self._signal_stop_event()
         return chosen
 
     def stop(self) -> None:
         self.running = False
-        for t in list(self._bg_research_tasks):
-            t.cancel()
-        self._bg_research_tasks.clear()
+        self._signal_stop_event()
+        for task_set in (self._bg_research_tasks, self._active_tool_tasks):
+            for t in list(task_set):
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+            task_set.clear()
         try:
             self._io_pool.shutdown(wait=False, cancel_futures=True)
             self._pending_io_futures.clear()
         except Exception:
             pass
-        self.interrupt_audio()
+        try:
+            self.interrupt_audio()
+        except Exception:
+            pass
         try:
             self._loopback.stop()
         except Exception:
@@ -1763,14 +1822,16 @@ class LiveVoiceBridge:
             bus = getattr(self.runtime, "event_bus", None)
             if bus is not None and self._meet_sub_id is not None:
                 bus.unsubscribe(self._meet_sub_id)
+                self._meet_sub_id = None
         except Exception:
             pass
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
+        with self._http_lock:
+            if self._http_client is not None:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+                self._http_client = None
 
     def enqueue_pcm(self, data: bytes) -> None:
         if not data or self.runtime.voice.gate.muted:
@@ -1863,13 +1924,14 @@ class LiveVoiceBridge:
             return b"\x00" * num_bytes
 
     def _terminate_local_tts(self) -> None:
-        proc = getattr(self, "_local_tts_proc", None)
+        with self._local_tts_lock:
+            proc = getattr(self, "_local_tts_proc", None)
+            self._local_tts_proc = None
         if proc is not None:
             try:
                 proc.terminate()
             except Exception:
                 pass
-            self._local_tts_proc = None
         coord = getattr(self.runtime.voice, "output_coordinator", None)
         if coord is not None:
             coord.end_output("fallback")
@@ -1961,7 +2023,7 @@ class LiveVoiceBridge:
             return
 
         def _speak() -> None:
-            safe = clean.replace("'", " ")
+            safe = clean.replace("\r", " ").replace("\n", " ").replace("'", "''")
             safe_fb = fb_voice.replace("'", "''")
             voice_gender = str(getattr(self.runtime.voice, "voice_gender", "female") or "female").lower()
             sapi_gender = "Female" if voice_gender != "male" else "Male"
@@ -1978,6 +2040,7 @@ class LiveVoiceBridge:
                 + f"if (-not $selected) {{ try {{ $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::{sapi_gender}) }} catch {{}} }}; "
                 + f"$s.Speak('{safe}')"
             )
+            proc: subprocess.Popen[Any] | None = None
             try:
                 self.runtime.voice.gate.is_speaking = True
                 proc = subprocess.Popen(
@@ -1986,12 +2049,22 @@ class LiveVoiceBridge:
                     stderr=subprocess.DEVNULL,
                     creationflags=CREATE_NO_WINDOW,
                 )
-                self._local_tts_proc = proc
-                proc.wait(timeout=18)
+                with self._local_tts_lock:
+                    self._local_tts_proc = proc
+                try:
+                    proc.wait(timeout=18)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
             except Exception:
                 pass
             finally:
-                self._local_tts_proc = None
+                with self._local_tts_lock:
+                    if self._local_tts_proc is proc:
+                        self._local_tts_proc = None
                 self.runtime.voice.gate.is_speaking = False
                 self.runtime.voice.gate.last_tts_ts = time.monotonic()
                 if coord is not None:
@@ -1999,21 +2072,25 @@ class LiveVoiceBridge:
                 if hasattr(self.runtime.voice, "cognitive_state"):
                     self.runtime.voice.cognitive_state.update(speaking=False)
 
-        threading.Thread(target=_speak, daemon=True).start()
+        threading.Thread(target=_speak, daemon=True, name="jarvis-local-tts").start()
 
     def say_text(self, text: str) -> None:
-        if not text.strip() or self.runtime.voice.gate.muted:
+        clean_txt = str(text or "")
+        if not clean_txt.strip() or self.runtime.voice.gate.muted:
             return
-        if self._session is not None and self._loop is not None and self._loop.is_running():
+        if self._session is not None and self._loop is not None and self._loop.is_running() and not self._loop.is_closed():
             sess_ref = self._session
 
             async def _push() -> None:
-                ready = await self._wait_until_turn_idle(sess_ref, max_wait_s=12.0, grace_s=0.6)
-                if ready and self._session is sess_ref and self._send_lock:
-                    async with self._send_lock:
-                        await self._session.send_realtime_input(
-                            text=f"[RESPUESTA DEL SISTEMA PARA LEER BREVE]: {text[:240]}"
-                        )
+                try:
+                    ready = await self._wait_until_turn_idle(sess_ref, max_wait_s=12.0, grace_s=0.6)
+                    if ready and self._session is sess_ref and self._send_lock:
+                        async with self._send_lock:
+                            await self._session.send_realtime_input(
+                                text=f"[RESPUESTA DEL SISTEMA PARA LEER BREVE]: {clean_txt[:240]}"
+                            )
+                except Exception:
+                    pass
 
             try:
                 asyncio.run_coroutine_threadsafe(_push(), self._loop)
@@ -2022,21 +2099,33 @@ class LiveVoiceBridge:
                 pass
         if self.running and time.monotonic() < self._reconnecting_until:
             def _wait_live_then_fallback() -> None:
-                deadline = min(self._reconnecting_until, time.monotonic() + 1.5)
-                while self.running and time.monotonic() < deadline:
-                    if self._session is not None and self._loop is not None and self._loop.is_running():
-                        self.say_text(text)
-                        return
-                    time.sleep(0.15)
-                self.speak_local_fallback(text)
+                try:
+                    deadline = min(self._reconnecting_until, time.monotonic() + 1.5)
+                    while self.running and time.monotonic() < deadline:
+                        if self._session is not None and self._loop is not None and self._loop.is_running():
+                            self.say_text(clean_txt)
+                            return
+                        time.sleep(0.15)
+                    self.speak_local_fallback(clean_txt)
+                except Exception:
+                    pass
 
-            threading.Thread(target=_wait_live_then_fallback, daemon=True).start()
+            threading.Thread(target=_wait_live_then_fallback, daemon=True, name="jarvis-tts-defer").start()
             return
-        self.speak_local_fallback(text)
+        self.speak_local_fallback(clean_txt)
 
     def _speaker_worker(self) -> None:
+        if sd is None:
+            return
+
         def out_cb(outdata: Any, frames: int, _tinfo: Any, _status: Any) -> None:
-            outdata[:] = self.pull_playback_frame(frames * 2)
+            try:
+                outdata[:] = self.pull_playback_frame(frames * 2)
+            except Exception:
+                try:
+                    outdata[:] = b"\x00" * (frames * 2)
+                except Exception:
+                    pass
 
         pref_latency: str = "low"
         logged_speaker_err = False
@@ -2074,11 +2163,194 @@ class LiveVoiceBridge:
         tools.append(types.Tool(function_declarations=LIVE_FAST_TOOLS))
         return tools
 
+    _ERROR_PRIORITY: dict[str, int] = {
+        "quota_exceeded": 6,
+        "high_demand": 5,
+        "already_connected": 4,
+        "stale_resume": 3,
+        "internal_error": 2,
+        "abnormal_closure": 1,
+        "generic": 0,
+    }
+
+    @staticmethod
+    def _classify_live_error(exc: BaseException | str) -> str:
+        """Classifies Gemini Live / WebSocket errors for targeted recovery and jittered backoff."""
+        err_low = str(exc or "").lower()
+        if "already connected" in err_low:
+            return "already_connected"
+        if (
+            "exceeded your current quota" in err_low
+            or "check your plan and billing" in err_low
+            or ("quota" in err_low and any(k in err_low for k in ("1011", "429", "billing", "exceeded")))
+        ):
+            return "quota_exceeded"
+        if any(
+            tok in err_low
+            for tok in (
+                "high demand",
+                "spikes in demand",
+                "temporarily unavailable",
+                "overloaded",
+                "resource_exhausted",
+                "resource exhausted",
+                "503",
+                "429",
+            )
+        ):
+            return "high_demand"
+        if any(tok in err_low for tok in ("1008", "session not found", "expired")):
+            return "stale_resume"
+        if "1011" in err_low or "internal error" in err_low:
+            return "internal_error"
+        if "1006" in err_low or "abnormal closure" in err_low:
+            return "abnormal_closure"
+        return "generic"
+
+    @staticmethod
+    def _compute_reconnect_backoff(
+        category: str,
+        consecutive_failures: int,
+        *,
+        rng: Any = None,
+    ) -> float:
+        """Computes bounded exponential backoff with jitter tailored to the Live disconnect reason."""
+        fails = max(0, int(consecutive_failures))
+        rand_fn = rng.uniform if rng is not None else random.uniform
+        if category == "stale_resume":
+            return 0.05
+        if category == "already_connected":
+            base = min(3.0, 0.45 * (2 ** min(fails, 2)))
+            return round(base + rand_fn(0.05, 0.30), 3)
+        if category == "quota_exceeded":
+            base = min(60.0, 6.0 * (2 ** min(fails, 3)))
+            return round(min(65.0, base + rand_fn(0.0, base * 0.20)), 3)
+        if category == "high_demand":
+            base = min(25.0, 1.5 * (2 ** min(fails, 4)))
+            return round(min(30.0, base + rand_fn(0.0, base * 0.25)), 3)
+        if category == "internal_error":
+            base = min(10.0, 0.7 * (2 ** min(fails, 3)))
+            return round(min(12.0, base + rand_fn(0.0, base * 0.25)), 3)
+        if category == "abnormal_closure":
+            base = min(10.0, 1.0 * (2 ** min(fails, 3)))
+            return round(min(12.0, base + rand_fn(0.0, base * 0.20)), 3)
+        base = min(8.0, 0.8 * (2 ** min(fails, 3)))
+        return round(min(9.6, base + rand_fn(0.0, base * 0.20)), 3)
+
+    def _record_reconnect_stat(self, category: str, delay_s: float) -> None:
+        self._last_error_category = category
+        self._last_backoff_s = float(delay_s)
+        self._reconnect_counts[category] = self._reconnect_counts.get(category, 0) + 1
+
+    def _build_live_system_instruction(self, uname: str) -> str:
+        """Assembles compact Gemini Live system instruction with defensive reads of optional subsystems."""
+        def _safe_list(fn: Any, *args: Any, **kwargs: Any) -> list[str]:
+            try:
+                res = fn(*args, **kwargs)
+                return [str(x) for x in (res or []) if str(x).strip()]
+            except Exception:
+                return []
+
+        def _safe_str(fn: Any, *args: Any, **kwargs: Any) -> str:
+            try:
+                return str(fn(*args, **kwargs) or "").strip()
+            except Exception:
+                return ""
+
+        learning = getattr(self.runtime, "learning", None)
+        learned_items = _safe_list(learning.recall_for_prompt, limit=3) if learning is not None else []
+        learned_block = ("\nREGLAS APRENDIDAS:\n- " + "\n- ".join(learned_items)) if learned_items else ""
+
+        hermes = getattr(self.runtime, "hermes", None)
+        skills_idx = _safe_list(hermes.progressive_disclosure_index, limit=5) if hermes is not None else []
+        skills_block = ("\nSKILLS HERMES:\n- " + "\n- ".join(skills_idx)) if skills_idx else ""
+
+        profile = getattr(hermes, "profile", None) if hermes is not None else None
+        profile_idx = _safe_list(profile.compact_summary, max_items=3) if profile is not None else []
+        profile_block = ("\nPERFIL:\n- " + "\n- ".join(profile_idx)) if profile_idx else ""
+
+        store = getattr(self.runtime, "store", None)
+        recent_dialogue = _safe_str(store.format_recent_dialogue_context, limit=4) if store is not None else ""
+        dialogue_block = ("\nHISTORIAL RECIENTE:\n" + recent_dialogue) if recent_dialogue else ""
+
+        wm = getattr(self.runtime, "world_model", None)
+        wm_items = _safe_list(wm.compact_prompt_summary, limit=2) if wm is not None else []
+        wm_block = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_items)) if wm_items else ""
+
+        perc = getattr(self.runtime, "perception", None)
+        cstore = getattr(perc, "context_store", None) if perc is not None else None
+        perc_summary = _safe_str(cstore.compact_voice_summary) if cstore is not None else ""
+        perc_block = ("\nCONTEXTO ACTUAL:\n" + perc_summary) if perc_summary else ""
+
+        cur_mood = str(getattr(getattr(self.runtime, "voice", None), "mood", "natural_expresiva") or "natural_expresiva")
+        return (
+            VOICE_LIVE_COMPACT_INSTRUCTION
+            + (f"\nNombre del usuario: {uname}." if uname else "")
+            + f"\nEstilo emocional vocal activo: {cur_mood}."
+            + perc_block
+            + learned_block
+            + wm_block
+            + skills_block
+            + profile_block
+            + dialogue_block
+        )
+
+    def _build_live_connect_config(self, sys_txt: str) -> types.LiveConnectConfig:
+        cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "Kore") or "Kore")
+        vad_cfg = (
+            self.runtime.voice.turn_detector.live_vad_parameters()
+            if hasattr(self.runtime.voice, "turn_detector")
+            else {"end_sensitivity": "LOW", "silence_duration_ms": 520, "prefix_padding_ms": 220}
+        )
+        end_sens = (
+            types.EndSensitivity.END_SENSITIVITY_LOW
+            if str(vad_cfg.get("end_sensitivity") or "LOW").upper() == "LOW"
+            else types.EndSensitivity.END_SENSITIVITY_HIGH
+        )
+        cfg_kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "speech_config": types.SpeechConfig(
+                language_code="es-US",
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cur_voice)
+                ),
+            ),
+            "realtime_input_config": types.RealtimeInputConfig(
+                activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=end_sens,
+                    prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 220)),
+                    silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 520)),
+                ),
+            ),
+            "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
+            "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
+            "tools": self._build_live_tools(),
+            "context_window_compression": types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+        }
+        if "extended-thinking" in self.model:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=str(self.thinking_level or "LOW").upper()
+            )
+        return types.LiveConnectConfig(**cfg_kwargs)
+
     def _run_asyncio_loop(self) -> None:
-        asyncio.run(self._live_forever())
+        try:
+            asyncio.run(self._live_forever())
+        except Exception as exc:
+            logger = getattr(self.runtime, "logger", None)
+            if logger is not None:
+                logger.warning(f"Bucle asyncio de LiveVoiceBridge detenido: {type(exc).__name__}: {str(exc)[:180]}")
 
     async def _live_forever(self) -> None:
-        api_key = self.runtime.secrets.get_secret("GEMINI_API_KEY") or ""
+        secrets = getattr(self.runtime, "secrets", None)
+        api_key = (secrets.get_secret("GEMINI_API_KEY") or "") if secrets is not None else ""
         if not api_key:
             return
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
@@ -2091,101 +2363,16 @@ class LiveVoiceBridge:
             self._go_away_received = False
             resumed_from_handle = bool(self._resume_handle)
             try:
-                name_mems = self.runtime.store.query_memory("user_name", limit=1)
-                uname = name_mems[0].content if name_mems else ""
-                learned_items = self.runtime.learning.recall_for_prompt(limit=3)
-                learned_block = (
-                    "\nREGLAS APRENDIDAS:\n- " + "\n- ".join(learned_items)
-                    if learned_items
-                    else ""
-                )
-                skills_idx = self.runtime.hermes.progressive_disclosure_index(limit=5)
-                skills_block = (
-                    "\nSKILLS HERMES:\n- " + "\n- ".join(skills_idx)
-                    if skills_idx
-                    else ""
-                )
-                profile_idx = self.runtime.hermes.profile.compact_summary(max_items=3)
-                profile_block = (
-                    "\nPERFIL:\n- " + "\n- ".join(profile_idx)
-                    if profile_idx
-                    else ""
-                )
-                recent_dialogue = self.runtime.store.format_recent_dialogue_context(limit=4)
-                dialogue_block = (
-                    "\nHISTORIAL RECIENTE:\n" + recent_dialogue
-                    if recent_dialogue
-                    else ""
-                )
-                wm = getattr(self.runtime, "world_model", None)
-                wm_items = wm.compact_prompt_summary(limit=2) if wm is not None else []
-                wm_block = (
-                    "\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_items)
-                    if wm_items
-                    else ""
-                )
-                perc = getattr(self.runtime, "perception", None)
-                perc_summary = perc.context_store.compact_voice_summary() if perc is not None else ""
-                perc_block = (
-                    "\nCONTEXTO ACTUAL:\n" + perc_summary
-                    if perc_summary
-                    else ""
-                )
-                cur_mood = str(getattr(getattr(self.runtime, "voice", None), "mood", "natural_expresiva") or "natural_expresiva")
-                sys_txt = (
-                    VOICE_LIVE_COMPACT_INSTRUCTION
-                    + (f"\nNombre del usuario: {uname}." if uname else "")
-                    + f"\nEstilo emocional vocal activo: {cur_mood}."
-                    + perc_block
-                    + learned_block
-                    + wm_block
-                    + skills_block
-                    + profile_block
-                    + dialogue_block
-                )
-                cur_voice = str(getattr(getattr(self.runtime, "voice", None), "voice_name", "Kore") or "Kore")
-                vad_cfg = (
-                    self.runtime.voice.turn_detector.live_vad_parameters()
-                    if hasattr(self.runtime.voice, "turn_detector")
-                    else {"end_sensitivity": "LOW", "silence_duration_ms": 520, "prefix_padding_ms": 220}
-                )
-                end_sens = (
-                    types.EndSensitivity.END_SENSITIVITY_LOW
-                    if str(vad_cfg.get("end_sensitivity") or "LOW").upper() == "LOW"
-                    else types.EndSensitivity.END_SENSITIVITY_HIGH
-                )
-                cfg_kwargs: dict[str, Any] = {
-                    "response_modalities": [types.Modality.AUDIO],
-                    "speech_config": types.SpeechConfig(
-                        language_code="es-US",
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cur_voice)
-                        ),
-                    ),
-                    "realtime_input_config": types.RealtimeInputConfig(
-                        activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
-                        automatic_activity_detection=types.AutomaticActivityDetection(
-                            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                            end_of_speech_sensitivity=end_sens,
-                            prefix_padding_ms=int(vad_cfg.get("prefix_padding_ms", 220)),
-                            silence_duration_ms=int(vad_cfg.get("silence_duration_ms", 520)),
-                        ),
-                    ),
-                    "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW,
-                    "system_instruction": types.Content(parts=[types.Part(text=sys_txt)]),
-                    "tools": self._build_live_tools(),
-                    "context_window_compression": types.ContextWindowCompressionConfig(
-                        sliding_window=types.SlidingWindow()
-                    ),
-                    "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
-                    "input_audio_transcription": types.AudioTranscriptionConfig(),
-                    "output_audio_transcription": types.AudioTranscriptionConfig(),
-                }
-                if "extended-thinking" in self.model:
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(
-                        thinking_level=str(self.thinking_level or "LOW").upper()
-                    )
-                cfg = types.LiveConnectConfig(**cfg_kwargs)
+                store = getattr(self.runtime, "store", None)
+                uname = ""
+                if store is not None:
+                    try:
+                        name_mems = store.query_memory("user_name", limit=1)
+                        uname = name_mems[0].content if name_mems else ""
+                    except Exception:
+                        uname = ""
+                sys_txt = self._build_live_system_instruction(uname)
+                cfg = self._build_live_connect_config(sys_txt)
 
                 async with client.aio.live.connect(model=self.model, config=cfg) as session:
                     connected = True
@@ -2198,6 +2385,7 @@ class LiveVoiceBridge:
                     self._pending_user_speech_since = None
                     self._first_unanswered_speech_ts = None
                     self._last_user_audio_ts = 0.0
+                    self._last_tool_finished_ts = 0.0
                     self._model_thinking = False
                     self._active_tool_calls = 0
                     self._stall_detected = False
@@ -2250,45 +2438,75 @@ class LiveVoiceBridge:
                     finally:
                         lag_task.cancel()
                         await asyncio.gather(lag_task, return_exceptions=True)
+                        for active_t in list(self._active_tool_tasks):
+                            active_t.cancel()
+                        if self._active_tool_tasks:
+                            await asyncio.gather(*list(self._active_tool_tasks), return_exceptions=True)
+                            self._active_tool_tasks.clear()
+                        self._active_tool_calls = 0
 
                     needs_fresh_session = bool(self._stall_detected or self._proactive_rotate)
+                    worst_category: str | None = None
                     for t in done:
                         if t.cancelled():
                             continue
                         exc_task = t.exception()
                         if exc_task is not None:
                             err_s = str(exc_task)
-                            if any(tok in err_s for tok in ("1011", "1008", "session not found", "Internal error")):
+                            cat = self._classify_live_error(err_s)
+                            if worst_category is None or self._ERROR_PRIORITY.get(cat, 0) > self._ERROR_PRIORITY.get(worst_category, 0):
+                                worst_category = cat
+                            if cat in ("high_demand", "quota_exceeded", "stale_resume", "already_connected", "internal_error"):
+                                needs_fresh_session = True
+                            elif cat == "abnormal_closure" and consecutive_failures >= 1:
                                 needs_fresh_session = True
                             if logger is not None:
                                 logger.warning(
-                                    f"Subtarea '{t.get_name()}' finalizó en LiveVoiceBridge: "
+                                    f"Subtarea '{t.get_name()}' finalizó en LiveVoiceBridge ({cat}): "
                                     f"{type(exc_task).__name__}: {err_s[:180]}"
                                 )
 
                 self._session = None
+                session_uptime = time.monotonic() - connected_at
+                is_service_pressure = worst_category in ("high_demand", "quota_exceeded", "internal_error", "already_connected")
                 if needs_fresh_session:
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
-                    self._go_away_received = True
+                if not is_service_pressure and (
+                    self._go_away_received or self._proactive_rotate or self._stall_detected or session_uptime >= 15.0
+                ):
                     consecutive_failures = 0
-                elif self._go_away_received or (time.monotonic() - connected_at) >= 10.0:
+                elif session_uptime >= 60.0 and worst_category == "high_demand":
+                    # Healthy long session hit a fresh transient spike; start backoff gently from 0
                     consecutive_failures = 0
+                self._consecutive_failures = consecutive_failures
+
                 if self.running:
                     if self._proactive_rotate:
+                        self._record_reconnect_stat("proactive_rotate", 0.15)
                         self._reconnecting_until = time.monotonic() + 1.0
                         await asyncio.sleep(0.15)
-                    elif self._go_away_received:
+                    elif self._go_away_received and not is_service_pressure:
+                        self._record_reconnect_stat("go_away", 0.25)
+                        self._reconnecting_until = time.monotonic() + 1.5
+                        await asyncio.sleep(0.25)
+                    elif self._stall_detected and worst_category is None:
+                        self._record_reconnect_stat("watchdog_recycle", 0.25)
                         self._reconnecting_until = time.monotonic() + 1.5
                         await asyncio.sleep(0.25)
                     else:
-                        delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
-                        self._reconnecting_until = time.monotonic() + min(2.5, delay + 0.5)
-                        consecutive_failures += 1
+                        eff_cat = worst_category or "generic"
+                        delay = self._compute_reconnect_backoff(eff_cat, consecutive_failures)
+                        self._record_reconnect_stat(eff_cat, delay)
+                        self._reconnecting_until = time.monotonic() + min(4.0, delay + 0.5)
+                        if eff_cat != "stale_resume":
+                            consecutive_failures += 1
+                            self._consecutive_failures = consecutive_failures
                         await asyncio.sleep(delay)
             except Exception as exc:
                 logger = getattr(self.runtime, "logger", None)
                 err_low = str(exc).lower()
+                err_cat = self._classify_live_error(exc)
                 if (
                     "extended-thinking" in self.model
                     and not connected
@@ -2311,23 +2529,35 @@ class LiveVoiceBridge:
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
                     continue
-                if logger is not None:
-                    logger.warning(f"Reintento en LiveVoiceBridge: {type(exc).__name__}: {str(exc)[:180]}")
                 self._session = None
                 stale_resume_error = (
                     not connected
                     and resumed_from_handle
-                    and any(tok in err_low for tok in ("1008", "session not found", "expired"))
+                    and err_cat == "stale_resume"
                 )
-                if not connected:
+                if not connected or err_cat in ("stale_resume", "already_connected", "high_demand", "quota_exceeded", "internal_error"):
                     self._resume_handle = None
                     self._save_persisted_resume_handle(None)
                 if self.running:
                     if stale_resume_error:
-                        await asyncio.sleep(0.05)
+                        delay = 0.05
+                        self._record_reconnect_stat("stale_resume", delay)
+                        if logger is not None:
+                            logger.warning(
+                                f"Sesión Live expirada (1008); limpiando handle y reconectando en {delay:.2f}s"
+                            )
+                        await asyncio.sleep(delay)
                     else:
-                        delay = min(5.0, 0.8 * (2 ** min(consecutive_failures, 3)))
+                        delay = self._compute_reconnect_backoff(err_cat, consecutive_failures)
+                        self._record_reconnect_stat(err_cat, delay)
+                        self._reconnecting_until = time.monotonic() + min(4.0, delay + 0.5)
                         consecutive_failures += 1
+                        self._consecutive_failures = consecutive_failures
+                        if logger is not None:
+                            logger.warning(
+                                f"Reintento en LiveVoiceBridge ({err_cat}, espera={delay:.2f}s, intento={consecutive_failures}): "
+                                f"{type(exc).__name__}: {str(exc)[:180]}"
+                            )
                         await asyncio.sleep(delay)
 
     def _sync_loopback_state(self, *, force: bool = False) -> bool:
@@ -2431,6 +2661,10 @@ class LiveVoiceBridge:
         return mix_pcm16_frames(mic_chunk, lb_filtered), True
 
     async def _stream_mic(self, session: Any, send_lock: asyncio.Lock) -> None:
+        if sd is None:
+            while self.running:
+                await asyncio.sleep(0.25)
+            return
         loop = asyncio.get_running_loop()
         audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
         silent_frame = b"\x00" * (320 * 2)
@@ -2452,60 +2686,70 @@ class LiveVoiceBridge:
             except Exception:
                 pass
 
+        def _schedule_cb(fn: Any, *cb_args: Any) -> None:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(fn, *cb_args)
+                except RuntimeError:
+                    pass
+
         mic_was_speech = {"active": False}
 
         def mic_cb(indata: Any, _frames: int, _tinfo: Any, _status: Any) -> None:
             if not self.running:
                 return
-            raw = bytes(indata)
-            if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
-                mic_was_speech["active"] = False
-                loop.call_soon_threadsafe(_enqueue, silent_frame)
-                return
-            filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
-            if barge_in and (
-                self._greeting_pending_since is None
-                or (time.monotonic() - self._greeting_pending_since) >= 0.45
-            ):
-                self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
-                ledger = getattr(self.runtime.voice, "command_ledger", None)
-                if ledger is not None:
-                    ledger.mark_interrupted_on_barge_in()
-            else:
-                barge_in = False
-            if speech:
-                now_sp = time.monotonic()
-                self._last_user_audio_ts = now_sp
-                if self._pending_user_speech_since is not None:
-                    self._pending_user_speech_since = now_sp
-                if barge_in or not mic_was_speech["active"]:
-                    preroll_frames = (
-                        self.runtime.voice.gate.drain_preroll()
-                        if hasattr(self.runtime.voice.gate, "drain_preroll")
-                        else []
-                    )
-                    if preroll_frames:
-                        def _enqueue_with_preroll(frames_pre: list[bytes], cur_f: bytes, do_flush: bool) -> None:
-                            if do_flush:
-                                while not audio_in_q.empty():
-                                    try:
-                                        audio_in_q.get_nowait()
-                                    except Exception:
-                                        break
-                            for pf in frames_pre[-8:]:
-                                _enqueue(pf, False)
-                            _enqueue(cur_f, False)
+            try:
+                raw = bytes(indata)
+                if self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active:
+                    mic_was_speech["active"] = False
+                    _schedule_cb(_enqueue, silent_frame)
+                    return
+                filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
+                if barge_in and (
+                    self._greeting_pending_since is None
+                    or (time.monotonic() - self._greeting_pending_since) >= 0.45
+                ):
+                    self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
+                    ledger = getattr(self.runtime.voice, "command_ledger", None)
+                    if ledger is not None:
+                        ledger.mark_interrupted_on_barge_in()
+                else:
+                    barge_in = False
+                if speech:
+                    now_sp = time.monotonic()
+                    self._last_user_audio_ts = now_sp
+                    if self._pending_user_speech_since is not None:
+                        self._pending_user_speech_since = now_sp
+                    if barge_in or not mic_was_speech["active"]:
+                        preroll_frames = (
+                            self.runtime.voice.gate.drain_preroll()
+                            if hasattr(self.runtime.voice.gate, "drain_preroll")
+                            else []
+                        )
+                        if preroll_frames:
+                            def _enqueue_with_preroll(frames_pre: list[bytes], cur_f: bytes, do_flush: bool) -> None:
+                                if do_flush:
+                                    while not audio_in_q.empty():
+                                        try:
+                                            audio_in_q.get_nowait()
+                                        except Exception:
+                                            break
+                                for pf in frames_pre[-8:]:
+                                    _enqueue(pf, False)
+                                _enqueue(cur_f, False)
 
-                        mic_was_speech["active"] = True
-                        loop.call_soon_threadsafe(_enqueue_with_preroll, preroll_frames, filtered, barge_in)
-                        return
-                mic_was_speech["active"] = True
-            else:
-                if mic_was_speech["active"]:
-                    self._last_user_turn_end_ts = time.monotonic()
-                mic_was_speech["active"] = False
-            out_chunk = filtered if speech else silent_frame
-            loop.call_soon_threadsafe(_enqueue, out_chunk, barge_in)
+                            mic_was_speech["active"] = True
+                            _schedule_cb(_enqueue_with_preroll, preroll_frames, filtered, barge_in)
+                            return
+                    mic_was_speech["active"] = True
+                else:
+                    if mic_was_speech["active"]:
+                        self._last_user_turn_end_ts = time.monotonic()
+                    mic_was_speech["active"] = False
+                out_chunk = filtered if speech else silent_frame
+                _schedule_cb(_enqueue, out_chunk, barge_in)
+            except Exception:
+                pass
 
         mic_latency: str = "low"
         while self.running:
@@ -2562,7 +2806,13 @@ class LiveVoiceBridge:
                 trailing_silence = 0
                 await asyncio.sleep(0.15)
                 continue
-            chunk = await asyncio.to_thread(bridge.pop_remote_pcm16k, 0.04)
+            try:
+                chunk = await asyncio.to_thread(bridge.pop_remote_pcm16k, 0.04)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.10)
+                continue
             if not chunk:
                 if trailing_silence > 0:
                     trailing_silence -= 1
@@ -2591,9 +2841,44 @@ class LiveVoiceBridge:
                         audio=types.Blob(data=silent_frame, mime_type="audio/pcm;rate=16000")
                     )
 
+    @staticmethod
+    def _has_meaningful_speech_text(text: str) -> bool:
+        """Returns True when an input transcription contains actual spoken tokens (not pure noise/punctuation)."""
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        stripped = raw
+        for marker in ("<noise>", "[noise]", "[inaudible]", "[silence]", "<silence>", "[music]", "[laughter]"):
+            stripped = stripped.replace(marker, "").replace(marker.upper(), "")
+        return any(ch.isalnum() for ch in stripped)
+
+    def _is_voice_muted_or_paused(self) -> bool:
+        voice = getattr(self.runtime, "voice", None)
+        if voice is None:
+            return False
+        gate = getattr(voice, "gate", None)
+        if gate is not None and bool(getattr(gate, "muted", False)):
+            return True
+        cog = getattr(voice, "cognitive_state", None)
+        if cog is not None and bool(getattr(cog, "paused", False)):
+            return True
+        return False
+
+    def _is_watchdog_busy(self) -> bool:
+        """True while tools are active, model is thinking/speaking, or voice is muted/paused."""
+        return (
+            self._active_tool_calls > 0
+            or bool(self._active_tool_tasks)
+            or self._model_thinking
+            or self._is_voice_muted_or_paused()
+            or self._is_model_speaking(grace_s=0.35)
+        )
+
     async def _stall_watchdog(self, _session: Any, _send_lock: asyncio.Lock) -> None:
         """Detects silent stalls, stuck unanswered turns, and performs seamless idle rotation for all-day availability."""
         evt = self._stop_evt or asyncio.Event()
+        prev_now = time.monotonic()
+        was_busy = False
         while self.running:
             step_wait = min(
                 1.0,
@@ -2612,16 +2897,46 @@ class LiveVoiceBridge:
                 return
             except asyncio.TimeoutError:
                 pass
-            if not self.running:
+            if not self.running or evt.is_set():
                 return
             now = time.monotonic()
+            dt = max(0.0, now - prev_now)
+            prev_now = now
+
+            muted_or_paused = self._is_voice_muted_or_paused()
+            tools_active = self._active_tool_calls > 0 or bool(self._active_tool_tasks)
+            speaking_now = self._is_model_speaking(grace_s=0.35)
+            busy_now = muted_or_paused or tools_active or self._model_thinking or speaking_now
+            if busy_now:
+                was_busy = True
+                # Never penalize elapsed time spent executing tools, thinking, speaking, or paused/muted
+                if self._greeting_pending_since is not None and (muted_or_paused or tools_active or self._model_thinking):
+                    self._greeting_pending_since += dt
+                if muted_or_paused or speaking_now:
+                    self._first_unanswered_speech_ts = None
+                    self._pending_user_speech_since = None
+                else:
+                    if self._first_unanswered_speech_ts is not None:
+                        self._first_unanswered_speech_ts += dt
+                    if self._pending_user_speech_since is not None:
+                        self._pending_user_speech_since += dt
+                continue
+            if was_busy:
+                was_busy = False
+                # Credit the transition tick cleanly so finishing a long tool never trips a spurious stall
+                if self._greeting_pending_since is not None:
+                    self._greeting_pending_since += dt
+                if self._first_unanswered_speech_ts is not None:
+                    self._first_unanswered_speech_ts += dt
+                if self._pending_user_speech_since is not None:
+                    self._pending_user_speech_since += dt
+                continue
+
             greet_since = self._greeting_pending_since
             if (
                 greet_since is not None
                 and not self._greeting_spoken
                 and not self._model_turn_active
-                and self._active_tool_calls == 0
-                and not self._model_thinking
                 and (now - greet_since) >= self._greeting_stall_timeout_s
             ):
                 logger = getattr(self.runtime, "logger", None)
@@ -2633,9 +2948,11 @@ class LiveVoiceBridge:
                 self._greeting_retry_needed = True
                 self._stall_detected = True
                 return
+
             since = self._pending_user_speech_since
             first_unans = self._first_unanswered_speech_ts
-            if self._active_tool_calls == 0 and not self._model_thinking:
+            just_finished_tool = self._last_tool_finished_ts > 0.0 and (now - self._last_tool_finished_ts) < 1.0
+            if not just_finished_tool:
                 if (
                     first_unans is not None
                     and not self._model_turn_active
@@ -2668,8 +2985,6 @@ class LiveVoiceBridge:
                 self._proactive_refresh_after_s > 0.0
                 and self._session_connected_at > 0.0
                 and (now - self._session_connected_at) >= self._proactive_refresh_after_s
-                and self._active_tool_calls == 0
-                and not self._model_thinking
                 and not self._model_turn_active
                 and self._pending_user_speech_since is None
                 and self._first_unanswered_speech_ts is None
@@ -2704,9 +3019,17 @@ class LiveVoiceBridge:
             only_if_changed: bool = False,
         ) -> bool:
             nonlocal last_video_sent_ts
-            if not self.runtime.capture.screen_enabled:
+            capture_svc = getattr(self.runtime, "capture", None)
+            if capture_svc is None or not getattr(capture_svc, "screen_enabled", False):
                 return False
-            cap = await asyncio.to_thread(self.runtime.capture.capture_stream_jpeg, max_w, max_h, quality)
+            try:
+                cap = await asyncio.to_thread(capture_svc.capture_stream_jpeg, max_w, max_h, quality)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return False
+            if not isinstance(cap, dict):
+                return False
             jpeg = cap.get("jpeg_bytes")
             now_inner = time.monotonic()
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
@@ -2753,7 +3076,10 @@ class LiveVoiceBridge:
             now = time.monotonic()
             if self._active_tool_calls > 0 or now < self._suppress_screen_until:
                 continue
-            cur_title = get_foreground_window_title()
+            try:
+                cur_title = str(get_foreground_window_title() or "")
+            except Exception:
+                cur_title = ""
             if (
                 cur_title
                 and cur_title != last_sent_title
@@ -2880,267 +3206,41 @@ class LiveVoiceBridge:
         "autonomous_inquiry_loop",
     }
 
-    async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        adapter = getattr(self.runtime, "realtime_adapter", None)
-        resilience = getattr(adapter, "resilience", None) if adapter is not None else None
-        if resilience is not None and name != "realtime_behavior_adaptation" and resilience.is_circuit_open(name):
-            return {
-                "ok": False,
-                "circuit_open": True,
-                "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
-            }
-        if name == "run_jarvis_tool":
-            target = str(args.get("tool_name") or "").strip()
-            if not target or target == "run_jarvis_tool":
-                return {"ok": False, "error": "Falta especificar 'tool_name' válido."}
-            raw_sub = args.get("arguments")
-            if isinstance(raw_sub, dict):
-                sub_args: dict[str, Any] = dict(raw_sub)
-            elif isinstance(raw_sub, str) and raw_sub.strip():
-                try:
-                    parsed_sub = json.loads(raw_sub)
-                    sub_args = dict(parsed_sub) if isinstance(parsed_sub, dict) else {}
-                except Exception:
-                    sub_args = {}
-            else:
-                sub_args = {}
-            raw_json = args.get("arguments_json")
-            if isinstance(raw_json, str) and raw_json.strip():
-                try:
-                    parsed_json = json.loads(raw_json)
-                    if isinstance(parsed_json, dict):
-                        for k, v in parsed_json.items():
-                            sub_args.setdefault(k, v)
-                except Exception:
-                    pass
-            for extra_k, extra_v in args.items():
-                if extra_k not in ("tool_name", "arguments", "arguments_json") and extra_v not in (None, ""):
-                    sub_args.setdefault(extra_k, extra_v)
-            if target == "web_search" and not str(sub_args.get("query") or "").strip():
-                fallback_q = str(
-                    sub_args.get("topic")
-                    or sub_args.get("q")
-                    or sub_args.get("instruction")
-                    or ""
-                ).strip()
-                if fallback_q:
-                    sub_args["query"] = fallback_q
-            res_sub = await self._run_voice_tool_body(target, sub_args)
-            if isinstance(res_sub, dict) and str(res_sub.get("error") or "").startswith("Herramienta no reconocida:"):
-                registry = getattr(self.runtime, "registry", None)
-                if registry is not None and registry.get_spec(target) is not None:
-                    exec_res, _, _ = await asyncio.to_thread(
-                        self.runtime.executor.execute_step,
-                        task_id=f"voice_{target}",
-                        step_id="s_v",
-                        correlation_id="voice",
-                        tool_name=target,
-                        arguments=sub_args,
-                        mode=OperatingMode.OPERATOR,
-                    )
-                    return exec_res.output if isinstance(exec_res.output, dict) else {
-                        "ok": exec_res.ok,
-                        "output": exec_res.output,
-                        "error": exec_res.error.message if exec_res.error else "",
-                    }
-            return res_sub
-        if name == "change_jarvis_voice":
-            action = str(args.get("action") or "set").strip().lower()
-            if action == "list":
-                return {
-                    "ok": True,
-                    "current_voice": str(getattr(self.runtime.voice, "voice_name", "Kore")),
-                    "fallback_voice_name": str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop")),
-                    "current_mood": str(getattr(self.runtime.voice, "mood", "natural_expresiva")),
-                    "available_voices": [
-                        {"id": vid, "label": vlabel, "gender": vgender}
-                        for vid, vlabel, vgender in AVAILABLE_LIVE_VOICES
-                    ],
-                    "available_fallback_voices": [
-                        {"id": vid, "label": vlabel, "gender": vgender}
-                        for vid, vlabel, vgender in AVAILABLE_FALLBACK_VOICES
-                    ],
-                }
-            req_voice = str(args.get("voice_name") or "").strip()
-            req_fb = str(args.get("fallback_voice_name") or "").strip()
-            req_mood = str(args.get("mood") or "").strip()
-            if req_mood and hasattr(self.runtime.voice, "set_mood"):
-                chosen_mood = self.runtime.voice.set_mood(req_mood)
-                ra = getattr(self.runtime, "realtime_adapter", None)
-                if ra is not None and hasattr(ra, "set_user_locked_mood"):
-                    ra.set_user_locked_mood(True)
-            else:
-                chosen_mood = str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
-            chosen_fb = (
-                self.runtime.voice.set_fallback_voice(req_fb)
-                if req_fb and hasattr(self.runtime.voice, "set_fallback_voice")
-                else str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop"))
-            )
-            chosen_voice = (
-                self.switch_voice(req_voice)
-                if req_voice
-                else str(getattr(self.runtime.voice, "voice_name", "Kore"))
-            )
-            return {
-                "ok": True,
-                "voice_name": chosen_voice,
-                "fallback_voice_name": chosen_fb,
-                "voice_gender": str(getattr(self.runtime.voice, "voice_gender", "female")),
-                "mood": chosen_mood,
-            }
-        if name == "execute_jarvis_mission":
-            instruction = str(args.get("instruction") or "")
-            inst_key = " ".join(instruction.strip().lower().split())
-            recent_map = getattr(self, "_recent_mission_execs", None)
-            if isinstance(recent_map, dict) and inst_key:
-                cached = recent_map.get(inst_key)
-                if cached is not None and (time.monotonic() - cached[0]) < 5.0:
-                    dedup_res = dict(cached[1])
-                    dedup_res["deduplicated"] = True
-                    dedup_res["already_done_do_not_repeat"] = True
-                    return dedup_res
-            task = await asyncio.to_thread(
-                self.runtime.orchestrator.run_mission,
-                UserRequest(text=instruction, source="voice", mode=self.runtime.session.mode),
-            )
-            ok_task = task.status.value == "succeeded"
-            res_payload: dict[str, Any] = {
-                "ok": ok_task,
-                "task_id": task.task_id,
-                "status": task.status.value,
-                "already_done_do_not_repeat": ok_task,
-                "response": task.response_text,
-                "evidence": task.evidence,
-                "pending_approval": task.pending_approval.approval_id if task.pending_approval else None,
-            }
-            if ok_task and any(
-                isinstance(ev, dict) and ev.get("tool_name") in ("open_browser_url", "open_application", "open_or_focus_app")
-                for ev in (task.evidence or [])
-            ):
-                if isinstance(recent_map, dict) and inst_key:
-                    recent_map[inst_key] = (time.monotonic(), dict(res_payload))
-                self._suppress_screen_until = time.monotonic() + 2.2
-            return res_payload
-        if name == "inspect_live_screen_detail":
-            return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
-        if name == "open_chrome_profile_url":
-            raw_target = str(args.get("url_or_site") or args.get("url") or args.get("query") or "https://www.google.com")
-            tool_res, _status, _apr = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id="voice_chrome",
-                step_id="s_open",
-                correlation_id="voice",
-                tool_name="open_browser_url",
-                arguments={
-                    "url": raw_target,
-                    "profile_hint": str(args.get("profile_hint") or ""),
-                },
-                mode=OperatingMode.OPERATOR,
-            )
-            if tool_res.ok:
-                self._suppress_screen_until = time.monotonic() + 2.2
-            return {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
-        if name == "analyze_trading_market":
-            from jarvis.tools.trading import fetch_market_analysis
+    _FAST_SYNC_EXECUTOR_TOOLS: frozenset[str] = frozenset(
+        {
+            "get_hardware_telemetry",
+            "realtime_behavior_adaptation",
+        }
+    )
 
-            return await asyncio.to_thread(
-                fetch_market_analysis,
-                str(args.get("symbol") or "BTC-USD"),
-                str(args.get("interval") or "1d"),
-            )
-        if name == "calculate_trading_risk":
-            from jarvis.tools.trading import calculate_position_risk
+    _FINANCE_EXECUTOR_TOOLS: frozenset[str] = frozenset(
+        {
+            "evaluate_investment_decision",
+            "scan_market_opportunities",
+            "evaluate_financial_scenario",
+        }
+    )
 
-            return await asyncio.to_thread(
-                calculate_position_risk,
-                float(args.get("capital") or 0),
-                float(args.get("risk_percent") or 1.0),
-                float(args.get("entry_price") or 0),
-                float(args.get("stop_loss") or 0),
-                float(args.get("take_profit") or 0.0),
-            )
-        if name == "run_trading_backtest":
-            from jarvis.tools.trading import fetch_market_analysis, run_strategy_backtest
+    _TRADING_DIRECT_TOOLS: frozenset[str] = frozenset(
+        {
+            "analyze_trading_market",
+            "calculate_trading_risk",
+            "run_trading_backtest",
+            "paper_trade_action",
+        }
+    )
 
-            def _bt() -> dict[str, Any]:
-                sym = str(args.get("symbol") or "BTC-USD")
-                mkt = fetch_market_analysis(sym, str(args.get("interval") or "1d"), "6mo")
-                if not mkt.get("ok"):
-                    return mkt
-                out_bt = run_strategy_backtest(mkt["closes"])
-                out_bt["symbol"] = mkt["symbol"]
-                return out_bt
+    _BROWSER_OR_SYSTEM_TOOLS: frozenset[str] = frozenset(
+        {
+            "inspect_live_screen_detail",
+            "open_chrome_profile_url",
+            "analyze_web_page_dom",
+            "control_laptop_system",
+        }
+    )
 
-            return await asyncio.to_thread(_bt)
-        if name == "paper_trade_action":
-            pt_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id="voice_paper",
-                step_id="s_pt",
-                correlation_id="voice",
-                tool_name="paper_trade_simulator",
-                arguments=args,
-                mode=OperatingMode.OPERATOR,
-            )
-            return {"ok": pt_res.ok, "output": pt_res.output}
-        if name == "analyze_web_page_dom":
-            wb_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id="voice_web",
-                step_id="s_wb",
-                correlation_id="voice",
-                tool_name="analyze_web_page",
-                arguments={"url": str(args.get("url") or "https://example.com")},
-                mode=OperatingMode.OPERATOR,
-            )
-            return {"ok": wb_res.ok, "output": wb_res.output}
-        if name in ("evaluate_investment_decision", "scan_market_opportunities", "evaluate_financial_scenario"):
-            fin_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id=f"voice_{name}",
-                step_id="s_fin",
-                correlation_id="voice",
-                tool_name=name,
-                arguments=args,
-                mode=OperatingMode.OPERATOR,
-            )
-            return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
-        if name == "control_laptop_system":
-            act = str(args.get("action") or "evaluate_laptop").strip().lower()
-            tgt = str(args.get("target") or "").strip()
-            dry_run = bool(args.get("dry_run", False))
-            mapped_tool = "evaluate_laptop_health" if act == "evaluate_laptop" else "manage_background_apps"
-            mapped_args = {"include_startup": True} if act == "evaluate_laptop" else {"action": act, "target": tgt, "dry_run": dry_run}
-            sys_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id=f"voice_sys_{act}",
-                step_id="s_sys",
-                correlation_id="voice",
-                tool_name=mapped_tool,
-                arguments=mapped_args,
-                mode=OperatingMode.OPERATOR,
-            )
-            return sys_res.output if isinstance(sys_res.output, dict) else {
-                "ok": sys_res.ok,
-                "output": sys_res.output,
-                "error": sys_res.error.message if sys_res.error else "",
-            }
-        if name in ("get_hardware_telemetry", "realtime_behavior_adaptation"):
-            # Fast-path síncrono en memoria (sin salto de threadpool) manteniendo Policy + Audit en executor.
-            fast_res, _, _ = self.runtime.executor.execute_step(
-                task_id=f"voice_fast_{name}",
-                step_id="s_fast",
-                correlation_id="voice",
-                tool_name=name,
-                arguments=args,
-                mode=OperatingMode.OPERATOR,
-            )
-            return fast_res.output if isinstance(fast_res.output, dict) else {
-                "ok": fast_res.ok,
-                "output": fast_res.output,
-                "error": fast_res.error.message if fast_res.error else "",
-            }
-        if name in (
+    _DELEGATED_EXECUTOR_TOOLS: frozenset[str] = frozenset(
+        {
             "interact_with_screen",
             "switch_trading_chart",
             "control_chrome_tabs",
@@ -3205,46 +3305,326 @@ class LiveVoiceBridge:
             "web_search",
             "keyboard_mouse_action",
             "open_application",
-        ):
-            if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
-                self._inquiry_started_in_turn = True
-            ledger = getattr(self.runtime.voice, "command_ledger", None)
-            cmd_entry: dict[str, Any] | None = None
-            prev_completed_target = ""
-            if name == "open_or_focus_app" and ledger is not None:
-                prev_latest = ledger.latest_actionable()
-                if prev_latest and prev_latest.get("status") == "completed":
-                    prev_completed_target = str(prev_latest.get("target") or "")
-                targ = str(args.get("app_name") or args.get("app") or "").strip()
-                cmd_entry = ledger.register_command(
-                    raw_text=f"abre {targ}",
-                    verb="abre",
-                    target=targ,
-                    tool_name="open_or_focus_app",
-                    status="executing",
-                )
-            vis_res, _, _ = await asyncio.to_thread(
-                self.runtime.executor.execute_step,
-                task_id=f"voice_{name}",
-                step_id="s_v",
+        }
+    )
+
+    @staticmethod
+    def _coerce_executor_result(exec_res: Any) -> dict[str, Any]:
+        if isinstance(exec_res.output, dict):
+            return exec_res.output
+        return {
+            "ok": bool(exec_res.ok),
+            "output": exec_res.output,
+            "error": exec_res.error.message if exec_res.error else "",
+        }
+
+    async def _execute_via_executor(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        task_id: str,
+        step_id: str = "s_v",
+        sync_fast: bool = False,
+    ) -> Any:
+        if sync_fast:
+            exec_res, _, _ = self.runtime.executor.execute_step(
+                task_id=task_id,
+                step_id=step_id,
                 correlation_id="voice",
-                tool_name=name,
-                arguments=args,
+                tool_name=tool_name,
+                arguments=arguments,
                 mode=OperatingMode.OPERATOR,
             )
-            out_dict = vis_res.output if isinstance(vis_res.output, dict) else {
-                "ok": vis_res.ok,
-                "output": vis_res.output,
-                "error": vis_res.error.message if vis_res.error else "",
+            return exec_res
+        exec_res, _, _ = await asyncio.to_thread(
+            self.runtime.executor.execute_step,
+            task_id=task_id,
+            step_id=step_id,
+            correlation_id="voice",
+            tool_name=tool_name,
+            arguments=arguments,
+            mode=OperatingMode.OPERATOR,
+        )
+        return exec_res
+
+    @staticmethod
+    def _extract_run_jarvis_tool_args(target: str, args: dict[str, Any]) -> dict[str, Any]:
+        raw_sub = args.get("arguments")
+        if isinstance(raw_sub, dict):
+            sub_args: dict[str, Any] = dict(raw_sub)
+        elif isinstance(raw_sub, str) and raw_sub.strip():
+            try:
+                parsed_sub = json.loads(raw_sub)
+                sub_args = dict(parsed_sub) if isinstance(parsed_sub, dict) else {}
+            except Exception:
+                sub_args = {}
+        else:
+            sub_args = {}
+        raw_json = args.get("arguments_json")
+        if isinstance(raw_json, str) and raw_json.strip():
+            try:
+                parsed_json = json.loads(raw_json)
+                if isinstance(parsed_json, dict):
+                    for k, v in parsed_json.items():
+                        sub_args.setdefault(k, v)
+            except Exception:
+                pass
+        for extra_k, extra_v in args.items():
+            if extra_k not in ("tool_name", "arguments", "arguments_json") and extra_v not in (None, ""):
+                sub_args.setdefault(extra_k, extra_v)
+        if target == "web_search" and not str(sub_args.get("query") or "").strip():
+            fallback_q = str(
+                sub_args.get("topic")
+                or sub_args.get("q")
+                or sub_args.get("instruction")
+                or ""
+            ).strip()
+            if fallback_q:
+                sub_args["query"] = fallback_q
+        return sub_args
+
+    async def _dispatch_run_jarvis_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args.get("tool_name") or "").strip()
+        if not target or target == "run_jarvis_tool":
+            return {"ok": False, "error": "Falta especificar 'tool_name' válido."}
+        sub_args = self._extract_run_jarvis_tool_args(target, args)
+        res_sub = await self._run_voice_tool_body(target, sub_args)
+        if isinstance(res_sub, dict) and str(res_sub.get("error") or "").startswith("Herramienta no reconocida:"):
+            registry = getattr(self.runtime, "registry", None)
+            if registry is not None and registry.get_spec(target) is not None:
+                exec_res = await self._execute_via_executor(target, sub_args, task_id=f"voice_{target}")
+                return self._coerce_executor_result(exec_res)
+        return res_sub
+
+    def _dispatch_change_voice(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "set").strip().lower()
+        if action == "list":
+            return {
+                "ok": True,
+                "current_voice": str(getattr(self.runtime.voice, "voice_name", "Kore")),
+                "fallback_voice_name": str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop")),
+                "current_mood": str(getattr(self.runtime.voice, "mood", "natural_expresiva")),
+                "available_voices": [
+                    {"id": vid, "label": vlabel, "gender": vgender}
+                    for vid, vlabel, vgender in AVAILABLE_LIVE_VOICES
+                ],
+                "available_fallback_voices": [
+                    {"id": vid, "label": vlabel, "gender": vgender}
+                    for vid, vlabel, vgender in AVAILABLE_FALLBACK_VOICES
+                ],
             }
-            if cmd_entry is not None and ledger is not None:
-                if vis_res.ok and isinstance(out_dict, dict) and out_dict.get("ok"):
-                    ledger.mark_status(cmd_entry["command_id"], "completed", target=str(out_dict.get("app") or cmd_entry["target"]))
-                    if prev_completed_target and prev_completed_target.lower() != str(out_dict.get("app") or "").lower():
-                        out_dict["previous_target_already_opened"] = prev_completed_target
-                else:
-                    ledger.mark_status(cmd_entry["command_id"], "failed")
-            return out_dict
+        req_voice = str(args.get("voice_name") or "").strip()
+        req_fb = str(args.get("fallback_voice_name") or "").strip()
+        req_mood = str(args.get("mood") or "").strip()
+        if req_mood and hasattr(self.runtime.voice, "set_mood"):
+            chosen_mood = self.runtime.voice.set_mood(req_mood)
+            ra = getattr(self.runtime, "realtime_adapter", None)
+            if ra is not None and hasattr(ra, "set_user_locked_mood"):
+                ra.set_user_locked_mood(True)
+        else:
+            chosen_mood = str(getattr(self.runtime.voice, "mood", "natural_expresiva"))
+        chosen_fb = (
+            self.runtime.voice.set_fallback_voice(req_fb)
+            if req_fb and hasattr(self.runtime.voice, "set_fallback_voice")
+            else str(getattr(self.runtime.voice, "fallback_voice_name", "Microsoft Sabina Desktop"))
+        )
+        chosen_voice = (
+            self.switch_voice(req_voice)
+            if req_voice
+            else str(getattr(self.runtime.voice, "voice_name", "Kore"))
+        )
+        return {
+            "ok": True,
+            "voice_name": chosen_voice,
+            "fallback_voice_name": chosen_fb,
+            "voice_gender": str(getattr(self.runtime.voice, "voice_gender", "female")),
+            "mood": chosen_mood,
+        }
+
+    async def _dispatch_mission(self, args: dict[str, Any]) -> dict[str, Any]:
+        instruction = str(args.get("instruction") or "")
+        inst_key = " ".join(instruction.strip().lower().split())
+        recent_map = getattr(self, "_recent_mission_execs", None)
+        now = time.monotonic()
+        if isinstance(recent_map, dict) and inst_key:
+            cached = recent_map.get(inst_key)
+            if cached is not None and (now - cached[0]) < 5.0:
+                dedup_res = dict(cached[1])
+                dedup_res["deduplicated"] = True
+                dedup_res["already_done_do_not_repeat"] = True
+                return dedup_res
+        task = await asyncio.to_thread(
+            self.runtime.orchestrator.run_mission,
+            UserRequest(text=instruction, source="voice", mode=self.runtime.session.mode),
+        )
+        ok_task = task.status.value == "succeeded"
+        res_payload: dict[str, Any] = {
+            "ok": ok_task,
+            "task_id": task.task_id,
+            "status": task.status.value,
+            "already_done_do_not_repeat": ok_task,
+            "response": task.response_text,
+            "evidence": task.evidence,
+            "pending_approval": task.pending_approval.approval_id if task.pending_approval else None,
+        }
+        if ok_task and any(
+            isinstance(ev, dict) and ev.get("tool_name") in ("open_browser_url", "open_application", "open_or_focus_app")
+            for ev in (task.evidence or [])
+        ):
+            now_done = time.monotonic()
+            if isinstance(recent_map, dict) and inst_key:
+                # Prune stale dedup entries so all-day operation stays bounded in memory
+                for old_k in [k for k, (ts, _) in recent_map.items() if (now_done - ts) >= 10.0]:
+                    recent_map.pop(old_k, None)
+                recent_map[inst_key] = (now_done, dict(res_payload))
+            self._suppress_screen_until = now_done + 2.2
+        return res_payload
+
+    async def _dispatch_browser_or_system_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "inspect_live_screen_detail":
+            return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
+        if name == "open_chrome_profile_url":
+            raw_target = str(args.get("url_or_site") or args.get("url") or args.get("query") or "https://www.google.com")
+            tool_res = await self._execute_via_executor(
+                "open_browser_url",
+                {"url": raw_target, "profile_hint": str(args.get("profile_hint") or "")},
+                task_id="voice_chrome",
+                step_id="s_open",
+            )
+            if tool_res.ok:
+                self._suppress_screen_until = time.monotonic() + 2.2
+            return {"ok": tool_res.ok, "output": tool_res.output, "verified": tool_res.verified}
+        if name == "analyze_web_page_dom":
+            wb_res = await self._execute_via_executor(
+                "analyze_web_page",
+                {"url": str(args.get("url") or "https://example.com")},
+                task_id="voice_web",
+                step_id="s_wb",
+            )
+            return {"ok": wb_res.ok, "output": wb_res.output}
+        # control_laptop_system
+        act = str(args.get("action") or "evaluate_laptop").strip().lower()
+        tgt = str(args.get("target") or "").strip()
+        dry_run = bool(args.get("dry_run", False))
+        mapped_tool = "evaluate_laptop_health" if act == "evaluate_laptop" else "manage_background_apps"
+        mapped_args = {"include_startup": True} if act == "evaluate_laptop" else {"action": act, "target": tgt, "dry_run": dry_run}
+        sys_res = await self._execute_via_executor(
+            mapped_tool,
+            mapped_args,
+            task_id=f"voice_sys_{act}",
+            step_id="s_sys",
+        )
+        return self._coerce_executor_result(sys_res)
+
+    async def _dispatch_trading_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "analyze_trading_market":
+            from jarvis.tools.trading import fetch_market_analysis
+
+            return await asyncio.to_thread(
+                fetch_market_analysis,
+                str(args.get("symbol") or "BTC-USD"),
+                str(args.get("interval") or "1d"),
+            )
+        if name == "calculate_trading_risk":
+            from jarvis.tools.trading import calculate_position_risk
+
+            return await asyncio.to_thread(
+                calculate_position_risk,
+                float(args.get("capital") or 0),
+                float(args.get("risk_percent") or 1.0),
+                float(args.get("entry_price") or 0),
+                float(args.get("stop_loss") or 0),
+                float(args.get("take_profit") or 0.0),
+            )
+        if name == "run_trading_backtest":
+            from jarvis.tools.trading import fetch_market_analysis, run_strategy_backtest
+
+            def _bt() -> dict[str, Any]:
+                sym = str(args.get("symbol") or "BTC-USD")
+                mkt = fetch_market_analysis(sym, str(args.get("interval") or "1d"), "6mo")
+                if not mkt.get("ok"):
+                    return mkt
+                out_bt = run_strategy_backtest(mkt["closes"])
+                out_bt["symbol"] = mkt["symbol"]
+                return out_bt
+
+            return await asyncio.to_thread(_bt)
+        if name == "paper_trade_action":
+            pt_res = await self._execute_via_executor(
+                "paper_trade_simulator",
+                args,
+                task_id="voice_paper",
+                step_id="s_pt",
+            )
+            return {"ok": pt_res.ok, "output": pt_res.output}
+        fin_res = await self._execute_via_executor(
+            name,
+            args,
+            task_id=f"voice_{name}",
+            step_id="s_fin",
+        )
+        return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
+
+    async def _dispatch_delegated_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
+            self._inquiry_started_in_turn = True
+        ledger = getattr(self.runtime.voice, "command_ledger", None)
+        cmd_entry: dict[str, Any] | None = None
+        prev_completed_target = ""
+        if name == "open_or_focus_app" and ledger is not None:
+            prev_latest = ledger.latest_actionable()
+            if prev_latest and prev_latest.get("status") == "completed":
+                prev_completed_target = str(prev_latest.get("target") or "")
+            targ = str(args.get("app_name") or args.get("app") or "").strip()
+            cmd_entry = ledger.register_command(
+                raw_text=f"abre {targ}",
+                verb="abre",
+                target=targ,
+                tool_name="open_or_focus_app",
+                status="executing",
+            )
+        vis_res = await self._execute_via_executor(name, args, task_id=f"voice_{name}", step_id="s_v")
+        out_dict = self._coerce_executor_result(vis_res)
+        if cmd_entry is not None and ledger is not None:
+            if vis_res.ok and isinstance(out_dict, dict) and out_dict.get("ok"):
+                ledger.mark_status(cmd_entry["command_id"], "completed", target=str(out_dict.get("app") or cmd_entry["target"]))
+                if prev_completed_target and prev_completed_target.lower() != str(out_dict.get("app") or "").lower():
+                    out_dict["previous_target_already_opened"] = prev_completed_target
+            else:
+                ledger.mark_status(cmd_entry["command_id"], "failed")
+        return out_dict
+
+    async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        adapter = getattr(self.runtime, "realtime_adapter", None)
+        resilience = getattr(adapter, "resilience", None) if adapter is not None else None
+        if resilience is not None and name != "realtime_behavior_adaptation" and resilience.is_circuit_open(name):
+            return {
+                "ok": False,
+                "circuit_open": True,
+                "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
+            }
+        if name == "run_jarvis_tool":
+            return await self._dispatch_run_jarvis_tool(args)
+        if name == "change_jarvis_voice":
+            return self._dispatch_change_voice(args)
+        if name == "execute_jarvis_mission":
+            return await self._dispatch_mission(args)
+        if name in self._BROWSER_OR_SYSTEM_TOOLS:
+            return await self._dispatch_browser_or_system_tool(name, args)
+        if name in self._TRADING_DIRECT_TOOLS or name in self._FINANCE_EXECUTOR_TOOLS:
+            return await self._dispatch_trading_tool(name, args)
+        if name in self._FAST_SYNC_EXECUTOR_TOOLS:
+            fast_res = await self._execute_via_executor(
+                name,
+                args,
+                task_id=f"voice_fast_{name}",
+                step_id="s_fast",
+                sync_fast=True,
+            )
+            return self._coerce_executor_result(fast_res)
+        if name in self._DELEGATED_EXECUTOR_TOOLS:
+            return await self._dispatch_delegated_tool(name, args)
         return {"error": f"Herramienta no reconocida: {name}"}
 
     async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:
@@ -3416,6 +3796,8 @@ class LiveVoiceBridge:
 
     async def _handle_tool_batch(self, session: Any, send_lock: asyncio.Lock, calls: list[Any]) -> None:
         self._active_tool_calls += len(calls)
+        self._first_unanswered_speech_ts = None
+        self._pending_user_speech_since = None
         try:
             async_research_calls: list[Any] = []
             regular_calls: list[Any] = []
@@ -3489,7 +3871,12 @@ class LiveVoiceBridge:
 
             async with send_lock:
                 await session.send_tool_response(function_responses=all_responses)
-            self._pending_user_speech_since = time.monotonic()
+            now_after_tool = time.monotonic()
+            self._last_tool_finished_ts = now_after_tool
+            self._first_unanswered_speech_ts = None
+            self._pending_user_speech_since = now_after_tool
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger = getattr(self.runtime, "logger", None)
             if logger is not None:
@@ -3717,13 +4104,24 @@ class LiveVoiceBridge:
                                     self.enqueue_pcm(part.inline_data.data)
 
                         if sc.input_transcription and sc.input_transcription.text:
-                            in_buf.append(sc.input_transcription.text)
+                            chunk_txt = str(sc.input_transcription.text)
+                            in_buf.append(chunk_txt)
                             now_in = time.monotonic()
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
-                            self._pending_user_speech_since = now_in
-                            if self._first_unanswered_speech_ts is None:
-                                self._first_unanswered_speech_ts = now_in
+                            listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
+                            acc_low = "".join(in_buf).lower()
+                            wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
+                            if (
+                                self._has_meaningful_speech_text(chunk_txt)
+                                and wake_satisfied
+                                and self._active_tool_calls == 0
+                                and not self._active_tool_tasks
+                                and not self._is_voice_muted_or_paused()
+                            ):
+                                self._pending_user_speech_since = now_in
+                                if self._first_unanswered_speech_ts is None:
+                                    self._first_unanswered_speech_ts = now_in
 
                         if sc.output_transcription and sc.output_transcription.text:
                             if not is_ext_thinking:
@@ -3780,9 +4178,12 @@ class LiveVoiceBridge:
                         self._model_thinking = False
                         self._pending_user_speech_since = None
                         self._first_unanswered_speech_ts = None
-                        asyncio.create_task(
-                            self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls))
+                        tool_task = asyncio.create_task(
+                            self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls)),
+                            name="voice_tool_batch",
                         )
+                        self._active_tool_tasks.add(tool_task)
+                        tool_task.add_done_callback(self._active_tool_tasks.discard)
 
                 if not got_message:
                     break

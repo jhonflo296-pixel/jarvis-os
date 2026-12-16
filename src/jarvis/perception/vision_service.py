@@ -72,11 +72,20 @@ class ContinuousVisionService:
             },
         }
 
+    def _safe_list_monitors(self) -> list[dict[str, Any]]:
+        if self.capture_service is None:
+            return []
+        try:
+            mons = self.capture_service.list_monitors()
+            return list(mons) if isinstance(mons, list) else []
+        except Exception:
+            return []
+
     def backend_capabilities(self) -> dict[str, Any]:
         return {
             "active_backend": self._active_backend,
             "backends": self._backends,
-            "monitors": self.capture_service.list_monitors(),
+            "monitors": self._safe_list_monitors(),
             "external_stream_authorized": self.external_stream_authorized,
         }
 
@@ -105,20 +114,41 @@ class ContinuousVisionService:
             self.context_store.update_screen_observation(obs)
             return obs
 
-        if with_ocr:
-            raw = self.capture_service.capture_screen(
-                monitor_index=monitor_index,
-                window_title_override=window_title_override,
-                with_local_ocr=True,
-            )
-        else:
-            raw = self.capture_service.capture_stream_jpeg(
-                1024,
-                576,
-                62,
-                monitor_index=monitor_index,
-                window_title_override=window_title_override,
-            )
+        if self.capture_service is None:
+            obs_no_cap = {
+                "ok": False,
+                "blocked": False,
+                "block_reason": "Servicio de captura de pantalla no inicializado.",
+                "timestamp": time.time(),
+                "age_seconds": 0.0,
+                "is_stale": True,
+                "source": source,
+                "monitor_index": monitor_index,
+                "backend": "unavailable",
+                "external_stream_authorized": self.external_stream_authorized,
+            }
+            self.context_store.update_screen_observation(obs_no_cap)
+            return obs_no_cap
+
+        try:
+            if with_ocr:
+                raw = self.capture_service.capture_screen(
+                    monitor_index=monitor_index,
+                    window_title_override=window_title_override,
+                    with_local_ocr=True,
+                )
+            else:
+                raw = self.capture_service.capture_stream_jpeg(
+                    1024,
+                    576,
+                    62,
+                    monitor_index=monitor_index,
+                    window_title_override=window_title_override,
+                )
+        except Exception as exc:
+            raw = {"ok": False, "blocked": False, "reason": f"Error de captura ({type(exc).__name__}): {str(exc)[:120]}"}
+        if not isinstance(raw, dict):
+            raw = {"ok": False, "blocked": False, "reason": "Respuesta de captura inválida."}
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         with self._lock:
@@ -127,7 +157,7 @@ class ContinuousVisionService:
         now = time.time()
         blocked = bool(raw.get("blocked", False))
         ok = bool(raw.get("ok", False))
-        monitors = self.capture_service.list_monitors()
+        monitors = self._safe_list_monitors()
         res = f"{raw.get('width', 0)}x{raw.get('height', 0)}" if ok else ""
 
         meta: dict[str, Any] = {
@@ -158,14 +188,17 @@ class ContinuousVisionService:
 
         self.context_store.update_screen_observation(meta)
         if self.event_bus is not None and ok and meta["screen_changed"]:
-            self.event_bus.publish(
-                "perception.screen_changed",
-                {
-                    "monitor_index": meta["monitor_index"],
-                    "window_title": meta["window_title"],
-                    "change_ratio": meta["change_ratio"],
-                },
-            )
+            try:
+                self.event_bus.publish(
+                    "perception.screen_changed",
+                    {
+                        "monitor_index": meta["monitor_index"],
+                        "window_title": meta["window_title"],
+                        "change_ratio": meta["change_ratio"],
+                    },
+                )
+            except Exception:
+                pass
         return dict(meta)
 
     def get_fresh_observation(
@@ -209,34 +242,40 @@ class ContinuousVisionService:
         }
 
     def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="jarvis-vision-loop")
-        self._thread.start()
+        with self._lock:
+            if self._running and self._thread is not None and self._thread.is_alive():
+                return
+            self._running = True
+            self._stop_evt.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="jarvis-vision-loop")
+            self._thread.start()
 
     def stop(self) -> None:
-        self._running = False
-        self._stop_evt.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
-        self._thread = None
+        with self._lock:
+            self._running = False
+            self._stop_evt.set()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+        with self._lock:
+            if not (self._thread and self._thread.is_alive()):
+                self._thread = None
 
     def _loop(self) -> None:
         idle_streak = 0
         while self._running:
-            if not self.context_store.paused and self.capture_service.screen_enabled:
-                try:
+            try:
+                screen_ok = self.capture_service is not None and bool(getattr(self.capture_service, "screen_enabled", False))
+                if not self.context_store.paused and screen_ok:
                     res = self.capture_once(source="continuous_vision_loop")
                     if res.get("screen_changed"):
                         idle_streak = 0
                     else:
                         idle_streak = min(10, idle_streak + 1)
-                except Exception:
-                    idle_streak = min(10, idle_streak + 1)
-            else:
-                idle_streak = 5
+                else:
+                    idle_streak = 5
+            except Exception:
+                idle_streak = min(10, idle_streak + 1)
             wait_s = self.active_interval_s if idle_streak < 2 else self.idle_interval_s
             if self._stop_evt.wait(wait_s):
                 break

@@ -1,6 +1,7 @@
 """Autonomous Continuous Inquiry & Feedback Loop Engine (Voice Dialogue, Windows Chat & Multi-Hop Web/Cloud)."""
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -11,6 +12,25 @@ from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.intelligence.metacognition import MetacognitiveVerifier
 from jarvis.security.sandbox import PromptInjectionGuard
 from jarvis.tools.registry import InMemoryToolRegistry
+
+
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        if isinstance(value, bool) or value is None:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    try:
+        if isinstance(value, bool) or value is None:
+            return default
+        f = float(value)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
 
 _STOP_RE = re.compile(
     r"\b(?:detente|para\s+ya|ya\s+basta|suficiente|termina\s+la\s+consulta|det[eé]n\s+el\s+bucle|"
@@ -229,7 +249,7 @@ class AutonomousInquiryEngine:
                 ]
             )
             filtered = [t for t in fallback_pool if t.lower() not in self._rejected_topics]
-            picked = (filtered or fallback_pool)[: max(1, min(2, int(max_topics or 2)))]
+            picked = (filtered or fallback_pool)[: max(1, min(2, _safe_int(max_topics, 2)))]
             candidates = [{"topic": t, "domain": "general", "reason": "propuesta_previa"} for t in picked]
 
         topics_list = [str(c.get("topic") or "").strip() for c in candidates if str(c.get("topic") or "").strip()]
@@ -312,6 +332,8 @@ class AutonomousInquiryEngine:
             self.pending_proposal = None
         chosen_topic = (topic_override or prop.get("topic") or "aprendizaje autónomo continuo").strip()
         chosen_mode = (mode or prop.get("mode") or "voice_dialogue").strip().lower()
+        if chosen_mode not in ("voice_dialogue", "window_chat", "web_cloud"):
+            chosen_mode = "voice_dialogue"
         chosen_partner = str(prop.get("target_partner") or "ChatGPT")
         if chosen_mode == "window_chat":
             return self.run_window_chat_loop(
@@ -344,7 +366,7 @@ class AutonomousInquiryEngine:
         if norm_mode not in ("voice_dialogue", "window_chat", "web_cloud"):
             norm_mode = "voice_dialogue"
         partner = (target_partner or "ChatGPT").strip() or "ChatGPT"
-        turns_limit = max(0, int(max_turns))
+        turns_limit = max(0, min(self.MAX_SAFETY_TURNS, _safe_int(max_turns, 0)))
 
         with self._lock:
             self.active = True
@@ -472,7 +494,7 @@ class AutonomousInquiryEngine:
         max_rounds: int = 3,
         use_web: bool = True,
     ) -> dict[str, Any]:
-        rounds = max(1, min(8, int(max_rounds)))
+        rounds = max(1, min(8, _safe_int(max_rounds, 3)))
         start_res = self.start_session(topic=topic, mode="web_cloud", target_partner="Web/Cloud", max_turns=rounds)
         current_query = topic or start_res["first_question"]
         audits: list[dict[str, Any]] = []
@@ -546,9 +568,10 @@ class AutonomousInquiryEngine:
         dry_run: bool = False,
         response_provider: Any = None,
     ) -> dict[str, Any]:
-        raw_turns = int(max_turns or 0)
+        raw_turns = _safe_int(max_turns, 0)
         turns_limit = 0 if raw_turns <= 0 else min(50, raw_turns)
         effective_max = turns_limit if turns_limit > 0 else 50
+        safe_wait = max(0.5, min(15.0, _safe_float(wait_seconds, 4.0)))
         start_res = self.start_session(
             topic=topic,
             mode="window_chat",
@@ -612,7 +635,7 @@ class AutonomousInquiryEngine:
                     break
 
                 # Esperar respuesta completa detectando cambios y estabilización de OCR sin evadir logins/CAPTCHAs
-                max_wait = max(8.0, min(40.0, float(wait_seconds) * 4.0))
+                max_wait = max(8.0, min(40.0, safe_wait * 4.0))
                 poll_start = time.monotonic()
                 prev_poll_ocr = before_ocr
                 settled_ocr = ""
@@ -715,11 +738,12 @@ def register_autonomous_inquiry_tool(
         if action == "status":
             return engine.status()
         if action == "propose":
+            raw_mt = _safe_int(args.get("max_turns"), 0)
             return engine.propose_research_topic(
                 topic_hint=str(args.get("topic") or ""),
                 mode=str(args.get("mode") or "voice_dialogue"),
                 target_partner=str(args.get("target_partner") or "ChatGPT"),
-                max_topics=int(args.get("max_turns") or 2) if int(args.get("max_turns") or 0) in (1, 2, 3) else 2,
+                max_topics=raw_mt if raw_mt in (1, 2, 3) else 2,
             )
         if action == "reject":
             return engine.reject_proposal(reason=str(args.get("reason") or args.get("reply_text") or "Rechazado por el usuario"))
@@ -727,9 +751,9 @@ def register_autonomous_inquiry_tool(
             return engine.approve_proposal(
                 topic_override=str(args.get("topic") or ""),
                 mode=str(args.get("mode") or ""),
-                max_turns=int(args.get("max_turns") or 0),
-                max_rounds=int(args.get("max_rounds") or 3),
-                wait_seconds=float(args.get("wait_seconds") or 4.0),
+                max_turns=_safe_int(args.get("max_turns"), 0),
+                max_rounds=_safe_int(args.get("max_rounds"), 3),
+                wait_seconds=_safe_float(args.get("wait_seconds"), 4.0),
                 use_web=bool(args.get("use_web", True)),
                 dry_run=bool(args.get("dry_run", False)),
             )
@@ -741,21 +765,21 @@ def register_autonomous_inquiry_tool(
                 return engine.run_window_chat_loop(
                     topic=str(args.get("topic") or "aprendizaje con chat externo"),
                     target_window=str(args.get("target_window") or args.get("target_partner") or "ChatGPT"),
-                    max_turns=int(args.get("max_turns") if args.get("max_turns") is not None else 0),
-                    wait_seconds=float(args.get("wait_seconds") or 4.0),
+                    max_turns=_safe_int(args.get("max_turns"), 0),
+                    wait_seconds=_safe_float(args.get("wait_seconds"), 4.0),
                     dry_run=bool(args.get("dry_run", False)),
                 )
             if mode_norm == "web_cloud":
                 return engine.run_web_inquiry_loop(
                     topic=str(args.get("topic") or "sistemas inteligentes"),
-                    max_rounds=int(args.get("max_rounds") or 3),
+                    max_rounds=_safe_int(args.get("max_rounds"), 3),
                     use_web=bool(args.get("use_web", True)),
                 )
             return engine.start_session(
                 topic=str(args.get("topic") or "aprendizaje continuo"),
                 mode=mode_norm,
                 target_partner=str(args.get("target_partner") or "ChatGPT"),
-                max_turns=int(args.get("max_turns") or 0),
+                max_turns=_safe_int(args.get("max_turns"), 0),
                 allow_external_voice=bool(args.get("allow_external_voice", True)),
             )
         if action == "step":
@@ -766,15 +790,15 @@ def register_autonomous_inquiry_tool(
         if action == "run_web_loop":
             return engine.run_web_inquiry_loop(
                 topic=str(args.get("topic") or "sistemas inteligentes"),
-                max_rounds=int(args.get("max_rounds") or 3),
+                max_rounds=_safe_int(args.get("max_rounds"), 3),
                 use_web=bool(args.get("use_web", True)),
             )
         if action == "run_window_loop":
             return engine.run_window_chat_loop(
                 topic=str(args.get("topic") or "aprendizaje con chat externo"),
                 target_window=str(args.get("target_window") or args.get("target_partner") or "ChatGPT"),
-                max_turns=int(args.get("max_turns") if args.get("max_turns") is not None else 0),
-                wait_seconds=float(args.get("wait_seconds") or 4.0),
+                max_turns=_safe_int(args.get("max_turns"), 0),
+                wait_seconds=_safe_float(args.get("wait_seconds"), 4.0),
                 dry_run=bool(args.get("dry_run", False)),
             )
         return {"ok": False, "error": f"Acción de consulta autónoma no soportada: '{action}'"}

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -45,90 +47,92 @@ def default_orb_icon_path() -> Path:
     return assets / "nova_orb_icon.png"
 
 
-def _draw_orb_vector(
+def _draw_crest_vector(
     p: QPainter,
     cx: float,
     cy: float,
     radius: float,
     *,
-    style: str,
     state: str,
     phase: float,
     energy: float,
+    c_core: QColor,
+    c_ring: QColor,
+    c_halo: QColor,
 ) -> None:
-    core_hex, ring_hex, halo_hex = _STATE_PALETTES.get(state, _STATE_PALETTES["idle"])
-    c_core = QColor(core_hex)
-    c_ring = QColor(ring_hex)
-    c_halo = QColor(halo_hex)
+    shell_r = radius * 0.88
+    shell_grad = QRadialGradient(cx - shell_r * 0.2, cy - shell_r * 0.25, shell_r * 1.3)
+    shell_grad.setColorAt(0.0, QColor(14, 34, 62, 245))
+    shell_grad.setColorAt(0.72, QColor(7, 17, 34, 248))
+    shell_grad.setColorAt(1.0, QColor(4, 10, 22, 250))
 
-    # 1. Soft atmospheric halo
-    halo_r = radius * (1.28 + 0.14 * energy + 0.03 * math.sin(phase * 1.4))
-    grad_halo = QRadialGradient(cx, cy, halo_r)
-    c_h0 = QColor(c_halo)
-    c_h0.setAlpha(int(68 + 65 * energy) if state != "muted" else 28)
-    c_h1 = QColor(c_halo)
-    c_h1.setAlpha(0)
-    grad_halo.setColorAt(0.25, c_h0)
-    grad_halo.setColorAt(1.0, c_h1)
+    ring_col = QColor(c_ring)
+    ring_col.setAlpha(210 if state != "muted" else 115)
+    p.setPen(QPen(ring_col, max(1.8, radius * 0.055)))
+    p.setBrush(shell_grad)
+    p.drawEllipse(QPointF(cx, cy), shell_r, shell_r)
+
+    # Outer rotated hexagon wireframe
+    hex_r = shell_r * (0.76 + 0.05 * energy)
+    hex_rot = (phase * 0.18) if state == "thinking" else 0.0
+    poly = QPolygonF()
+    for k in range(6):
+        ang = hex_rot + math.radians(60 * k - 90)
+        poly.append(QPointF(cx + hex_r * math.cos(ang), cy + hex_r * math.sin(ang)))
+    hex_pen = QColor(c_core)
+    hex_pen.setAlpha(155 if state != "muted" else 75)
+    p.setPen(
+        QPen(
+            hex_pen,
+            max(1.4, radius * 0.042),
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+    )
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPolygon(poly)
+
+    # Central diamond crest
+    dia_h = shell_r * (0.48 + 0.09 * energy)
+    dia_w = dia_h * 0.72
+    dia = QPolygonF([
+        QPointF(cx, cy - dia_h),
+        QPointF(cx + dia_w, cy),
+        QPointF(cx, cy + dia_h),
+        QPointF(cx - dia_w, cy),
+    ])
+    dia_grad = QLinearGradient(cx, cy - dia_h, cx, cy + dia_h)
+    top_c = QColor(c_core)
+    top_c.setAlpha(245)
+    bot_c = QColor(c_halo)
+    bot_c.setAlpha(220)
+    dia_grad.setColorAt(0.0, top_c)
+    dia_grad.setColorAt(1.0, bot_c)
+    p.setPen(QPen(QColor(240, 249, 255, 220), max(1.2, radius * 0.032)))
+    p.setBrush(dia_grad)
+    p.drawPolygon(dia)
+
+    # Crisp center star dot
+    dot_r = max(2.2, radius * (0.095 + 0.03 * energy))
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(grad_halo)
-    p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+    p.setBrush(QColor(255, 255, 255, 235 if state != "muted" else 130))
+    p.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
 
-    if style == "crest":
-        # Geometric octagon backdrop + crisp diamond emblem
-        shell_r = radius * 0.88
-        shell_grad = QRadialGradient(cx - shell_r * 0.2, cy - shell_r * 0.25, shell_r * 1.3)
-        shell_grad.setColorAt(0.0, QColor(14, 34, 62, 245))
-        shell_grad.setColorAt(0.72, QColor(7, 17, 34, 248))
-        shell_grad.setColorAt(1.0, QColor(4, 10, 22, 250))
 
-        ring_col = QColor(c_ring)
-        ring_col.setAlpha(210 if state != "muted" else 115)
-        p.setPen(QPen(ring_col, max(1.8, radius * 0.055)))
-        p.setBrush(shell_grad)
-        p.drawEllipse(QPointF(cx, cy), shell_r, shell_r)
-
-        # Outer rotated hexagon wireframe
-        hex_r = shell_r * (0.76 + 0.05 * energy)
-        hex_rot = (phase * 0.18) if state == "thinking" else 0.0
-        poly = QPolygonF()
-        for k in range(6):
-            ang = hex_rot + math.radians(60 * k - 90)
-            poly.append(QPointF(cx + hex_r * math.cos(ang), cy + hex_r * math.sin(ang)))
-        hex_pen = QColor(c_core)
-        hex_pen.setAlpha(155 if state != "muted" else 75)
-        p.setPen(QPen(hex_pen, max(1.4, radius * 0.042), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPolygon(poly)
-
-        # Central diamond crest
-        dia_h = shell_r * (0.48 + 0.09 * energy)
-        dia_w = dia_h * 0.72
-        dia = QPolygonF([
-            QPointF(cx, cy - dia_h),
-            QPointF(cx + dia_w, cy),
-            QPointF(cx, cy + dia_h),
-            QPointF(cx - dia_w, cy),
-        ])
-        dia_grad = QLinearGradient(cx, cy - dia_h, cx, cy + dia_h)
-        top_c = QColor(c_core)
-        top_c.setAlpha(245)
-        bot_c = QColor(c_halo)
-        bot_c.setAlpha(220)
-        dia_grad.setColorAt(0.0, top_c)
-        dia_grad.setColorAt(1.0, bot_c)
-        p.setPen(QPen(QColor(240, 249, 255, 220), max(1.2, radius * 0.032)))
-        p.setBrush(dia_grad)
-        p.drawPolygon(dia)
-
-        # Crisp center star dot
-        dot_r = max(2.2, radius * (0.095 + 0.03 * energy))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 235 if state != "muted" else 130))
-        p.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
-        return
-
-    # Minimalist Luminous Orb style (default)
+def _draw_luminous_orb_vector(
+    p: QPainter,
+    cx: float,
+    cy: float,
+    radius: float,
+    *,
+    state: str,
+    phase: float,
+    energy: float,
+    c_core: QColor,
+    c_ring: QColor,
+    c_halo: QColor,
+) -> None:
     orb_r = radius * (0.78 + 0.07 * energy + 0.022 * math.sin(phase * 1.6))
 
     # Rotating/subtle outer perimeter ring
@@ -184,6 +188,64 @@ def _draw_orb_vector(
         rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
         p.setPen(QPen(QColor(199, 210, 254, 210), max(1.8, orb_r * 0.06), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawArc(rect, int((-phase * 140.0) * 16), 95 * 16)
+
+
+def _draw_orb_vector(
+    p: QPainter,
+    cx: float,
+    cy: float,
+    radius: float,
+    *,
+    style: str,
+    state: str,
+    phase: float,
+    energy: float,
+) -> None:
+    core_hex, ring_hex, halo_hex = _STATE_PALETTES.get(state, _STATE_PALETTES["idle"])
+    c_core = QColor(core_hex)
+    c_ring = QColor(ring_hex)
+    c_halo = QColor(halo_hex)
+
+    # 1. Soft atmospheric halo
+    halo_r = radius * (1.28 + 0.14 * energy + 0.03 * math.sin(phase * 1.4))
+    grad_halo = QRadialGradient(cx, cy, halo_r)
+    c_h0 = QColor(c_halo)
+    c_h0.setAlpha(int(68 + 65 * energy) if state != "muted" else 28)
+    c_h1 = QColor(c_halo)
+    c_h1.setAlpha(0)
+    grad_halo.setColorAt(0.25, c_h0)
+    grad_halo.setColorAt(1.0, c_h1)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(grad_halo)
+    p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+
+    if style == "crest":
+        _draw_crest_vector(
+            p,
+            cx,
+            cy,
+            radius,
+            state=state,
+            phase=phase,
+            energy=energy,
+            c_core=c_core,
+            c_ring=c_ring,
+            c_halo=c_halo,
+        )
+        return
+
+    _draw_luminous_orb_vector(
+        p,
+        cx,
+        cy,
+        radius,
+        state=state,
+        phase=phase,
+        energy=energy,
+        c_core=c_core,
+        c_ring=c_ring,
+        c_halo=c_halo,
+    )
 
 
 def render_minimal_orb_pixmap(size: int = 256, *, style: str = "orb") -> QPixmap:
@@ -274,8 +336,10 @@ class MinimalistOrbWidget(QWidget):
         self.on_quit = on_quit
         self.phase = 0.0
         self._start_ts = time.monotonic()
+        self._last_tick_ts = self._start_ts
         self._drag_offset: QPoint | None = None
         self._placed = False
+        self._closed = False
         self._thinking_until = 0.0
         self._active_thinking = False
         self._smooth_energy = 0.0
@@ -297,6 +361,33 @@ class MinimalistOrbWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.resize(*self.SIZES[self._size_key])
 
+        self._orb_menu = self._build_context_menu(
+            on_toggle_mute=on_toggle_mute,
+            on_open_permissions=on_open_permissions,
+            on_toggle_pause=on_toggle_pause,
+            on_stop=on_stop,
+            on_quit=on_quit,
+        )
+
+        self._think_sub_id = None
+        bus = getattr(runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "subscribe"):
+            self._think_sub_id = bus.subscribe("agent.thinking", self._on_thinking)
+
+        self._cur_interval_ms = self.IDLE_TICK_MS
+        self._timer = QTimer(self)
+        self._timer.setInterval(self._cur_interval_ms)
+        self._timer.timeout.connect(self._tick)
+
+    def _build_context_menu(
+        self,
+        *,
+        on_toggle_mute: Any = None,
+        on_open_permissions: Any = None,
+        on_toggle_pause: Any = None,
+        on_stop: Any = None,
+        on_quit: Any = None,
+    ) -> QMenu:
         menu = QMenu(self)
         act_open = menu.addAction("Abrir Centro de Mando")
         act_open.triggered.connect(self.on_expand)
@@ -328,17 +419,7 @@ class MinimalistOrbWidget(QWidget):
             menu.addSeparator()
             act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
             act_quit.triggered.connect(on_quit)
-        self._orb_menu = menu
-
-        self._think_sub_id = None
-        bus = getattr(runtime, "event_bus", None)
-        if bus is not None and hasattr(bus, "subscribe"):
-            self._think_sub_id = bus.subscribe("agent.thinking", self._on_thinking)
-
-        self._cur_interval_ms = self.IDLE_TICK_MS
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start(self._cur_interval_ms)
+        return menu
 
     def _appearance_path(self) -> Path | None:
         data_dir = getattr(self.runtime, "data_dir", None)
@@ -364,14 +445,20 @@ class MinimalistOrbWidget(QWidget):
         p = self._appearance_path()
         if p is None:
             return
+        tmp_name: str | None = None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(
-                json.dumps({"style": self._style, "size": self._size_key}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            payload = json.dumps({"style": self._style, "size": self._size_key}, ensure_ascii=False, indent=2)
+            fd, tmp_name = tempfile.mkstemp(prefix=".orb_", suffix=".tmp", dir=str(p.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, p)
         except Exception:
-            pass
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except Exception:
+                    pass
 
     @property
     def orb_style(self) -> str:
@@ -411,9 +498,18 @@ class MinimalistOrbWidget(QWidget):
                     max(geo.top(), geo.bottom() - self.height() - 24),
                 )
             self._placed = True
+        if not self._closed and not self._timer.isActive():
+            self._last_tick_ts = time.monotonic()
+            self._timer.start(self._cur_interval_ms)
         super().showEvent(event)
 
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._timer.stop()
+        self._drag_offset = None
+        super().hideEvent(event)
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._closed = True
         self._timer.stop()
         bus = getattr(self.runtime, "event_bus", None)
         if bus is not None and self._think_sub_id is not None:
@@ -421,6 +517,7 @@ class MinimalistOrbWidget(QWidget):
                 bus.unsubscribe(self._think_sub_id)
             except Exception:
                 pass
+            self._think_sub_id = None
         super().closeEvent(event)
 
     def _read_voice_state(self) -> tuple[str, float]:
@@ -447,8 +544,13 @@ class MinimalistOrbWidget(QWidget):
         if target_ms != self._cur_interval_ms:
             self._cur_interval_ms = target_ms
             self._timer.setInterval(target_ms)
-        self._smooth_energy = self._smooth_energy * 0.65 + lvl * 0.35
-        self.phase += 0.075 if target_ms == self.IDLE_TICK_MS else 0.12
+        now = time.monotonic()
+        dt = max(0.01, min(0.20, now - self._last_tick_ts))
+        self._last_tick_ts = now
+        blend = 1.0 - math.exp(-dt / 0.14)
+        self._smooth_energy += (lvl - self._smooth_energy) * blend
+        step = 0.075 if target_ms == self.IDLE_TICK_MS else 0.12
+        self.phase = (self.phase + step) % (math.tau * 450.0)
         if self.isVisible():
             self.update()
 
@@ -461,6 +563,11 @@ class MinimalistOrbWidget(QWidget):
     def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, _event) -> None:
         self.on_expand()

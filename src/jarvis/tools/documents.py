@@ -48,10 +48,19 @@ _EXT_MAP = {
 }
 
 
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+_BLOCKED_DIRECT_EXTENSIONS = frozenset({".exe", ".bat", ".ps1", ".cmd", ".vbs", ".js", ".msi", ".scr", ".com", ".pif", ".hta", ".dll"})
+
+
 def _slugify_filename(text: str, max_len: int = 48) -> str:
     folded = fold_accents(text or "")
     slug = re.sub(r"[^a-z0-9]+", "_", folded).strip("_")
-    return (slug[:max_len].strip("_")) or f"documento_{int(time.time())}"
+    slug = (slug[:max_len].strip("_")) or f"documento_{int(time.time())}"
+    if slug in _WINDOWS_RESERVED_STEMS:
+        slug = f"{slug}_doc"
+    return slug
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> str:
@@ -116,7 +125,7 @@ def _parse_authors(raw_authors: Any, authors_list: Any = None) -> list[dict[str,
     if ";" in raw_str:
         chunks = [c.strip() for c in raw_str.split(";") if c.strip()]
     else:
-        chunks_comma = [c.strip() for c in re.split(r"\s*(?:,|&|\band\b)\s*", raw_str) if c.strip()]
+        chunks_comma = [c.strip() for c in re.split(r"\s*(?:,|&|\band\b|\by\b)\s*", raw_str, flags=re.IGNORECASE) if c.strip()]
         # Detect 'Family, Initial.' single-author form
         if (
             "," in raw_str
@@ -158,6 +167,7 @@ def normalize_source_record(raw: dict[str, Any], idx: int = 1) -> dict[str, Any]
     year_m = re.search(r"\b(?:19|20)\d{2}\b", year_raw)
     year = year_m.group(0) if year_m else (year_raw or "s/f")
     doi = str(raw.get("doi") or "").strip()
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", doi, flags=re.IGNORECASE).strip()
     url = str(raw.get("url") or "").strip()
     if doi and not url:
         url = f"https://doi.org/{doi}"
@@ -350,21 +360,26 @@ def fetch_reliable_academic_sources(
     clean_topic = re.sub(r"\s+", " ", (topic or "").strip())
     if not clean_topic:
         return []
+    lim = max(1, min(20, int(max_sources or 6)))
+    t_s = max(1.0, min(20.0, float(timeout_s or 4.5)))
     q_enc = urllib.parse.quote_plus(clean_topic[:180])
-    per_src = max(2, min(6, int(max_sources)))
+    per_src = max(2, min(6, lim))
 
     collected: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         futs = [
-            pool.submit(_query_crossref, q_enc, per_src, timeout_s),
-            pool.submit(_query_openalex, q_enc, per_src, timeout_s),
-            pool.submit(_query_arxiv, q_enc, max(2, per_src // 2 + 1), timeout_s),
+            pool.submit(_query_crossref, q_enc, per_src, t_s),
+            pool.submit(_query_openalex, q_enc, per_src, t_s),
+            pool.submit(_query_arxiv, q_enc, max(2, per_src // 2 + 1), t_s),
         ]
-        for fut in concurrent.futures.as_completed(futs):
-            try:
-                collected.extend(fut.result())
-            except Exception:
-                pass
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=t_s + 2.5):
+                try:
+                    collected.extend(fut.result(timeout=1.0))
+                except Exception:
+                    pass
+        except concurrent.futures.TimeoutError:
+            pass
 
     normalized: list[dict[str, Any]] = []
     seen_dois: set[str] = set()
@@ -392,7 +407,7 @@ def fetch_reliable_academic_sources(
         ),
         reverse=True,
     )
-    return normalized[:max_sources]
+    return normalized[:lim]
 
 
 def normalize_citation_style(style: str, learned_rules: list[str] | None = None) -> str:
@@ -408,6 +423,14 @@ def normalize_citation_style(style: str, learned_rules: list[str] | None = None)
     return "apa"
 
 
+def _author_family_safe(author: Any) -> str:
+    if isinstance(author, dict):
+        return str(author.get("family") or author.get("given") or "Anónimo").strip() or "Anónimo"
+    if isinstance(author, str) and author.strip():
+        return author.strip()
+    return "Anónimo"
+
+
 def format_in_text_citation(source: dict[str, Any], style: str, index: int) -> str:
     st = normalize_citation_style(style)
     if st == "ieee":
@@ -415,39 +438,43 @@ def format_in_text_citation(source: dict[str, Any], style: str, index: int) -> s
     if st == "vancouver":
         return f"({index})"
 
-    authors = source.get("authors_list") or []
-    yr = str(source.get("year") or "s/f")
+    raw_authors = source.get("authors_list") or []
+    authors = [a for a in raw_authors if isinstance(a, dict) and (a.get("family") or a.get("given"))]
+    yr = str(source.get("year") or "s/f").strip() or "s/f"
     if not authors:
         return f"(Fuente verificada {index}, {yr})" if st == "apa" else f"(Fuente {index} {yr})"
 
+    f0 = _author_family_safe(authors[0])
     if st == "chicago":
         if len(authors) == 1:
-            return f"({authors[0]['family']} {yr})"
+            return f"({f0} {yr})"
         if len(authors) == 2:
-            return f"({authors[0]['family']} y {authors[1]['family']} {yr})"
-        return f"({authors[0]['family']} et al. {yr})"
+            return f"({f0} y {_author_family_safe(authors[1])} {yr})"
+        return f"({f0} et al. {yr})"
 
     # APA 7th edition
     if len(authors) == 1:
-        return f"({authors[0]['family']}, {yr})"
+        return f"({f0}, {yr})"
     if len(authors) == 2:
-        return f"({authors[0]['family']} & {authors[1]['family']}, {yr})"
-    return f"({authors[0]['family']} et al., {yr})"
+        return f"({f0} & {_author_family_safe(authors[1])}, {yr})"
+    return f"({f0} et al., {yr})"
 
 
 def format_reference_entry(source: dict[str, Any], style: str, index: int) -> str:
     st = normalize_citation_style(style)
-    authors = source.get("authors_list") or []
-    yr = str(source.get("year") or "s/f")
+    raw_authors = source.get("authors_list") or []
+    authors = [a for a in raw_authors if isinstance(a, dict) and (a.get("family") or a.get("given"))]
+    yr = str(source.get("year") or "s/f").strip() or "s/f"
     title = str(source.get("title") or f"Fuente {index}").rstrip(".")
     venue = str(source.get("venue") or source.get("origin") or "Fuente académica").rstrip(".")
     url = str(source.get("url") or "").strip()
     if not url and source.get("doi"):
-        url = f"https://doi.org/{source['doi']}"
+        clean_doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", str(source["doi"]), flags=re.IGNORECASE).strip()
+        url = f"https://doi.org/{clean_doi}" if clean_doi else ""
 
     if st == "ieee":
         au_parts = [
-            f"{_author_initials(a.get('given', ''))} {a['family']}".strip()
+            f"{_author_initials(a.get('given', ''))} {_author_family_safe(a)}".strip()
             for a in authors[:6]
         ] or [str(source.get("authors_display") or "Autor no especificado")]
         if len(au_parts) > 1:
@@ -459,7 +486,7 @@ def format_reference_entry(source: dict[str, Any], style: str, index: int) -> st
 
     if st == "vancouver":
         au_parts = [
-            f"{a['family']} {_author_compact_initials(a.get('given', ''))}".strip()
+            f"{_author_family_safe(a)} {_author_compact_initials(a.get('given', ''))}".strip()
             for a in authors[:6]
         ] or [str(source.get("authors_display") or "Autor no especificado")]
         if len(authors) > 6:
@@ -471,8 +498,8 @@ def format_reference_entry(source: dict[str, Any], style: str, index: int) -> st
 
     if st == "chicago":
         if authors:
-            first = f"{authors[0]['family']}, {authors[0]['given']}".strip(", ")
-            rest = [f"{a.get('given', '')} {a['family']}".strip() for a in authors[1:6]]
+            first = f"{_author_family_safe(authors[0])}, {authors[0].get('given', '')}".strip(", ")
+            rest = [f"{a.get('given', '')} {_author_family_safe(a)}".strip() for a in authors[1:6]]
             if not rest:
                 au_txt = first
             elif len(rest) == 1:
@@ -484,17 +511,20 @@ def format_reference_entry(source: dict[str, Any], style: str, index: int) -> st
         tail = f" {url}." if url else ""
         return f'{au_txt}. {yr}. «{title}». {venue}.{tail}'.strip()
 
-    # APA 7th edition
-    au_parts = [
-        f"{a['family']}, {_author_initials(a.get('given', ''))}".strip(", ")
-        for a in authors[:19]
-    ]
-    if not au_parts:
+    # APA 7th edition (supports 21+ authors with ellipsis before final author)
+    def _apa_author(a: dict[str, Any]) -> str:
+        return f"{_author_family_safe(a)}, {_author_initials(a.get('given', ''))}".strip(", ")
+
+    if not authors:
         au_txt = str(source.get("authors_display") or "Autor no especificado")
-    elif len(au_parts) == 1:
-        au_txt = au_parts[0]
-    else:
+    elif len(authors) == 1:
+        au_txt = _apa_author(authors[0])
+    elif len(authors) <= 20:
+        au_parts = [_apa_author(a) for a in authors]
         au_txt = ", ".join(au_parts[:-1]) + f", & {au_parts[-1]}"
+    else:
+        au_parts = [_apa_author(a) for a in authors[:19]]
+        au_txt = ", ".join(au_parts) + f", ... {_apa_author(authors[-1])}"
     tail = f" {url}" if url else ""
     return f"{au_txt} ({yr}). {title}. {venue}.{tail}".strip()
 
@@ -686,6 +716,261 @@ def _try_llm_synthesize_sections(
     }
 
 
+def _normalize_doc_type(doc_type: str) -> str:
+    dt_low = fold_accents(doc_type or "monografia").strip()
+    if dt_low in _DOC_TYPE_TITLES:
+        return dt_low
+    if "monograf" in dt_low:
+        return "monografia"
+    if "articul" in dt_low:
+        return "articulo"
+    if "ensay" in dt_low:
+        return "ensayo"
+    if "inform" in dt_low:
+        return "informe"
+    return "documento"
+
+
+def _build_literature_section(
+    sec_num: int,
+    clean_topic: str,
+    norm_sources: list[dict[str, Any]],
+    inline_map: dict[int, str],
+    local_notes: list[str] | None,
+) -> dict[str, Any]:
+    lit_paragraphs: list[str] = []
+    lit_bullets: list[str] = []
+    if norm_sources:
+        years = [str(s["year"]) for s in norm_sources if str(s["year"]).isdigit()]
+        lit_paragraphs.append(
+            f"La revisión de la literatura sobre {clean_topic} reúne contribuciones publicadas entre "
+            f"{min(years, default='s/f')} y {max(years, default='s/f')} "
+            f"en revistas científicas, actas y repositorios especializados. A continuación se sintetizan las aportaciones principales de cada referencia verificada:"
+        )
+        for src in norm_sources:
+            cite = inline_map[id(src)]
+            abs_snippet = src["abstract"][:420].rstrip(" .")
+            para = (
+                f"En el estudio titulado «{src['title']}», publicado en {src['venue']} ({src['year']}), "
+                f"{cite} examina aspectos fundamentales vinculados con {clean_topic}. "
+                + (
+                    f"La evidencia reportada destaca que {abs_snippet[0].lower() + abs_snippet[1:] if len(abs_snippet) > 1 else abs_snippet}. "
+                    if abs_snippet
+                    else ""
+                )
+                + f"Este aporte resulta clave para fundamentar el análisis documental y respaldar la trazabilidad del marco conceptual {cite}."
+            )
+            lit_paragraphs.append(para)
+            lit_bullets.append(f"{cite} {src['title']} — {src['venue']} ({src['year']}).")
+    else:
+        lit_paragraphs.append(
+            f"El marco teórico de {clean_topic} articula definiciones operacionales, relaciones causales y criterios de validación "
+            f"propios de su disciplina de estudio. Para preservar la integridad científica, cuando se ejecute con acceso a bases "
+            f"académicas en línea (Crossref, OpenAlex y arXiv), cada párrafo de esta sección enlaza autores, año y DOI verificados."
+        )
+        if local_notes:
+            for note in local_notes[:4]:
+                lit_bullets.append(f"Nota interna verificada: {note[:200]}")
+
+    return {
+        "heading": f"{sec_num}. Marco Teórico y Revisión de la Literatura",
+        "paragraphs": lit_paragraphs,
+        "bullets": lit_bullets,
+    }
+
+
+def _build_analytic_comparison_section(
+    sec_num: int,
+    clean_topic: str,
+    norm_sources: list[dict[str, Any]],
+    inline_map: dict[int, str],
+) -> dict[str, Any]:
+    if len(norm_sources) >= 2:
+        c1 = inline_map[id(norm_sources[0])]
+        c2 = inline_map[id(norm_sources[-1])]
+        mid_cite = inline_map[id(norm_sources[len(norm_sources) // 2])]
+        dev_p1 = (
+            f"Al contrastar los enfoques de {c1} y {c2}, se observa una convergencia clara respecto a la necesidad de "
+            f"combinar rigor metodológico con validación empírica en el análisis de {clean_topic}. Mientras las primeras aproximaciones "
+            f"priorizan la formalización conceptual y la delimitación de variables críticas {c1}, las investigaciones más recientes "
+            f"enfatizan la replicabilidad cuantitativa, la evaluación en contextos reales y la mitigación de sesgos de muestreo {c2}."
+        )
+        dev_p2 = (
+            f"Desde una perspectiva aplicada, la integración transversal de estos hallazgos permite diseñar protocolos de evaluación "
+            f"más robustos {mid_cite}. En particular, la trazabilidad de datos de entrada, la transparencia en los criterios de "
+            f"selección y el contraste sistemático frente a escenarios base constituyen pilares recurrentes en las publicaciones revisadas."
+        )
+    elif norm_sources:
+        c1 = inline_map[id(norm_sources[0])]
+        dev_p1 = (
+            f"El desarrollo analítico centrado en la evidencia disponible {c1} evidencia que comprender {clean_topic} demanda "
+            f"evaluar tanto los factores estructurales subyacentes como los mecanismos operativos observables."
+        )
+        dev_p2 = (
+            f"Los resultados sistematizados sugieren que las intervenciones fundamentadas en indicadores objetivos superan de forma "
+            f"consistente a los criterios meramente intuitivos {c1}."
+        )
+    else:
+        dev_p1 = (
+            f"El desarrollo analítico sobre {clean_topic} distingue tres dimensiones complementarias: conceptualización normativa, "
+            f"instrumentación metodológica y evaluación de impacto. Cada dimensión requiere indicadores verificables que eviten generalizaciones sin respaldo."
+        )
+        dev_p2 = (
+            "En ausencia temporal de consulta bibliográfica externa, se ha priorizado la coherencia interna de los conceptos y la "
+            "explicitación transparente del alcance para permitir su ampliación inmediata con artículos arbitrados."
+        )
+
+    return {
+        "heading": f"{sec_num}. Desarrollo Analítico y Evidencia Comparada",
+        "paragraphs": [dev_p1, dev_p2],
+        "bullets": [
+            "Consistencia conceptual: Articulación entre definiciones teóricas, variables observables y métricas de evaluación.",
+            "Trazabilidad empírica: Vinculación explícita de cada afirmación relevante con su fuente documental de origen.",
+            "Aplicabilidad práctica: Traducción de hallazgos académicos en criterios accionables para contextos reales.",
+        ],
+    }
+
+
+def _build_deterministic_document_body(
+    *,
+    clean_topic: str,
+    dt_low: str,
+    doc_label: str,
+    style: str,
+    norm_sources: list[dict[str, Any]],
+    real_sources_count: int,
+    inline_map: dict[int, str],
+    custom_sections: list[tuple[str, str]],
+    local_notes: list[str] | None,
+) -> tuple[str, str, str, list[str], list[dict[str, Any]]]:
+    title = clean_topic[0].upper() + clean_topic[1:] if len(clean_topic) > 1 else clean_topic.upper()
+    subtitle = f"{doc_label} · Normativa de citación {style.upper()}"
+    keywords = [tok for tok in tokenize_normalized(clean_topic)][:5] or [clean_topic]
+
+    if norm_sources:
+        lead_cites = " ".join(inline_map[id(s)] for s in norm_sources[: min(3, len(norm_sources))])
+        abstract = (
+            f"El presente trabajo desarrolla una revisión exhaustiva y analítica sobre {clean_topic}, "
+            f"integrando evidencia documental y aportes científicos de {real_sources_count} fuente(s) académica(s) "
+            f"verificada(s) con autoría explícita {lead_cites}. A lo largo del estudio se examinan los fundamentos conceptuales, "
+            f"las metodologías empíricas reportadas en la literatura especializada, los hallazgos comparados y las limitaciones vigentes, "
+            f"estructurando las citas en el cuerpo del texto y el aparato bibliográfico final conforme a las normas {style.upper()}."
+        )
+    else:
+        abstract = (
+            f"El presente documento desarrolla una exposición estructurada sobre {clean_topic} aplicando las reglas académicas "
+            f"almacenadas en memoria y el formato normativo {style.upper()}. Durante la compilación en modo local no se dispuso "
+            f"de fuentes bibliográficas externas verificadas, por lo que no se han generado autores ni referencias ficticias; "
+            f"las secciones detallan el marco conceptual, la estructura metodológica y los lineamientos de verificación documental."
+        )
+
+    sections: list[dict[str, Any]] = []
+    for c_heading, c_body in custom_sections:
+        if fold_accents(c_heading) in ("dedicatoria", "agradecimientos"):
+            sections.append({"heading": c_heading, "paragraphs": [c_body], "bullets": []})
+
+    sec_num = 1
+    intro_cite = f" {inline_map[id(norm_sources[0])]}" if norm_sources else ""
+    intro_p2_cite = f" {inline_map[id(norm_sources[min(1, len(norm_sources) - 1)])]}" if norm_sources else ""
+    sections.append({
+        "heading": f"{sec_num}. Introducción y Planteamiento del Tema",
+        "paragraphs": [
+            (
+                f"El estudio de {clean_topic} reviste creciente relevancia científica, técnica y práctica debido a su impacto "
+                f"directo en la toma de decisiones contemporánea y en la comprensión de sistemas complejos{intro_cite}. "
+                f"Abordar esta temática mediante un formato de {dt_low} exige delimitar claramente su alcance conceptual, "
+                f"contrastar antecedentes verificables y articular conclusiones sustentadas en evidencia objetiva."
+            ),
+            (
+                f"En concordancia con la literatura especializada consultada{intro_p2_cite}, una aproximación rigurosa requiere "
+                f"distinguir entre postulados teóricos consolidados, resultados empíricos reproducibles y ámbitos abiertos a futura "
+                f"indagación. Asimismo, este documento incorpora los lineamientos estructurales aprendidos en el sistema para asegurar "
+                f"coherencia expositiva, trazabilidad documental y cumplimiento estricto del estilo {style.upper()}."
+            ),
+        ],
+        "bullets": [
+            f"Objetivo general: Analizar integralmente {clean_topic} a partir de fuentes académicas confiables y verificables.",
+            "Objetivo específico 1: Sistematizar los conceptos centrales y el estado del arte documentado en publicaciones arbitradas.",
+            f"Objetivo específico 2: Contrastar enfoques metodológicos, resultados y limitaciones reportadas con citación formal {style.upper()}.",
+        ],
+    })
+    sec_num += 1
+
+    for c_heading, c_body in custom_sections:
+        if fold_accents(c_heading) in ("hipotesis", "metodologia"):
+            sections.append({"heading": f"{sec_num}. {c_heading}", "paragraphs": [c_body], "bullets": []})
+            sec_num += 1
+
+    sections.append(_build_literature_section(sec_num, clean_topic, norm_sources, inline_map, local_notes))
+    sec_num += 1
+
+    sections.append(_build_analytic_comparison_section(sec_num, clean_topic, norm_sources, inline_map))
+    sec_num += 1
+
+    disc_cite = " ".join(inline_map[id(s)] for s in norm_sources[:2]) if norm_sources else ""
+    disc_suffix = f" {disc_cite}" if disc_cite else ""
+    sections.append({
+        "heading": f"{sec_num}. Discusión Crítica, Limitaciones y Aplicaciones",
+        "paragraphs": [
+            (
+                f"La triangulación de las evidencias revisadas sobre {clean_topic}{disc_suffix} confirma avances sustanciales en "
+                f"la comprensión del fenómeno, aunque también revela desafíos metodológicos relevantes. Entre las limitaciones más "
+                f"frecuentes figuran la heterogeneidad entre poblaciones o conjuntos de datos, la sensibilidad a condiciones locales "
+                f"y la necesidad de evaluaciones longitudinales de mayor alcance."
+            ),
+            (
+                f"No obstante dichas limitaciones, las implicaciones prácticas son significativas{disc_suffix}: disponer de un marco "
+                f"estructurado y debidamente citado habilita la replicación independiente, reduce la arbitrariedad interpretativa y "
+                f"facilita la actualización continua conforme surjan nuevas publicaciones arbitradas."
+            ),
+        ],
+        "bullets": [
+            "Riesgo de sesgo de cobertura cuando se emplean muestras acotadas temporal o geográficamente.",
+            "Necesidad de estandarizar protocolos de medición para comparar resultados entre estudios futuros.",
+        ],
+    })
+    sec_num += 1
+
+    concl_cite = f" {inline_map[id(norm_sources[0])]}" if norm_sources else ""
+    sections.append({
+        "heading": f"{sec_num}. Conclusiones y Recomendaciones",
+        "paragraphs": [
+            (
+                f"En síntesis, el análisis documental realizado sobre {clean_topic} permite concluir que la solidez de cualquier "
+                f"{dt_low} depende de articular con claridad sus fundamentos teóricos, contrastar evidencia empírica verificable "
+                f"y mantener un rigor estricto en la citación de fuentes confiables{concl_cite}."
+            ),
+        ],
+        "bullets": [
+            f"1. Consolidar la base conceptual de {clean_topic} integrando literatura primaria actualizada y revisada por pares.",
+            f"2. Mantener la uniformidad formal en citas dentro del texto y referencias finales bajo el estándar {style.upper()}.",
+            "3. Incorporar nuevas evidencias experimentales o longitudinales en futuras revisiones para ampliar la validez externa.",
+        ],
+    })
+    sec_num += 1
+
+    for c_heading, c_body in custom_sections:
+        if fold_accents(c_heading) in ("glosario", "anexos"):
+            sections.append({"heading": f"{sec_num}. {c_heading}", "paragraphs": [c_body], "bullets": []})
+            sec_num += 1
+
+    return title, subtitle, abstract, keywords, sections
+
+
+def _count_document_words(title: str, abstract: str, sections: list[dict[str, Any]], references: list[str]) -> int:
+    return (
+        len(title.split())
+        + len(abstract.split())
+        + sum(
+            len(s["heading"].split())
+            + sum(len(p.split()) for p in s.get("paragraphs") or [])
+            + sum(len(b.split()) for b in s.get("bullets") or [])
+            for s in sections
+        )
+        + sum(len(r.split()) for r in references)
+    )
+
+
 def build_document_model(
     *,
     topic: str,
@@ -700,15 +985,11 @@ def build_document_model(
     Constructs a complete, multi-section academic document payload with real inline citations
     and formal bibliography sorted according to the requested citation standard.
     """
-    clean_topic = re.sub(r"\s+", " ", (topic or "Tema general")).strip()
-    dt_low = fold_accents(doc_type or "monografia").strip()
-    if dt_low not in _DOC_TYPE_TITLES:
-        dt_low = "monografia" if "monograf" in dt_low else (
-            "articulo" if "articul" in dt_low else ("ensayo" if "ensay" in dt_low else ("informe" if "inform" in dt_low else "documento"))
-        )
+    clean_topic = re.sub(r"\s+", " ", (topic or "Tema general")).strip() or "Tema general"
+    dt_low = _normalize_doc_type(doc_type)
     rules = list(learned_rules or [])
     style = normalize_citation_style(citation_style, rules)
-    norm_sources = [normalize_source_record(s, idx=i) for i, s in enumerate(sources or [], start=1)]
+    norm_sources = [normalize_source_record(s, idx=i) for i, s in enumerate(sources or [], start=1) if isinstance(s, dict)]
     real_sources = [s for s in norm_sources if s.get("verified_real_source")]
 
     inline_map = {
@@ -742,225 +1023,29 @@ def build_document_model(
         gen_mode = llm_model["generation_mode"]
     else:
         gen_mode = "deterministic_grounded"
-        title = f"{clean_topic[0].upper() + clean_topic[1:] if len(clean_topic) > 1 else clean_topic.upper()}"
-        subtitle = f"{doc_label} · Normativa de citación {style.upper()}"
-        kw_tokens = [tok for tok in tokenize_normalized(clean_topic)][:5]
-        keywords = kw_tokens or [clean_topic]
-
-        if norm_sources:
-            lead_cites = " ".join(inline_map[id(s)] for s in norm_sources[: min(3, len(norm_sources))])
-            abstract = (
-                f"El presente trabajo desarrolla una revisión exhaustiva y analítica sobre {clean_topic}, "
-                f"integrando evidencia documental y aportes científicos de {len(real_sources)} fuente(s) académica(s) "
-                f"verificada(s) con autoría explícita {lead_cites}. A lo largo del estudio se examinan los fundamentos conceptuales, "
-                f"las metodologías empíricas reportadas en la literatura especializada, los hallazgos comparados y las limitaciones vigentes, "
-                f"estructurando las citas en el cuerpo del texto y el aparato bibliográfico final conforme a las normas {style.upper()}."
-            )
-        else:
-            abstract = (
-                f"El presente documento desarrolla una exposición estructurada sobre {clean_topic} aplicando las reglas académicas "
-                f"almacenadas en memoria y el formato normativo {style.upper()}. Durante la compilación en modo local no se dispuso "
-                f"de fuentes bibliográficas externas verificadas, por lo que no se han generado autores ni referencias ficticias; "
-                f"las secciones detallan el marco conceptual, la estructura metodológica y los lineamientos de verificación documental."
-            )
-
-        sections = []
-        # Prepend optional learned sections like Dedicatoria/Agradecimientos when taught
-        for c_heading, c_body in custom_sections:
-            if fold_accents(c_heading) in ("dedicatoria", "agradecimientos"):
-                sections.append({"heading": c_heading, "paragraphs": [c_body], "bullets": []})
-
-        sec_num = 1
-        intro_cite = f" {inline_map[id(norm_sources[0])]}" if norm_sources else ""
-        intro_p2_cite = f" {inline_map[id(norm_sources[min(1, len(norm_sources) - 1)])]}" if norm_sources else ""
-        sections.append({
-            "heading": f"{sec_num}. Introducción y Planteamiento del Tema",
-            "paragraphs": [
-                (
-                    f"El estudio de {clean_topic} reviste creciente relevancia científica, técnica y práctica debido a su impacto "
-                    f"directo en la toma de decisiones contemporánea y en la comprensión de sistemas complejos{intro_cite}. "
-                    f"Abordar esta temática mediante un formato de {dt_low} exige delimitar claramente su alcance conceptual, "
-                    f"contrastar antecedentes verificables y articular conclusiones sustentadas en evidencia objetiva."
-                ),
-                (
-                    f"En concordancia con la literatura especializada consultada{intro_p2_cite}, una aproximación rigurosa requiere "
-                    f"distinguir entre postulados teóricos consolidados, resultados empíricos reproducibles y ámbitos abiertos a futura "
-                    f"indagación. Asimismo, este documento incorpora los lineamientos estructurales aprendidos en el sistema para asegurar "
-                    f"coherencia expositiva, trazabilidad documental y cumplimiento estricto del estilo {style.upper()}."
-                ),
-            ],
-            "bullets": [
-                f"Objetivo general: Analizar integralmente {clean_topic} a partir de fuentes académicas confiables y verificables.",
-                "Objetivo específico 1: Sistematizar los conceptos centrales y el estado del arte documentado en publicaciones arbitradas.",
-                f"Objetivo específico 2: Contrastar enfoques metodológicos, resultados y limitaciones reportadas con citación formal {style.upper()}.",
-            ],
-        })
-        sec_num += 1
-
-        for c_heading, c_body in custom_sections:
-            if fold_accents(c_heading) in ("hipotesis", "metodologia"):
-                sections.append({"heading": f"{sec_num}. {c_heading}", "paragraphs": [c_body], "bullets": []})
-                sec_num += 1
-
-        # Section: Marco Teórico y Revisión de la Literatura
-        lit_paragraphs: list[str] = []
-        lit_bullets: list[str] = []
-        if norm_sources:
-            lit_paragraphs.append(
-                f"La revisión de la literatura sobre {clean_topic} reúne contribuciones publicadas entre "
-                f"{min((str(s['year']) for s in norm_sources if str(s['year']).isdigit()), default='s/f')} y "
-                f"{max((str(s['year']) for s in norm_sources if str(s['year']).isdigit()), default='s/f')} "
-                f"en revistas científicas, actas y repositorios especializados. A continuación se sintetizan las aportaciones principales de cada referencia verificada:"
-            )
-            for idx, src in enumerate(norm_sources, start=1):
-                cite = inline_map[id(src)]
-                abs_snippet = src["abstract"][:420].rstrip(" .")
-                para = (
-                    f"En el estudio titulado «{src['title']}», publicado en {src['venue']} ({src['year']}), "
-                    f"{cite} examina aspectos fundamentales vinculados con {clean_topic}. "
-                    + (
-                        f"La evidencia reportada destaca que {abs_snippet[0].lower() + abs_snippet[1:] if len(abs_snippet) > 1 else abs_snippet}. "
-                        if abs_snippet
-                        else ""
-                    )
-                    + f"Este aporte resulta clave para fundamentar el análisis documental y respaldar la trazabilidad del marco conceptual {cite}."
-                )
-                lit_paragraphs.append(para)
-                lit_bullets.append(f"{cite} {src['title']} — {src['venue']} ({src['year']}).")
-        else:
-            lit_paragraphs.append(
-                f"El marco teórico de {clean_topic} articula definiciones operacionales, relaciones causales y criterios de validación "
-                f"propios de su disciplina de estudio. Para preservar la integridad científica, cuando se ejecute con acceso a bases "
-                f"académicas en línea (Crossref, OpenAlex y arXiv), cada párrafo de esta sección enlaza autores, año y DOI verificados."
-            )
-            if local_notes:
-                for note in local_notes[:4]:
-                    lit_bullets.append(f"Nota interna verificada: {note[:200]}")
-
-        sections.append({
-            "heading": f"{sec_num}. Marco Teórico y Revisión de la Literatura",
-            "paragraphs": lit_paragraphs,
-            "bullets": lit_bullets,
-        })
-        sec_num += 1
-
-        # Section: Desarrollo Analítico y Evidencia Comparada
-        if len(norm_sources) >= 2:
-            c1 = inline_map[id(norm_sources[0])]
-            c2 = inline_map[id(norm_sources[-1])]
-            dev_p1 = (
-                f"Al contrastar los enfoques de {c1} y {c2}, se observa una convergencia clara respecto a la necesidad de "
-                f"combinar rigor metodológico con validación empírica en el análisis de {clean_topic}. Mientras las primeras aproximaciones "
-                f"priorizan la formalización conceptual y la delimitación de variables críticas {c1}, las investigaciones más recientes "
-                f"enfatizan la replicabilidad cuantitativa, la evaluación en contextos reales y la mitigación de sesgos de muestreo {c2}."
-            )
-            mid_cite = inline_map[id(norm_sources[len(norm_sources) // 2])]
-            dev_p2 = (
-                f"Desde una perspectiva aplicada, la integración transversal de estos hallazgos permite diseñar protocolos de evaluación "
-                f"más robustos {mid_cite}. En particular, la trazabilidad de datos de entrada, la transparencia en los criterios de "
-                f"selección y el contraste sistemático frente a escenarios base constituyen pilares recurrentes en las publicaciones revisadas."
-            )
-        elif norm_sources:
-            c1 = inline_map[id(norm_sources[0])]
-            dev_p1 = (
-                f"El desarrollo analítico centrado en la evidencia disponible {c1} evidencia que comprender {clean_topic} demanda "
-                f"evaluar tanto los factores estructurales subyacentes como los mecanismos operativos observables."
-            )
-            dev_p2 = (
-                f"Los resultados sistematizados sugieren que las intervenciones fundamentadas en indicadores objetivos superan de forma "
-                f"consistente a los criterios meramente intuitivos {c1}."
-            )
-        else:
-            dev_p1 = (
-                f"El desarrollo analítico sobre {clean_topic} distingue tres dimensiones complementarias: conceptualización normativa, "
-                f"instrumentación metodológica y evaluación de impacto. Cada dimensión requiere indicadores verificables que eviten generalizaciones sin respaldo."
-            )
-            dev_p2 = (
-                "En ausencia temporal de consulta bibliográfica externa, se ha priorizado la coherencia interna de los conceptos y la "
-                "explicitación transparente del alcance para permitir su ampliación inmediata con artículos arbitrados."
-            )
-
-        sections.append({
-            "heading": f"{sec_num}. Desarrollo Analítico y Evidencia Comparada",
-            "paragraphs": [dev_p1, dev_p2],
-            "bullets": [
-                "Consistencia conceptual: Articulación entre definiciones teóricas, variables observables y métricas de evaluación.",
-                "Trazabilidad empírica: Vinculación explícita de cada afirmación relevante con su fuente documental de origen.",
-                "Aplicabilidad práctica: Traducción de hallazgos académicos en criterios accionables para contextos reales.",
-            ],
-        })
-        sec_num += 1
-
-        # Section: Discusión Crítica, Limitaciones y Aplicaciones
-        disc_cite = " ".join(inline_map[id(s)] for s in norm_sources[:2]) if norm_sources else ""
-        disc_suffix = f" {disc_cite}" if disc_cite else ""
-        sections.append({
-            "heading": f"{sec_num}. Discusión Crítica, Limitaciones y Aplicaciones",
-            "paragraphs": [
-                (
-                    f"La triangulación de las evidencias revisadas sobre {clean_topic}{disc_suffix} confirma avances sustanciales en "
-                    f"la comprensión del fenómeno, aunque también revela desafíos metodológicos relevantes. Entre las limitaciones más "
-                    f"frecuentes figuran la heterogeneidad entre poblaciones o conjuntos de datos, la sensibilidad a condiciones locales "
-                    f"y la necesidad de evaluaciones longitudinales de mayor alcance."
-                ),
-                (
-                    f"No obstante dichas limitaciones, las implicaciones prácticas son significativas{disc_suffix}: disponer de un marco "
-                    f"estructurado y debidamente citado habilita la replicación independiente, reduce la arbitrariedad interpretativa y "
-                    f"facilita la actualización continua conforme surjan nuevas publicaciones arbitradas."
-                ),
-            ],
-            "bullets": [
-                "Riesgo de sesgo de cobertura cuando se emplean muestras acotadas temporal o geográficamente.",
-                "Necesidad de estandarizar protocolos de medición para comparar resultados entre estudios futuros.",
-            ],
-        })
-        sec_num += 1
-
-        # Section: Conclusiones y Recomendaciones
-        concl_cite = f" {inline_map[id(norm_sources[0])]}" if norm_sources else ""
-        sections.append({
-            "heading": f"{sec_num}. Conclusiones y Recomendaciones",
-            "paragraphs": [
-                (
-                    f"En síntesis, el análisis documental realizado sobre {clean_topic} permite concluir que la solidez de cualquier "
-                    f"{dt_low} depende de articular con claridad sus fundamentos teóricos, contrastar evidencia empírica verificable "
-                    f"y mantener un rigor estricto en la citación de fuentes confiables{concl_cite}."
-                ),
-            ],
-            "bullets": [
-                f"1. Consolidar la base conceptual de {clean_topic} integrando literatura primaria actualizada y revisada por pares.",
-                f"2. Mantener la uniformidad formal en citas dentro del texto y referencias finales bajo el estándar {style.upper()}.",
-                "3. Incorporar nuevas evidencias experimentales o longitudinales en futuras revisiones para ampliar la validez externa.",
-            ],
-        })
-        sec_num += 1
-
-        for c_heading, c_body in custom_sections:
-            if fold_accents(c_heading) in ("glosario", "anexos"):
-                sections.append({"heading": f"{sec_num}. {c_heading}", "paragraphs": [c_body], "bullets": []})
-                sec_num += 1
+        title, subtitle, abstract, keywords, sections = _build_deterministic_document_body(
+            clean_topic=clean_topic,
+            dt_low=dt_low,
+            doc_label=doc_label,
+            style=style,
+            norm_sources=norm_sources,
+            real_sources_count=len(real_sources),
+            inline_map=inline_map,
+            custom_sections=custom_sections,
+            local_notes=local_notes,
+        )
 
     references = build_sorted_references(norm_sources, style)
-    if not references:
-        no_src_note = (
+    no_src_note = (
+        ""
+        if references
+        else (
             "Aviso de transparencia bibliográfica: Durante la generación en modo local/sin conexión no se "
             "recuperaron publicaciones externas verificadas. Siguiendo la regla estricta de integridad académica, "
             "no se inventaron autores, años ni enlaces bibliográficos."
         )
-    else:
-        no_src_note = ""
-
-    word_count = (
-        len(title.split())
-        + len(abstract.split())
-        + sum(
-            len(s["heading"].split())
-            + sum(len(p.split()) for p in s.get("paragraphs") or [])
-            + sum(len(b.split()) for b in s.get("bullets") or [])
-            for s in sections
-        )
-        + sum(len(r.split()) for r in references)
     )
+    word_count = _count_document_words(title, abstract, sections, references)
 
     return {
         "title": title,
@@ -1217,13 +1302,21 @@ def _pdf_winansi_literal(text: str) -> bytes:
 
 
 def _wrap_pdf_lines(text: str, max_chars: int) -> list[str]:
-    words = (text or "").split()
-    if not words:
+    limit = max(12, int(max_chars))
+    raw_words = (text or "").split()
+    if not raw_words:
         return []
+    words: list[str] = []
+    for w in raw_words:
+        if len(w) <= limit:
+            words.append(w)
+        else:
+            for start in range(0, len(w), limit):
+                words.append(w[start : start + limit])
     lines: list[str] = []
     cur = words[0]
     for w in words[1:]:
-        if len(cur) + 1 + len(w) <= max_chars:
+        if len(cur) + 1 + len(w) <= limit:
             cur = f"{cur} {w}"
         else:
             lines.append(cur)
@@ -1232,16 +1325,7 @@ def _wrap_pdf_lines(text: str, max_chars: int) -> list[str]:
     return lines
 
 
-def render_pdf_bytes(doc: dict[str, Any]) -> bytes:
-    """
-    Pure-stdlib multi-page PDF 1.4 writer with WinAnsi encoding (full Spanish diacritics),
-    automatic line wrapping, compressed page streams, and valid xref offsets.
-    """
-    margin_x = 56.0
-    top_y = 738.0
-    bottom_y = 62.0
-
-    # Queue of (font_ref, font_size, leading, text, indent_x, gap_after)
+def _build_pdf_draw_lines(doc: dict[str, Any]) -> list[tuple[str, float, float, str, float, float]]:
     draw_lines: list[tuple[str, float, float, str, float, float]] = []
     for line in _wrap_pdf_lines(doc["title"], 52):
         draw_lines.append(("F2", 16.0, 20.0, line, 0.0, 0.0))
@@ -1295,8 +1379,16 @@ def render_pdf_bytes(doc: dict[str, Any]) -> bytes:
     elif doc.get("no_sources_notice"):
         for line in _wrap_pdf_lines(doc["no_sources_notice"], 84):
             draw_lines.append(("F3", 10.0, 14.0, line, 0.0, 0.0))
+    return draw_lines
 
-    # Paginate into PDF content streams
+
+def _paginate_pdf_draw_lines(
+    draw_lines: list[tuple[str, float, float, str, float, float]],
+    citation_style: str,
+) -> list[list[bytes]]:
+    margin_x = 56.0
+    top_y = 738.0
+    bottom_y = 62.0
     pages_ops: list[list[bytes]] = []
     cur_ops: list[bytes] = []
     cur_y = top_y
@@ -1321,24 +1413,23 @@ def render_pdf_bytes(doc: dict[str, Any]) -> bytes:
 
     total_pages = len(pages_ops)
     for idx_p, ops in enumerate(pages_ops, start=1):
-        footer = _pdf_winansi_literal(f"NOVA · {doc['citation_style'].upper()} · Página {idx_p} de {total_pages}")
+        footer = _pdf_winansi_literal(f"NOVA · {citation_style.upper()} · Página {idx_p} de {total_pages}")
         ops.append(b"BT /F3 8.5 Tf 1 0 0 1 56.0 34.0 Tm (" + footer + b") Tj ET")
+    return pages_ops
 
-    # PDF objects:
-    # 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold, 5: F3 Helvetica-Oblique
-    # Per page: Page obj (6 + 2*i), Content stream obj (7 + 2*i)
-    objects: dict[int, bytes] = {}
-    objects[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
-    objects[4] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
-    objects[5] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>"
 
+def _assemble_pdf_document(pages_ops: list[list[bytes]]) -> bytes:
+    objects: dict[int, bytes] = {
+        3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        4: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>",
+    }
     page_ids: list[int] = []
     for i, ops in enumerate(pages_ops):
         page_id = 6 + 2 * i
         stream_id = page_id + 1
         page_ids.append(page_id)
-        raw_stream = b"\n".join(ops)
-        comp_stream = zlib.compress(raw_stream)
+        comp_stream = zlib.compress(b"\n".join(ops))
         objects[stream_id] = (
             f"<< /Length {len(comp_stream)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
             + comp_stream
@@ -1374,6 +1465,16 @@ def render_pdf_bytes(doc: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
+def render_pdf_bytes(doc: dict[str, Any]) -> bytes:
+    """
+    Pure-stdlib multi-page PDF 1.4 writer with WinAnsi encoding (full Spanish diacritics),
+    automatic line wrapping, compressed page streams, and valid xref offsets.
+    """
+    draw_lines = _build_pdf_draw_lines(doc)
+    pages_ops = _paginate_pdf_draw_lines(draw_lines, str(doc.get("citation_style") or "apa"))
+    return _assemble_pdf_document(pages_ops)
+
+
 def _resolve_default_docs_dir(sandbox: PathSandbox) -> Path:
     for root in sandbox.allowed_roots:
         if root.name.lower() == "workspace":
@@ -1384,6 +1485,104 @@ def _resolve_default_docs_dir(sandbox: PathSandbox) -> Path:
 def _normalize_ext_hint(fmt: str) -> str:
     low = fold_accents(fmt or "").strip().lstrip(".")
     return _EXT_MAP.get(low, f".{low}" if low in ("txt", "md", "pdf", "docx") else "")
+
+
+def _infer_document_ext_hint(raw_query: str, format_hint: str) -> str:
+    ext_hint = _normalize_ext_hint(format_hint)
+    if ext_hint or not raw_query:
+        return ext_hint
+    folded = fold_accents(raw_query)
+    for kw, mapped_ext in (
+        (".docx", ".docx"),
+        (".pdf", ".pdf"),
+        (".txt", ".txt"),
+        (".md", ".md"),
+        ("en word", ".docx"),
+        ("word", ".docx"),
+        ("docx", ".docx"),
+        ("en pdf", ".pdf"),
+        ("pdf", ".pdf"),
+        ("en txt", ".txt"),
+        ("txt", ".txt"),
+        ("markdown", ".md"),
+    ):
+        if kw in folded:
+            return mapped_ext
+    return ""
+
+
+def _resolve_direct_document_candidate(
+    sandbox: PathSandbox,
+    raw_query: str,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    if not raw_query:
+        return None, None
+    has_sep = "/" in raw_query or "\\" in raw_query
+    explicit_ext = Path(raw_query).suffix.lower()
+    if explicit_ext in _BLOCKED_DIRECT_EXTENSIONS:
+        return None, {
+            "ok": False,
+            "opened": False,
+            "error": f"Extensión bloqueada por seguridad para apertura directa: '{explicit_ext}'.",
+        }
+    if not (has_sep or re.search(r"\.[a-z0-9]{2,5}$", raw_query, flags=re.IGNORECASE)):
+        return None, None
+    try:
+        validated = sandbox.validate(raw_query, require_exists=True)
+        if validated.is_file():
+            if validated.suffix.lower() not in SAFE_OPENABLE_DOC_EXTENSIONS:
+                return None, {
+                    "ok": False,
+                    "opened": False,
+                    "error": f"Extensión bloqueada por seguridad para apertura directa: '{validated.suffix}'.",
+                }
+            return validated, None
+    except Exception as exc:
+        if has_sep or explicit_ext in _BLOCKED_DIRECT_EXTENSIONS:
+            return None, {"ok": False, "opened": False, "error": str(exc)}
+    return None, None
+
+
+def _search_workspace_document(sandbox: PathSandbox, raw_query: str, ext_hint: str) -> Path | None:
+    docs_dir = _resolve_default_docs_dir(sandbox)
+    search_dirs = [docs_dir]
+    for r in sandbox.allowed_roots:
+        if r.name.lower() == "workspace" and r.exists():
+            search_dirs.append(r)
+    if not docs_dir.exists() and sandbox.allowed_roots:
+        search_dirs.append(sandbox.allowed_roots[0])
+
+    q_tokens = [
+        t
+        for t in tokenize_normalized(raw_query)
+        if t not in {"abre", "abrir", "abreme", "archivo", "documento", "ese", "esa", "el", "la", "en", "txt", "pdf", "word", "docx", "md"}
+    ]
+    scored: list[tuple[float, float, Path]] = []
+    seen_paths: set[Path] = set()
+    for base in search_dirs:
+        if not base.exists() or not base.is_dir():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file() or p.suffix.lower() not in SAFE_OPENABLE_DOC_EXTENSIONS:
+                continue
+            rp = p.resolve()
+            if rp in seen_paths or (ext_hint and rp.suffix.lower() != ext_hint):
+                continue
+            seen_paths.add(rp)
+            try:
+                sandbox.validate(rp, require_exists=True)
+                mtime = rp.stat().st_mtime
+            except Exception:
+                continue
+            stem_fold = fold_accents(rp.stem)
+            tok_score = float(sum(1 for tok in q_tokens if tok in stem_fold)) if q_tokens else 0.0
+            if base == docs_dir:
+                tok_score += 0.25
+            scored.append((tok_score, mtime, rp))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return scored[0][2]
 
 
 def open_workspace_document_file(
@@ -1398,87 +1597,13 @@ def open_workspace_document_file(
     Never launches executables or files outside PathSandbox.
     """
     raw_query = (path_or_query or "").strip()
-    ext_hint = _normalize_ext_hint(format_hint)
-    if not ext_hint and raw_query:
-        for kw, mapped_ext in (
-            (".docx", ".docx"),
-            (".pdf", ".pdf"),
-            (".txt", ".txt"),
-            (".md", ".md"),
-            ("en word", ".docx"),
-            ("word", ".docx"),
-            ("docx", ".docx"),
-            ("en pdf", ".pdf"),
-            ("pdf", ".pdf"),
-            ("en txt", ".txt"),
-            ("txt", ".txt"),
-            ("markdown", ".md"),
-        ):
-            if kw in fold_accents(raw_query):
-                ext_hint = mapped_ext
-                break
-
-    candidate: Path | None = None
-    if raw_query and (
-        "/" in raw_query
-        or "\\" in raw_query
-        or re.search(r"\.[a-z0-9]{2,5}$", raw_query.strip(), flags=re.IGNORECASE)
-    ):
-        try:
-            validated = sandbox.validate(raw_query, require_exists=True)
-            if validated.is_file():
-                if validated.suffix.lower() not in SAFE_OPENABLE_DOC_EXTENSIONS:
-                    return {
-                        "ok": False,
-                        "opened": False,
-                        "error": f"Extensión bloqueada por seguridad para apertura directa: '{validated.suffix}'.",
-                    }
-                candidate = validated
-        except Exception as exc:
-            if "/" in raw_query or "\\" in raw_query or raw_query.lower().endswith((".exe", ".bat", ".ps1", ".cmd")):
-                return {"ok": False, "opened": False, "error": str(exc)}
+    ext_hint = _infer_document_ext_hint(raw_query, format_hint)
+    candidate, err_res = _resolve_direct_document_candidate(sandbox, raw_query)
+    if err_res is not None:
+        return err_res
 
     if candidate is None:
-        docs_dir = _resolve_default_docs_dir(sandbox)
-        search_dirs = [docs_dir]
-        for r in sandbox.allowed_roots:
-            if r.name.lower() == "workspace" and r.exists():
-                search_dirs.append(r)
-        if not docs_dir.exists() and sandbox.allowed_roots:
-            search_dirs.append(sandbox.allowed_roots[0])
-
-        q_tokens = [
-            t
-            for t in tokenize_normalized(raw_query)
-            if t not in {"abre", "abrir", "abreme", "archivo", "documento", "ese", "esa", "el", "la", "en", "txt", "pdf", "word", "docx", "md"}
-        ]
-        scored: list[tuple[float, float, Path]] = []
-        seen_paths: set[Path] = set()
-        for base in search_dirs:
-            if not base.exists() or not base.is_dir():
-                continue
-            for p in base.rglob("*"):
-                if not p.is_file() or p.suffix.lower() not in SAFE_OPENABLE_DOC_EXTENSIONS:
-                    continue
-                rp = p.resolve()
-                if rp in seen_paths:
-                    continue
-                if ext_hint and rp.suffix.lower() != ext_hint:
-                    continue
-                seen_paths.add(rp)
-                try:
-                    sandbox.validate(rp, require_exists=True)
-                except Exception:
-                    continue
-                stem_fold = fold_accents(rp.stem)
-                tok_score = float(sum(1 for tok in q_tokens if tok in stem_fold)) if q_tokens else 0.0
-                if base == docs_dir:
-                    tok_score += 0.25
-                mtime = rp.stat().st_mtime
-                scored.append((tok_score, mtime, rp))
-        if scored:
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            candidate = scored[0][2]
+        candidate = _search_workspace_document(sandbox, raw_query, ext_hint)
 
     if candidate is None:
         return {
@@ -1507,6 +1632,49 @@ def open_workspace_document_file(
     }
 
 
+def _parse_requested_doc_formats(args: dict[str, Any], raw_out_path: str) -> list[str]:
+    req_formats: list[str] = []
+
+    def _add_fmt(raw_f: Any) -> None:
+        mapped = _normalize_ext_hint(str(raw_f or "")).lstrip(".")
+        if mapped in SUPPORTED_DOC_FORMATS and mapped not in req_formats:
+            req_formats.append(mapped)
+
+    fmts_raw = args.get("formats")
+    if isinstance(fmts_raw, str):
+        for token in re.split(r"[,;\s]+", fmts_raw):
+            _add_fmt(token)
+    elif isinstance(fmts_raw, (list, tuple, set)):
+        for f in fmts_raw:
+            _add_fmt(f)
+
+    _add_fmt(args.get("format"))
+
+    if raw_out_path:
+        out_ext_raw = Path(raw_out_path).suffix.lower()
+        if out_ext_raw in _BLOCKED_DIRECT_EXTENSIONS:
+            raise ValueError(f"Extensión de salida no permitida por seguridad: '{out_ext_raw}'.")
+        out_fmt = _normalize_ext_hint(out_ext_raw).lstrip(".")
+        if out_fmt in SUPPORTED_DOC_FORMATS:
+            if out_fmt in req_formats:
+                req_formats.remove(out_fmt)
+            req_formats.insert(0, out_fmt)
+
+    return req_formats or ["docx"]
+
+
+def _render_document_format_bytes(doc_model: dict[str, Any], fmt: str) -> bytes | None:
+    if fmt == "md":
+        return render_markdown(doc_model).encode("utf-8")
+    if fmt == "txt":
+        return render_plain_text(doc_model).encode("utf-8")
+    if fmt == "docx":
+        return render_docx_bytes(doc_model)
+    if fmt == "pdf":
+        return render_pdf_bytes(doc_model)
+    return None
+
+
 def register_document_tools(
     registry: InMemoryToolRegistry,
     *,
@@ -1518,34 +1686,13 @@ def register_document_tools(
     """Registers complete cited academic document generation & safe document opening tools."""
 
     def generate_document(args: dict[str, Any]) -> dict[str, Any]:
-        topic = str(args.get("topic") or args.get("query") or "Tema de investigación").strip()
+        topic = str(args.get("topic") or args.get("query") or "Tema de investigación").strip() or "Tema de investigación"
         doc_type = str(args.get("doc_type") or "monografia").strip()
         citation_style = str(args.get("citation_style") or "auto").strip()
         raw_out_path = str(args.get("output_path") or "").strip()
         open_after = bool(args.get("open_after", False))
         dry_run_open = bool(args.get("dry_run", False))
-
-        # Parse requested formats
-        fmts_raw = args.get("formats")
-        req_formats: list[str] = []
-        if isinstance(fmts_raw, list):
-            for f in fmts_raw:
-                clean_f = fold_accents(str(f)).strip().lstrip(".")
-                if clean_f == "word":
-                    clean_f = "docx"
-                if clean_f in SUPPORTED_DOC_FORMATS and clean_f not in req_formats:
-                    req_formats.append(clean_f)
-        single_fmt = fold_accents(str(args.get("format") or "")).strip().lstrip(".")
-        if single_fmt == "word":
-            single_fmt = "docx"
-        if single_fmt in SUPPORTED_DOC_FORMATS and single_fmt not in req_formats:
-            req_formats.append(single_fmt)
-        if raw_out_path:
-            out_ext = Path(raw_out_path).suffix.lower().lstrip(".")
-            if out_ext in SUPPORTED_DOC_FORMATS and out_ext not in req_formats:
-                req_formats.insert(0, out_ext)
-        if not req_formats:
-            req_formats = ["docx"]
+        req_formats = _parse_requested_doc_formats(args, raw_out_path)
 
         learned_rules = recall_document_rules(learning, retriever, doc_type=doc_type, topic=topic)
         local_notes: list[str] = []
@@ -1558,7 +1705,6 @@ def register_document_tools(
             except Exception:
                 pass
 
-        # Resolve verified sources
         sources_override = args.get("sources_override")
         sources: list[dict[str, Any]] = []
         if isinstance(sources_override, list):
@@ -1580,32 +1726,38 @@ def register_document_tools(
             router=router,
         )
 
-        # Resolve target file paths inside PathSandbox
         docs_dir = _resolve_default_docs_dir(sandbox)
+        default_stem = f"{_slugify_filename(doc_model['doc_type'], 16)}_{_slugify_filename(topic, 32)}"
+        is_dir_target = False
         if raw_out_path:
             validated_primary = sandbox.validate(raw_out_path)
-            base_dir = validated_primary.parent
-            base_stem = validated_primary.stem
+            if validated_primary.is_dir() or raw_out_path.endswith(("/", "\\")):
+                is_dir_target = True
+                base_dir = validated_primary
+                base_stem = default_stem
+            else:
+                base_dir = validated_primary.parent
+                base_stem = _slugify_filename(validated_primary.stem, 64) if validated_primary.stem.lower() in _WINDOWS_RESERVED_STEMS else validated_primary.stem
         else:
             base_dir = docs_dir
-            base_stem = f"{_slugify_filename(doc_model['doc_type'], 16)}_{_slugify_filename(topic, 32)}"
+            base_stem = default_stem
 
         files_written: list[dict[str, Any]] = []
         for fmt in req_formats:
+            use_exact_out = (
+                bool(raw_out_path)
+                and not is_dir_target
+                and len(req_formats) == 1
+                and _normalize_ext_hint(Path(raw_out_path).suffix).lstrip(".") == fmt
+                and Path(raw_out_path).stem.lower() not in _WINDOWS_RESERVED_STEMS
+            )
             target_path = (
                 sandbox.validate(raw_out_path)
-                if raw_out_path and len(req_formats) == 1 and Path(raw_out_path).suffix.lower().lstrip(".") == fmt
+                if use_exact_out
                 else sandbox.validate(base_dir / f"{base_stem}.{fmt}")
             )
-            if fmt == "md":
-                raw_bytes = render_markdown(doc_model).encode("utf-8")
-            elif fmt == "txt":
-                raw_bytes = render_plain_text(doc_model).encode("utf-8")
-            elif fmt == "docx":
-                raw_bytes = render_docx_bytes(doc_model)
-            elif fmt == "pdf":
-                raw_bytes = render_pdf_bytes(doc_model)
-            else:
+            raw_bytes = _render_document_format_bytes(doc_model, fmt)
+            if raw_bytes is None:
                 continue
             sha = _atomic_write_bytes(target_path, raw_bytes)
             files_written.append({

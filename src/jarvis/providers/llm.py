@@ -8,12 +8,14 @@ import socket
 import subprocess
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from jarvis.core.interfaces import SecretStore
+from jarvis.memory.indexing import fold_accents
 from jarvis.memory.learning import parse_learning_instruction
 from jarvis.observability.metrics import MetricsRegistry
 from jarvis.tools.google_flow_anime import parse_anime_request_params
@@ -42,6 +44,228 @@ def _is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
         return False
 
 
+def _extract_retry_after_s(resp: Any) -> float | None:
+    headers = getattr(resp, "headers", None)
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        if val > 0:
+            return min(10.0, val)
+    except Exception:
+        return None
+    return None
+
+
+def _build_http_error_result(resp: Any) -> dict[str, Any]:
+    code = int(getattr(resp, "status_code", 0) or 0)
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err_obj = body.get("error")
+            if isinstance(err_obj, dict):
+                parts = [str(err_obj.get("status") or "").strip(), str(err_obj.get("message") or "").strip()]
+                detail = " ".join(p for p in parts if p)[:140]
+            elif isinstance(err_obj, str):
+                detail = err_obj.strip()[:140]
+    except Exception:
+        txt = str(getattr(resp, "text", "") or "").strip()
+        if txt:
+            detail = txt[:140]
+    err_msg = f"HTTP {code}: {detail}" if detail else f"HTTP {code}"
+    out: dict[str, Any] = {"ok": False, "status_code": code, "error": err_msg}
+    retry_after = _extract_retry_after_s(resp)
+    if retry_after is not None:
+        out["retry_after_s"] = retry_after
+    return out
+
+
+@dataclass(frozen=True)
+class _ClauseContext:
+    goal_text: str
+    unquoted_raw: str
+    unquoted_low: str
+    non_url_low: str
+    folded_unquoted: str
+    folded_non_url: str
+    step_prefix: str
+
+
+_MARKET_SYMBOLS: tuple[str, ...] = (
+    "BTC",
+    "ETH",
+    "SOL",
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "TSLA",
+    "ORO",
+    "EURUSD",
+    "SP500",
+)
+_MARKET_SYMBOLS_WITH_GOLD: tuple[str, ...] = (
+    "BTC",
+    "ETH",
+    "SOL",
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "TSLA",
+    "ORO",
+    "GOLD",
+    "EURUSD",
+    "SP500",
+)
+_CHART_SYMBOLS: tuple[str, ...] = (
+    "tesla",
+    "apple",
+    "nvidia",
+    "amazon",
+    "microsoft",
+    "google",
+    "meta",
+    "bitcoin",
+    "btc",
+    "eth",
+    "sol",
+    "oro",
+    "gold",
+    "nvda",
+    "aapl",
+    "tsla",
+    "msft",
+)
+_APP_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("notepad", "notepad"),
+    ("bloc de notas", "bloc de notas"),
+    ("calc", "calc"),
+    ("calculadora", "calc"),
+    ("chrome", "chrome"),
+    ("edge", "edge"),
+    ("explorer", "explorer"),
+    ("explorador", "explorador"),
+    ("code", "code"),
+    ("comet", "comet"),
+)
+_SOCIAL_PLATFORMS: tuple[str, ...] = (
+    "whatsapp",
+    "messenger",
+    "facebook",
+    "instagram",
+    "telegram",
+    "twitter",
+    "discord",
+    "linkedin",
+    "tiktok",
+)
+_WINDOWS_PANEL_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("administrador de tareas", "administrador de tareas"),
+    ("gestor de tareas", "gestor de tareas"),
+    ("task manager", "task manager"),
+    ("taskmgr", "taskmgr"),
+    ("panel de control", "panel de control"),
+    ("monitor de recursos", "monitor de recursos"),
+    ("configuracion de windows", "configuración de windows"),
+    ("administrador de dispositivos", "administrador de dispositivos"),
+    ("informacion del sistema", "información del sistema"),
+)
+_INVESTMENT_CONTEXT_CUES: tuple[str, ...] = (
+    "inversion",
+    "invertir",
+    "financier",
+    "comprar",
+    "vender",
+    "acciones",
+    "cripto",
+    "mercado",
+    "bolsa",
+    "portafolio",
+    "cartera",
+    "btc",
+    "eth",
+    "sol",
+    "nvda",
+    "aapl",
+    "msft",
+    "tsla",
+    "oro",
+    "gold",
+    "eurusd",
+    "sp500",
+)
+_VAN_FINANCIAL_CUES: tuple[str, ...] = (
+    "calcula",
+    "evalua",
+    "tasa",
+    "descuento",
+    "inversion",
+    "capital",
+    "rentabilidad",
+    "financier",
+    "proyecto",
+    "costo",
+    "ganancia",
+    "interes",
+    "valor actual",
+    "flujo",
+    "tir",
+)
+
+# Precompiled hot regexes for <1ms deterministic clause planning (including under coverage tracing)
+_QUOTE_SPAN_RE = re.compile(r"['\"][^'\"]*['\"]")
+_QUOTED_CAPTURE_RE = re.compile(r"['\"]([^'\"]+)['\"]")
+_URL_STRIP_RE = re.compile(r"https?://\S+|\bwww\.\S+")
+_EMAIL_RE = re.compile(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+")
+_HTTP_URL_RE = re.compile(r"https?://[^\s'\",;]+", flags=re.IGNORECASE)
+_WWW_URL_RE = re.compile(r"\bwww\.[a-z0-9\-]+(?:\.[a-z]{2,})+(?:/[^\s'\",;]*)?", flags=re.IGNORECASE)
+_NON_SPLIT_HEAD_RE = re.compile(r"^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?")
+_SOCIAL_VERB_RE = re.compile(r"\b(?:escribe\w*|escribir|manda\w*|envia\w*|dile\w*|pon|ponle)\b")
+_SOCIAL_SEND_RE = re.compile(r"\b(?:envia\w*|manda\w*)\b")
+_LEARN_VERB_RE = re.compile(r"\b(?:aprende|capta)\b")
+_MEET_SAL_RE = re.compile(r"\bsal\b")
+_GF_OPEN_VERB_RE = re.compile(r"\b(?:abre|abrir|entra)\b|\bve\s+a\b")
+_ORGANIZE_VERB_RE = re.compile(r"\b(?:organiza|organizar)\b")
+_OPEN_DOC_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|muestrame)\b")
+_OPEN_DOC_EXCLUDE_RE = re.compile(r"\b(?:genera|crea|escribe|haz|redacta|elabora|carpeta)\b")
+_DOC_EXT_RE = re.compile(r"\.(?:txt|pdf|docx|md)\b", flags=re.IGNORECASE)
+_GEN_DOC_VERB_RE = re.compile(r"\b(?:escribe|escribir|genera|generar|crea|crear|haz|hacer|redacta|redactar|elabora|elaborar)\b")
+_DELETE_VERB_RE = re.compile(r"\b(?:elimina|eliminar|borra|borrar)\b")
+_WRITE_FILE_VERB_RE = re.compile(r"\b(?:crea|crear|escribe|escribir|resumen|resumenes|archivo|archivos)\b")
+_ADB_WORD_RE = re.compile(r"\badb\b")
+_CLOSE_APP_VERB_RE = re.compile(r"\b(?:desactiva|desactivar|inhabilita|inhabilitar|deten|detener|cierra|cerrar)\b")
+_CLOSE_APP_TARGET_HINT_RE = re.compile(r"\b(?:cierra|cerrar|deten|detener|desactiva|desactivar)\s+(?:el\s+|la\s+)?[a-z0-9_.\-]{2,}")
+_CLOSE_APP_EXTRACT_RE = re.compile(
+    r"\b(?:desactiva|desactivar|inhabilita|inhabilitar|det[eé]n|detener|cierra|cerrar)"
+    r"(?:,\s*por\s+favor\s*,?\s*|\s+por\s+favor\s+|\s+)"
+    r"(?:el\s+|la\s+|la\s+app\s+|el\s+proceso\s+)?"
+    r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,35}?)(?=\s+(?:del\s+inicio|en\s+segundo\s+plano|en\s+el\s+inicio|de\s+segundo\s+plano|$))",
+    flags=re.IGNORECASE,
+)
+_HW_WORD_RE = re.compile(r"\b(?:cpu|ram|disco)\b")
+_VAN_UPPER_RE = re.compile(r"\bVAN\b")
+_VAN_LOWER_RE = re.compile(r"\bvan\b")
+_TIR_WORD_RE = re.compile(r"\btir\b")
+_NAV_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|entra|muestrame|llevame)\b|\b(?:ve|ir)\s+a\b")
+_ANALYZE_VERB_RE = re.compile(r"\banaliza\b")
+_MARKET_WORD_RE = re.compile(r"\b(?:btc|eth|rsi|macd)\b")
+_OPEN_APP_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|ejecuta|inicia|enfoca)\b")
+_RAG_WORD_RE = re.compile(r"\brag\b")
+_APP_CANDIDATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"\b{re.escape(pattern)}\b"), canonical) for pattern, canonical in _APP_CANDIDATES
+)
+_MARKET_SYMBOL_RE_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], dict[str, str]]] = {
+    syms: (
+        re.compile(r"\b(" + "|".join(re.escape(s.lower()) for s in syms) + r")\b"),
+        {s.lower(): s for s in syms},
+    )
+    for syms in (_MARKET_SYMBOLS, _MARKET_SYMBOLS_WITH_GOLD, _CHART_SYMBOLS)
+}
+
+
 class LocalHeuristicPlannerProvider:
     """
     100% offline deterministic local planner/responder.
@@ -57,8 +281,8 @@ class LocalHeuristicPlannerProvider:
     _COMPOUND_CONNECTOR_RE = re.compile(
         r"\s+(?:y\s+adem[aá]s|y\s+tambi[eé]n|al\s+mismo\s+tiempo|en\s+paralelo|y\s+luego|luego|y\s+despu[eé]s|despu[eé]s)\s+"
         r"|\s*;\s*"
-        r"|,\s*(?=(?:abre|abrir|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)"
-        r"|\s+y\s+(?=(?:abre|abrir|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)",
+        r"|,\s*(?=(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)"
+        r"|\s+y\s+(?=(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|inicia|ejecuta|enfoca)\b)",
         flags=re.IGNORECASE,
     )
     _SEQUENTIAL_RE = re.compile(r"^\s*(?:y\s+)?(?:luego|despu[eé]s)\s*$", flags=re.IGNORECASE)
@@ -111,6 +335,12 @@ class LocalHeuristicPlannerProvider:
         ("poe.com", "https://poe.com"),
         ("claude.ai", "https://claude.ai"),
     )
+    _WEB_SITE_MAP: dict[str, str] = dict(_WEB_SITE_PATTERNS)
+    _WEB_SITE_COMBINED_RE = re.compile(
+        r"\b(?:"
+        + "|".join(re.escape(kw) for kw, _ in sorted(_WEB_SITE_PATTERNS, key=lambda kv: len(kv[0]), reverse=True))
+        + r")\b"
+    )
     _BARE_DOMAIN_RE = re.compile(
         r"(?<![@\w./\\\-])([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*"
         r"\.(?:com|org|net|ai|io|co|app|dev|fun|edu|gov|gob|pe|es|mx|ar|cl|br|uk|de|fr|jp|gg|tv|me|xyz|info|biz|news|cloud|tech|store|online|site|web|google|chat|pro|us|ca|eu|ch|nl|se|it|pt|in|au)"
@@ -132,12 +362,14 @@ class LocalHeuristicPlannerProvider:
     @classmethod
     def _extract_web_targets(cls, text: str) -> list[str]:
         clean = (text or "").strip()
+        if not clean:
+            return []
         low = clean.lower()
         matches: list[tuple[int, str]] = []
         seen_keys: set[tuple[str, str]] = set()
-        occupied_spans: list[tuple[int, int]] = [
-            (m.start(), m.end()) for m in re.finditer(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", clean)
-        ]
+        occupied_spans: list[tuple[int, int]] = (
+            [(m.start(), m.end()) for m in _EMAIL_RE.finditer(clean)] if "@" in clean else []
+        )
 
         def _overlaps(start: int, end: int) -> bool:
             return any(s < end and start < e for s, e in occupied_spans)
@@ -149,32 +381,35 @@ class LocalHeuristicPlannerProvider:
                 seen_keys.add(key)
                 matches.append((start, url))
 
-        for m in re.finditer(r"https?://[^\s'\",;]+", clean, flags=re.IGNORECASE):
-            url = m.group(0).rstrip(").;:,")
-            _record(m.start(), m.end(), url)
+        if "://" in clean:
+            for m in _HTTP_URL_RE.finditer(clean):
+                url = m.group(0).rstrip(").;:,")
+                _record(m.start(), m.end(), url)
 
-        for m in re.finditer(r"\bwww\.[a-z0-9\-]+(?:\.[a-z]{2,})+(?:/[^\s'\",;]*)?", clean, flags=re.IGNORECASE):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw_dom = m.group(0).rstrip(").;:,")
-            host_part, *rest = raw_dom.split("/", 1)
-            url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
-            _record(m.start(), m.end(), url)
-
-        for m in cls._BARE_DOMAIN_RE.finditer(clean):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw_dom = m.group(1).rstrip(").;:,")
-            host_part, *rest = raw_dom.split("/", 1)
-            url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
-            _record(m.start(), m.end(), url)
-
-        for kw, url in cls._WEB_SITE_PATTERNS:
-            for m in re.finditer(rf"\b{re.escape(kw)}\b", low):
+        if "www." in low:
+            for m in _WWW_URL_RE.finditer(clean):
                 if _overlaps(m.start(), m.end()):
                     continue
+                raw_dom = m.group(0).rstrip(").;:,")
+                host_part, *rest = raw_dom.split("/", 1)
+                url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
                 _record(m.start(), m.end(), url)
-                break
+
+        if "." in clean:
+            for m in cls._BARE_DOMAIN_RE.finditer(clean):
+                if _overlaps(m.start(), m.end()):
+                    continue
+                raw_dom = m.group(1).rstrip(").;:,")
+                host_part, *rest = raw_dom.split("/", 1)
+                url = f"https://{host_part.lower()}" + (f"/{rest[0]}" if rest else "")
+                _record(m.start(), m.end(), url)
+
+        for m in cls._WEB_SITE_COMBINED_RE.finditer(low):
+            if _overlaps(m.start(), m.end()):
+                continue
+            url = cls._WEB_SITE_MAP.get(m.group(0))
+            if url:
+                _record(m.start(), m.end(), url)
 
         if not seen_keys and any(t in low for t in ("acciones", "bolsa")):
             matches.append((0, "https://www.tradingview.com/chart/"))
@@ -353,12 +588,12 @@ class LocalHeuristicPlannerProvider:
     def _split_compound_clauses(self, goal_text: str) -> list[tuple[str, bool]]:
         """Splits multi-clause commands outside quotes into `(clause, depends_on_prev)` pairs."""
         clean = (goal_text or "").strip()
-        low = clean.lower()
-        if any(low.startswith(p) for p in self._NON_SPLIT_PREFIXES):
+        folded_head = _NON_SPLIT_HEAD_RE.sub("", fold_accents(clean)).strip()
+        if any(folded_head.startswith(p) for p in self._NON_SPLIT_PREFIXES):
             return [(clean, False)] if clean else []
 
         # Collect quoted spans so connectors inside literals are never split
-        quote_spans = [(m.start(), m.end()) for m in re.finditer(r"['\"][^'\"]*['\"]", clean)]
+        quote_spans = [(m.start(), m.end()) for m in _QUOTE_SPAN_RE.finditer(clean)] if ("'" in clean or '"' in clean) else []
 
         def _in_quotes(pos: int) -> bool:
             return any(qs <= pos < qe for qs, qe in quote_spans)
@@ -419,18 +654,52 @@ class LocalHeuristicPlannerProvider:
                 return None
         return steps
 
-    def _plan_single_clause(self, goal_text: str, *, step_prefix: str = "s") -> list[dict[str, Any]]:
+    @classmethod
+    def _build_clause_context(cls, goal_text: str, *, step_prefix: str = "s") -> _ClauseContext:
         # Strip quoted paths/literals before keyword matching so path names (e.g. pytest temp dirs) never hijack intent
-        unquoted_low = re.sub(r"['\"][^'\"]*['\"]", " ", goal_text).lower()
-        non_url_low = re.sub(r"https?://\S+|\bwww\.\S+", " ", unquoted_low)
-        non_url_low = self._BARE_DOMAIN_RE.sub(" ", non_url_low)
-        steps: list[dict[str, Any]] = []
+        unquoted_raw = _QUOTE_SPAN_RE.sub(" ", goal_text) if ("'" in goal_text or '"' in goal_text) else goal_text
+        unquoted_low = unquoted_raw.lower()
+        non_url_low = _URL_STRIP_RE.sub(" ", unquoted_low) if ("://" in unquoted_low or "www." in unquoted_low) else unquoted_low
+        if "." in non_url_low:
+            non_url_low = cls._BARE_DOMAIN_RE.sub(" ", non_url_low)
+        folded_unq = fold_accents(unquoted_low)
+        folded_non = folded_unq if non_url_low == unquoted_low else fold_accents(non_url_low)
+        return _ClauseContext(
+            goal_text=goal_text,
+            unquoted_raw=unquoted_raw,
+            unquoted_low=unquoted_low,
+            non_url_low=non_url_low,
+            folded_unquoted=folded_unq,
+            folded_non_url=folded_non,
+            step_prefix=step_prefix,
+        )
 
-        # Deterministic intent extraction for offline / fallback planning (covering all Section 13 & v2 workflows)
+    @staticmethod
+    def _extract_market_symbol(
+        text: str,
+        *,
+        default: str = "BTC-USD",
+        candidates: tuple[str, ...] = _MARKET_SYMBOLS,
+    ) -> str:
+        cached = _MARKET_SYMBOL_RE_CACHE.get(candidates)
+        if cached is not None:
+            pat, mapping = cached
+            m = pat.search(text)
+            return mapping[m.group(1)] if m else default
+        for token in candidates:
+            if re.search(rf"\b{re.escape(token.lower())}\b", text):
+                return token
+        return default
+
+    def _plan_social_and_active_tab(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
         if any(
-            k in unquoted_low
+            k in f_unq
             for k in ("nota de voz", "mensaje de voz", "mensaje de audio", "audio por whatsapp", "audio en whatsapp", "audio a ")
-        ) and ("whatsapp" in unquoted_low or "voz" in unquoted_low or "audio" in unquoted_low):
+        ) and any(k in f_unq for k in ("whatsapp", "voz", "audio")):
             m_txt = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
             m_diciendo = re.search(r"\b(?:diciendo|mensaje|texto)\s*:?\s*(.+)$", goal_text, flags=re.IGNORECASE)
             if m_txt:
@@ -452,8 +721,8 @@ class LocalHeuristicPlannerProvider:
             recipient = m_rec.group(1).strip() if m_rec else ""
             if recipient.lower() in ("whatsapp", "audio", "voz"):
                 recipient = ""
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Sintetizar y enviar nota de voz por WhatsApp",
                 "tool_name": "send_whatsapp_voice_note",
                 "arguments": {
@@ -463,67 +732,66 @@ class LocalHeuristicPlannerProvider:
                 },
                 "expected_outcome": "Nota de voz sintetizada y enviada en WhatsApp Web",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("en qué pestaña", "en que pestana", "qué pestaña", "que pestana")):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("en que pestana", "que pestana")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Consultar al instante la pestaña o ventana activa",
                 "tool_name": "get_instant_active_tab",
                 "arguments": {},
                 "expected_outcome": "Nombre exacto de la pestaña y aplicación en foco",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "whatsapp",
-                "messenger",
-                "facebook",
-                "instagram",
-                "telegram",
-                "twitter",
-                "discord",
-                "linkedin",
-                "tiktok",
-                "red social",
-                "redes sociales",
-            )
-        ) and any(w in unquoted_low for w in ("escribe", "escribir", "manda", "envía", "envia", "dile", "pon ")):
-            plat = "active"
-            for cand in ("whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter", "discord", "linkedin", "tiktok"):
-                if cand in unquoted_low:
-                    plat = cand
-                    break
-            m_txt = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            }]
+
+        if (
+            any(k in f_unq for k in (*_SOCIAL_PLATFORMS, "red social", "redes sociales"))
+            and bool(_SOCIAL_VERB_RE.search(f_unq))
+        ):
+            plat = next((cand for cand in _SOCIAL_PLATFORMS if cand in f_unq), "active")
+            m_txt = _QUOTED_CAPTURE_RE.search(goal_text)
             m_diciendo = re.search(r"\b(?:diciendo|mensaje|texto)\s*:?\s*(.+)$", goal_text, flags=re.IGNORECASE)
             if m_txt:
                 msg_txt = m_txt.group(1)
             elif m_diciendo:
                 msg_txt = m_diciendo.group(1).strip()
             else:
-                msg_txt = re.sub(r".*?\b(escribe|dile|manda|envía|envia|pon)\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
+                msg_txt = re.sub(
+                    r".*?\b(escribe\w*|dile\w*|manda\w*|env[ií]a\w*|pon|ponle)\b\s*",
+                    "",
+                    goal_text,
+                    flags=re.IGNORECASE,
+                ).strip()
             m_rec = re.search(
                 r"\ba\s+([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,32}?)(?=\s+(?:diciendo|por|en|el mensaje|['\"])|$)",
                 goal_text,
                 flags=re.IGNORECASE,
             )
             recipient = m_rec.group(1).strip() if m_rec else ""
-            if recipient.lower() in ("whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter", "discord", "linkedin", "tiktok"):
+            if recipient.lower() in _SOCIAL_PLATFORMS:
                 recipient = ""
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Escribir/enviar mensaje en {plat} usando Chrome propio",
                 "tool_name": "send_social_message",
                 "arguments": {
                     "platform": plat,
                     "recipient": recipient,
                     "message": msg_txt or "Hola",
-                    "send": any(w in unquoted_low for w in ("envía", "envia", "manda")),
+                    "send": bool(_SOCIAL_SEND_RE.search(f_unq)),
                 },
                 "expected_outcome": "Mensaje escrito/enviado en la red social solicitada",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("crea una skill", "crea skill", "mejora la skill", "parcha la skill", "actualiza la skill")):
+            }]
+
+        return None
+
+    def _plan_hermes_and_subagents(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(k in f_unq for k in ("crea una skill", "crea skill", "mejora la skill", "parcha la skill", "actualiza la skill")):
             _, raw_body = parse_learning_instruction(goal_text)
             clean_body = re.sub(
                 r"^(?:crea\s+una?\s+skill|mejora\s+la\s+skill|parcha\s+la\s+skill|actualiza\s+la\s+skill)\s*(?:de|sobre|para)?\s*",
@@ -537,9 +805,9 @@ class LocalHeuristicPlannerProvider:
                 words = clean_body.split()
                 s_name = " ".join(words[:4]) or "skill-personalizada"
                 s_inst = clean_body
-            act = "patch" if any(w in unquoted_low for w in ("mejora", "parcha", "actualiza")) else "create"
-            steps.append({
-                "step_id": "s1",
+            act = "patch" if any(w in f_unq for w in ("mejora", "parcha", "actualiza")) else "create"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"{'Refinar' if act == 'patch' else 'Crear'} skill Hermes ({s_name.strip()[:36]})",
                 "tool_name": "skill_manage",
                 "arguments": {
@@ -551,138 +819,128 @@ class LocalHeuristicPlannerProvider:
                 },
                 "expected_outcome": "Archivo SKILL.md guardado e indexado en RAG",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("lista skills", "qué skills", "que skills", "mis habilidades", "habilidades aprendidas")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("lista skills", "que skills", "mis habilidades", "habilidades aprendidas")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Listar índice ligero de skills Hermes",
                 "tool_name": "skill_manage",
                 "arguments": {"action": "list"},
                 "expected_outcome": "Catálogo de habilidades disponibles",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("ver skill", "muestra skill", "abre skill")):
+            }]
+
+        if any(k in f_unq for k in ("ver skill", "muestra skill", "abre skill")):
             s_name = re.sub(r".*?\b(?:ver|muestra|abre)\s+skill\b\s*", "", goal_text, flags=re.IGNORECASE).strip()
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Cargar skill Hermes bajo demanda ({s_name or 'ultima'})",
                 "tool_name": "skill_view",
                 "arguments": {"name": s_name or "workflow"},
                 "expected_outcome": "Manual SKILL.md completo cargado",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "busca en sesiones",
                 "sesiones pasadas",
-                "qué hicimos",
                 "que hicimos",
-                "de qué estábamos hablando",
                 "de que estabamos hablando",
-                "de qué hablamos",
                 "de que hablamos",
-                "qué hablamos",
                 "que hablamos",
-                "qué platicamos",
                 "que platicamos",
                 "hablamos hace un rato",
                 "platicamos hace un rato",
             )
         ):
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Buscar historial cross-session Hermes",
                 "tool_name": "session_search",
                 "arguments": {"query": goal_text, "limit": 8},
                 "expected_outcome": "Misiones previas, recuerdos y skills coincidentes",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("perfil de usuario", "mi perfil")) and not any(
-            w in unquoted_low
-            for w in (
-                "chrome",
-                "meet",
-                "zoom",
-                "teams",
-                "jitsi",
-                "webex",
-                "whereby",
-                "chanchito",
-                "llamada",
-                "reunión",
-                "reunion",
-            )
+            }]
+
+        if any(k in f_unq for k in ("perfil de usuario", "mi perfil")) and not any(
+            w in f_unq
+            for w in ("chrome", "meet", "zoom", "teams", "jitsi", "webex", "whereby", "chanchito", "llamada", "reunion")
         ):
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Consultar modelo evolutivo de perfil de usuario",
                 "tool_name": "user_profile_model",
                 "arguments": {"action": "view"},
                 "expected_outcome": "Preferencias y hábitos del usuario",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("delega a", "delega al", "subagente")):
+            }]
+
+        if any(k in f_unq for k in ("delega a", "delega al", "subagente")):
             role, tool_name, tool_args = "memory", "session_search", {"query": goal_text}
-            if "critic" in unquoted_low or "alucinac" in unquoted_low:
+            if "critic" in f_unq or "alucinac" in f_unq:
                 role, tool_name, tool_args = "critic", "neuro_symbolic_reason_and_verify", {"mode": "audit_hallucination", "candidate_text": goal_text}
-            elif "cientif" in unquoted_low or "experimento" in unquoted_low or "scientific" in unquoted_low:
+            elif "cientif" in f_unq or "experimento" in f_unq or "scientific" in f_unq:
                 role, tool_name, tool_args = "scientific", "run_scientific_experiment_cycle", {"problem": goal_text}
-            elif "financ" in unquoted_low or "fraude" in unquoted_low:
+            elif "financ" in f_unq or "fraude" in f_unq:
                 role, tool_name, tool_args = "finance", "evaluate_financial_scenario", {"capital_usd": 10000.0}
-            elif "conocim" in unquoted_low or "graphrag" in unquoted_low or "knowledge" in unquoted_low:
+            elif "conocim" in f_unq or "graphrag" in f_unq or "knowledge" in f_unq:
                 role, tool_name, tool_args = "knowledge", "manage_memory_lifecycle", {"action": "graph_query", "query": goal_text}
-            elif "aprend" in unquoted_low or "learning" in unquoted_low:
+            elif "aprend" in f_unq or "learning" in f_unq:
                 role, tool_name, tool_args = "learning", "adapt_from_feedback_and_rl", {"action": "recommend_strategy", "domain": "general"}
-            elif "quant" in unquoted_low or "cvar" in unquoted_low or "hurst" in unquoted_low:
+            elif "quant" in f_unq or "cvar" in f_unq or "hurst" in f_unq:
                 role, tool_name, tool_args = "quant", "forecast_market_regime_and_risk", {"symbol": "BTC"}
-            elif "datos" in unquoted_low or "data_science" in unquoted_low:
+            elif "datos" in f_unq or "data_science" in f_unq:
                 role, tool_name, tool_args = "data_science", "list_directory", {"path": "."}
-            elif "investig" in unquoted_low or "research" in unquoted_low or "cient" in unquoted_low:
+            elif "investig" in f_unq or "research" in f_unq or "cient" in f_unq:
                 role, tool_name, tool_args = "research", "synthesize_scientific_research", {"query_or_topic": goal_text}
-            elif "trading" in unquoted_low:
+            elif "trading" in f_unq:
                 role, tool_name, tool_args = "trading", "scan_market_opportunities", {"capital_usd": 10000.0}
-            elif "vision" in unquoted_low or "pantalla" in unquoted_low or "pestaña" in unquoted_low:
+            elif "vision" in f_unq or "pantalla" in f_unq or "pestana" in f_unq:
                 role, tool_name, tool_args = "vision", "get_instant_active_tab", {}
-            elif "browser" in unquoted_low or "chrome" in unquoted_low:
+            elif "browser" in f_unq or "chrome" in f_unq:
                 role, tool_name, tool_args = "browser", "get_chrome_profiles", {}
-            elif "coding" in unquoted_low or "código" in unquoted_low or "codigo" in unquoted_low:
+            elif "coding" in f_unq or "codigo" in f_unq:
                 role, tool_name, tool_args = "coding", "list_directory", {"path": "."}
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Delegar subtarea a especialista ({role})",
                 "tool_name": "delegate_subagent_task",
                 "arguments": {"role": role, "tool_name": tool_name, "arguments": tool_args},
                 "expected_outcome": "Subtarea ejecutada dentro del perímetro del especialista",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "evalua tu nivel cognitivo",
-                "evalúa tu nivel cognitivo",
-                "benchmark cognitivo",
-                "nivel de inteligencia",
-                "madurez cognitiva",
-            )
+            }]
+
+        return None
+
+    def _plan_cognitive_and_self_improvement(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(
+            k in f_unq
+            for k in ("evalua tu nivel cognitivo", "benchmark cognitivo", "nivel de inteligencia", "madurez cognitiva")
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Evaluar madurez cognitiva multi-eje (ARC/GPQA/MMLU/Safety)",
                 "tool_name": "evaluate_cognitive_maturity",
                 "arguments": {},
                 "expected_outcome": "Puntuación por benchmark y nivel L01-L07 medidos",
                 "idempotent": True,
-            })
-        elif any(
-            k in non_url_low
+            }]
+
+        if any(
+            k in f_non
             for k in (
-                "audita tu código",
                 "audita tu codigo",
                 "automejora supervisada",
                 "automejoramiento supervisado",
                 "aprendizaje continuo",
-                "automejórate",
                 "automejorate",
                 "ciclo de automejora",
                 "compara modelos",
@@ -698,227 +956,205 @@ class LocalHeuristicPlannerProvider:
                 "mejoras pendientes",
             )
         ):
-            m_pid = re.search(r"\b(si_[a-f0-9]{6,12})\b", unquoted_low)
+            m_pid = re.search(r"\b(si_[a-f0-9]{6,12})\b", f_unq)
             pid_arg = m_pid.group(1) if m_pid else ""
-            if any(k in non_url_low for k in ("aprueba la mejora", "aplica la mejora", "autoriza la mejora", "autorizo la mejora")):
+            if any(k in f_non for k in ("aprueba la mejora", "aplica la mejora", "autoriza la mejora", "autorizo la mejora")):
                 si_act = "apply_upgrade"
                 si_args: dict[str, Any] = {"action": "apply_upgrade", "proposal_id": pid_arg, "approved": True}
-            elif any(k in non_url_low for k in ("rechaza la mejora", "cancela la mejora")):
+            elif any(k in f_non for k in ("rechaza la mejora", "cancela la mejora")):
                 si_act = "reject_upgrade"
                 si_args = {"action": "reject_upgrade", "proposal_id": pid_arg}
-            elif any(k in non_url_low for k in ("revierte la mejora", "rollback de mejora")):
+            elif any(k in f_non for k in ("revierte la mejora", "rollback de mejora")):
                 si_act = "rollback_upgrade"
                 si_args = {"action": "rollback_upgrade", "proposal_id": pid_arg}
-            elif any(k in non_url_low for k in ("propuestas de mejora", "mejoras pendientes")):
+            elif any(k in f_non for k in ("propuestas de mejora", "mejoras pendientes")):
                 si_act = "list_proposals"
                 si_args = {"action": "list_proposals"}
-            elif "compara modelos" in non_url_low:
+            elif "compara modelos" in f_non:
                 si_act = "compare_models"
                 si_args = {"action": "compare_models"}
             elif any(
-                k in non_url_low
-                for k in ("aprendizaje continuo", "automejórate", "automejorate", "automejoramiento supervisado", "ciclo de automejora")
+                k in f_non
+                for k in ("aprendizaje continuo", "automejorate", "automejoramiento supervisado", "ciclo de automejora")
             ):
                 si_act = "run_learning_and_improve_cycle"
                 si_args = {"action": "run_learning_and_improve_cycle"}
             else:
                 si_act = "audit_codebase"
                 si_args = {"action": "audit_codebase"}
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Automejora supervisada ({si_act})",
                 "tool_name": "supervised_self_improve",
                 "arguments": si_args,
                 "expected_outcome": "Aprendizaje continuo o parche supervisado con permiso humano y seguridad inmutable",
                 "idempotent": si_act in ("audit_codebase", "compare_models", "list_proposals"),
-            })
-        elif any(k in unquoted_low for k in ("graphrag", "consolida memoria", "corrige memoria", "poda memoria", "memoria prospectiva")):
-            m_act = "consolidate" if "consolida" in unquoted_low else ("prune_stale" if "poda" in unquoted_low else ("prospective_status" if "prospectiva" in unquoted_low else "graph_query"))
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("graphrag", "consolida memoria", "corrige memoria", "poda memoria", "memoria prospectiva")):
+            m_act = (
+                "consolidate"
+                if "consolida" in f_unq
+                else ("prune_stale" if "poda" in f_unq else ("prospective_status" if "prospectiva" in f_unq else "graph_query"))
+            )
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Gestionar ciclo avanzado de memoria ({m_act})",
                 "tool_name": "manage_memory_lifecycle",
                 "arguments": {"action": m_act, "query": goal_text},
                 "expected_outcome": "Memoria GraphRAG / ciclo vital ejecutado",
                 "idempotent": m_act in ("graph_query", "prospective_status"),
-            })
-        elif any(k in unquoted_low for k in ("experimento científico", "experimento cientifico", "prueba hipótesis", "prueba hipotesis")):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("experimento cientifico", "prueba hipotesis")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Ejecutar método científico reproducible (10 pasos)",
                 "tool_name": "run_scientific_experiment_cycle",
                 "arguments": {"problem": goal_text},
                 "expected_outcome": "Hipótesis H0/H1 contrastada con t-Welch, p-valor y Cohen d",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("teorema de bayes", "bayesiano", "audita alucinaciones", "verifica alucinaciones")):
-            ns_mode = "audit_hallucination" if "alucinac" in unquoted_low else "bayes"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("teorema de bayes", "bayesiano", "audita alucinaciones", "verifica alucinaciones")):
+            ns_mode = "audit_hallucination" if "alucinac" in f_unq else "bayes"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Motor neuro-simbólico ({ns_mode})",
                 "tool_name": "neuro_symbolic_reason_and_verify",
                 "arguments": {"mode": ns_mode, "candidate_text": goal_text, "question": goal_text},
                 "expected_outcome": "Cálculo exacto bayesiano o auditoría de grounding",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("mejor estrategia rl", "detecta brechas activas", "que necesitas aprender")):
-            rl_act = "detect_knowledge_gaps" if ("brechas" in unquoted_low or "necesitas aprender" in unquoted_low) else "recommend_strategy"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("mejor estrategia rl", "detecta brechas activas", "que necesitas aprender")):
+            rl_act = "detect_knowledge_gaps" if ("brechas" in f_unq or "necesitas aprender" in f_unq) else "recommend_strategy"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Aprendizaje adaptativo UCB1 ({rl_act})",
                 "tool_name": "adapt_from_feedback_and_rl",
                 "arguments": {"action": rl_act, "domain": "general"},
                 "expected_outcome": "Recomendación RL o preguntas de aprendizaje activo",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("analiza sentimiento", "detecta fraude benford")):
-            bi_mode = "sentiment" if "sentimiento" in unquoted_low else "fraud_detection"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("analiza sentimiento", "detecta fraude benford")):
+            bi_mode = "sentiment" if "sentimiento" in f_unq else "fraud_detection"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Inteligencia comercial/fraude ({bi_mode})",
                 "tool_name": "run_business_and_fraud_intel",
                 "arguments": {"mode": bi_mode, "texts": [goal_text] if bi_mode == "sentiment" else []},
                 "expected_outcome": "Métrica comercial o de riesgo calculada",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "autoaprendizaje profundo",
-                "auto aprendizaje profundo",
-                "autoaprendizaje:",
-                "modelo causal:",
-                "aprende profundamente",
-            )
+            }]
+
+        if any(
+            k in f_unq
+            for k in ("autoaprendizaje profundo", "auto aprendizaje profundo", "autoaprendizaje:", "modelo causal:", "aprende profundamente")
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Ejecutar autoaprendizaje causal profundo",
                 "tool_name": "deep_self_learn",
                 "arguments": {"topic": goal_text[:56], "experience_or_text": goal_text, "domain": "general"},
                 "expected_outcome": "Grafo causal mundial y memoria RAG actualizados",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "razona a fondo",
-                "razonamiento profundo",
-                "efectos de segundo orden",
-                "escenario contrafactual",
-                "comprensión del mundo",
-                "comprension del mundo",
-            )
+            }]
+
+        if any(
+            k in f_unq
+            for k in ("razona a fondo", "razonamiento profundo", "efectos de segundo orden", "escenario contrafactual", "comprension del mundo")
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Razonamiento general causal desde primeros principios",
                 "tool_name": "deep_reason_world_model",
                 "arguments": {"problem_or_question": goal_text, "domain": "general"},
                 "expected_outcome": "Síntesis causal multi-orden y recomendación",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "pronóstico cuantitativo",
-                "pronostico cuantitativo",
-                "anticipa movimientos",
-                "anticipa el precio",
-                "cvar",
-                "hurst",
-            )
+            }]
+
+        if any(
+            k in f_unq
+            for k in ("pronostico cuantitativo", "anticipa movimientos", "anticipa el precio", "cvar", "hurst")
         ):
-            sym = "BTC-USD"
-            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS)
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Pronóstico cuantitativo CVaR/Hurst ({sym})",
                 "tool_name": "forecast_market_regime_and_risk",
                 "arguments": {"symbol": sym, "horizon_days": 21},
                 "expected_outcome": "Escenarios, riesgo de cola CVaR y plan Half-Kelly calculados",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("analiza el dataset", "analiza datos complejos", "grandes volúmenes", "grandes volumenes", "anomalías en")) and re.search(r"['\"]([^'\"]+\.(?:csv|tsv|jsonl|json|db|sqlite))['\"]", goal_text, flags=re.IGNORECASE):
+            }]
+
+        if any(k in f_unq for k in ("analiza el dataset", "analiza datos complejos", "grandes volumenes", "anomalias en")):
             m_ds = re.search(r"['\"]([^'\"]+\.(?:csv|tsv|jsonl|json|db|sqlite))['\"]", goal_text, flags=re.IGNORECASE)
-            steps.append({
-                "step_id": f"{step_prefix}1",
-                "title": "Analizar dataset complejo con NumPy vectorizado",
-                "tool_name": "analyze_complex_dataset",
-                "arguments": {"file_path": m_ds.group(1)},
-                "expected_outcome": "Perfil estadístico, anomalías MAD/IQR y drivers calculados",
-                "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "investigación académica",
-                "investigacion academica",
-                "texto científico",
-                "texto cientifico",
-                "textos científicos",
-                "textos cientificos",
-                "sintetiza estudios",
-                "literatura científica",
-                "arxiv",
-            )
+            if m_ds:
+                return [{
+                    "step_id": f"{p}1",
+                    "title": "Analizar dataset complejo con NumPy vectorizado",
+                    "tool_name": "analyze_complex_dataset",
+                    "arguments": {"file_path": m_ds.group(1)},
+                    "expected_outcome": "Perfil estadístico, anomalías MAD/IQR y drivers calculados",
+                    "idempotent": True,
+                }]
+
+        if any(
+            k in f_unq
+            for k in ("investigacion academica", "texto cientifico", "textos cientificos", "sintetiza estudios", "literatura cientifica", "arxiv")
         ):
             m_docs = re.findall(r"['\"]([^'\"]+\.(?:md|txt|tex|pdf|json|csv))['\"]", goal_text, flags=re.IGNORECASE)
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Sintetizar literatura e investigación científica",
                 "tool_name": "synthesize_scientific_research",
                 "arguments": {"query_or_topic": goal_text, "local_paths": m_docs, "include_online": True, "save_to_rag": True},
                 "expected_outcome": "Hallazgos, ecuaciones, tendencias y bibliografía [n]",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "resuelve y automatiza",
-                "automatiza el flujo complejo",
-                "integra sistemas avanzados",
-                "diseña arquitectura para",
-                "disena arquitectura para",
-            )
+            }]
+
+        if any(
+            k in f_unq
+            for k in ("resuelve y automatiza", "automatiza el flujo complejo", "integra sistemas avanzados", "disena arquitectura para")
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Resolver problema complejo y automatizar flujo",
                 "tool_name": "solve_and_automate_complex_workflow",
                 "arguments": {"goal": goal_text, "crystallize_skill": True},
                 "expected_outcome": "Arquitectura, mitigación de fallos y flujo automatizado",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "qué habilidades te has implementado",
-                "que habilidades te has implementado",
-                "lista habilidades evolucionadas",
-                "habilidades autoevolucionadas",
-            )
+            }]
+
+        return None
+
+    def _plan_evolution_and_learning(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(
+            k in f_unq
+            for k in ("que habilidades te has implementado", "lista habilidades evolucionadas", "habilidades autoevolucionadas")
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Listar habilidades cognitivas autoevolucionadas",
                 "tool_name": "evolve_new_capability",
                 "arguments": {"action": "list"},
                 "expected_outcome": "Catálogo verificado de módulos autoevolucionados",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "autoevoluciona",
                 "auto-evoluciona",
-                "autoprográmate",
                 "autoprogramate",
                 "busca una habilidad que te guste",
-                "implémentate una habilidad",
                 "implementate una habilidad",
                 "crea una nueva habilidad para ti",
                 "evoluciona tus habilidades",
@@ -930,16 +1166,17 @@ class LocalHeuristicPlannerProvider:
             raw_goal = m_sobre.group(1).strip() if m_sobre else ""
             if raw_goal.lower() in ("cualquier tema", "razonamiento", "general"):
                 raw_goal = ""
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Auto-evolución y autoprogramación autónoma verificada",
                 "tool_name": "evolve_new_capability",
                 "arguments": {"action": "evolve", "goal": raw_goal, "use_web": True},
                 "expected_outcome": "Nueva habilidad generada, verificada en AST + subproceso aislado y cargada en caliente",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "aprende cosas nuevas",
                 "aprende nuevas cosas",
@@ -950,13 +1187,12 @@ class LocalHeuristicPlannerProvider:
                 "navega internet por ti mismo",
                 "navega en internet y aprende",
                 "investiga por tu cuenta",
-                "autoaprendizaje autónomo",
                 "autoaprendizaje autonomo",
             )
         ):
             m_sobre = re.search(r"\bsobre\s+([^\.,;!?]{3,70})", goal_text, flags=re.IGNORECASE)
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Autoaprendizaje autónomo en segundo plano en Internet",
                 "tool_name": "autonomous_web_self_learn",
                 "arguments": {
@@ -966,28 +1202,44 @@ class LocalHeuristicPlannerProvider:
                 },
                 "expected_outcome": "Temas elegidos con autonomía, investigados sin abrir Chrome y guardados en memoria",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("aprende ", "aprende:", "aprende esto", "capta ", "captura esto", "guarda esta regla", "ten en cuenta que", "recuerda siempre")):
+            }]
+
+        if (
+            "aprende de la reunion" not in f_unq
+            and (
+                bool(_LEARN_VERB_RE.search(f_unq))
+                or any(k in f_unq for k in ("captura esto", "guarda esta regla", "ten en cuenta que", "recuerda siempre"))
+            )
+        ):
             topic, knowledge = parse_learning_instruction(goal_text)
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Aprender y captar conocimiento ({topic[:40]})",
                 "tool_name": "learn_knowledge",
                 "arguments": {"topic": topic, "knowledge": knowledge, "category": "auto"},
                 "expected_outcome": "Conocimiento captado en memoria SQLite e índice RAG",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("qué has aprendido", "que has aprendido", "qué aprendiste", "que aprendiste", "qué sabes sobre", "que sabes sobre", "consulta lo aprendido")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("que has aprendido", "que aprendiste", "que sabes sobre", "consulta lo aprendido")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Consultar conocimientos aprendidos previamente",
                 "tool_name": "recall_learned_knowledge",
                 "arguments": {"query": goal_text, "top_k": 6},
                 "expected_outcome": "Lecciones y reglas aprendidas recuperadas",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        return None
+
+    def _plan_video_meetings(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(
+            k in f_unq
             for k in (
                 "configura tu cuenta de meet",
                 "configura cuenta meet",
@@ -995,88 +1247,85 @@ class LocalHeuristicPlannerProvider:
                 "cuenta aparte de meet",
                 "cuenta independiente de meet",
                 "tu propia cuenta de google",
-                "inicia sesión como jarvis",
                 "inicia sesion como jarvis",
             )
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Abrir perfil aislado Chrome de NOVA para su cuenta independiente",
                 "tool_name": "setup_agent_meeting_account",
                 "arguments": {"url": "https://accounts.google.com"},
                 "expected_outcome": "Perfil aislado de Chrome de NOVA listo para login único",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "saluda a los integrantes",
                 "saluda en el meet",
-                "quiénes están en el meet",
                 "quienes estan en el meet",
-                "interactúa con los participantes",
                 "interactua con los participantes",
-                "aprende de la reunión",
                 "aprende de la reunion",
             )
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Interactuar con participantes de Meet y guardar experiencia",
                 "tool_name": "interact_with_meeting_participants",
                 "arguments": {"say_text": goal_text, "learn_participants": True},
                 "expected_outcome": "Lista de integrantes y experiencia registradas en memoria",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("resume la reunión", "resume la reunion", "resume la llamada", "toma notas de la reunión", "toma notas de la llamada")):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("resume la reunion", "resume la llamada", "toma notas de la reunion", "toma notas de la llamada")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Resumir videollamada en curso y guardar notas",
                 "tool_name": "summarize_live_meeting",
                 "arguments": {"focus_topic": goal_text, "save_to_memory": True},
                 "expected_outcome": "Resumen de reunión capturado y guardado en memoria",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "silencia la llamada",
-                "silencia mi micrófono en la llamada",
-                "activa micrófono en la llamada",
-                "apaga la cámara",
-                "apaga mi cámara",
-                "enciende la cámara",
+                "silencia mi microfono en la llamada",
+                "activa microfono en la llamada",
+                "apaga la camara",
+                "apaga mi camara",
+                "enciende la camara",
                 "levanta la mano",
-                "activa subtítulos",
                 "activa subtitulos",
                 "sal de la llamada",
                 "cuelga la llamada",
             )
         ):
             m_act = "toggle_mic"
-            if "cámara" in unquoted_low or "camara" in unquoted_low:
+            if "camara" in f_unq:
                 m_act = "toggle_cam"
-            elif "mano" in unquoted_low:
+            elif "mano" in f_unq:
                 m_act = "raise_hand"
-            elif "subtítulos" in unquoted_low or "subtitulos" in unquoted_low:
+            elif "subtitulos" in f_unq:
                 m_act = "toggle_captions"
-            elif "sal " in unquoted_low or "cuelga" in unquoted_low:
+            elif bool(_MEET_SAL_RE.search(f_unq)) or "cuelga" in f_unq:
                 m_act = "leave"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Controlar videollamada activa ({m_act})",
                 "tool_name": "control_video_meeting",
                 "arguments": {"action": m_act},
                 "expected_outcome": f"Control '{m_act}' aplicado en la llamada",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
-                "únete",
                 "unete",
                 "entra a la llamada",
-                "entra a la reunión",
                 "entra a la reunion",
                 "entra al meet",
                 "google meet",
@@ -1094,43 +1343,54 @@ class LocalHeuristicPlannerProvider:
             target_meet = (
                 m_url.group(0)
                 if m_url
-                else (m_meet.group(0) if m_meet else (m_zoom.group(0) if m_zoom else ("new" if "nueva" in unquoted_low or "crear" in unquoted_low else "")))
+                else (m_meet.group(0) if m_meet else (m_zoom.group(0) if m_zoom else ("new" if "nueva" in f_unq or "crear" in f_unq else "")))
             )
             m_email = re.search(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+", goal_text)
-            prof_hint = m_email.group(0) if m_email else ("chanchito" if "chanchito" in unquoted_low else "")
-            plat_hint = "zoom" if "zoom" in unquoted_low else ("teams" if "teams" in unquoted_low else ("jitsi" if "jitsi" in unquoted_low else ("webex" if "webex" in unquoted_low else ("whereby" if "whereby" in unquoted_low else "google_meet"))))
-            mute_mic = False if ("como participante" in unquoted_low or not prof_hint) else not any(w in unquoted_low for w in ("con micrófono", "con microfono", "micro encendido"))
-            dis_cam = not any(w in unquoted_low for w in ("con cámara", "con camara", "camara encendida", "cámara encendida"))
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            prof_hint = m_email.group(0) if m_email else ("chanchito" if "chanchito" in f_unq else "")
+            plat_hint = (
+                "zoom"
+                if "zoom" in f_unq
+                else ("teams" if "teams" in f_unq else ("jitsi" if "jitsi" in f_unq else ("webex" if "webex" in f_unq else ("whereby" if "whereby" in f_unq else "google_meet"))))
+            )
+            mute_mic = False if ("como participante" in f_unq or not prof_hint) else not any(
+                w in f_unq for w in ("con microfono", "micro encendido")
+            )
+            dis_cam = not any(w in f_unq for w in ("con camara", "camara encendida"))
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Unirse a videollamada ({plat_hint})",
                 "tool_name": "join_video_meeting",
                 "arguments": {
                     "link_or_code": target_meet,
                     "platform_hint": plat_hint,
                     "profile_hint": prof_hint,
-                    "as_participant": bool("como participante" in unquoted_low or not prof_hint),
+                    "as_participant": bool("como participante" in f_unq or not prof_hint),
                     "participant_name": "NOVA",
                     "mute_mic_on_join": mute_mic,
                     "disable_cam_on_join": dis_cam,
                 },
                 "expected_outcome": "Antesala configurada e ingreso iniciado en la videollamada",
                 "idempotent": False,
-            })
-        elif (
-            any(k in unquoted_low for k in ("google flow", "flow.google", "scenebuilder", "proyecto anime", "video de anime", "video anime"))
+            }]
+
+        return None
+
+    def _plan_google_flow_anime(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if (
+            any(k in f_unq for k in ("google flow", "flow.google", "scenebuilder", "proyecto anime", "video de anime", "video anime"))
             and any(
-                k in unquoted_low
+                k in f_unq
                 for k in (
                     "progreso",
-                    "cómo va",
                     "como va",
                     "estado del proyecto",
                     "pausa",
-                    "detén el proyecto",
                     "deten el proyecto",
                     "reanuda",
-                    "continúa el proyecto",
                     "continua el proyecto",
                     "edita el plano",
                     "cambia el plano",
@@ -1143,32 +1403,33 @@ class LocalHeuristicPlannerProvider:
         ):
             p_act = "status"
             extra_args: dict[str, Any] = {}
-            if any(k in unquoted_low for k in ("pausa", "detén", "deten", "cancela")):
+            if any(k in f_unq for k in ("pausa", "deten", "cancela")):
                 p_act = "pause"
-            elif any(k in unquoted_low for k in ("reanuda", "continúa", "continua")):
+            elif any(k in f_unq for k in ("reanuda", "continua")):
                 p_act = "resume"
-            elif any(k in unquoted_low for k in ("instala habilidad", "habilidad experta")):
+            elif any(k in f_unq for k in ("instala habilidad", "habilidad experta")):
                 p_act = "install_skill"
-            elif "manual" in unquoted_low:
+            elif "manual" in f_unq:
                 p_act = "playbook"
-            elif "lista" in unquoted_low:
+            elif "lista" in f_unq:
                 p_act = "list"
-            elif any(k in unquoted_low for k in ("edita el plano", "cambia el plano")):
+            elif any(k in f_unq for k in ("edita el plano", "cambia el plano")):
                 p_act = "edit_shot"
-                m_sh = re.search(r"plano\s*(\d+)", unquoted_low)
+                m_sh = re.search(r"plano\s*(\d+)", f_unq)
                 extra_args["shot_number"] = int(m_sh.group(1)) if m_sh else 1
                 extra_args["new_direction"] = goal_text
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Gestionar proyecto anime en Google Flow ({p_act})",
                 "tool_name": "google_flow_project_control",
                 "arguments": {"action": p_act, **extra_args},
                 "expected_outcome": "Estado o actualización del proyecto anime persistido",
                 "idempotent": p_act in ("status", "list", "playbook"),
-            })
-        elif (
+            }]
+
+        if (
             any(
-                k in unquoted_low
+                k in f_unq
                 for k in (
                     "video de anime",
                     "videos de anime",
@@ -1176,30 +1437,29 @@ class LocalHeuristicPlannerProvider:
                     "videos anime",
                     "corto de anime",
                     "corto anime",
-                    "animación anime",
                     "animacion anime",
                     "guion anime",
-                    "guión anime",
                     "storyboard anime",
                 )
             )
             or (
-                any(k in unquoted_low for k in ("google flow", "flow.google", "veo 3", "veo3"))
-                and any(v in unquoted_low for v in ("genera", "crea", "haz", "produce", "dirige", "automatiza", "piensa"))
-                and "video" in unquoted_low
+                any(k in f_unq for k in ("google flow", "flow.google", "veo 3", "veo3"))
+                and any(v in f_unq for v in ("genera", "crea", "haz", "produce", "dirige", "automatiza", "piensa"))
+                and "video" in f_unq
             )
         ):
             parsed_gf = parse_anime_request_params(goal_text)
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Dirigir anime en Google Flow ({parsed_gf['duration_seconds']}s, {parsed_gf['style']})",
                 "tool_name": "produce_anime_video_google_flow",
                 "arguments": parsed_gf,
                 "expected_outcome": "Guion creativo multi-acto guardado y dirección/automatización en Google Flow ejecutada",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "google flow",
                 "flow.google",
@@ -1217,130 +1477,150 @@ class LocalHeuristicPlannerProvider:
         ):
             gf_act = "inspect_state"
             gf_val = ""
-            if any(k in unquoted_low for k in ("extiende", "extender", "alarga")):
+            if any(k in f_unq for k in ("extiende", "extender", "alarga")):
                 gf_act = "extend_clip"
-            elif "jump to" in unquoted_low or "salta a" in unquoted_low:
+            elif "jump to" in f_unq or "salta a" in f_unq:
                 gf_act = "jump_to_scene"
-            elif "scenebuilder" in unquoted_low or "línea de tiempo" in unquoted_low or "linea de tiempo" in unquoted_low:
+            elif "scenebuilder" in f_unq or "linea de tiempo" in f_unq:
                 gf_act = "open_scenebuilder"
-            elif "ingredients" in unquoted_low:
+            elif "ingredients" in f_unq:
                 gf_act, gf_val = "select_mode", "Ingredients to Video"
-            elif "frames to video" in unquoted_low:
+            elif "frames to video" in f_unq:
                 gf_act, gf_val = "select_mode", "Frames to Video"
-            elif "text to video" in unquoted_low:
+            elif "text to video" in f_unq:
                 gf_act, gf_val = "select_mode", "Text to Video"
-            elif "add to scene" in unquoted_low or "añade a la escena" in unquoted_low or "agrega a la escena" in unquoted_low:
+            elif any(k in f_unq for k in ("add to scene", "anade a la escena", "agrega a la escena")):
                 gf_act = "add_to_scene"
-            elif "nuevo proyecto" in unquoted_low or "new project" in unquoted_low:
+            elif "nuevo proyecto" in f_unq or "new project" in f_unq:
                 gf_act = "new_project"
-            elif any(k in unquoted_low for k in ("exporta", "descarga")):
+            elif any(k in f_unq for k in ("exporta", "descarga")):
                 gf_act = "download_or_export"
-            elif any(k in unquoted_low for k in ("configura", "16:9", "9:16", "veo 3", "veo3")):
+            elif any(k in f_unq for k in ("configura", "16:9", "9:16", "veo 3", "veo3")):
                 gf_act = "configure_settings"
-                gf_val = "9:16" if "9:16" in unquoted_low else "16:9"
-            elif any(k in unquoted_low for k in ("revisa", "inspecciona", "cómo está", "como esta", "qué ves")):
+                gf_val = "9:16" if "9:16" in f_unq else "16:9"
+            elif any(k in f_unq for k in ("revisa", "inspecciona", "como esta", "que ves")):
                 gf_act = "inspect_state"
-            elif any(k in unquoted_low for k in ("abre ", "abrir ", "entra ", "ve a ")):
+            elif bool(_GF_OPEN_VERB_RE.search(f_unq)):
                 gf_act = "open_studio"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Operar Google Flow en Chrome ({gf_act})",
                 "tool_name": "google_flow_chrome_action",
                 "arguments": {"action": gf_act, "value": gf_val, "profile_hint": self._extract_chrome_profile_hint(goal_text)},
                 "expected_outcome": f"Acción '{gf_act}' ejecutada sobre Google Flow en Chrome",
                 "idempotent": gf_act == "inspect_state",
-            })
-        elif any(k in unquoted_low for k in ("ves en mi pantalla", "qué estás viendo", "que estas viendo", "mi pantalla", "pantalla")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        return None
+
+    def _plan_vision_files_and_documents(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if (
+            any(k in f_unq for k in ("ves en mi pantalla", "que estas viendo", "mi pantalla", "pantalla"))
+            and "que tengo en la pantalla" not in f_unq
+        ):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Observar pantalla autorizada con UIA y OCR",
                 "tool_name": "analyze_screen_and_uia",
                 "arguments": {"with_ocr": True},
                 "expected_outcome": "Captura de pantalla y controles reales observados",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("organiza ", "organizar ", "ordena archivos")):
-            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            }]
+
+        if bool(_ORGANIZE_VERB_RE.search(f_unq)) or "ordena archivos" in f_unq:
+            m_path = _QUOTED_CAPTURE_RE.search(goal_text)
             target_dir = m_path.group(1) if m_path else "data/workspace"
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Organizar archivos dentro de carpeta autorizada",
                 "tool_name": "organize_directory",
                 "arguments": {"path": target_dir, "dry_run": False},
                 "expected_outcome": "Archivos clasificados por categoría y verificados en destino",
                 "idempotent": False,
                 "resource_key": target_dir,
-            })
-        elif any(k in unquoted_low for k in ("analiza esta página", "analiza pagina", "analiza web", "analiza esta web")):
+            }]
+
+        if any(k in f_unq for k in ("analiza esta pagina", "analiza pagina", "analiza web", "analiza esta web")):
             url_m = re.search(r"https?://[^\s'\"]+", goal_text)
             target_url = url_m.group(0) if url_m else "https://example.com"
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Analizar estructura DOM de página web con Playwright",
                 "tool_name": "analyze_web_page",
                 "arguments": {"url": target_url},
                 "expected_outcome": "Título, enlaces y contenido aislados y verificados",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("simula una estrategia", "backtest", "paper trading", "simular trading")):
-            sym = "BTC-USD"
-            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": "s1",
-                "title": f"Analizar mercado e indicadores ({sym})",
-                "tool_name": "analyze_market_ticker",
-                "arguments": {"symbol": sym, "interval": "1d", "range_period": "6mo"},
-                "expected_outcome": "Indicadores técnicos reales calculados",
-                "idempotent": True,
-            })
-            steps.append({
-                "step_id": "s2",
-                "title": f"Ejecutar backtesting de estrategia ({sym})",
-                "tool_name": "backtest_strategy",
-                "arguments": {"symbol": sym, "interval": "1d", "initial_capital": 10000.0},
-                "depends_on": ["s1"],
-                "expected_outcome": "Informe de rentabilidad, drawdown y win-rate",
-                "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("busca información", "genera un informe")):
+            }]
+
+        if any(k in f_unq for k in ("simula una estrategia", "backtest", "paper trading", "simular trading")):
+            sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS)
+            return [
+                {
+                    "step_id": f"{p}1",
+                    "title": f"Analizar mercado e indicadores ({sym})",
+                    "tool_name": "analyze_market_ticker",
+                    "arguments": {"symbol": sym, "interval": "1d", "range_period": "6mo"},
+                    "expected_outcome": "Indicadores técnicos reales calculados",
+                    "idempotent": True,
+                },
+                {
+                    "step_id": f"{p}2",
+                    "title": f"Ejecutar backtesting de estrategia ({sym})",
+                    "tool_name": "backtest_strategy",
+                    "arguments": {"symbol": sym, "interval": "1d", "initial_capital": 10000.0},
+                    "depends_on": [f"{p}1"],
+                    "expected_outcome": "Informe de rentabilidad, drawdown y win-rate",
+                    "idempotent": True,
+                },
+            ]
+
+        if any(k in f_unq for k in ("busca informacion", "genera un informe")):
             m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
             target = m_path.group(1) if m_path else "data/workspace/documents/informe_nova.md"
             doc_req = self._extract_document_request(goal_text)
-            steps.append({
-                "step_id": "s1",
-                "title": "Buscar evidencia en memoria y documentos locales",
-                "tool_name": "search_rag_memory",
-                "arguments": {"query": goal_text},
-                "expected_outcome": "Fuentes locales recuperadas con citas",
-                "idempotent": True,
-            })
             target_ext = Path(target).suffix.lower().lstrip(".")
-            steps.append({
-                "step_id": "s2",
-                "title": "Generar informe completo documentado y verificado",
-                "tool_name": "generate_document",
-                "arguments": {
-                    "topic": doc_req["topic"],
-                    "doc_type": "informe",
-                    "format": target_ext if target_ext in ("md", "txt", "pdf", "docx") else "md",
-                    "citation_style": doc_req["citation_style"],
-                    "output_path": target,
-                    "use_web": True,
+            return [
+                {
+                    "step_id": f"{p}1",
+                    "title": "Buscar evidencia en memoria y documentos locales",
+                    "tool_name": "search_rag_memory",
+                    "arguments": {"query": goal_text},
+                    "expected_outcome": "Fuentes locales recuperadas con citas",
+                    "idempotent": True,
                 },
-                "depends_on": ["s1"],
-                "expected_outcome": "Informe completo guardado y verificado por hash SHA-256",
-                "idempotent": True,
-                "resource_key": target,
-            })
-        elif (
-            any(k in unquoted_low for k in ("abre ", "abrir ", "ábreme ", "abreme ", "muéstrame ", "muestrame "))
-            and not any(v in unquoted_low for v in ("genera ", "crea ", "escribe ", "haz ", "redacta ", "elabora ", "carpeta"))
+                {
+                    "step_id": f"{p}2",
+                    "title": "Generar informe completo documentado y verificado",
+                    "tool_name": "generate_document",
+                    "arguments": {
+                        "topic": doc_req["topic"],
+                        "doc_type": "informe",
+                        "format": target_ext if target_ext in ("md", "txt", "pdf", "docx") else "md",
+                        "citation_style": doc_req["citation_style"],
+                        "output_path": target,
+                        "use_web": True,
+                    },
+                    "depends_on": [f"{p}1"],
+                    "expected_outcome": "Informe completo guardado y verificado por hash SHA-256",
+                    "idempotent": True,
+                    "resource_key": target,
+                },
+            ]
+
+        if (
+            bool(_OPEN_DOC_VERB_RE.search(f_unq))
+            and not bool(_OPEN_DOC_EXCLUDE_RE.search(f_unq))
             and (
-                any(k in unquoted_low for k in ("archivo", "documento", "monografía", "monografia", "artículo", "articulo", "ensayo", "informe", "en txt", "en pdf", "en word", "en docx", "en markdown"))
-                or bool(re.search(r"\.(?:txt|pdf|docx|md)\b", goal_text, flags=re.IGNORECASE))
+                any(
+                    k in f_unq
+                    for k in ("archivo", "documento", "monografia", "articulo", "ensayo", "informe", "en txt", "en pdf", "en word", "en docx", "en markdown")
+                )
+                or bool(_DOC_EXT_RE.search(goal_text))
             )
         ):
             m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
@@ -1349,8 +1629,8 @@ class LocalHeuristicPlannerProvider:
                 if re.search(rf"\b{cand}\b|\.{cand}\b", goal_text.lower()):
                     fmt_hint = "docx" if cand == "word" else ("md" if cand == "markdown" else cand)
                     break
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Abrir documento del workspace ({fmt_hint or 'auto'})",
                 "tool_name": "open_workspace_document",
                 "arguments": {
@@ -1359,14 +1639,13 @@ class LocalHeuristicPlannerProvider:
                 },
                 "expected_outcome": "Documento autorizado encontrado y abierto de forma segura",
                 "idempotent": True,
-            })
-        elif (
+            }]
+
+        if (
             any(
-                k in unquoted_low
+                k in f_unq
                 for k in (
-                    "monografía",
                     "monografia",
-                    "artículo",
                     "articulo",
                     "ensayo",
                     "documento",
@@ -1382,10 +1661,7 @@ class LocalHeuristicPlannerProvider:
                     "normas chicago",
                 )
             )
-            and any(
-                v in unquoted_low
-                for v in ("escribe", "escribir", "genera", "generar", "crea", "crear", "haz", "hacer", "redacta", "redactar", "elabora", "elaborar")
-            )
+            and bool(_GEN_DOC_VERB_RE.search(f_unq))
         ):
             doc_req = self._extract_document_request(goal_text)
             step_args: dict[str, Any] = {
@@ -1399,423 +1675,436 @@ class LocalHeuristicPlannerProvider:
             }
             if doc_req["output_path"]:
                 step_args["output_path"] = doc_req["output_path"]
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Generar {doc_req['doc_type']} completo citado en {', '.join(f.upper() for f in doc_req['formats'])}",
                 "tool_name": "generate_document",
                 "arguments": step_args,
                 "expected_outcome": "Documento académico completo con reglas aprendidas y citas reales verificado en disco",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("errores del sistema", "diagnostica errores", "visor de eventos")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("errores del sistema", "diagnostica errores", "visor de eventos")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Diagnosticar errores recientes del sistema Windows",
                 "tool_name": "diagnose_system_errors",
                 "arguments": {},
                 "expected_outcome": "Lista real de errores y recomendaciones",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("elimina ", "borra ", "borrar ")):
-            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            }]
+
+        if bool(_DELETE_VERB_RE.search(f_unq)):
+            m_path = _QUOTED_CAPTURE_RE.search(goal_text)
             target = m_path.group(1) if m_path else "data/workspace/test.txt"
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Eliminar archivo autorizado (requiere aprobación R2)",
                 "tool_name": "delete_file",
                 "arguments": {"path": target},
                 "expected_outcome": "Archivo eliminado tras aprobación explícita",
                 "idempotent": False,
                 "resource_key": target,
-            })
-        elif any(k in unquoted_low for k in ("crea ", "crear ", "escribe ", "escribir ", "resumen", "archivo")):
-            m_path = re.search(r"['\"]([^'\"]+)['\"]", goal_text)
+            }]
+
+        if bool(_WRITE_FILE_VERB_RE.search(f_unq)):
+            m_path = _QUOTED_CAPTURE_RE.search(goal_text)
             target = m_path.group(1) if m_path else "data/workspace/nota_jarvis.txt"
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Crear o actualizar archivo dentro del sandbox",
                 "tool_name": "write_text_file",
                 "arguments": {"path": target, "content": goal_text},
                 "expected_outcome": "Archivo guardado atómicamente con hash SHA-256 verificado",
                 "idempotent": True,
                 "resource_key": target,
-            })
-        elif any(k in unquoted_low for k in ("inventario del sistema", "software instalado", "programas instalados", "adaptadores de red", "discos y hardware")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        return None
+
+    def _plan_system_and_laptop_control(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(k in f_unq for k in ("inventario del sistema", "software instalado", "programas instalados", "adaptadores de red", "discos y hardware")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Recopilar inventario completo del sistema y hardware",
                 "tool_name": "get_full_system_inventory",
                 "arguments": {"include_software": True},
                 "expected_outcome": "Inventario real de Windows, CPU, GPU, RAM, discos, red y software",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("dónde estoy", "donde estoy", "qué acabo de abrir", "que acabo de abrir", "qué tengo en la pantalla", "que tengo en la pantalla", "contexto digital", "entorno digital")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(
+            k in f_unq
+            for k in ("donde estoy", "que acabo de abrir", "que tengo en la pantalla", "contexto digital", "entorno digital")
+        ):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Consultar contexto digital vivo y pantalla reciente",
                 "tool_name": "get_digital_context",
                 "arguments": {"refresh_vision": True, "include_tabs": True},
                 "expected_outcome": "Ventana activa, pestaña, pantalla fresca y telemetría",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("pausar observación", "pausar observacion", "pausar percepción", "pausar percepcion", "pausa la percepción")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("pausar observacion", "pausar percepcion", "pausa la percepcion")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Pausar servicio de percepción continua",
                 "tool_name": "control_perception_service",
                 "arguments": {"action": "pause"},
                 "expected_outcome": "Percepción continua pausada de inmediato",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("reanudar observación", "reanudar observacion", "reanudar percepción", "reanudar percepcion", "reanuda la percepción")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("reanudar observacion", "reanudar percepcion", "reanuda la percepcion")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Reanudar servicio de percepción continua",
                 "tool_name": "control_perception_service",
                 "arguments": {"action": "resume"},
                 "expected_outcome": "Percepción continua reanudada",
                 "idempotent": True,
-            })
-        elif any(k in non_url_low for k in ("dispositivo android", "emulador android", "estado android")) or bool(
-            re.search(r"\badb\b", non_url_low)
+            }]
+
+        if any(k in f_non for k in ("dispositivo android", "emulador android", "estado android")) or bool(
+            _ADB_WORD_RE.search(f_non)
         ):
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Inspeccionar dispositivos o emuladores Android vía ADB",
                 "tool_name": "android_device_control",
                 "arguments": {"action": "status"},
                 "expected_outcome": "Lista de dispositivos ADB y app activa",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("lee portapapeles", "leer portapapeles", "qué hay en el portapapeles", "que hay en el portapapeles")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("lee portapapeles", "leer portapapeles", "que hay en el portapapeles")):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Leer portapapeles actual de Windows",
                 "tool_name": "manage_clipboard",
                 "arguments": {"action": "read"},
                 "expected_outcome": "Contenido actual del portapapeles",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
-                "evalúa mi laptop",
                 "evalua mi laptop",
-                "evalúa la laptop",
                 "evalua la laptop",
-                "evalúa mi pc",
                 "evalua mi pc",
-                "qué está haciendo mi laptop",
                 "que esta haciendo mi laptop",
-                "qué hace mi laptop",
                 "que hace mi laptop",
                 "ver el consumo",
                 "consumo de mi",
-                "qué consume",
                 "que consume",
                 "rendimiento de mi",
                 "estado de mi laptop",
-                "cómo está mi laptop",
                 "como esta mi laptop",
             )
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Evaluar salud, rendimiento, consumo y apps de la laptop",
                 "tool_name": "evaluate_laptop_health",
                 "arguments": {"include_startup": True},
                 "expected_outcome": "Diagnóstico completo de CPU, RAM, disco, barra de tareas, segundo plano e inicio",
                 "idempotent": True,
-            })
-        elif any(
-            v in unquoted_low
-            for v in ("desactiva ", "desactivar ", "inhabilita ", "inhabilitar ", "detén ", "deten ", "detener ", "cierra ", "cerrar ")
-        ) and (
-            any(k in unquoted_low for k in ("segundo plano", "inicio", "arranque", "aplicaci", "proceso", "app"))
-            or bool(re.search(r"\b(?:cierra|cerrar|det[eé]n|detener|desactiva|desactivar)\s+(?:el\s+|la\s+)?[a-z0-9_.\-]{2,}", unquoted_low))
-        ) and "pestaña" not in unquoted_low and "pestana" not in unquoted_low:
-            m_trg = re.search(
-                r"\b(?:desactiva|desactivar|inhabilita|inhabilitar|det[eé]n|detener|cierra|cerrar)\s+(?:el\s+|la\s+|la\s+app\s+|el\s+proceso\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,35}?)(?=\s+(?:del\s+inicio|en\s+segundo\s+plano|en\s+el\s+inicio|de\s+segundo\s+plano|$))",
-                goal_text,
-                flags=re.IGNORECASE,
+            }]
+
+        if (
+            bool(_CLOSE_APP_VERB_RE.search(f_unq))
+            and (
+                any(k in f_unq for k in ("segundo plano", "inicio", "arranque", "aplicaci", "proceso", "app"))
+                or bool(_CLOSE_APP_TARGET_HINT_RE.search(f_unq))
             )
+            and "pestana" not in f_unq
+        ):
+            m_trg = _CLOSE_APP_EXTRACT_RE.search(goal_text)
             tgt = (m_trg.group(1).strip(" .,:;\"'") if m_trg else "").strip()
-            act = "disable_startup" if any(k in unquoted_low for k in ("inicio", "arranque")) else "close_app"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            act = "disable_startup" if any(k in f_unq for k in ("inicio", "arranque")) else "close_app"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"{'Desactivar al inicio' if act == 'disable_startup' else 'Cerrar proceso/app no crítica'} ({tgt or 'objetivo'})",
                 "tool_name": "manage_background_apps",
                 "arguments": {"action": act, "target": tgt},
                 "expected_outcome": "Aplicación en segundo plano/inicio gestionada de forma segura",
                 "idempotent": False,
-            })
-        elif any(
-            k in unquoted_low
-            for k in ("segundo plano", "aplicaciones de inicio", "programas de inicio", "apps de inicio", "apps al inicio")
-        ):
-            bg_act = "list_startup" if any(k in unquoted_low for k in ("inicio", "arranque")) else "list_background"
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("segundo plano", "aplicaciones de inicio", "programas de inicio", "apps de inicio", "apps al inicio")):
+            bg_act = "list_startup" if any(k in f_unq for k in ("inicio", "arranque")) else "list_background"
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Listar apps ({'de inicio' if bg_act == 'list_startup' else 'en segundo plano'})",
                 "tool_name": "manage_background_apps",
                 "arguments": {"action": bg_act},
                 "expected_outcome": "Lista real de procesos y consumo en RAM/CPU",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("barra de tareas", "taskbar")):
-            is_open_tb = any(v in unquoted_low for v in ("abre", "abrir", "configura", "ajustes"))
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            }]
+
+        if any(k in f_unq for k in ("barra de tareas", "taskbar")):
+            is_open_tb = any(v in f_unq for v in ("abre", "abrir", "configura", "ajustes"))
+            return [{
+                "step_id": f"{p}1",
                 "title": "Abrir ajustes de barra de tareas" if is_open_tb else "Inspeccionar estado de la barra de tareas",
                 "tool_name": "manage_background_apps",
                 "arguments": {"action": "open_panel" if is_open_tb else "taskbar_state", "target": "taskbar" if is_open_tb else ""},
                 "expected_outcome": "Estado real o panel de configuración de la barra de tareas",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
-            for k in (
-                "administrador de tareas",
-                "gestor de tareas",
-                "task manager",
-                "taskmgr",
-                "panel de control",
-                "monitor de recursos",
-                "configuración de windows",
-                "configuracion de windows",
-                "administrador de dispositivos",
-                "información del sistema",
-                "informacion del sistema",
-            )
-        ):
-            panel_q = next(
-                (
-                    k
-                    for k in (
-                        "administrador de tareas",
-                        "gestor de tareas",
-                        "task manager",
-                        "taskmgr",
-                        "panel de control",
-                        "monitor de recursos",
-                        "configuración de windows",
-                        "configuracion de windows",
-                        "administrador de dispositivos",
-                        "información del sistema",
-                        "informacion del sistema",
-                    )
-                    if k in unquoted_low
-                ),
-                "administrador de tareas",
-            )
-            steps.append({
-                "step_id": f"{step_prefix}1",
-                "title": f"Abrir utilidad de Windows ({panel_q})",
+            }]
+
+        panel_match = next((label for key, label in _WINDOWS_PANEL_CANDIDATES if key in f_unq), None)
+        if panel_match is not None:
+            return [{
+                "step_id": f"{p}1",
+                "title": f"Abrir utilidad de Windows ({panel_match})",
                 "tool_name": "manage_background_apps",
-                "arguments": {"action": "open_panel", "target": panel_q},
+                "arguments": {"action": "open_panel", "target": panel_match},
                 "expected_outcome": "Panel o utilidad de Windows abierta en escritorio",
                 "idempotent": False,
-            })
-        elif any(
-            k in non_url_low
-            for k in ("hardware", "estado del sistema", "espacio en disco", "espacio libre", "espacio")
-        ) or bool(re.search(r"\b(?:cpu|ram|disco)\b", non_url_low)):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if (
+            any(
+                k in f_non
+                for k in (
+                    "hardware",
+                    "estado del sistema",
+                    "espacio en disco",
+                    "espacio libre",
+                    "espacio disponible",
+                    "espacio de almacenamiento",
+                    "cuanto espacio",
+                )
+            )
+            or bool(_HW_WORD_RE.search(f_non))
+        ):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Consultar telemetría real de hardware",
                 "tool_name": "get_hardware_telemetry",
                 "arguments": {},
                 "expected_outcome": "Lectura real de CPU, RAM, disco y sensores disponibles",
                 "idempotent": True,
-            })
-        elif any(k in non_url_low for k in ("proyecto", "compila", "pruebas", "pytest", "ruff")):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        is_financial_project = (
+            bool(_VAN_UPPER_RE.search(ctx.unquoted_raw))
+            or bool(_TIR_WORD_RE.search(f_non))
+            or any(k in f_non for k in ("deuda", "flujo de caja", "escenario financiero", "prestamo", "inversion"))
+        )
+        if any(k in f_non for k in ("compila", "pruebas", "pytest", "ruff")) or (
+            "proyecto" in f_non and not is_financial_project
+        ):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Inspeccionar código y ejecutar diagnóstico del proyecto",
                 "tool_name": "run_code_checks",
                 "arguments": {"repo_path": "."},
                 "expected_outcome": "Estado de pruebas y compilación con salida real",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("qué podría pasar", "que podria pasar", "predicción", "prediccion", "escenarios futuros", "simula escenarios")):
-            sym = "BTC-USD"
-            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        return None
+
+    def _plan_trading_and_finance(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        p = ctx.step_prefix
+
+        if any(k in f_unq for k in ("que podria pasar", "prediccion", "escenarios futuros", "simula escenarios")):
+            sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS_WITH_GOLD)
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Simular escenarios futuros y decisión propia ({sym})",
                 "tool_name": "simulate_future_scenarios",
                 "arguments": {"symbol": sym, "horizon_days": 30, "capital_usd": 10000.0},
                 "expected_outcome": "Escenarios Alcista/Base/Bajista, probabilidades y decisión autónoma",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("cambia el gráfico", "cambia gráfico", "cambiar gráfico", "cambia el grafico", "cambia grafico", "cambiar grafico")):
-            sym = "TSLA"
-            for token in ("tesla", "apple", "nvidia", "amazon", "microsoft", "google", "meta", "bitcoin", "btc", "eth", "sol", "oro", "gold", "nvda", "aapl", "tsla", "msft"):
-                if re.search(rf"\b{re.escape(token)}\b", non_url_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("cambia el grafico", "cambia grafico", "cambiar grafico")):
+            sym = self._extract_market_symbol(f_non, default="TSLA", candidates=_CHART_SYMBOLS)
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Cambiar gráfico de trading a {sym}",
                 "tool_name": "switch_trading_chart",
                 "arguments": {"symbol": sym},
                 "expected_outcome": "Gráfico cambiado con cursor visual y captura verificada",
                 "idempotent": False,
-            })
-        elif any(k in unquoted_low for k in ("otra pestaña", "cambia de pestaña", "siguiente pestaña", "pestaña anterior", "otra pestana", "cambia de pestana")):
-            act = "prev" if "anterior" in unquoted_low else "next"
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if any(k in f_unq for k in ("otra pestana", "cambia de pestana", "siguiente pestana", "pestana anterior")):
+            act = "prev" if "anterior" in f_unq else "next"
+            return [{
+                "step_id": f"{p}1",
                 "title": "Cambiar pestaña activa de Google Chrome",
                 "tool_name": "control_chrome_tabs",
                 "arguments": {"action": act},
                 "expected_outcome": "Pestaña cambiada en ventana de Chrome",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
-                "análisis de todo",
                 "analisis de todo",
-                "dónde invertir",
                 "donde invertir",
                 "portafolio",
                 "mejores inversiones",
                 "escanea el mercado",
                 "decisiones financieras",
-                "decisiones de inversión",
                 "decisiones de inversion",
             )
         ):
-            steps.append({
-                "step_id": "s1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Escanear oportunidades globales y asignar portafolio óptimo",
                 "tool_name": "scan_market_opportunities",
                 "arguments": {"capital_usd": 10000.0, "risk_percent": 1.5},
                 "expected_outcome": "Ranking cuantitativo multi-activo y asignación recomendada",
                 "idempotent": True,
-            })
-        elif any(
-            k in non_url_low for k in ("deuda", "flujo de caja", "escenario financiero", "negocio", "préstamo", "prestamo")
-        ) or bool(re.search(r"\b(?:van|tir)\b", non_url_low)):
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        has_financial_van = bool(_VAN_UPPER_RE.search(ctx.unquoted_raw)) or (
+            bool(_VAN_LOWER_RE.search(f_non)) and any(c in f_non for c in _VAN_FINANCIAL_CUES)
+        )
+        if (
+            any(k in f_non for k in ("deuda", "flujo de caja", "escenario financiero", "negocio", "prestamo"))
+            or bool(_TIR_WORD_RE.search(f_non))
+            or has_financial_van
+        ):
+            return [{
+                "step_id": f"{p}1",
                 "title": "Evaluar escenario financiero integral (VAN, TIR y deuda)",
                 "tool_name": "evaluate_financial_scenario",
                 "arguments": {},
                 "expected_outcome": "Decisión financiera objetiva con VAN, TIR y comparativa deuda vs inversión",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("decisión de inversión", "decision de inversion", "decisión financiera", "decision financiera", "toma una decisión", "invertir en", "debo comprar", "conviene comprar")):
-            sym = "BTC-USD"
-            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "GOLD", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", unquoted_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": "s1",
+            }]
+
+        if (
+            any(k in f_unq for k in ("decision de inversion", "decision financiera", "invertir en", "debo comprar", "conviene comprar"))
+            or ("toma una decision" in f_unq and any(c in f_non for c in _INVESTMENT_CONTEXT_CUES))
+        ):
+            sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS_WITH_GOLD)
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Evaluar decisión cuantitativa de inversión ({sym})",
                 "tool_name": "evaluate_investment_decision",
                 "arguments": {"symbol": sym, "capital_usd": 10000.0, "risk_percent": 1.5},
                 "expected_outcome": "Veredicto, puntuación -100..100, entrada, SL y TP",
                 "idempotent": True,
-            })
-        elif (
-            any(k in unquoted_low for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com"))
-            or (
-                any(
-                    v in unquoted_low
-                    for v in (
-                        "abre ", "abrir ", "ábreme ", "abreme ",
-                        "entra ", "ve a ", "ir a ",
-                        "muéstrame ", "muestrame ", "llévame ", "llevame ",
-                    )
-                )
-                and bool(self._extract_web_targets(goal_text))
-            )
-        ):
+            }]
+
+        return None
+
+    def _plan_browser_and_apps(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        has_browser_kw = any(
+            k in f_unq for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")
+        )
+        has_nav_verb = bool(_NAV_VERB_RE.search(f_unq))
+        web_targets = self._extract_web_targets(goal_text) if (has_browser_kw or has_nav_verb) else []
+        if has_browser_kw or (has_nav_verb and bool(web_targets)):
             prof_hint = self._extract_chrome_profile_hint(goal_text)
-            web_targets = self._extract_web_targets(goal_text)
             if not web_targets:
                 if self._has_unresolved_site_intent(goal_text):
-                    return steps
+                    return []
                 web_targets = ["https://www.google.com"]
+            steps: list[dict[str, Any]] = []
             for target_url in web_targets:
                 steps.append({
-                    "step_id": f"{step_prefix}{len(steps) + 1}",
+                    "step_id": f"{p}{len(steps) + 1}",
                     "title": f"Abrir Chrome ({prof_hint or 'perfil actual'}) en {target_url}",
                     "tool_name": "open_browser_url",
                     "arguments": {"url": target_url, "profile_hint": prof_hint},
                     "expected_outcome": "Ventana de Chrome abierta en perfil y URL solicitados",
                     "idempotent": False,
                 })
-        elif any(k in unquoted_low for k in ("analiza ", "cotización", "cotizacion", "precio de")) or bool(
-            re.search(r"\b(?:btc|eth|rsi|macd)\b", non_url_low)
+            return steps
+
+        if (
+            bool(_ANALYZE_VERB_RE.search(f_unq))
+            or any(k in f_unq for k in ("cotizacion", "precio de"))
+            or bool(_MARKET_WORD_RE.search(f_non))
         ):
-            sym = "BTC-USD"
-            for token in ("BTC", "ETH", "SOL", "NVDA", "AAPL", "MSFT", "TSLA", "ORO", "EURUSD", "SP500"):
-                if re.search(rf"\b{re.escape(token.lower())}\b", non_url_low):
-                    sym = token
-                    break
-            steps.append({
-                "step_id": "s1",
+            sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS)
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Analizar mercado en tiempo real ({sym})",
                 "tool_name": "analyze_market_ticker",
                 "arguments": {"symbol": sym, "interval": "1d", "range_period": "3mo"},
                 "expected_outcome": "Indicadores técnicos reales calculados",
                 "idempotent": True,
-            })
-        elif any(k in unquoted_low for k in ("abre ", "abrir ", "ejecuta ", "inicia ", "enfoca ")):
+            }]
+
+        if bool(_OPEN_APP_VERB_RE.search(f_unq)):
             app_name = ""
-            for candidate in ("notepad", "bloc de notas", "calc", "calculadora", "chrome", "edge", "explorer", "explorador", "code", "comet"):
-                if candidate in non_url_low:
-                    app_name = candidate
+            for pat, canonical in _APP_CANDIDATE_PATTERNS:
+                if pat.search(f_non):
+                    app_name = canonical
                     break
             if app_name:
-                steps.append({
-                    "step_id": f"{step_prefix}1",
+                return [{
+                    "step_id": f"{p}1",
                     "title": f"Abrir aplicación permitida ({app_name})",
                     "tool_name": "open_application",
                     "arguments": {"app": app_name},
                     "expected_outcome": "Proceso iniciado y verificado por PID real",
                     "idempotent": False,
-                })
-            else:
-                if re.match(
-                    r"^(?:por\s+favor\s+)?(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta|el\s+directorio|la\s+app|la\s+aplicaci[oó]n|el\s+programa)?\s*$",
-                    goal_text.strip(),
-                    flags=re.IGNORECASE,
-                ):
-                    return steps
-                m_app = re.search(
-                    r"\b(?:abre|abrir|enfoca|inicia|ejecuta)\s+(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+)?|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
-                    goal_text,
-                    flags=re.IGNORECASE,
-                )
-                target_app = (m_app.group(1).strip(" .,:;\"'") if m_app else "").strip()
-                if target_app:
-                    steps.append({
-                        "step_id": f"{step_prefix}1",
-                        "title": f"Abrir o enfocar ({target_app})",
-                        "tool_name": "open_or_focus_app",
-                        "arguments": {"app_name": target_app},
-                        "expected_outcome": "Ventana, carpeta o aplicación abierta en Windows",
-                        "idempotent": False,
-                    })
-                else:
-                    steps.append({
-                        "step_id": f"{step_prefix}1",
-                        "title": "Abrir aplicación permitida (notepad.exe)",
-                        "tool_name": "open_application",
-                        "arguments": {"app": "notepad.exe"},
-                        "expected_outcome": "Proceso iniciado y verificado por PID real",
-                        "idempotent": False,
-                    })
-        elif any(
-            k in unquoted_low
+                }]
+            if re.match(
+                r"^(?:por\s+favor\s+)?(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta|el\s+directorio|la\s+app|la\s+aplicaci[oó]n|el\s+programa)?\s*$",
+                goal_text.strip(),
+                flags=re.IGNORECASE,
+            ):
+                return []
+            m_app = re.search(
+                r"\b(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta)\s+(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+)?|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
+                goal_text,
+                flags=re.IGNORECASE,
+            )
+            target_app = (m_app.group(1).strip(" .,:;\"'") if m_app else "").strip()
+            if target_app:
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Abrir o enfocar ({target_app})",
+                    "tool_name": "open_or_focus_app",
+                    "arguments": {"app_name": target_app},
+                    "expected_outcome": "Ventana, carpeta o aplicación abierta en Windows",
+                    "idempotent": False,
+                }]
+            return [{
+                "step_id": f"{p}1",
+                "title": "Abrir aplicación permitida (notepad.exe)",
+                "tool_name": "open_application",
+                "arguments": {"app": "notepad.exe"},
+                "expected_outcome": "Proceso iniciado y verificado por PID real",
+                "idempotent": False,
+            }]
+
+        return None
+
+    def _plan_search_rag_and_metacognition(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        f_unq = ctx.folded_unquoted
+        f_non = ctx.folded_non_url
+        goal_text = ctx.goal_text
+        p = ctx.step_prefix
+
+        if any(
+            k in f_unq
             for k in (
                 "busca en la web",
                 "busca en internet",
@@ -1834,59 +2123,76 @@ class LocalHeuristicPlannerProvider:
                 goal_text.strip(),
                 flags=re.IGNORECASE,
             ).strip(" ?¿¡!.,")
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": f"Investigar en la web ({(clean_q or goal_text)[:36]})",
                 "tool_name": "web_search",
                 "arguments": {"query": clean_q or goal_text, "max_results": 6},
                 "expected_outcome": "Resultados web en vivo con fuentes verificadas",
                 "idempotent": True,
-            })
-        elif any(k in non_url_low for k in ("memoria", "recuerda", "busca en mis documentos", "informe")) or bool(
-            re.search(r"\brag\b", non_url_low)
+            }]
+
+        if any(k in f_non for k in ("memoria", "recuerda", "busca en mis documentos", "informe")) or bool(
+            _RAG_WORD_RE.search(f_non)
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Buscar evidencia en memoria y documentos indexados",
                 "tool_name": "search_rag_memory",
                 "arguments": {"query": goal_text},
                 "expected_outcome": "Fragmentos recuperados con citas y puntajes reales",
                 "idempotent": True,
-            })
-        elif any(
-            k in unquoted_low
+            }]
+
+        if any(
+            k in f_unq
             for k in (
                 "meta-evalua",
                 "meta evalua",
                 "metaevalua",
                 "capacidad de meta",
-                "qué opinas",
                 "que opinas",
-                "tu opinión",
                 "tu opinion",
-                "opinión propia",
                 "opinion propia",
                 "criterio propio",
                 "dame tu criterio",
-                "toma una decisión",
                 "toma una decision",
-                "qué decidirías",
                 "que decidirias",
-                "qué harías tú",
                 "que harias tu",
                 "tu postura",
             )
         ):
-            steps.append({
-                "step_id": f"{step_prefix}1",
+            return [{
+                "step_id": f"{p}1",
                 "title": "Evaluar consistencia lógica, evidencia y criterio propio",
                 "tool_name": "reflective_meta_evaluate_and_decide",
                 "arguments": {"topic_or_question": goal_text},
                 "expected_outcome": "Opinión razonada, decisión y contrapesos evaluados",
                 "idempotent": True,
-            })
+            }]
 
-        return steps
+        return None
+
+    def _plan_single_clause(self, goal_text: str, *, step_prefix: str = "s") -> list[dict[str, Any]]:
+        """Deterministic intent extraction dispatched through cohesive domain helpers in strict priority order."""
+        ctx = self._build_clause_context(goal_text, step_prefix=step_prefix)
+        for domain_planner in (
+            self._plan_social_and_active_tab,
+            self._plan_hermes_and_subagents,
+            self._plan_cognitive_and_self_improvement,
+            self._plan_evolution_and_learning,
+            self._plan_video_meetings,
+            self._plan_google_flow_anime,
+            self._plan_vision_files_and_documents,
+            self._plan_system_and_laptop_control,
+            self._plan_trading_and_finance,
+            self._plan_browser_and_apps,
+            self._plan_search_rag_and_metacognition,
+        ):
+            matched = domain_planner(ctx)
+            if matched is not None:
+                return matched
+        return []
 
     def generate(
         self,
@@ -2043,7 +2349,7 @@ class GeminiProvider(_LazyHttpClientMixin):
             if self._metrics:
                 self._metrics.record_latency("llm.gemini", elapsed_ms)
             if resp.status_code != 200:
-                return {"ok": False, "status_code": resp.status_code, "error": f"HTTP {resp.status_code}"}
+                return _build_http_error_result(resp)
 
             data = resp.json()
             out_txt = ""
@@ -2148,7 +2454,7 @@ class OpenAICompatibleProvider(_LazyHttpClientMixin):
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if r.status_code != 200:
-                return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}
+                return _build_http_error_result(r)
             data = r.json()
             text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
             parsed = None
@@ -2217,7 +2523,7 @@ class AnthropicProvider(_LazyHttpClientMixin):
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if r.status_code != 200:
-                return {"ok": False, "status_code": r.status_code, "error": f"HTTP {r.status_code}"}
+                return _build_http_error_result(r)
             blocks = r.json().get("content") or []
             text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
             return {"ok": bool(text), "provider": self.name, "model": self.model, "latency_ms": round(elapsed_ms, 2), "text": text}

@@ -7,6 +7,13 @@ from jarvis.core.contracts import OperatingMode, RiskLevel
 from jarvis.core.state import BoundedEventBus, ResourceLockManager
 from jarvis.execution.executor import SafeToolExecutor
 
+_RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.R0: 0,
+    RiskLevel.R1: 1,
+    RiskLevel.R2: 2,
+    RiskLevel.R3: 3,
+}
+
 
 @dataclass(frozen=True)
 class SpecialistSpec:
@@ -212,7 +219,7 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
         role="resource",
         description="Gobernanza de CPU, RAM, batería, procesos y costos de APIs.",
         allowed_tools=frozenset({"get_hardware_telemetry", "list_processes", "supervised_self_improve"}),
-        max_risk=RiskLevel.R0,
+        max_risk=RiskLevel.R1,
     ),
     "knowledge": SpecialistSpec(
         role="knowledge",
@@ -257,6 +264,8 @@ class SupervisorAgent:
         specialists: dict[str, SpecialistSpec] | None = None,
         max_depth: int = 2,
     ) -> None:
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1 or max_depth > 5:
+            raise ValueError("`max_depth` debe ser un entero entre 1 y 5.")
         self.executor = executor
         self.locks = locks
         self.event_bus = event_bus
@@ -287,27 +296,49 @@ class SupervisorAgent:
         depth: int = 1,
         approval_id: str | None = None,
     ):
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+            raise ValueError(f"Profundidad de delegación inválida: {depth} (debe ser un entero >= 1).")
         if depth > self.max_depth:
             raise RecursionError(f"Profundidad máxima de delegación excedida ({depth} > {self.max_depth})")
 
-        spec = self.specialists.get(role)
+        clean_role = (role or "").strip()
+        spec = self.specialists.get(clean_role)
         if spec is None:
             raise KeyError(f"Especialista no registrado: {role}")
 
-        if tool_name not in spec.allowed_tools:
+        clean_tool = (tool_name or "").strip()
+        if not clean_tool or clean_tool == "delegate_subagent_task":
+            raise PermissionError(f"Herramienta no delegable para '{clean_role}': '{tool_name}'.")
+
+        if clean_tool not in spec.allowed_tools:
             raise PermissionError(
-                f"El especialista '{role}' no tiene autorizada la herramienta '{tool_name}'."
+                f"El especialista '{clean_role}' no tiene autorizada la herramienta '{clean_tool}'."
             )
+
+        if not isinstance(arguments, dict):
+            raise ValueError("Los argumentos de delegación deben ser un diccionario.")
+
+        registry = getattr(self.executor, "registry", None)
+        if registry is not None and hasattr(registry, "get_spec"):
+            tool_spec = registry.get_spec(clean_tool)
+            if tool_spec is not None:
+                tool_rank = _RISK_RANK.get(tool_spec.risk_level, 3)
+                max_rank = _RISK_RANK.get(spec.max_risk, 0)
+                if tool_rank > max_rank:
+                    raise PermissionError(
+                        f"La herramienta '{clean_tool}' ({tool_spec.risk_level.value}) excede el riesgo máximo "
+                        f"permitido ({spec.max_risk.value}) para el especialista '{clean_role}'."
+                    )
 
         self.event_bus.publish(
             "agent.delegated",
-            {"role": role, "task_id": task_id, "tool_name": tool_name, "depth": depth},
+            {"role": clean_role, "task_id": task_id, "tool_name": clean_tool, "depth": depth},
         )
         return self.executor.execute_step(
             task_id=task_id,
             step_id=step_id,
             correlation_id=correlation_id,
-            tool_name=tool_name,
+            tool_name=clean_tool,
             arguments=arguments,
             mode=mode,
             approval_id=approval_id,

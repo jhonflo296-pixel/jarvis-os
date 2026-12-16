@@ -23,9 +23,20 @@ def register_batch_tools(
         if len(raw_steps) > 8:
             raw_steps = raw_steps[:8]
 
-        def _run_one(idx: int, item: dict[str, Any]) -> dict[str, Any]:
+        def _run_one(idx: int, item: Any) -> dict[str, Any]:
+            if not isinstance(item, dict):
+                return {
+                    "index": idx,
+                    "label": f"paso_{idx}",
+                    "tool_name": "",
+                    "ok": False,
+                    "verified": False,
+                    "elapsed_ms": 0.0,
+                    "error": "Especificación de paso inválida (se esperaba un objeto JSON).",
+                }
             tname = str(item.get("tool_name") or "").strip()
-            targs = dict(item.get("arguments") or {})
+            raw_args = item.get("arguments")
+            targs = dict(raw_args) if isinstance(raw_args, dict) else {}
             label = str(item.get("label") or tname or f"paso_{idx}")
             if not tname or tname == "execute_parallel_batch":
                 return {
@@ -38,14 +49,29 @@ def register_batch_tools(
                     "error": "Herramienta inválida o recursión bloqueada.",
                 }
             t0 = time.perf_counter()
-            res, pause_status, apr = executor.execute_step(
-                task_id="batch_exec",
-                step_id=f"b{idx}",
-                correlation_id="batch",
-                tool_name=tname,
-                arguments=targs,
-                mode=OperatingMode.OPERATOR,
-            )
+            try:
+                res, pause_status, apr = executor.execute_step(
+                    task_id="batch_exec",
+                    step_id=f"b{idx}",
+                    correlation_id="batch",
+                    tool_name=tname,
+                    arguments=targs,
+                    mode=OperatingMode.OPERATOR,
+                )
+            except Exception as exc:
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                return {
+                    "index": idx,
+                    "label": label,
+                    "tool_name": tname,
+                    "ok": False,
+                    "verified": False,
+                    "elapsed_ms": dur,
+                    "pause_status": None,
+                    "approval_id": None,
+                    "output": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
             dur = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
                 "index": idx,
@@ -63,10 +89,10 @@ def register_batch_tools(
         t_wall0 = time.perf_counter()
         results: list[dict[str, Any]] = []
         if len(raw_steps) == 1:
-            results.append(_run_one(1, dict(raw_steps[0])))
+            results.append(_run_one(1, raw_steps[0]))
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(raw_steps))) as pool:
-                futs = [pool.submit(_run_one, idx, dict(item)) for idx, item in enumerate(raw_steps, start=1)]
+                futs = [pool.submit(_run_one, idx, item) for idx, item in enumerate(raw_steps, start=1)]
                 for f in futs:
                     results.append(f.result())
 

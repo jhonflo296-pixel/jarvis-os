@@ -50,15 +50,34 @@ _FORBIDDEN_NAMES: frozenset[str] = frozenset({
     "globals",
     "locals",
     "vars",
+    "dir",
     "getattr",
     "setattr",
     "delattr",
     "memoryview",
+    "help",
+    "exit",
+    "quit",
+    "builtins",
     "__subclasses__",
     "__builtins__",
     "__globals__",
     "__code__",
     "__closure__",
+    "__class__",
+    "__base__",
+    "__bases__",
+    "__mro__",
+    "__dict__",
+    "__loader__",
+    "__spec__",
+    "__getattribute__",
+    "__setattr__",
+    "__delattr__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__func__",
+    "__self__",
     "security",
     "subprocess",
     "ctypes",
@@ -68,7 +87,55 @@ _FORBIDDEN_NAMES: frozenset[str] = frozenset({
     "os",
     "sys",
     "importlib",
+    "io",
+    "pickle",
+    "marshal",
+    "urllib",
+    "http",
+    "ftplib",
+    "ssl",
+    "multiprocessing",
+    "threading",
+    "signal",
+    "inspect",
+    "gc",
+    "code",
+    "codeop",
+    "pty",
+    "fcntl",
+    "winreg",
+    "msvcrt",
+    "tempfile",
+    "glob",
+    "webbrowser",
+    "asyncio",
 })
+
+_FORBIDDEN_DUNDER_ATTRS: frozenset[str] = frozenset({
+    "__subclasses__",
+    "__globals__",
+    "__builtins__",
+    "__code__",
+    "__closure__",
+    "__dict__",
+    "__mro__",
+    "__class__",
+    "__base__",
+    "__bases__",
+    "__loader__",
+    "__spec__",
+    "__getattribute__",
+    "__setattr__",
+    "__delattr__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__func__",
+    "__self__",
+    "__import__",
+})
+
+_MAX_EVOLVED_SOURCE_CHARS = 65536
+_MAX_EVOLVED_AST_NODES = 5000
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -104,65 +171,128 @@ def _atomic_write_bytes(path: Path, raw: bytes, prefix: str = ".evo_") -> None:
 def validate_evolved_code_ast(source_code: str) -> dict[str, Any]:
     """
     Strict static AST gate for self-evolved Python modules:
-    - Enforces safe standard-library pure-compute imports only
-    - Blocks dynamic code execution, file I/O, OS/network access, and security tampering
-    - Requires `CAPABILITY_META`, `run(args)`, and `self_test()`
+    - Enforces safe standard-library pure-compute imports only (no relative or wildcard imports)
+    - Blocks dynamic code execution, file I/O, OS/network access, dunder sandbox escapes, and security tampering
+    - Blocks top-level side effects (only imports, assignments, classes, and function definitions allowed at top level)
+    - Requires static literal `CAPABILITY_META`, synchronous `run(args)`, and synchronous `self_test()`
     """
     src = (source_code or "").strip()
     if not src:
         return {"ok": False, "errors": ["El código fuente está vacío."], "imports": []}
+    if len(src) > _MAX_EVOLVED_SOURCE_CHARS:
+        return {
+            "ok": False,
+            "errors": [f"El código fuente supera el límite máximo permitido ({_MAX_EVOLVED_SOURCE_CHARS} caracteres)."],
+            "imports": [],
+        }
     try:
         tree = ast.parse(src)
     except SyntaxError as exc:
         return {"ok": False, "errors": [f"Error de sintaxis en línea {exc.lineno}: {exc.msg}"], "imports": []}
 
+    all_nodes = list(ast.walk(tree))
+    if len(all_nodes) > _MAX_EVOLVED_AST_NODES:
+        return {
+            "ok": False,
+            "errors": [f"El árbol AST excede la complejidad máxima permitida ({_MAX_EVOLVED_AST_NODES} nodos)."],
+            "imports": [],
+        }
+
     errors: list[str] = []
     imports: list[str] = []
-    top_funcs: set[str] = set()
-    top_assigns: set[str] = set()
+    top_sync_funcs: dict[str, ast.FunctionDef] = {}
+    top_async_funcs: set[str] = set()
+    top_assigns: dict[str, ast.expr | None] = {}
 
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            top_funcs.add(node.name)
+        if isinstance(node, ast.FunctionDef):
+            top_sync_funcs[node.name] = node
+        elif isinstance(node, ast.AsyncFunctionDef):
+            top_async_funcs.add(node.name)
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name):
-                    top_assigns.add(tgt.id)
+                    top_assigns[tgt.id] = node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            top_assigns.add(node.target.id)
+            top_assigns[node.target.id] = node.value
+        elif isinstance(node, (ast.Import, ast.ImportFrom, ast.ClassDef)):
+            continue
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            # Module docstring is permitted.
+            continue
+        else:
+            errors.append(
+                f"Sentencia de nivel superior no permitida por seguridad AST: '{type(node).__name__}'."
+            )
 
-    for node in ast.walk(tree):
+    for node in all_nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_mod = alias.name.split(".", 1)[0]
                 imports.append(alias.name)
                 if root_mod not in _SAFE_IMPORTS:
                     errors.append(f"Importación bloqueada por seguridad AST: '{alias.name}'")
+                if alias.asname and alias.asname in _FORBIDDEN_NAMES:
+                    errors.append(f"Alias prohibido detectado en AST: '{alias.asname}'")
         elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                errors.append("Importación relativa bloqueada por seguridad AST.")
+                continue
             mod = node.module or ""
             root_mod = mod.split(".", 1)[0]
             imports.append(mod)
             if root_mod not in _SAFE_IMPORTS:
                 errors.append(f"Importación bloqueada por seguridad AST: 'from {mod}'")
+            for alias in node.names:
+                if alias.name == "*":
+                    errors.append(f"Importación comodín ('*') bloqueada por seguridad AST en '{mod}'.")
+                if alias.name in _FORBIDDEN_NAMES or (alias.asname and alias.asname in _FORBIDDEN_NAMES):
+                    errors.append(f"Símbolo importado prohibido detectado en AST: '{alias.name}'")
         elif isinstance(node, ast.Name):
             if node.id in _FORBIDDEN_NAMES:
                 errors.append(f"Símbolo prohibido detectado en AST: '{node.id}'")
+        elif isinstance(node, ast.arg):
+            if node.arg in _FORBIDDEN_NAMES:
+                errors.append(f"Parámetro con nombre prohibido detectado en AST: '{node.arg}'")
         elif isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_NAMES or node.attr.startswith("__") and node.attr in (
-                "__subclasses__",
-                "__globals__",
-                "__builtins__",
-                "__code__",
-                "__dict__",
-                "__mro__",
-            ):
+            if node.attr in _FORBIDDEN_NAMES or node.attr in _FORBIDDEN_DUNDER_ATTRS:
                 errors.append(f"Atributo restringido detectado en AST: '.{node.attr}'")
+        elif isinstance(node, ast.Call):
+            # Block dynamic class construction via 3-arg type(name, bases, dict).
+            if isinstance(node.func, ast.Name) and node.func.id == "type" and len(node.args) >= 2:
+                errors.append("Construcción dinámica de tipos con type(name, bases, dict) bloqueada por seguridad AST.")
 
     for req_fn in ("run", "self_test"):
-        if req_fn not in top_funcs:
+        if req_fn in top_async_funcs:
+            errors.append(f"La función obligatoria '{req_fn}()' debe ser síncrona (`def`), no `async def`.")
+        elif req_fn not in top_sync_funcs:
             errors.append(f"Falta la función obligatoria '{req_fn}()' en el módulo evolucionado.")
+
+    if "run" in top_sync_funcs:
+        run_args = top_sync_funcs["run"].args
+        min_pos = len(run_args.posonlyargs) + len(run_args.args) - len(run_args.defaults)
+        max_pos = len(run_args.posonlyargs) + len(run_args.args)
+        if min_pos > 1 or (run_args.vararg is None and max_pos < 1):
+            errors.append("La firma de 'run(args)' debe aceptar un diccionario opcional `args`.")
+    if "self_test" in top_sync_funcs:
+        st_args = top_sync_funcs["self_test"].args
+        st_min = len(st_args.posonlyargs) + len(st_args.args) - len(st_args.defaults)
+        if st_min > 0:
+            errors.append("La función 'self_test()' no debe requerir argumentos posicionales obligatorios.")
+
     if "CAPABILITY_META" not in top_assigns:
         errors.append("Falta la declaración obligatoria 'CAPABILITY_META = {...}'.")
+    else:
+        meta_val = top_assigns["CAPABILITY_META"]
+        if meta_val is None:
+            errors.append("'CAPABILITY_META' debe inicializarse como diccionario literal.")
+        else:
+            try:
+                parsed_meta = ast.literal_eval(meta_val)
+                if not isinstance(parsed_meta, dict):
+                    errors.append("'CAPABILITY_META' debe ser un diccionario literal estático.")
+            except Exception:
+                errors.append("'CAPABILITY_META' debe ser un diccionario literal estático sin llamadas ejecutables.")
 
     return {"ok": len(errors) == 0, "errors": errors, "imports": sorted(set(imports))}
 
@@ -173,14 +303,17 @@ def verify_evolved_module_isolated(
 ) -> dict[str, Any]:
     """Executes `self_test()` and a dry/sample `run(args)` in an isolated `python -I` subprocess."""
     runner = (
-        "import importlib.util, json, sys\n"
+        "import importlib.util, inspect, json, sys\n"
         "mod_path = sys.argv[1]\n"
         "sample = json.loads(sys.argv[2])\n"
         "spec = importlib.util.spec_from_file_location('jarvis_evo_probe', mod_path)\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
-        "assert bool(mod.self_test()) is True, 'self_test() no devolvió True'\n"
+        "st_out = mod.self_test()\n"
+        "assert not inspect.iscoroutine(st_out), 'self_test() no puede ser corutina'\n"
+        "assert st_out is True, 'self_test() debe devolver True'\n"
         "out = mod.run(sample)\n"
+        "assert not inspect.iscoroutine(out), 'run() no puede ser corutina'\n"
         "assert isinstance(out, dict) and out.get('ok') is True, f'run() inválido: {out}'\n"
         "print(json.dumps({'ok': True, 'meta': getattr(mod, 'CAPABILITY_META', {}), 'sample': out}, ensure_ascii=False))\n"
     )
@@ -244,7 +377,7 @@ def run(args: dict[str, Any] | None = None) -> dict[str, Any]:
         total_p = sum(max(0.0, float(o.get("prob", 0.0))) for o in outs) or 1.0
         emv = sum((max(0.0, float(o.get("prob", 0.0))) / total_p) * float(o.get("payoff", 0.0)) for o in outs)
         var_term = sum((max(0.0, float(o.get("prob", 0.0))) / total_p) * ((float(o.get("payoff", 0.0)) - emv) ** 2) for o in outs)
-        ranked.append({"option": name, "emv": round(emv, 2), "std_dev": round(math.sqrt(var_term), 2)})
+        ranked.append({"option": name, "emv": round(emv, 2), "std_dev": round(math.sqrt(max(0.0, var_term)), 2)})
         if outs:
             for o in outs:
                 max_payoff_by_state.append((max(0.0, float(o.get("prob", 0.0))) / total_p, float(o.get("payoff", 0.0))))
@@ -511,7 +644,10 @@ def run(args: dict[str, Any] | None = None) -> dict[str, Any]:
     p50 = totals[int(0.50 * (sims - 1))]
     p80 = totals[int(0.80 * (sims - 1))]
     p95 = totals[int(0.95 * (sims - 1))]
-    pert_mean = sum((float(t["opt"]) + 4 * float(t["likely"]) + float(t["pess"])) / 6.0 for t in tasks)
+    pert_mean = sum(
+        (float(t.get("opt", 1.0)) + 4.0 * float(t.get("likely", 2.0)) + float(t.get("pess", 3.0))) / 6.0
+        for t in tasks
+    )
     return {
         "ok": True,
         "capability": "monte_carlo_project_estimator",
@@ -736,7 +872,8 @@ class AutonomousEvolutionEngine:
             try:
                 loaded = json.loads(self.manifest_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    loaded.setdefault("modules", {})
+                    raw_mods = loaded.get("modules")
+                    loaded["modules"] = dict(raw_mods) if isinstance(raw_mods, dict) else {}
                     return loaded
             except Exception:
                 pass
@@ -785,13 +922,16 @@ class AutonomousEvolutionEngine:
 
     def load_persisted_modules(self) -> list[str]:
         loaded: list[str] = []
+        base_dir = self.evolved_dir.resolve()
         with self._lock:
             manifest = self._load_manifest()
             for slug, info in list((manifest.get("modules") or {}).items()):
-                mod_path = Path(str(info.get("module_path") or (self.evolved_dir / f"{slug}.py")))
-                if not mod_path.exists():
+                if not isinstance(info, dict):
                     continue
                 try:
+                    mod_path = Path(str(info.get("module_path") or (self.evolved_dir / f"{slug}.py"))).resolve()
+                    if not mod_path.is_relative_to(base_dir) or not mod_path.is_file():
+                        continue
                     raw = mod_path.read_bytes()
                     digest = hashlib.sha256(raw).hexdigest()
                     if info.get("sha256") and digest != info.get("sha256"):
@@ -1095,6 +1235,8 @@ class AutonomousEvolutionEngine:
 
     def invoke(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         clean = (name or "").strip()
+        if not clean:
+            return {"ok": False, "error": "Se requiere el nombre de la habilidad autoevolucionada a invocar."}
         slug = clean[len("evolved_") :] if clean.startswith("evolved_") else _slugify(clean, max_len=42)
         fn = self._loaded_handlers.get(slug) or self._loaded_handlers.get(clean)
         if fn is None:
@@ -1102,7 +1244,11 @@ class AutonomousEvolutionEngine:
             fn = self._loaded_handlers.get(slug) or self._loaded_handlers.get(clean)
         if fn is None:
             return {"ok": False, "error": f"Habilidad autoevolucionada '{name}' no encontrada."}
-        out = fn(arguments or {})
+        safe_args = dict(arguments) if isinstance(arguments, dict) else {}
+        try:
+            out = fn(safe_args)
+        except Exception as exc:
+            return {"ok": False, "error": f"Error al ejecutar habilidad '{slug}': {type(exc).__name__}: {exc}"}
         with self._lock:
             manifest = self._load_manifest()
             if slug in manifest["modules"]:
@@ -1112,6 +1258,8 @@ class AutonomousEvolutionEngine:
 
     def rollback(self, name: str) -> dict[str, Any]:
         clean = (name or "").strip()
+        if not clean:
+            return {"ok": False, "rolled_back": False, "error": "Se requiere el nombre de la habilidad a revertir."}
         slug = clean[len("evolved_") :] if clean.startswith("evolved_") else _slugify(clean, max_len=42)
         with self._lock:
             manifest = self._load_manifest()
@@ -1188,7 +1336,8 @@ def register_self_evolution_tools(
         )
 
     def invoke_handler(args: dict[str, Any]) -> dict[str, Any]:
-        return engine.invoke(str(args.get("name") or ""), dict(args.get("arguments") or {}))
+        raw_args = args.get("arguments")
+        return engine.invoke(str(args.get("name") or ""), dict(raw_args) if isinstance(raw_args, dict) else {})
 
     def verify_invoke(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import math
 import os
 import re
 import subprocess
@@ -152,9 +153,18 @@ def parse_meeting_target(raw_target: str, platform_hint: str = "") -> dict[str, 
         url = "https://meet.google.com/new" if plat == "google_meet" else MEETING_PLATFORMS[plat]["base_url"]
         return {"platform": plat, "url": url, "meeting_code": "new", "join_current_screen": False}
 
-    # Explicit or schemeless URL
+    # Explicit or schemeless URL (rejecting unsafe schemes such as javascript:/file:/data:)
+    raw_scheme = urllib.parse.urlparse(clean).scheme.lower()
+    if raw_scheme in ("javascript", "vbscript", "data", "file"):
+        return {
+            "platform": hinted_plat or "google_meet",
+            "url": "",
+            "meeting_code": "",
+            "join_current_screen": True,
+            "rejected_scheme": raw_scheme,
+        }
     url_candidate = clean
-    if not low.startswith(("http://", "https://")) and "." in clean and " " not in clean:
+    if not low.startswith(("http://", "https://")) and "." in clean and " " not in clean and "://" not in clean:
         url_candidate = f"https://{clean}"
     parsed = urllib.parse.urlparse(url_candidate)
     if parsed.scheme in ("http", "https") and parsed.netloc:
@@ -254,11 +264,143 @@ def focus_hwnd(hwnd: int) -> bool:
 def _scale_xy(x_norm: Any, y_norm: Any, width: int, height: int) -> list[int] | None:
     if x_norm is None or y_norm is None:
         return None
-    xn = max(0, min(1000, int(round(float(x_norm)))))
-    yn = max(0, min(1000, int(round(float(y_norm)))))
-    px = max(2, min(max(10, int(width)) - 2, int(round((xn / 1000.0) * max(10, int(width))))))
-    py = max(2, min(max(10, int(height)) - 2, int(round((yn / 1000.0) * max(10, int(height))))))
+    try:
+        xf = float(x_norm)
+        yf = float(y_norm)
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            return None
+        xn = max(0, min(1000, int(round(xf))))
+        yn = max(0, min(1000, int(round(yf))))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    w = max(10, int(width))
+    h = max(10, int(height))
+    px = max(2, min(w - 2, int(round((xn / 1000.0) * w))))
+    py = max(2, min(h - 2, int(round((yn / 1000.0) * h))))
     return [px, py]
+
+
+def _extract_interaction_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    parts: list[str] = []
+    for step in payload.get("steps") or []:
+        if isinstance(step, dict) and step.get("type") == "model_output":
+            for c in step.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "text":
+                    parts.append(str(c.get("text") or ""))
+    return "".join(parts)
+
+
+def _safe_lobby_wait(val: Any, default: float = 3.0) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return min(6.0, max(0.5, num))
+
+
+def _configure_lobby_and_join(
+    *,
+    lobby: dict[str, Any],
+    platform: str,
+    mute_mic: bool,
+    disable_cam: bool,
+    guest_name: str,
+    auto_click: bool,
+    dry_run: bool,
+    event_bus: Any,
+    emit_cursor: Any,
+) -> tuple[str, list[str]]:
+    actions_taken: list[str] = []
+    shortcuts = MEETING_SHORTCUTS.get(platform, {})
+
+    if (lobby.get("mic_is_on") is True and mute_mic) or (lobby.get("mic_is_on") is False and not mute_mic):
+        if not dry_run:
+            if lobby.get("mic_xy"):
+                perform_click_at(lobby["mic_xy"][0], lobby["mic_xy"][1], event_bus=event_bus, label="Micrófono")
+            elif "toggle_mic" in shortcuts:
+                send_vk_combo(shortcuts["toggle_mic"])
+            time.sleep(0.1)
+        actions_taken.append("mic_muted" if mute_mic else "mic_unmuted")
+
+    if (lobby.get("cam_is_on") is True and disable_cam) or (lobby.get("cam_is_on") is False and not disable_cam):
+        if not dry_run:
+            if lobby.get("cam_xy"):
+                perform_click_at(lobby["cam_xy"][0], lobby["cam_xy"][1], event_bus=event_bus, label="Cámara")
+            elif "toggle_cam" in shortcuts:
+                send_vk_combo(shortcuts["toggle_cam"])
+            time.sleep(0.1)
+        actions_taken.append("cam_disabled" if disable_cam else "cam_enabled")
+
+    if guest_name and lobby.get("name_box_xy"):
+        if not dry_run:
+            perform_click_at(lobby["name_box_xy"][0], lobby["name_box_xy"][1], event_bus=event_bus, label="Nombre")
+            time.sleep(0.08)
+            send_vk_combo("ctrl+a")
+            send_unicode_text(guest_name)
+        actions_taken.append("guest_name_filled")
+
+    meeting_status = "lobby_opened"
+    if lobby.get("already_in_call"):
+        meeting_status = "joined"
+    elif auto_click and lobby.get("join_found") and lobby.get("join_xy"):
+        jx, jy = lobby["join_xy"]
+        emit_cursor("click", xy=[jx, jy], label=lobby.get("join_label") or "Unirse")
+        if not dry_run:
+            perform_click_at(jx, jy, event_bus=event_bus, label=lobby.get("join_label") or "Unirse")
+        jlow = (lobby.get("join_label") or "").lower()
+        meeting_status = "asked_to_join" if ("solicitar" in jlow or "ask" in jlow or "request" in jlow) else "joined"
+        actions_taken.append(f"clicked:{lobby.get('join_label') or 'join'}")
+
+    return meeting_status, actions_taken
+
+
+def _summarize_meeting_with_vision(
+    capture_service: ScreenCaptureService,
+    *,
+    api_key: str,
+    platform: str,
+    title: str,
+    focus_topic: str,
+) -> str:
+    if not api_key:
+        return ""
+    cap_fn = getattr(capture_service, "capture_stream_jpeg", None)
+    cap = cap_fn(1280, 720, 68) if callable(cap_fn) else capture_service.capture_screen(with_local_ocr=False)
+    jpeg = cap.get("jpeg_bytes") if isinstance(cap, dict) else None
+    if not (isinstance(cap, dict) and cap.get("ok") and isinstance(jpeg, bytes) and jpeg):
+        return ""
+    b64 = base64.b64encode(jpeg).decode("ascii")
+    try:
+        resp = _MEETING_HTTP.post(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": "gemini-3.1-flash-lite",
+                "store": False,
+                "input": [{
+                    "type": "user_input",
+                    "content": [
+                        {"type": "image", "data": b64, "mime_type": "image/jpeg"},
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Reunión activa ({platform}: '{title}'). Resume en español participantes visibles, "
+                                f"subtítulos/diapositivas y acuerdos clave. {('Enfoque: ' + focus_topic) if focus_topic else ''}"
+                            ),
+                        },
+                    ],
+                }],
+            },
+        )
+        if resp.status_code == 200:
+            return _extract_interaction_text(resp.json())
+    except Exception:
+        pass
+    return ""
 
 
 def inspect_and_ground_meeting_lobby(
@@ -308,14 +450,12 @@ def inspect_and_ground_meeting_lobby(
             )
             if resp.status_code != 200:
                 return {"ok": False, "blocked_by_captcha_or_login": False, "join_found": False, "error": f"HTTP {resp.status_code}"}
-            txt = ""
-            for step in resp.json().get("steps") or []:
-                if step.get("type") == "model_output":
-                    for c in step.get("content") or []:
-                        if c.get("type") == "text":
-                            txt += c.get("text", "")
+            txt = _extract_interaction_text(resp.json())
             m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
-            raw = json.loads(m.group(0) if m else txt)
+            parsed_raw = json.loads(m.group(0) if m else txt)
+            if not isinstance(parsed_raw, dict):
+                return {"ok": False, "blocked_by_captcha_or_login": False, "join_found": False, "error": "InvalidLobbyJson"}
+            raw = parsed_raw
         except Exception as exc:
             return {"ok": False, "blocked_by_captcha_or_login": False, "join_found": False, "error": type(exc).__name__}
 
@@ -366,12 +506,19 @@ def register_meeting_tools(
         disable_cam = bool(args.get("disable_cam_on_join", True))
         auto_click = bool(args.get("auto_click_join", True))
         guest_name = str(args.get("guest_name") or "").strip()
-        lobby_wait_s = min(6.0, max(0.5, float(args.get("lobby_wait_s", 3.0))))
+        lobby_wait_s = _safe_lobby_wait(args.get("lobby_wait_s", 3.0))
         dry_run = bool(args.get("dry_run", False))
         lobby_ov = args.get("lobby_override")
         cdp_ov = args.get("cdp_override")
 
         target = parse_meeting_target(raw_link, platform_hint)
+        if target.get("rejected_scheme"):
+            return {
+                "ok": False,
+                "meeting_status": "invalid_url_scheme",
+                "platform": target["platform"],
+                "error": f"Esquema de URL no permitido para videollamadas: '{target['rejected_scheme']}'.",
+            }
         platform = target["platform"]
         url = target["url"]
 
@@ -404,111 +551,82 @@ def register_meeting_tools(
             if resolved:
                 prof_dir, prof_label = resolved
 
-        if not target["join_current_screen"] and url and not dry_run:
-            if not CHROME_EXE.exists():
-                raise FileNotFoundError("Google Chrome no está instalado en la ruta esperada.")
-            cmd = [str(CHROME_EXE)]
-            if prof_dir:
-                cmd.append(f"--profile-directory={prof_dir}")
-            cmd.append(url)
-            subprocess.Popen(cmd, shell=False)
-            deadline = time.monotonic() + lobby_wait_s
-            while time.monotonic() < deadline:
-                time.sleep(0.35)
-                if detect_active_meeting_window().get("found"):
-                    break
-            focus_chrome_foreground()
+        try:
+            if not target["join_current_screen"] and url and not dry_run:
+                if not CHROME_EXE.exists():
+                    raise FileNotFoundError("Google Chrome no está instalado en la ruta esperada.")
+                cmd = [str(CHROME_EXE)]
+                if prof_dir:
+                    cmd.append(f"--profile-directory={prof_dir}")
+                cmd.append(url)
+                subprocess.Popen(cmd, shell=False)
+                deadline = time.monotonic() + lobby_wait_s
+                while time.monotonic() < deadline:
+                    time.sleep(0.35)
+                    if detect_active_meeting_window().get("found"):
+                        break
+                focus_chrome_foreground()
 
-        api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-        if dry_run and lobby_ov is not None:
-            cap = {"ok": True, "jpeg_bytes": b"", "width": 1920, "height": 1080}
-        else:
-            cap = capture_service.capture_screen(with_local_ocr=False)
-            if not cap.get("ok"):
+            api_key = secrets.get_secret("GEMINI_API_KEY") or ""
+            if dry_run and lobby_ov is not None:
+                cap = {"ok": True, "jpeg_bytes": b"", "width": 1920, "height": 1080}
+            else:
+                cap = capture_service.capture_screen(with_local_ocr=False)
+                if not cap.get("ok"):
+                    return {
+                        "ok": False,
+                        "meeting_status": "screen_blocked",
+                        "platform": platform,
+                        "url": url,
+                        "reason": cap.get("reason", "No se pudo capturar pantalla para revisar la antesala."),
+                    }
+
+            lobby = inspect_and_ground_meeting_lobby(
+                cap.get("jpeg_bytes") or b"",
+                int(cap.get("width") or 1920),
+                int(cap.get("height") or 1080),
+                api_key=api_key,
+                platform=platform,
+                lobby_override=lobby_ov,
+            )
+
+            if lobby.get("blocked_by_captcha_or_login"):
                 return {
                     "ok": False,
-                    "meeting_status": "screen_blocked",
+                    "blocked_by_auth_or_captcha": True,
+                    "meeting_status": "blocked_by_auth_or_captcha",
                     "platform": platform,
                     "url": url,
-                    "reason": cap.get("reason", "No se pudo capturar pantalla para revisar la antesala."),
+                    "reason": lobby.get("block_reason") or "Se detectó inicio de sesión o verificación CAPTCHA en pantalla.",
                 }
 
-        lobby = inspect_and_ground_meeting_lobby(
-            cap.get("jpeg_bytes") or b"",
-            int(cap.get("width") or 1920),
-            int(cap.get("height") or 1080),
-            api_key=api_key,
-            platform=platform,
-            lobby_override=lobby_ov,
-        )
+            meeting_status, actions_taken = _configure_lobby_and_join(
+                lobby=lobby,
+                platform=platform,
+                mute_mic=mute_mic,
+                disable_cam=disable_cam,
+                guest_name=guest_name,
+                auto_click=auto_click,
+                dry_run=dry_run,
+                event_bus=event_bus,
+                emit_cursor=_emit_cursor,
+            )
 
-        if lobby.get("blocked_by_captcha_or_login"):
-            _emit_cursor("idle", label="")
             return {
-                "ok": False,
-                "blocked_by_auth_or_captcha": True,
-                "meeting_status": "blocked_by_auth_or_captcha",
+                "ok": True,
+                "meeting_status": meeting_status,
                 "platform": platform,
                 "url": url,
-                "reason": lobby.get("block_reason") or "Se detectó inicio de sesión o verificación CAPTCHA en pantalla.",
+                "meeting_code": target["meeting_code"],
+                "profile_directory": prof_dir or "default",
+                "profile_label": prof_label,
+                "mic_muted": mute_mic,
+                "cam_disabled": disable_cam,
+                "actions_taken": actions_taken,
+                "dry_run": dry_run,
             }
-
-        actions_taken: list[str] = []
-        shortcuts = MEETING_SHORTCUTS.get(platform, {})
-
-        # Configure mic & camera before joining
-        if lobby.get("mic_is_on") is True and mute_mic or lobby.get("mic_is_on") is False and not mute_mic:
-            if not dry_run:
-                if lobby.get("mic_xy"):
-                    perform_click_at(lobby["mic_xy"][0], lobby["mic_xy"][1], event_bus=event_bus, label="Micrófono")
-                elif "toggle_mic" in shortcuts:
-                    send_vk_combo(shortcuts["toggle_mic"])
-                time.sleep(0.1)
-            actions_taken.append("mic_muted" if mute_mic else "mic_unmuted")
-
-        if lobby.get("cam_is_on") is True and disable_cam or lobby.get("cam_is_on") is False and not disable_cam:
-            if not dry_run:
-                if lobby.get("cam_xy"):
-                    perform_click_at(lobby["cam_xy"][0], lobby["cam_xy"][1], event_bus=event_bus, label="Cámara")
-                elif "toggle_cam" in shortcuts:
-                    send_vk_combo(shortcuts["toggle_cam"])
-                time.sleep(0.1)
-            actions_taken.append("cam_disabled" if disable_cam else "cam_enabled")
-
-        if guest_name and lobby.get("name_box_xy"):
-            if not dry_run:
-                perform_click_at(lobby["name_box_xy"][0], lobby["name_box_xy"][1], event_bus=event_bus, label="Nombre")
-                time.sleep(0.08)
-                send_vk_combo("ctrl+a")
-                send_unicode_text(guest_name)
-            actions_taken.append("guest_name_filled")
-
-        meeting_status = "lobby_opened"
-        if lobby.get("already_in_call"):
-            meeting_status = "joined"
-        elif auto_click and lobby.get("join_found") and lobby.get("join_xy"):
-            jx, jy = lobby["join_xy"]
-            _emit_cursor("click", xy=[jx, jy], label=lobby.get("join_label") or "Unirse")
-            if not dry_run:
-                perform_click_at(jx, jy, event_bus=event_bus, label=lobby.get("join_label") or "Unirse")
-            jlow = (lobby.get("join_label") or "").lower()
-            meeting_status = "asked_to_join" if ("solicitar" in jlow or "ask" in jlow or "request" in jlow) else "joined"
-            actions_taken.append(f"clicked:{lobby.get('join_label') or 'join'}")
-
-        _emit_cursor("idle", label="")
-        return {
-            "ok": True,
-            "meeting_status": meeting_status,
-            "platform": platform,
-            "url": url,
-            "meeting_code": target["meeting_code"],
-            "profile_directory": prof_dir or "default",
-            "profile_label": prof_label,
-            "mic_muted": mute_mic,
-            "cam_disabled": disable_cam,
-            "actions_taken": actions_taken,
-            "dry_run": dry_run,
-        }
+        finally:
+            _emit_cursor("idle", label="")
 
     def verify_join(_args: dict[str, Any], out: Any) -> VerificationResult:
         if not isinstance(out, dict):
@@ -627,43 +745,13 @@ def register_meeting_tools(
         title = detected.get("title") or get_foreground_window_title()
 
         api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-        summary_text = ""
-        if api_key:
-            cap_fn = getattr(capture_service, "capture_stream_jpeg", None)
-            cap = cap_fn(1280, 720, 68) if callable(cap_fn) else capture_service.capture_screen(with_local_ocr=False)
-            jpeg = cap.get("jpeg_bytes") if isinstance(cap, dict) else None
-            if cap.get("ok") and isinstance(jpeg, bytes):
-                b64 = base64.b64encode(jpeg).decode("ascii")
-                try:
-                    resp = _MEETING_HTTP.post(
-                        "https://generativelanguage.googleapis.com/v1/interactions",
-                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                        json={
-                            "model": "gemini-3.1-flash-lite",
-                            "store": False,
-                            "input": [{
-                                "type": "user_input",
-                                "content": [
-                                    {"type": "image", "data": b64, "mime_type": "image/jpeg"},
-                                    {
-                                        "type": "text",
-                                        "text": (
-                                            f"Reunión activa ({platform}: '{title}'). Resume en español participantes visibles, "
-                                            f"subtítulos/diapositivas y acuerdos clave. {('Enfoque: ' + focus_topic) if focus_topic else ''}"
-                                        ),
-                                    },
-                                ],
-                            }],
-                        },
-                    )
-                    if resp.status_code == 200:
-                        for step in resp.json().get("steps") or []:
-                            if step.get("type") == "model_output":
-                                for c in step.get("content") or []:
-                                    if c.get("type") == "text":
-                                        summary_text += c.get("text", "")
-                except Exception:
-                    pass
+        summary_text = _summarize_meeting_with_vision(
+            capture_service,
+            api_key=api_key,
+            platform=platform,
+            title=title,
+            focus_topic=focus_topic,
+        )
 
         if not summary_text.strip():
             cap_ocr = capture_service.capture_screen(with_local_ocr=True)

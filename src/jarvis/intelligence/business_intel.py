@@ -23,14 +23,29 @@ def _benford_expected(d: int) -> float:
     return math.log10(1.0 + (1.0 / d))
 
 
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def detect_fraud_and_anomalies(amounts: list[float]) -> dict[str, Any]:
     """Analyzes financial amounts with Benford's Law First-Digit Chi-Square + Robust MAD Z-score outliers."""
     import numpy as np
 
-    clean = [abs(float(x)) for x in amounts if isinstance(x, (int, float)) and abs(float(x)) > 0.0]
+    raw_items = amounts if isinstance(amounts, (list, tuple)) else []
+    clean: list[float] = []
+    for x in raw_items:
+        fx = _finite_float(x)
+        if fx is not None and abs(fx) > 0.0:
+            clean.append(abs(fx))
     n = len(clean)
     if n < 8:
-        return {"ok": False, "error": "Se requieren al menos 8 importes positivos para auditoría de fraude Benford/MAD."}
+        return {"ok": False, "error": "Se requieren al menos 8 importes positivos finitos para auditoría de fraude Benford/MAD."}
 
     arr = np.asarray(clean, dtype=np.float64)
     med = float(np.median(arr))
@@ -76,10 +91,17 @@ def forecast_demand_holt(series: list[float], horizon_periods: int = 6) -> dict[
     """Double Exponential Smoothing (Holt level+trend) with RMSE backtest and 90% forecast intervals."""
     import numpy as np
 
-    if len(series) < 6:
-        return {"ok": False, "error": "Se requieren al menos 6 periodos históricos para pronóstico de demanda."}
+    raw_series = series if isinstance(series, (list, tuple)) else []
+    clean_series: list[float] = []
+    for v in raw_series:
+        fv = _finite_float(v)
+        if fv is None:
+            return {"ok": False, "error": "La serie de demanda contiene valores no numéricos o no finitos."}
+        clean_series.append(fv)
+    if len(clean_series) < 6:
+        return {"ok": False, "error": "Se requieren al menos 6 periodos históricos válidos para pronóstico de demanda."}
 
-    y = np.asarray(series, dtype=np.float64)
+    y = np.asarray(clean_series, dtype=np.float64)
     alpha, beta = 0.45, 0.25
     level = float(y[0])
     trend = float(y[1] - y[0])
@@ -95,7 +117,10 @@ def forecast_demand_holt(series: list[float], horizon_periods: int = 6) -> dict[
         fitted.append(pred)
 
     rmse = float(np.sqrt(np.mean(np.square(errors)))) if errors else 0.0
-    h = max(1, min(36, int(horizon_periods)))
+    try:
+        h = max(1, min(36, int(horizon_periods)))
+    except (TypeError, ValueError):
+        h = 6
     forecasts: list[dict[str, float]] = []
     for step in range(1, h + 1):
         pt = level + step * trend
@@ -119,13 +144,15 @@ def forecast_demand_holt(series: list[float], horizon_periods: int = 6) -> dict[
 
 
 def analyze_market_sentiment(texts: list[str]) -> dict[str, Any]:
-    if not texts:
-        return {"ok": False, "error": "Se requieren textos o titulares para analizar sentimiento."}
+    raw_texts = [texts] if isinstance(texts, str) else (texts if isinstance(texts, (list, tuple)) else [])
+    clean_texts = [str(t).strip() for t in raw_texts if t is not None and str(t).strip()]
+    if not clean_texts:
+        return {"ok": False, "error": "Se requieren textos o titulares no vacíos para analizar sentimiento."}
     scores: list[float] = []
     pos_hits: list[str] = []
     neg_hits: list[str] = []
-    for txt in texts:
-        toks = re.findall(r"[a-záéíóúñ]+", str(txt).lower())
+    for txt in clean_texts:
+        toks = re.findall(r"[a-záéíóúñ]+", txt.lower())
         p = [t for t in toks if t in _POS_SENTIMENT]
         n = [t for t in toks if t in _NEG_SENTIMENT]
         pos_hits.extend(p)
@@ -137,7 +164,7 @@ def analyze_market_sentiment(texts: list[str]) -> dict[str, Any]:
     return {
         "ok": True,
         "mode": "sentiment",
-        "items_analyzed": len(texts),
+        "items_analyzed": len(clean_texts),
         "sentiment_score": avg,
         "regime": regime,
         "positive_signals": sorted(set(pos_hits))[:10],
@@ -146,17 +173,23 @@ def analyze_market_sentiment(texts: list[str]) -> dict[str, Any]:
 
 
 def analyze_competitors_bi(competitors: list[dict[str, Any]]) -> dict[str, Any]:
-    if not competitors:
-        return {"ok": False, "error": "Se requiere lista de competidores con métricas (`name`, `price_score`, `quality`, `growth`, `moat`, `risk`)."}
+    valid_comps = [c for c in (competitors if isinstance(competitors, list) else []) if isinstance(c, dict)]
+    if not valid_comps:
+        return {"ok": False, "error": "Se requiere lista de competidores válidos con métricas (`name`, `price_score`, `quality`, `growth`, `moat`, `risk`)."}
     ranked: list[dict[str, Any]] = []
-    for comp in competitors:
-        name = str(comp.get("name") or "Competidor")
+    for idx, comp in enumerate(valid_comps, start=1):
+        name = str(comp.get("name") or f"Competidor {idx}").strip() or f"Competidor {idx}"
+        q = _finite_float(comp.get("quality", 5))
+        g = _finite_float(comp.get("growth", 5))
+        m = _finite_float(comp.get("moat", 5))
+        p = _finite_float(comp.get("price_score", 5))
+        r = _finite_float(comp.get("risk", 2))
         score = (
-            float(comp.get("quality", 5)) * 0.30
-            + float(comp.get("growth", 5)) * 0.25
-            + float(comp.get("moat", 5)) * 0.25
-            + float(comp.get("price_score", 5)) * 0.20
-            - float(comp.get("risk", 2)) * 0.15
+            (5.0 if q is None else q) * 0.30
+            + (5.0 if g is None else g) * 0.25
+            + (5.0 if m is None else m) * 0.25
+            + (5.0 if p is None else p) * 0.20
+            - (2.0 if r is None else r) * 0.15
         )
         ranked.append({"name": name, "bi_score": round(score, 2), "metrics": comp})
     ranked.sort(key=lambda x: x["bi_score"], reverse=True)
@@ -172,27 +205,36 @@ def register_business_intel_tool(registry: InMemoryToolRegistry, *, sandbox: Pat
     def bi_handler(args: dict[str, Any]) -> dict[str, Any]:
         mode = str(args.get("mode") or "fraud_detection").strip().lower()
         if mode == "fraud_detection":
-            amounts = list(args.get("amounts") or [])
+            raw_amts = args.get("amounts")
+            amounts = list(raw_amts) if isinstance(raw_amts, (list, tuple)) else []
             raw_file = str(args.get("file_path") or "").strip()
             col = str(args.get("amount_column") or "amount").strip()
             if not amounts and raw_file:
                 safe_p = sandbox.validate(raw_file)
+                if not safe_p.is_file():
+                    return {"ok": False, "mode": "fraud_detection", "error": f"No existe el archivo CSV: '{safe_p}'."}
                 with safe_p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                     for row in csv.DictReader(fh):
-                        try:
-                            amounts.append(float(row.get(col) or 0.0))
-                        except Exception:
-                            pass
+                        val = _finite_float(row.get(col))
+                        if val is not None:
+                            amounts.append(val)
             return detect_fraud_and_anomalies(amounts)
         if mode == "demand_forecast":
-            return forecast_demand_holt(
-                series=[float(x) for x in (args.get("series") or [])],
-                horizon_periods=int(args.get("horizon_periods") or 6),
-            )
+            raw_ser = args.get("series")
+            if not isinstance(raw_ser, (list, tuple)):
+                return {"ok": False, "mode": "demand_forecast", "error": "Se requiere una lista numérica en 'series'."}
+            try:
+                horizon_v = int(args.get("horizon_periods") or 6)
+            except (TypeError, ValueError):
+                horizon_v = 6
+            return forecast_demand_holt(series=list(raw_ser), horizon_periods=horizon_v)
         if mode == "sentiment":
-            return analyze_market_sentiment([str(x) for x in (args.get("texts") or [])])
+            raw_t = args.get("texts")
+            texts_in = [raw_t] if isinstance(raw_t, str) else (list(raw_t) if isinstance(raw_t, (list, tuple)) else [])
+            return analyze_market_sentiment(texts_in)
         if mode == "competitor_bi":
-            return analyze_competitors_bi(list(args.get("competitors") or []))
+            raw_c = args.get("competitors")
+            return analyze_competitors_bi(list(raw_c) if isinstance(raw_c, list) else [])
         return {"ok": False, "error": f"Modo de inteligencia comercial no soportado: {mode}"}
 
     def verify_bi(_args: dict[str, Any], out: Any) -> VerificationResult:

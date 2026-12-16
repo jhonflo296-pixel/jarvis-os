@@ -30,6 +30,16 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 class AdaptivePolicyLearner:
     """
     JARVIS v4.0 Adaptive Learning Engine:
@@ -54,9 +64,9 @@ class AdaptivePolicyLearner:
             try:
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    loaded.setdefault("bandits", {})
-                    loaded.setdefault("few_shot_rules", [])
-                    loaded.setdefault("error_lessons", [])
+                    loaded["bandits"] = dict(loaded["bandits"]) if isinstance(loaded.get("bandits"), dict) else {}
+                    loaded["few_shot_rules"] = [r for r in loaded["few_shot_rules"] if isinstance(r, dict)] if isinstance(loaded.get("few_shot_rules"), list) else []
+                    loaded["error_lessons"] = [e for e in loaded["error_lessons"] if isinstance(e, dict)] if isinstance(loaded.get("error_lessons"), list) else []
                     self._state = loaded
                     return self._state
             except Exception:
@@ -65,9 +75,12 @@ class AdaptivePolicyLearner:
         return self._state
 
     def record_reward(self, *, domain: str, strategy: str, reward: float) -> dict[str, Any]:
-        dom = (domain or "general").strip().lower()
-        strat = redact_secrets((strategy or "default").strip())
-        rew = max(-1.0, min(1.0, float(reward)))
+        raw_rew = _safe_finite_float(reward)
+        if raw_rew is None:
+            return {"ok": False, "action": "record_reward", "error": "La recompensa debe ser un número finito válido."}
+        dom = (domain or "general").strip().lower() or "general"
+        strat = redact_secrets((strategy or "default").strip()) or "default"
+        rew = max(-1.0, min(1.0, raw_rew))
         with self._lock:
             st = self._ensure_state()
             dom_map = st["bandits"].setdefault(dom, {"total_pulls": 0, "arms": {}})
@@ -99,7 +112,17 @@ class AdaptivePolicyLearner:
             arms = dom_map.get("arms") or {}
             err_sigs = [str(e.get("error_signature") or "").lower() for e in st.get("error_lessons", [])]
 
-        pool = [c.strip() for c in (candidates or []) if c.strip()] or list(arms.keys()) or ["fast_path", "parallel_dag", "deep_causal"]
+        raw_cands = [candidates] if isinstance(candidates, str) else (candidates if isinstance(candidates, (list, tuple)) else [])
+        cleaned_cands: list[str] = []
+        seen_cands: set[str] = set()
+        for c in raw_cands:
+            if c is None:
+                continue
+            sc = str(c).strip()
+            if sc and sc not in seen_cands:
+                seen_cands.add(sc)
+                cleaned_cands.append(sc)
+        pool = cleaned_cands or list(arms.keys()) or ["fast_path", "parallel_dag", "deep_causal"]
         total_pulls = max(1, int(dom_map.get("total_pulls", 0)))
         scored: list[tuple[float, str, dict[str, Any]]] = []
         for strat in pool:
@@ -131,27 +154,44 @@ class AdaptivePolicyLearner:
         rule_name: str = "few_shot_rule",
         query_input: Any = None,
     ) -> dict[str, Any]:
-        if len(examples) < 2:
-            return {"ok": False, "error": "Se requieren al menos 2 ejemplos `{input, output}` para inducir una regla few-shot."}
-        pairs = [(ex.get("input"), ex.get("output")) for ex in examples]
+        valid_examples = [
+            ex for ex in (examples if isinstance(examples, list) else [])
+            if isinstance(ex, dict) and "input" in ex and "output" in ex
+        ]
+        if len(valid_examples) < 2:
+            return {"ok": False, "error": "Se requieren al menos 2 ejemplos `{input, output}` válidos para inducir una regla few-shot."}
+        pairs = [(ex.get("input"), ex.get("output")) for ex in valid_examples]
         rule_type = "mapping"
         details: dict[str, Any] = {}
         prediction = None
 
         # 1. Numeric affine rule detection (y = a*x + b)
-        try:
-            nums = [(float(x), float(y)) for x, y in pairs]
-            dx = nums[1][0] - nums[0][0]
-            if abs(dx) > 1e-9:
-                slope = (nums[1][1] - nums[0][1]) / dx
-                intercept = nums[0][1] - slope * nums[0][0]
-                if all(abs((slope * x + intercept) - y) < 1e-3 for x, y in nums):
+        nums: list[tuple[float, float]] = []
+        all_numeric = True
+        for x_raw, y_raw in pairs:
+            xf = _safe_finite_float(x_raw)
+            yf = _safe_finite_float(y_raw)
+            if xf is None or yf is None:
+                all_numeric = False
+                break
+            nums.append((xf, yf))
+        if all_numeric and len(nums) >= 2:
+            anchor = nums[0]
+            partner = next((pt for pt in nums[1:] if abs(pt[0] - anchor[0]) > 1e-9), None)
+            if partner is not None:
+                slope = (partner[1] - anchor[1]) / (partner[0] - anchor[0])
+                intercept = anchor[1] - slope * anchor[0]
+                if math.isfinite(slope) and math.isfinite(intercept) and all(
+                    abs((slope * x + intercept) - y) < 1e-3 for x, y in nums
+                ):
                     rule_type = "linear_numeric"
                     details = {"slope": round(slope, 6), "intercept": round(intercept, 6)}
                     if query_input is not None:
-                        prediction = round(slope * float(query_input) + intercept, 6)
-        except Exception:
-            pass
+                        q_num = _safe_finite_float(query_input)
+                        if q_num is not None:
+                            pred_v = slope * q_num + intercept
+                            if math.isfinite(pred_v):
+                                prediction = round(pred_v, 6)
 
         # 2. String prefix/suffix or direct lookup fallback
         if rule_type == "mapping":
@@ -199,9 +239,9 @@ class AdaptivePolicyLearner:
         }
 
     def record_error_lesson(self, *, error_signature: str, root_cause: str, prevention_rule: str) -> dict[str, Any]:
-        sig = redact_secrets(error_signature.strip())
-        cause = redact_secrets(root_cause.strip())
-        prev = redact_secrets(prevention_rule.strip())
+        sig = redact_secrets((error_signature or "").strip())
+        cause = redact_secrets((root_cause or "").strip())
+        prev = redact_secrets((prevention_rule or "").strip())
         if not sig or not prev:
             return {"ok": False, "error": "Se requieren 'error_signature' y 'prevention_rule'."}
         with self._lock:
@@ -252,10 +292,13 @@ def register_adaptive_learning_tool(registry: InMemoryToolRegistry, *, engine: A
     def adapt_handler(args: dict[str, Any]) -> dict[str, Any]:
         act = str(args.get("action") or "recommend_strategy").strip().lower()
         if act == "record_reward":
+            rew_v = _safe_finite_float(args.get("reward", 0.5))
+            if rew_v is None:
+                return {"ok": False, "action": "record_reward", "error": "El parámetro 'reward' debe ser un número finito."}
             return engine.record_reward(
                 domain=str(args.get("domain") or "general"),
                 strategy=str(args.get("strategy") or "default"),
-                reward=float(args.get("reward", 0.5)),
+                reward=rew_v,
             )
         if act == "recommend_strategy":
             return engine.recommend_strategy(
@@ -263,8 +306,9 @@ def register_adaptive_learning_tool(registry: InMemoryToolRegistry, *, engine: A
                 candidates=args.get("candidates"),
             )
         if act == "induce_few_shot":
+            raw_ex = args.get("examples")
             return engine.induce_few_shot(
-                examples=list(args.get("examples") or []),
+                examples=list(raw_ex) if isinstance(raw_ex, list) else [],
                 rule_name=str(args.get("rule_name") or "few_shot_rule"),
                 query_input=args.get("query_input"),
             )

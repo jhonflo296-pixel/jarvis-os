@@ -1,11 +1,86 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from jarvis.core.contracts import DataSensitivity, Intent, Plan, PlanStep
 from jarvis.core.router import ModelRouter
+from jarvis.memory.indexing import fold_accents
 from jarvis.providers.llm import LocalHeuristicPlannerProvider
 from jarvis.tools.registry import InMemoryToolRegistry
+
+_INTENT_WORD_RE = re.compile(
+    r"\b(?:"
+    r"abre|abrir|abreme|enfoca|crea|crear|escribe|escribir|lee|leer|borra|borrar|elimina|eliminar|"
+    r"cierra|cerrar|busca|buscar|audio|cpu|ram|disco|btc|eth|oro|nvda|tir|adb|rag"
+    r")\b"
+)
+_INTENT_VAN_UPPER_RE = re.compile(r"\bVAN\b")
+_INTENT_VAN_LOWER_RE = re.compile(r"\bvan\b")
+_INTENT_VAN_FINANCIAL_CUES: tuple[str, ...] = (
+    "calcula", "evalua", "tasa", "descuento", "inversion", "capital",
+    "rentabilidad", "financier", "proyecto", "flujo", "tir", "valor actual",
+)
+_INTENT_TOOL_PHRASES: tuple[str, ...] = (
+    "nota de voz", "mensaje de voz", "mensaje de audio",
+    "hardware", "proceso", "memoria", "recuerda",
+    "proyecto", "compila", "pruebas", "pytest", "ventana", "pantalla", "recordatorio",
+    "avisame", "programa", "chrome", "perfil", "analiza", "analisis",
+    "inversion", "invertir", "financier", "decision",
+    "mercado", "trading", "portafolio", "cartera", "acciones", "cripto",
+    "comprar", "vender", "deuda", "flujo",
+    "rentabilidad", "escanea", "organiza", "selecciona", "clic", "click",
+    "mouse", "grafico", "pestana", "prediccion",
+    "escenario", "que podria pasar", "cambia",
+    "whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter",
+    "discord", "linkedin", "tiktok", "red social", "redes sociales",
+    "mensaje", "escribe en",
+    "en que pestana", "que pestana",
+    "aprende", "capta", "captura esto", "guarda esta regla", "ten en cuenta",
+    "por tu cuenta", "por ti mismo", "aprende cosas nuevas", "aprende algo",
+    "que aprendiste", "que has aprendido", "que sabes sobre", "recuerda siempre",
+    "skill", "habilidad", "habilidades", "hermes", "sesiones pasadas",
+    "que hicimos", "perfil de usuario", "mi perfil",
+    "subagente", "delega",
+    "meet", "zoom", "teams", "jitsi", "webex", "whereby", "videollamada",
+    "unete", "entra a la llamada", "entra a la reunion",
+    "levanta la mano", "sal de la llamada", "resume la reunion",
+    "participante", "cuenta aparte", "integrantes",
+    "de que estabamos hablando", "de que hablamos", "que hablamos",
+    "que platicamos", "hablamos hace un rato", "platicamos hace un rato",
+    "autoaprendizaje", "auto aprendizaje", "aprendizaje profundo", "modelo causal",
+    "razona a fondo", "razonamiento profundo", "segundo orden", "contrafactual", "comprension del mundo",
+    "pronostico cuantitativo", "cvar", "hurst", "anticipa el precio",
+    "dataset", "grandes volumenes", "anomalias", "correlaciones",
+    "investigacion academica", "texto cientifico", "sintetiza estudios", "arxiv", "bibliografia",
+    "resuelve y automatiza", "automatiza el flujo", "integra el flujo", "problema complejo",
+    "bayes", "teorema de bayes", "logica", "alucinacion", "ecuacion",
+    "integral", "graphrag", "consolida memoria", "corrige memoria", "autobiograf",
+    "recompensa", "few-shot", "fraude", "benford", "demanda", "sentimiento", "competidor",
+    "experimento cientifico", "hipotesis",
+    "audita tu codigo", "automejora", "automejoramiento", "automejorate", "aprendizaje continuo",
+    "aprueba la mejora", "aplica la mejora", "rechaza la mejora", "revierte la mejora", "propuestas de mejora",
+    "autoevoluciona", "auto-evoluciona", "autoprogramate",
+    "implementate", "nueva habilidad", "habilidades evolucionadas", "mejora tu razonamiento",
+    "nivel cognitivo", "benchmark cognitivo",
+    "arc-agi", "gpqa", "gobernador de recursos", "costo de api",
+    "donde estoy", "que acabo de abrir", "que tengo en la pantalla", "software instalado",
+    "inventario del sistema", "pausar observacion", "pausar percepcion",
+    "reanudar observacion", "reanudar percepcion", "android", "portapapeles", "clipboard",
+    "evalua", "laptop", "mi pc", "computadora", "consumo", "rendimiento",
+    "segundo plano", "barra de tareas", "administrador de tareas", "task manager",
+    "desactiva", "desactivar", "inicio automatico", "arranque",
+    "configuracion", "panel de control", "bateria", "ajustes", "monitor de recursos",
+    "google flow", "flow.google", "scenebuilder", "ingredients to video", "frames to video",
+    "video de anime", "videos de anime", "video anime", "videos anime", "corto de anime",
+    "corto anime", "guion anime", "storyboard anime", "veo 3", "veo3",
+    "extiende el video", "extender el video", "extiende la escena", "extender la escena",
+    "extiende el clip", "extender el clip",
+    "pagina web", "sitio web", "entra a ", "entra en ", "ve a ",
+    "busca en la web", "busca en internet", "buscar en la web", "buscar en internet",
+    "investiga en la web", "investiga en internet", "revisa en la web",
+    "verifica en internet", "averigua en internet",
+)
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.
 Devuelve SOLO un JSON válido con formato:
@@ -40,84 +115,26 @@ class CognitivePlanner:
         self._fast_heuristic = LocalHeuristicPlannerProvider()
 
     def classify_intent(self, text: str) -> Intent:
-        low = text.lower()
-        sens = DataSensitivity.PRIVATE if any(w in low for w in ("secreto", "contraseña", "privado", "dpapi")) else DataSensitivity.WORKSPACE
-        requires_tools = any(
-            k in low
-            for k in (
-                "abre ", "abrir ", "enfoca ", "crea ", "crear ", "escribe ", "lee ", "borra ", "elimina ",
-                "nota de voz", "mensaje de voz", "mensaje de audio", "audio ",
-                "hardware", "cpu", "ram", "disco", "proceso", "memoria", "busca ", "recuerda",
-                "proyecto", "compila", "pruebas", "pytest", "ventana", "pantalla", "recordatorio",
-                "avísame", "avisame", "programa", "chrome", "perfil", "analiza", "análisis",
-                "analisis", "inversión", "inversion", "invertir", "financier", "decisión",
-                "decision", "mercado", "trading", "portafolio", "cartera", "acciones", "cripto",
-                "btc", "eth", "oro", "nvda", "comprar", "vender", "deuda", "flujo", "van",
-                "tir", "rentabilidad", "escanea", "organiza", "selecciona", "clic", "click",
-                "mouse", "gráfico", "grafico", "pestaña", "pestana", "predicción",
-                "prediccion", "escenario", "qué podría pasar", "que podria pasar", "cambia",
-                "whatsapp", "messenger", "facebook", "instagram", "telegram", "twitter",
-                "discord", "linkedin", "tiktok", "red social", "redes sociales",
-                "mensaje", "escribe en",
-                "en qué pestaña", "en que pestana", "qué pestaña", "que pestana",
-                "aprende", "capta", "captura esto", "guarda esta regla", "ten en cuenta",
-                "por tu cuenta", "por ti mismo", "aprende cosas nuevas", "aprende algo",
-                "qué aprendiste", "que aprendiste", "qué has aprendido", "que has aprendido",
-                "qué sabes sobre", "que sabes sobre", "recuerda siempre",
-                "skill", "habilidad", "habilidades", "hermes", "sesiones pasadas",
-                "qué hicimos", "que hicimos", "perfil de usuario", "mi perfil",
-                "subagente", "delega",
-                "meet", "zoom", "teams", "jitsi", "webex", "whereby", "videollamada",
-                "únete", "unete", "entra a la llamada", "entra a la reunión",
-                "entra a la reunion", "levanta la mano", "sal de la llamada",
-                "resume la reunión", "resume la reunion",
-                "participante", "cuenta aparte", "integrantes",
-                "de qué estábamos hablando", "de que estabamos hablando",
-                "de qué hablamos", "de que hablamos", "qué hablamos", "que hablamos",
-                "qué platicamos", "que platicamos", "hablamos hace un rato", "platicamos hace un rato",
-                "autoaprendizaje", "auto aprendizaje", "aprendizaje profundo", "modelo causal",
-                "razona a fondo", "razonamiento profundo", "segundo orden", "contrafactual", "comprensión del mundo",
-                "pronóstico cuantitativo", "pronostico cuantitativo", "cvar", "hurst", "anticipa el precio",
-                "dataset", "grandes volúmenes", "grandes volumenes", "anomalías", "anomalias", "correlaciones",
-                "investigación académica", "investigacion academica", "texto científico", "texto cientifico",
-                "sintetiza estudios", "arxiv", "bibliografía", "bibliografia",
-                "resuelve y automatiza", "automatiza el flujo", "integra el flujo", "problema complejo",
-                "bayes", "teorema de bayes", "lógica", "logica", "alucinación", "alucinacion", "ecuación", "ecuacion",
-                "integral", "graphrag", "consolida memoria", "corrige memoria", "autobiográf",
-                "recompensa", "few-shot", "fraude", "benford", "demanda", "sentimiento", "competidor",
-                "experimento científico", "experimento cientifico", "hipótesis", "hipotesis",
-                "audita tu código", "audita tu codigo", "automejora", "automejoramiento",
-                "automejórate", "automejorate", "aprendizaje continuo",
-                "aprueba la mejora", "aplica la mejora", "rechaza la mejora", "revierte la mejora",
-                "propuestas de mejora",
-                "autoevoluciona", "auto-evoluciona", "autoprográmate", "autoprogramate",
-                "implémentate", "implementate", "nueva habilidad", "habilidades evolucionadas",
-                "mejora tu razonamiento",
-                "nivel cognitivo", "benchmark cognitivo",
-                "arc-agi", "gpqa", "gobernador de recursos", "costo de api",
-                "dónde estoy", "donde estoy", "qué acabo de abrir", "que acabo de abrir",
-                "qué tengo en la pantalla", "que tengo en la pantalla", "software instalado",
-                "inventario del sistema", "pausar observación", "pausar observacion",
-                "pausar percepción", "pausar percepcion", "reanudar observación", "reanudar observacion",
-                "reanudar percepción", "reanudar percepcion", "android", "adb", "portapapeles",
-                "clipboard",
-                "evalúa", "evalua", "laptop", "mi pc", "computadora", "consumo", "rendimiento",
-                "segundo plano", "barra de tareas", "administrador de tareas", "task manager",
-                "desactiva", "desactivar", "cierra ", "cerrar ", "inicio automático", "inicio automatico",
-                "arranque", "configuración", "configuracion", "panel de control", "batería", "bateria",
-                "ajustes", "monitor de recursos",
-                "google flow", "flow.google", "scenebuilder", "ingredients to video", "frames to video",
-                "video de anime", "videos de anime", "video anime", "videos anime", "corto de anime",
-                "corto anime", "guion anime", "guión anime", "storyboard anime", "veo 3", "veo3",
-                "extiende el video", "extender el video", "extiende la escena", "extender la escena",
-                "extiende el clip", "extender el clip",
-                "página web", "pagina web", "sitio web", "entra a ", "entra en ", "ve a ",
-                "busca en la web", "busca en internet", "buscar en la web", "buscar en internet",
-                "investiga en la web", "investiga en internet", "revisa en la web",
-                "verifica en internet", "averigua en internet",
-            )
+        folded = fold_accents(text)
+        sens = (
+            DataSensitivity.PRIVATE
+            if any(w in folded for w in ("secreto", "contrasena", "privado", "dpapi"))
+            else DataSensitivity.WORKSPACE
         )
-        return Intent(name="task_execution" if requires_tools else "conversation", goal=text.strip(), sensitivity=sens, requires_tools=requires_tools)
+        has_financial_van = bool(_INTENT_VAN_UPPER_RE.search(text or "")) or (
+            bool(_INTENT_VAN_LOWER_RE.search(folded)) and any(c in folded for c in _INTENT_VAN_FINANCIAL_CUES)
+        )
+        requires_tools = (
+            bool(_INTENT_WORD_RE.search(folded))
+            or has_financial_van
+            or any(k in folded for k in _INTENT_TOOL_PHRASES)
+        )
+        return Intent(
+            name="task_execution" if requires_tools else "conversation",
+            goal=text.strip(),
+            sensitivity=sens,
+            requires_tools=requires_tools,
+        )
 
     def _steps_from_raw(self, raw_steps: list[dict[str, Any]]) -> list[PlanStep]:
         steps: list[PlanStep] = []
@@ -139,11 +156,17 @@ class CognitivePlanner:
             )
         return steps
 
-    def build_plan(self, task_id: str, goal: str, context: dict[str, Any], *, sensitivity: DataSensitivity = DataSensitivity.WORKSPACE) -> Plan:
-        # Ultra-fast deterministic fast-path (<1 ms) for unambiguous or compound commands
+    def try_fast_build_plan(self, task_id: str, goal: str) -> Plan | None:
+        """Ultra-fast deterministic fast-path (<1 ms) requiring zero RAG/world-model context."""
         fast_steps = self._fast_heuristic.try_fast_plan(goal, self.registry)
-        if fast_steps is not None:
-            return Plan(task_id=task_id, goal=goal, steps=self._steps_from_raw(fast_steps))
+        if fast_steps is None:
+            return None
+        return Plan(task_id=task_id, goal=goal, steps=self._steps_from_raw(fast_steps))
+
+    def build_plan(self, task_id: str, goal: str, context: dict[str, Any], *, sensitivity: DataSensitivity = DataSensitivity.WORKSPACE) -> Plan:
+        fast_plan = self.try_fast_build_plan(task_id, goal)
+        if fast_plan is not None:
+            return fast_plan
 
         catalog = [
             {

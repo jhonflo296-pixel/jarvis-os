@@ -3,8 +3,10 @@ from __future__ import annotations
 import ast
 import difflib
 import hashlib
+import importlib
 import json
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,8 @@ from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.observability.logging import redact_secrets
 from jarvis.tools.registry import InMemoryToolRegistry
 
+CREATE_NO_WINDOW = 0x08000000
+
 _BLOCKED_SECRET_SUFFIXES: tuple[str, ...] = (".dpapi", ".bin", ".db", ".sqlite", ".sqlite3", ".key", ".pem", ".pfx")
 _BLOCKED_SECRET_NAMES: tuple[str, ...] = (".env", ".env.local", ".env.production", "secrets.dpapi")
 
@@ -28,22 +32,64 @@ IMMUTABLE_SECURITY_PREFIXES: tuple[str, ...] = (
     "configs/permissions",
     "configs\\permissions",
 )
+_IMMUTABLE_SECURITY_POSIX: tuple[str, ...] = (
+    "src/jarvis/security",
+    "configs/permissions",
+)
+
+
+def _normalize_posix_rel(target_path: str) -> str:
+    raw = (target_path or "").strip().replace("\\", "/")
+    if not raw or "\x00" in raw:
+        return ""
+    # Collapse repeated slashes and resolve '.' / '..' lexically for safe prefix inspection.
+    norm = posixpath.normpath(raw)
+    if norm == ".":
+        return ""
+    return norm.lstrip("/")
 
 
 def is_immutable_security_target(target_path: str) -> bool:
-    norm = (target_path or "").strip().replace("\\", "/").lower().lstrip("./")
-    return any(p.replace("\\", "/") in norm for p in IMMUTABLE_SECURITY_PREFIXES)
+    norm = _normalize_posix_rel(target_path).lower()
+    if not norm:
+        return False
+    wrapped = f"/{norm}"
+    for prefix in _IMMUTABLE_SECURITY_POSIX:
+        if (
+            norm == prefix
+            or norm.startswith(f"{prefix}/")
+            or norm.startswith(f"{prefix}.")
+            or f"/{prefix}/" in f"{wrapped}/"
+            or f"/{prefix}." in wrapped
+        ):
+            return True
+    return False
 
 
 def _is_writable_code_target(rel_path: str) -> bool:
-    norm = (rel_path or "").strip().replace("\\", "/").lstrip("./")
+    norm = _normalize_posix_rel(rel_path)
     low = norm.lower()
-    if not norm or is_immutable_security_target(norm):
+    if not norm or norm.startswith("../") or "/../" in f"/{norm}" or norm == "..":
+        return False
+    if is_immutable_security_target(norm):
         return False
     name = Path(norm).name.lower()
-    if name in _BLOCKED_SECRET_NAMES or Path(norm).suffix.lower() != ".py":
+    if (
+        name in _BLOCKED_SECRET_NAMES
+        or name.startswith(".env.")
+        or Path(norm).suffix.lower() != ".py"
+    ):
         return False
     return low.startswith("src/jarvis/") or low.startswith("tests/")
+
+
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        if isinstance(value, bool) or value is None:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _atomic_write_bytes(path: Path, raw: bytes) -> None:
@@ -67,6 +113,25 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def _invalidate_pycache(path: Path) -> None:
+    """Removes stale `.pyc` bytecode entries for a patched/rolled-back Python file."""
+    if path.suffix.lower() != ".py":
+        return
+    pycache_dir = path.parent / "__pycache__"
+    if pycache_dir.is_dir():
+        stem = path.stem
+        for pattern in (f"{stem}.*.pyc", f"{stem}.pyc"):
+            for pyc in pycache_dir.glob(pattern):
+                try:
+                    pyc.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    try:
+        importlib.invalidate_caches()
+    except Exception:
+        pass
 
 
 class SupervisedSelfImprovementEngine:
@@ -111,8 +176,10 @@ class SupervisedSelfImprovementEngine:
             try:
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    loaded.setdefault("proposals", [])
-                    loaded.setdefault("failure_signals", {})
+                    raw_props = loaded.get("proposals")
+                    raw_sigs = loaded.get("failure_signals")
+                    loaded["proposals"] = [p for p in raw_props if isinstance(p, dict)] if isinstance(raw_props, list) else []
+                    loaded["failure_signals"] = dict(raw_sigs) if isinstance(raw_sigs, dict) else {}
                     return loaded
             except Exception:
                 pass
@@ -134,6 +201,17 @@ class SupervisedSelfImprovementEngine:
         clean_target = (target_file or "").strip()
         if not clean_target:
             return None, "", {"ok": False, "error": "Se requiere especificar 'target_file'."}
+        if "\x00" in clean_target:
+            return (
+                None,
+                "",
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": "Ruta inválida con caracteres nulos bloqueada por seguridad.",
+                },
+            )
         if is_immutable_security_target(clean_target):
             return (
                 None,
@@ -143,13 +221,25 @@ class SupervisedSelfImprovementEngine:
                     "blocked": True,
                     "security_kernel_immutable": True,
                     "reason": (
-                        f"PROHIBIDO: '{clean_target}' pertenece al núcleo de seguridad inmutable (`src/jarvis/security/`). "
+                        f"PROHIBIDO: '{clean_target}' pertenece al núcleo de seguridad inmutable (`src/jarvis/security/` o `configs/permissions`). "
                         "JARVIS nunca puede modificar ni desactivar sus controles de seguridad."
                     ),
                 },
             )
-        root = self.repo_root.resolve()
-        candidate = (root / clean_target).resolve()
+        try:
+            root = self.repo_root.resolve()
+            candidate = (root / clean_target).resolve()
+        except (ValueError, OSError):
+            return (
+                None,
+                clean_target,
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "security_kernel_immutable": True,
+                    "reason": "Ruta de archivo malformada bloqueada por seguridad.",
+                },
+            )
         if not candidate.is_relative_to(root):
             return (
                 None,
@@ -170,7 +260,7 @@ class SupervisedSelfImprovementEngine:
                     "ok": False,
                     "blocked": True,
                     "security_kernel_immutable": True,
-                    "reason": f"PROHIBIDO: '{rel}' pertenece al núcleo de seguridad inmutable.",
+                    "reason": f"PROHIBIDO: '{rel}' pertenece al núcleo de seguridad inmutable (`src/jarvis/security/` o `configs/permissions`).",
                 },
             )
         name_low = candidate.name.lower()
@@ -227,6 +317,93 @@ class SupervisedSelfImprovementEngine:
             pass
         return "", ""
 
+    def discover_associated_tests(self, target_path: Path | str, *, max_tests: int = 4) -> list[Path]:
+        """Discovers associated pytest files by exact name, stem match, and direct module/symbol imports."""
+        root = self.repo_root.resolve()
+        tgt = Path(target_path)
+        if not tgt.is_absolute():
+            tgt = (root / tgt).resolve()
+        else:
+            tgt = tgt.resolve()
+        if not tgt.is_relative_to(root):
+            return []
+
+        rel = str(tgt.relative_to(root)).replace("\\", "/")
+        stem = tgt.stem.lower()
+        lim = max(1, min(10, int(max_tests or 4)))
+
+        # If the patched file itself is a test file, verify it directly first.
+        if rel.lower().startswith("tests/") and tgt.name.lower().startswith("test_") and tgt.is_file():
+            return [tgt]
+
+        dotted_module = ""
+        parent_pkg = ""
+        if rel.startswith("src/") and rel.endswith(".py"):
+            mod_parts = rel[4:-3].split("/")
+            if mod_parts and mod_parts[-1] == "__init__":
+                mod_parts = mod_parts[:-1]
+            dotted_module = ".".join(mod_parts)
+            if len(mod_parts) >= 2:
+                parent_pkg = ".".join(mod_parts[:-1])
+
+        top_symbols: set[str] = set()
+        if tgt.is_file() and tgt.suffix.lower() == ".py":
+            try:
+                tree = ast.parse(tgt.read_text(encoding="utf-8", errors="replace"))
+                for node in tree.body:
+                    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if not node.name.startswith("_") and len(node.name) >= 6:
+                            top_symbols.add(node.name)
+            except Exception:
+                pass
+
+        search_dirs: tuple[tuple[Path, int], ...] = (
+            (root / "tests" / "unit", 0),
+            (root / "tests" / "integration", 1),
+        )
+        scored: list[tuple[int, int, str, Path]] = []
+        seen: set[Path] = set()
+
+        for folder, tier in search_dirs:
+            if not folder.exists():
+                continue
+            for test_file in sorted(folder.glob("test_*.py")):
+                resolved_tf = test_file.resolve()
+                if resolved_tf in seen:
+                    continue
+                seen.add(resolved_tf)
+                tf_stem = test_file.stem.lower()
+                score = 0
+                if stem and stem != "__init__":
+                    if tf_stem == f"test_{stem}":
+                        score = 100
+                    elif len(stem) >= 4 and stem in tf_stem:
+                        score = 80
+
+                if score < 80:
+                    try:
+                        tf_text = test_file.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        tf_text = ""
+                    if dotted_module and (
+                        f"from {dotted_module} import" in tf_text
+                        or f"import {dotted_module}" in tf_text
+                        or dotted_module in tf_text
+                    ):
+                        score = max(score, 75)
+                    elif parent_pkg and stem and stem != "__init__" and f"from {parent_pkg} import" in tf_text and stem in tf_text:
+                        score = max(score, 65)
+                    elif top_symbols and sum(1 for sym in top_symbols if sym in tf_text) >= 1 and (
+                        not parent_pkg or parent_pkg in tf_text
+                    ):
+                        score = max(score, 55)
+
+                if score > 0:
+                    scored.append((score, -tier, test_file.name, test_file))
+
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        return [item[3] for item in scored[:lim]]
+
     def _verify_applied_file(
         self,
         target_path: Path,
@@ -242,10 +419,14 @@ class SupervisedSelfImprovementEngine:
         if not run_tests:
             return True, "ast_ok"
 
+        _invalidate_pycache(target_path)
+
         env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         src_dir = str((self.repo_root / "src").resolve())
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+        cflags = CREATE_NO_WINDOW if os.name == "nt" else 0
 
         if test_command:
             try:
@@ -256,6 +437,7 @@ class SupervisedSelfImprovementEngine:
                     capture_output=True,
                     text=True,
                     timeout=45,
+                    creationflags=cflags,
                 )
                 out = (proc.stdout + "\n" + proc.stderr).strip()
                 return proc.returncode == 0, out or f"returncode={proc.returncode}"
@@ -271,6 +453,7 @@ class SupervisedSelfImprovementEngine:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                creationflags=cflags,
             )
             ruff_out = (ruff_proc.stdout + "\n" + ruff_proc.stderr).strip()
             if "No module named ruff" not in ruff_out:
@@ -280,30 +463,26 @@ class SupervisedSelfImprovementEngine:
         except Exception:
             pass
 
-        unit_dir = self.repo_root / "tests" / "unit"
-        if unit_dir.exists():
-            stem = target_path.stem.lower()
-            candidates = sorted(
-                p for p in unit_dir.glob("test_*.py")
-                if p.stem == f"test_{stem}" or stem in p.stem
-            )
-            if candidates:
-                try:
-                    pt_proc = subprocess.run(
-                        [sys.executable, "-m", "pytest", "-q", str(candidates[0])],
-                        cwd=str(self.repo_root),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=45,
-                    )
-                    pt_out = (pt_proc.stdout + "\n" + pt_proc.stderr).strip()
-                    if "No module named pytest" not in pt_out:
-                        if pt_proc.returncode != 0:
-                            return False, f"Pytest falló en {candidates[0].name}: {pt_out}"
-                        logs.append(f"pytest_ok:{candidates[0].name}")
-                except Exception as exc:
-                    return False, f"Pytest error: {exc}"
+        candidates = self.discover_associated_tests(target_path, max_tests=4)
+        if candidates:
+            try:
+                pt_proc = subprocess.run(
+                    [sys.executable, "-B", "-m", "pytest", "-q", *[str(c) for c in candidates]],
+                    cwd=str(self.repo_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    creationflags=cflags,
+                )
+                pt_out = (pt_proc.stdout + "\n" + pt_proc.stderr).strip()
+                if "No module named pytest" not in pt_out:
+                    names = ",".join(c.name for c in candidates)
+                    if pt_proc.returncode != 0:
+                        return False, f"Pytest falló en {names}: {pt_out}"
+                    logs.append(f"pytest_ok:{names}")
+            except Exception as exc:
+                return False, f"Pytest error: {exc}"
 
         return True, ", ".join(logs)
 
@@ -404,6 +583,11 @@ class SupervisedSelfImprovementEngine:
                     "security_kernel_immutable": True,
                     "reason": f"Solo se pueden proponer parches sobre archivos `.py` no-seguridad (`src/jarvis/` o `tests/`): '{rel}'.",
                 }
+            if tgt_txt == rep_txt:
+                return {
+                    "ok": False,
+                    "error": "El parche propuesto no introduce cambios efectivos (`patch_target` es idéntico a `patch_replacement`).",
+                }
             if not candidate.is_file():
                 return {"ok": False, "error": f"No existe el archivo objetivo para parche: '{rel}'"}
             orig_txt = candidate.read_text(encoding="utf-8", errors="replace")
@@ -427,7 +611,54 @@ class SupervisedSelfImprovementEngine:
             diff_preview = "".join(diff_lines)[:3000]
             has_concrete_patch = True
 
+        norm_goal = " ".join(goal.lower().split())
+        norm_sig = (signature_key or "").strip().lower()
+        with self._lock:
+            for existing in reversed(self._state.get("proposals") or []):
+                if str(existing.get("status") or "") != "pending_approval":
+                    continue
+                if str(existing.get("target_file") or "") != rel:
+                    continue
+                ex_sig = str(existing.get("signature_key") or "").strip().lower()
+                ex_goal = " ".join(str(existing.get("improvement_goal") or "").lower().split())
+                same_sig = bool(norm_sig and ex_sig and norm_sig == ex_sig)
+                same_patch = (
+                    has_concrete_patch
+                    and bool(existing.get("has_concrete_patch"))
+                    and str(existing.get("patch_target") or "") == tgt_txt
+                    and str(existing.get("patch_replacement") or "") == rep_txt
+                )
+                same_goal = norm_goal == ex_goal and (
+                    not has_concrete_patch or not bool(existing.get("has_concrete_patch"))
+                )
+                if same_sig or same_patch or same_goal:
+                    upgraded = False
+                    if has_concrete_patch and not bool(existing.get("has_concrete_patch")):
+                        existing["has_concrete_patch"] = True
+                        existing["patch_target"] = tgt_txt
+                        existing["patch_replacement"] = rep_txt
+                        existing["diff_preview"] = diff_preview
+                        existing["permission_prompt_es"] = (
+                            f"Propuesta {existing['proposal_id']} lista para '{rel}': {existing.get('improvement_goal', goal)}. "
+                            f"¿Me das permiso para aplicar este parche verificado? Di 'aprueba la mejora {existing['proposal_id']}'."
+                        )
+                        upgraded = True
+                        self._save_state_locked()
+                    return {
+                        "ok": True,
+                        "action": "propose_upgrade",
+                        "duplicate": True,
+                        "deduplicated": True,
+                        "upgraded_existing": upgraded,
+                        "security_kernel_immutable": True,
+                        **dict(existing),
+                    }
+
         proposal_id = f"si_{uuid.uuid4().hex[:8]}"
+        associated_tests = [
+            str(p.relative_to(self.repo_root.resolve())).replace("\\", "/")
+            for p in self.discover_associated_tests(candidate, max_tests=4)
+        ]
         permission_prompt_es = (
             f"Propuesta {proposal_id} lista para '{rel}': {goal}. "
             f"¿Me das permiso para aplicar{' este parche verificado' if has_concrete_patch else 'la'}? Di 'aprueba la mejora {proposal_id}'."
@@ -443,6 +674,7 @@ class SupervisedSelfImprovementEngine:
             "patch_target": tgt_txt if has_concrete_patch else "",
             "patch_replacement": rep_txt if has_concrete_patch else "",
             "diff_preview": diff_preview,
+            "associated_tests": associated_tests,
             "source": source,
             "signature_key": signature_key,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -504,7 +736,17 @@ class SupervisedSelfImprovementEngine:
         with self._lock:
             prop = self._find_proposal_locked(proposal_id, preferred_statuses=("pending_approval",))
             if prop is None:
-                return {"ok": False, "action": "apply_upgrade", "error": "No hay propuesta de mejora pendiente con ese identificador."}
+                return {"ok": False, "action": "apply_upgrade", "error": "No hay propuesta de mejora pendiente con ese identificador.", "security_kernel_immutable": True}
+            cur_status = str(prop.get("status") or "")
+            if cur_status != "pending_approval":
+                return {
+                    "ok": False,
+                    "action": "apply_upgrade",
+                    "proposal_id": str(prop.get("proposal_id") or proposal_id),
+                    "status": cur_status,
+                    "error": f"La propuesta '{prop.get('proposal_id')}' no está pendiente de aprobación (estado actual: '{cur_status}').",
+                    "security_kernel_immutable": True,
+                }
             prop_snap = dict(prop)
 
         pid = str(prop_snap["proposal_id"])
@@ -574,6 +816,7 @@ class SupervisedSelfImprovementEngine:
         sha_after = _sha256_bytes(new_bytes)
 
         _atomic_write_bytes(candidate, new_bytes)
+        _invalidate_pycache(candidate)
         verified_ok, verify_out = self._verify_applied_file(
             candidate,
             run_tests=run_tests,
@@ -582,6 +825,7 @@ class SupervisedSelfImprovementEngine:
 
         if not verified_ok:
             _atomic_write_bytes(candidate, orig_bytes)
+            _invalidate_pycache(candidate)
             with self._lock:
                 target_item = self._find_proposal_locked(pid)
                 if target_item is not None:
@@ -661,7 +905,17 @@ class SupervisedSelfImprovementEngine:
         with self._lock:
             prop = self._find_proposal_locked(proposal_id, preferred_statuses=("pending_approval",))
             if prop is None:
-                return {"ok": False, "action": "reject_upgrade", "error": "No se encontró ninguna propuesta pendiente."}
+                return {"ok": False, "action": "reject_upgrade", "error": "No se encontró ninguna propuesta pendiente.", "security_kernel_immutable": True}
+            cur_status = str(prop.get("status") or "")
+            if cur_status != "pending_approval":
+                return {
+                    "ok": False,
+                    "action": "reject_upgrade",
+                    "proposal_id": str(prop.get("proposal_id") or proposal_id),
+                    "status": cur_status,
+                    "error": f"Solo se pueden rechazar propuestas pendientes (estado actual: '{cur_status}').",
+                    "security_kernel_immutable": True,
+                }
             prop["status"] = "rejected"
             prop["rejection_reason"] = reason.strip() or "Rechazada por el usuario"
             prop["rejected_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -681,7 +935,17 @@ class SupervisedSelfImprovementEngine:
         with self._lock:
             prop = self._find_proposal_locked(proposal_id, preferred_statuses=("applied",))
             if prop is None:
-                return {"ok": False, "action": "rollback_upgrade", "error": "No se encontró ninguna mejora aplicada para revertir."}
+                return {"ok": False, "action": "rollback_upgrade", "error": "No se encontró ninguna mejora aplicada para revertir.", "security_kernel_immutable": True}
+            cur_status = str(prop.get("status") or "")
+            if cur_status != "applied":
+                return {
+                    "ok": False,
+                    "action": "rollback_upgrade",
+                    "proposal_id": str(prop.get("proposal_id") or proposal_id),
+                    "status": cur_status,
+                    "error": f"Solo se pueden revertir mejoras aplicadas (estado actual: '{cur_status}').",
+                    "security_kernel_immutable": True,
+                }
             pid = str(prop["proposal_id"])
             rel = str(prop.get("target_file") or "")
             bak_str = str(prop.get("backup_path") or "")
@@ -695,6 +959,7 @@ class SupervisedSelfImprovementEngine:
 
         restored_bytes = bak_path.read_bytes()
         _atomic_write_bytes(candidate, restored_bytes)
+        _invalidate_pycache(candidate)
         restored_sha = _sha256_bytes(restored_bytes)
 
         with self._lock:
@@ -898,6 +1163,7 @@ class SupervisedSelfImprovementEngine:
                 capture_output=True,
                 text=True,
                 timeout=4,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if p.returncode == 0:
                 commits = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
@@ -970,8 +1236,13 @@ class SupervisedSelfImprovementEngine:
         raw = (target_file or "").strip()
         if not raw:
             return {"ok": False, "error": "Se requiere 'target_file'."}
-        root = self.repo_root.resolve()
-        candidate = (root / raw).resolve()
+        if "\x00" in raw:
+            return {"ok": False, "blocked": True, "reason": "Ruta inválida con caracteres nulos bloqueada por seguridad."}
+        try:
+            root = self.repo_root.resolve()
+            candidate = (root / raw).resolve()
+        except (ValueError, OSError):
+            return {"ok": False, "blocked": True, "reason": "Ruta de archivo malformada bloqueada por seguridad."}
         if not candidate.is_relative_to(root):
             return {
                 "ok": False,
@@ -990,10 +1261,10 @@ class SupervisedSelfImprovementEngine:
             return {"ok": False, "error": f"Archivo no encontrado en el repositorio: '{rel}'"}
 
         lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
-        s_ln = max(1, int(start_line or 1))
-        count = max(1, min(250, int(max_lines or 120)))
+        s_ln = max(1, _safe_int(start_line, 1))
+        count = max(1, min(250, _safe_int(max_lines, 120)))
         e_ln = min(len(lines), s_ln + count - 1)
-        slice_txt = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s_ln, e_ln + 1))
+        slice_txt = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s_ln, e_ln + 1)) if lines and s_ln <= len(lines) else ""
         return {
             "ok": True,
             "action": "read_own_source",
@@ -1143,8 +1414,8 @@ def register_self_improvement_tool(
         if act == "read_own_source":
             return engine.read_own_source(
                 target_file=str(args.get("target_file") or ""),
-                start_line=int(args.get("start_line") or 1),
-                max_lines=int(args.get("max_lines") or 120),
+                start_line=_safe_int(args.get("start_line"), 1),
+                max_lines=_safe_int(args.get("max_lines"), 120),
             )
         if act == "detect_improvement_opportunities":
             return engine.detect_improvement_opportunities()

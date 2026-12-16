@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -82,8 +83,11 @@ def register_systems_solver_tool(
         if not goal:
             return {"ok": False, "error": "Se requiere 'goal' para resolver y automatizar el flujo."}
 
-        constraints = [redact_secrets(str(c).strip()) for c in (args.get("constraints") or []) if str(c).strip()]
-        pipeline_steps = list(args.get("pipeline_steps") or [])[:8]
+        raw_cons = args.get("constraints")
+        cons_iter = [raw_cons] if isinstance(raw_cons, str) else (raw_cons if isinstance(raw_cons, (list, tuple)) else [])
+        constraints = [redact_secrets(str(c).strip()) for c in cons_iter if c is not None and str(c).strip()]
+        raw_steps = args.get("pipeline_steps")
+        pipeline_steps = list(raw_steps)[:8] if isinstance(raw_steps, list) else []
         schedule_name = redact_secrets(str(args.get("schedule_name") or "").strip())
         interval_min = args.get("schedule_interval_minutes")
         output_raw = str(args.get("output_report_path") or "").strip()
@@ -98,7 +102,8 @@ def register_systems_solver_tool(
                 if not isinstance(step, dict):
                     continue
                 t_name = str(step.get("tool_name") or "").strip()
-                t_args = dict(step.get("arguments") or {})
+                raw_targs = step.get("arguments")
+                t_args = dict(raw_targs) if isinstance(raw_targs, dict) else {}
                 if not t_name or t_name == "solve_and_automate_complex_workflow":
                     continue
                 res, pause_status, _apr = executor.execute_step(
@@ -121,16 +126,19 @@ def register_systems_solver_tool(
         scheduled_job_id = None
         if schedule_name and interval_min is not None and scheduler is not None:
             try:
-                mins = max(1.0, float(interval_min))
-                scheduled_job_id = str(
-                    scheduler.schedule_job(
-                        name=schedule_name,
-                        kind="workflow_automation",
-                        delay_seconds=mins * 60.0,
-                        interval_seconds=mins * 60.0,
-                        payload={"goal": goal, "steps": len(pipeline_steps)},
-                    )
-                )
+                if not isinstance(interval_min, bool):
+                    raw_mins = float(interval_min)
+                    if math.isfinite(raw_mins) and raw_mins > 0.0:
+                        mins = max(1.0, raw_mins)
+                        scheduled_job_id = str(
+                            scheduler.schedule_job(
+                                name=schedule_name,
+                                kind="workflow_automation",
+                                delay_seconds=mins * 60.0,
+                                interval_seconds=mins * 60.0,
+                                payload={"goal": goal, "steps": len(pipeline_steps)},
+                            )
+                        )
             except Exception:
                 scheduled_job_id = None
 

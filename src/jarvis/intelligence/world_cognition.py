@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -13,6 +14,27 @@ from typing import Any
 from jarvis.core.contracts import DataSensitivity, RiskLevel, ToolSpec, VerificationResult
 from jarvis.observability.logging import redact_secrets
 from jarvis.tools.registry import InMemoryToolRegistry
+
+_MAX_CAUSAL_DFS_VISITS = 3000
+
+
+def _safe_finite_float(val: Any, default: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _strip_accents(text: str) -> str:
@@ -54,12 +76,14 @@ def _extract_causal_links(
     explicit_relations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     links: list[dict[str, Any]] = []
-    for rel in explicit_relations or []:
+    for rel in explicit_relations if isinstance(explicit_relations, list) else []:
+        if not isinstance(rel, dict):
+            continue
         cause = redact_secrets(str(rel.get("cause") or "").strip())
         effect = redact_secrets(str(rel.get("effect") or "").strip())
         mech = redact_secrets(str(rel.get("mechanism") or "relación causal directa").strip())
         pol = str(rel.get("polarity") or "positive").strip().lower()
-        conf = max(0.2, min(0.99, float(rel.get("confidence", 0.85))))
+        conf = max(0.2, min(0.99, _safe_finite_float(rel.get("confidence", 0.85), 0.85)))
         if cause and effect:
             links.append({
                 "cause": cause[:120],
@@ -220,10 +244,21 @@ class DeepWorldModelEngine:
             try:
                 loaded = json.loads(self.graph_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    loaded.setdefault("nodes", {})
-                    loaded.setdefault("causal_edges", [])
-                    loaded.setdefault("mental_models", [])
-                    loaded.setdefault("epistemic_calibration", {"total_lessons": 0, "total_reflections": 0})
+                    loaded["nodes"] = dict(loaded["nodes"]) if isinstance(loaded.get("nodes"), dict) else {}
+                    loaded["causal_edges"] = (
+                        [e for e in loaded["causal_edges"] if isinstance(e, dict)]
+                        if isinstance(loaded.get("causal_edges"), list)
+                        else []
+                    )
+                    loaded["mental_models"] = (
+                        [m for m in loaded["mental_models"] if isinstance(m, dict)]
+                        if isinstance(loaded.get("mental_models"), list)
+                        else []
+                    )
+                    cal = loaded.get("epistemic_calibration")
+                    loaded["epistemic_calibration"] = (
+                        dict(cal) if isinstance(cal, dict) else {"total_lessons": 0, "total_reflections": 0}
+                    )
                     self._graph = loaded
                     return self._graph
             except Exception:
@@ -436,7 +471,8 @@ class DeepWorldModelEngine:
         if not q:
             return {"ok": False, "error": "Debes indicar el problema o pregunta a razonar."}
         dom = (domain or "general").strip().lower()
-        cons = [redact_secrets(str(c).strip()) for c in (constraints or []) if str(c).strip()]
+        raw_cons = [constraints] if isinstance(constraints, str) else (constraints if isinstance(constraints, list) else [])
+        cons = [redact_secrets(str(c).strip()) for c in raw_cons if str(c).strip()]
 
         chains = self._traverse_causal_graph(q, dom)
         recalled_lessons: list[str] = []
@@ -584,8 +620,8 @@ class DeepWorldModelEngine:
             labels.setdefault(ck, c_disp)
             labels.setdefault(ek, e_disp)
             pol = -1.0 if str(raw.get("polarity") or "positive").lower() == "negative" else 1.0
-            conf = max(0.1, min(1.0, float(raw.get("confidence", 0.78))))
-            strength = max(0.1, min(2.0, float(raw.get("strength", 1.0))))
+            conf = max(0.1, min(1.0, _safe_finite_float(raw.get("confidence", 0.78), 0.78)))
+            strength = max(0.1, min(2.0, _safe_finite_float(raw.get("strength", 1.0), 1.0)))
             norm_edge = {
                 "cause_key": ck,
                 "effect_key": ek,
@@ -632,12 +668,20 @@ class DeepWorldModelEngine:
         x_key = _strip_accents(x_disp).lower()
         t_disp = (target_node or "").strip()
         t_key = _strip_accents(t_disp).lower() if t_disp else ""
-        delta = float(intervention_delta)
-        depth_lim = max(1, min(8, int(max_depth)))
+        if isinstance(intervention_delta, bool):
+            return {"ok": False, "error": "El parámetro 'intervention_delta' debe ser numérico finito."}
+        try:
+            delta = float(intervention_delta)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "El parámetro 'intervention_delta' debe ser numérico finito."}
+        if not math.isfinite(delta):
+            return {"ok": False, "error": "El parámetro 'intervention_delta' debe ser un número finito."}
+        depth_lim = max(1, min(8, _safe_int(max_depth, 5)))
 
         with self._lock:
             stored_edges = list(self._ensure_graph().get("causal_edges") or [])
-        combined_edges = list(custom_edges or []) + stored_edges
+        extra_edges = [e for e in custom_edges if isinstance(e, dict)] if isinstance(custom_edges, list) else []
+        combined_edges = extra_edges + stored_edges
         labels, outgoing, incoming = self._build_directed_maps(combined_edges)
         labels.setdefault(x_key, x_disp)
         if t_key:
@@ -652,11 +696,16 @@ class DeepWorldModelEngine:
         agg_effects: dict[str, dict[str, Any]] = {}
         feedback_loops: list[dict[str, Any]] = []
         target_paths: list[dict[str, Any]] = []
+        visits = 0
 
         def _dfs(cur: str, cur_weight: float, hop: int, path: list[str]) -> None:
-            if hop >= depth_lim:
+            nonlocal visits
+            if hop >= depth_lim or visits >= _MAX_CAUSAL_DFS_VISITS:
                 return
             for edge in outgoing.get(cur, []):
+                if visits >= _MAX_CAUSAL_DFS_VISITS:
+                    return
+                visits += 1
                 nxt = str(edge["effect_key"])
                 step_w = cur_weight * float(edge["sign"]) * float(edge["confidence"]) * float(edge["strength"]) * (0.85 ** hop)
                 if nxt in path:
@@ -773,19 +822,25 @@ class DeepWorldModelEngine:
         if not y_disp:
             return {"ok": False, "error": "Se requiere 'observed_effect'."}
         y_key = _strip_accents(y_disp).lower()
-        depth_lim = max(1, min(8, int(max_depth)))
+        depth_lim = max(1, min(8, _safe_int(max_depth, 4)))
 
         with self._lock:
             stored_edges = list(self._ensure_graph().get("causal_edges") or [])
-        labels, _outgoing, incoming = self._build_directed_maps(list(custom_edges or []) + stored_edges)
+        extra_edges = [e for e in custom_edges if isinstance(e, dict)] if isinstance(custom_edges, list) else []
+        labels, _outgoing, incoming = self._build_directed_maps(extra_edges + stored_edges)
         labels.setdefault(y_key, y_disp)
 
         scores: dict[str, dict[str, Any]] = {}
+        visits = 0
 
         def _back(cur: str, weight: float, hop: int, path: list[str]) -> None:
-            if hop >= depth_lim:
+            nonlocal visits
+            if hop >= depth_lim or visits >= _MAX_CAUSAL_DFS_VISITS:
                 return
             for edge in incoming.get(cur, []):
+                if visits >= _MAX_CAUSAL_DFS_VISITS:
+                    return
+                visits += 1
                 par = str(edge["cause_key"])
                 if par in path:
                     continue
@@ -839,8 +894,9 @@ class DeepWorldModelEngine:
         low = _strip_accents(prob).lower()
 
         selected_keys: list[str] = []
-        if disciplines:
-            for d in disciplines:
+        disc_items = [disciplines] if isinstance(disciplines, str) else (disciplines if isinstance(disciplines, list) else [])
+        if disc_items:
+            for d in disc_items:
                 dn = _strip_accents(str(d)).lower().replace(" ", "_")
                 match = next((k for k in _DISCIPLINARY_LENSES if dn in k or k in dn), None)
                 if match and match not in selected_keys:
@@ -963,14 +1019,16 @@ def register_world_cognition_tools(registry: InMemoryToolRegistry, *, engine: De
             return engine.diagnose_root_causes(
                 observed_effect=str(args.get("observed_effect") or args.get("target_node") or ""),
                 custom_edges=args.get("custom_edges"),
-                max_depth=int(args.get("max_depth") or 4),
+                max_depth=_safe_int(args.get("max_depth"), 4),
             )
+        raw_delta = args.get("intervention_delta")
+        delta_val = 1.0 if raw_delta is None else _safe_finite_float(raw_delta, float("nan"))
         return engine.simulate_causal_intervention(
             intervention_node=str(args.get("intervention_node") or ""),
-            intervention_delta=float(args.get("intervention_delta") if args.get("intervention_delta") is not None else 1.0),
+            intervention_delta=delta_val,
             target_node=str(args.get("target_node") or ""),
             custom_edges=args.get("custom_edges"),
-            max_depth=int(args.get("max_depth") or 5),
+            max_depth=_safe_int(args.get("max_depth"), 5),
         )
 
     def verify_causal_do(_args: dict[str, Any], out: Any) -> VerificationResult:

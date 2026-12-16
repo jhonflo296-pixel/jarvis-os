@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import re
+import sqlite3
 import threading
 from collections import OrderedDict
 from typing import Any
@@ -11,14 +11,13 @@ from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.memory.indexing import (
     EMBEDDING_DIM,
     batch_cosine_scores,
+    build_safe_fts5_query,
     fold_accents,
     local_hash_embedding,
     tokenize_normalized,
 )
 from jarvis.memory.store import SQLiteMemoryStore
 from jarvis.tools.registry import InMemoryToolRegistry
-
-_RAW_TERM_RE = re.compile(r"[a-zA-Záéíóúñü0-9_]{2,}", re.IGNORECASE)
 
 
 class HybridRagRetriever:
@@ -35,18 +34,30 @@ class HybridRagRetriever:
         # (acl, project_id) -> (version_sig, chunk_meta_list, chunk_id_to_idx, matrix_f32)
         self._matrix_cache: dict[
             tuple[str, str],
-            tuple[tuple[int, int, int], list[dict[str, Any]], dict[str, int], np.ndarray],
+            tuple[tuple[int, int, int, int], list[dict[str, Any]], dict[str, int], np.ndarray],
         ] = {}
         self._query_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._last_sig: tuple[int, int, int, int] | None = None
 
-    def _corpus_signature_unlocked(self) -> tuple[int, int, int]:
-        row = self.store.conn.execute(
+    def invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._matrix_cache.clear()
+            self._query_cache.clear()
+            self._last_sig = None
+
+    def _corpus_signature_unlocked(self) -> tuple[int, int, int, int]:
+        chunk_row = self.store.conn.execute(
             "SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_id, COALESCE(SUM(LENGTH(text)), 0) AS sum_len "
             "FROM rag_chunks"
         ).fetchone()
-        if row is None:
-            return (0, 0, 0)
-        return (int(row["cnt"]), int(row["max_id"]), int(row["sum_len"]))
+        doc_row = self.store.conn.execute(
+            "SELECT COALESCE(SUM(version), 0) AS sum_ver FROM rag_documents"
+        ).fetchone()
+        cnt = int(chunk_row["cnt"]) if chunk_row is not None else 0
+        max_id = int(chunk_row["max_id"]) if chunk_row is not None else 0
+        sum_len = int(chunk_row["sum_len"]) if chunk_row is not None else 0
+        sum_ver = int(doc_row["sum_ver"]) if doc_row is not None else 0
+        return (cnt, max_id, sum_len, sum_ver)
 
     def _load_matrix_unlocked(
         self,
@@ -55,7 +66,7 @@ class HybridRagRetriever:
         project_id: str | None,
         where_sql: str,
         params: list[Any],
-        sig: tuple[int, int, int],
+        sig: tuple[int, int, int, int],
     ) -> tuple[list[dict[str, Any]], dict[str, int], np.ndarray]:
         scope_key = (acl or "", project_id or "")
         with self._cache_lock:
@@ -93,6 +104,7 @@ class HybridRagRetriever:
                     "char_start": r["char_start"],
                     "char_end": r["char_end"],
                     "text": txt,
+                    "text_folded": None,
                     "tokens_folded": None,
                 }
             )
@@ -121,6 +133,7 @@ class HybridRagRetriever:
         if not q_clean:
             return {"hits": [], "insufficient_evidence": True, "query": query}
 
+        safe_top_k = max(1, min(100, int(top_k)))
         where_parts = ["1=1"]
         params: list[Any] = []
         if acl:
@@ -133,8 +146,11 @@ class HybridRagRetriever:
 
         with self.store._lock:
             sig = self._corpus_signature_unlocked()
-            cache_key = (sig, q_clean, int(top_k), acl or "", project_id or "", float(min_score))
+            cache_key = (sig, q_clean, safe_top_k, acl or "", project_id or "", float(min_score))
             with self._cache_lock:
+                if self._last_sig is not None and self._last_sig != sig:
+                    self._query_cache.clear()
+                self._last_sig = sig
                 hit_cached = self._query_cache.get(cache_key)
                 if hit_cached is not None:
                     self._query_cache.move_to_end(cache_key)
@@ -144,18 +160,9 @@ class HybridRagRetriever:
                         "insufficient_evidence": hit_cached["insufficient_evidence"],
                     }
 
-            # 1. FTS5 lexical ranks (expand both raw & accent-folded unique terms)
-            raw_terms = _RAW_TERM_RE.findall(q_clean.lower())
+            # 1. Sanitized FTS5 lexical ranks (safe against ", *, (), :, -, AND/OR/NOT/NEAR)
             folded_terms = tokenize_normalized(q_clean, drop_stopwords=True)
-            fts_terms: list[str] = []
-            seen_t: set[str] = set()
-            for t in (*folded_terms, *raw_terms):
-                if t and t not in seen_t:
-                    seen_t.add(t)
-                    fts_terms.append(t)
-                    if len(fts_terms) >= 12:
-                        break
-            fts_query = " OR ".join(f'"{t}"' for t in fts_terms) if fts_terms else ""
+            fts_query = build_safe_fts5_query(q_clean, max_terms=12)
 
             fts_ranks: dict[str, int] = {}
             if fts_query:
@@ -169,11 +176,11 @@ class HybridRagRetriever:
                         ORDER BY rank_score ASC
                         LIMIT ?
                         """,
-                        [fts_query, *params, max(24, top_k * 5)],
+                        [fts_query, *params, max(24, safe_top_k * 5)],
                     ).fetchall()
                     for idx, r in enumerate(fts_rows):
                         fts_ranks[str(r["chunk_id"])] = idx + 1
-                except Exception:
+                except sqlite3.OperationalError:
                     pass
 
             # 2. Cached vectorized matrix scan (single BLAS matvec)
@@ -193,7 +200,7 @@ class HybridRagRetriever:
         cos_scores = batch_cosine_scores(q_emb, matrix)
 
         # Select top vector candidates in O(N) via argpartition + union with lexical hits
-        pool_k = min(n_docs, max(32, top_k * 6))
+        pool_k = min(n_docs, max(32, safe_top_k * 6))
         if pool_k < n_docs:
             part_idx = np.argpartition(cos_scores, -pool_k)[-pool_k:]
             top_vec_idx = part_idx[np.argsort(cos_scores[part_idx])[::-1]]
@@ -221,6 +228,10 @@ class HybridRagRetriever:
             if toks_f is None:
                 toks_f = frozenset(tokenize_normalized(m["text"], drop_stopwords=True))
                 m["tokens_folded"] = toks_f
+            txt_f = m["text_folded"]
+            if txt_f is None:
+                txt_f = fold_accents(m["text"])
+                m["text_folded"] = txt_f
             tok_cov = (
                 len(q_tokens & toks_f) / float(len(q_tokens))
                 if q_tokens
@@ -230,7 +241,7 @@ class HybridRagRetriever:
                 continue
             v_rank = vec_ranks.get(doc_i, pool_k + 1)
             rrf = (1.0 / (k_rrf + v_rank)) + (1.2 / (k_rrf + fts_ranks[cid]) if has_lex else 0.0)
-            phrase_bonus = 0.08 if (len(q_folded_phrase) >= 4 and q_folded_phrase in fold_accents(m["text"])) else 0.0
+            phrase_bonus = 0.08 if (len(q_folded_phrase) >= 4 and q_folded_phrase in txt_f) else 0.0
             final_score = rrf + max(0.0, cos_score) * 0.5 + tok_cov * 0.14 + phrase_bonus
             scored.append(
                 {
@@ -250,7 +261,7 @@ class HybridRagRetriever:
             )
 
         scored.sort(key=lambda x: x["score"], reverse=True)
-        hits = scored[:top_k]
+        hits = scored[:safe_top_k]
         result = {
             "query": q_clean,
             "hits": hits,
@@ -275,7 +286,8 @@ def register_memory_tools(
 ) -> None:
     def search_rag(args: dict[str, Any]) -> dict[str, Any]:
         q = str(args.get("query") or "")
-        rag_res = retriever.search(q, top_k=int(args.get("top_k") or 5))
+        safe_k = max(1, min(50, int(args.get("top_k") or 5)))
+        rag_res = retriever.search(q, top_k=safe_k)
         mems = [m.model_dump(mode="json") for m in store.query_memory(q, limit=8)]
         return {"rag": rag_res, "memories": mems}
 

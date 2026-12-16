@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QIcon
+from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QPushButton,
+    QSplitter,
     QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
@@ -55,35 +57,62 @@ def _build_orb_icon() -> QIcon:
 
 CompactOrbWidget = MinimalistOrbWidget
 
+_PROPOSAL_STATUS_BADGES: dict[str, str] = {
+    "pending_approval": "PENDIENTE",
+    "applied": "APLICADA",
+    "rejected": "RECHAZADA",
+    "rolled_back": "REVERTIDA",
+    "rolled_back_on_verification_failure": "AUTO-REVERTIDA",
+}
+
 
 class JarvisMainWindow(QMainWindow):
-    """JARVIS v2.0 Operational Desktop Command Center (High-Contrast PySide6)."""
+    """JARVIS v2.0 / NOVA v4.0 Operational Desktop Command Center (High-Contrast PySide6)."""
 
     def __init__(self, runtime: JarvisRuntime) -> None:
         super().__init__()
         self.runtime = runtime
         self._force_quit = False
         self._closing = False
+        self._resources_released = False
+        self._si_busy = False
+
         self.setWindowTitle("NOVA v4.0 — Operador Digital Autónomo")
         self.setWindowIcon(_build_orb_icon())
-        self.resize(1060, 720)
+        self.resize(1060, 740)
+        self._apply_theme()
 
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_lay = QVBoxLayout(central)
+        root_lay.addLayout(self._build_top_bar())
+
+        self.tabs = QTabWidget()
+        root_lay.addWidget(self.tabs)
+        self._populate_tabs()
+
+        self._init_overlays_and_events()
+        self._initial_refresh()
+
+    # ------------------------------------------------------------------ UI builders
+    def _apply_theme(self) -> None:
         self.setStyleSheet("""
             QMainWindow, QWidget { background-color: #060d1a; color: #e2f1ff; font-family: 'Segoe UI', sans-serif; font-size: 13px; }
             QTabWidget::pane { border: 1px solid #1e3a5f; border-radius: 6px; padding: 6px; }
             QTabBar::tab { background: #0b192e; color: #94a3b8; padding: 8px 16px; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; }
             QTabBar::tab:selected { background: #0f294a; color: #38bdf8; font-weight: bold; border-bottom: 2px solid #38bdf8; }
+            QGroupBox { border: 1px solid #1e3a5f; border-radius: 6px; margin-top: 10px; padding-top: 10px; font-weight: bold; color: #7dd3fc; }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 6px; }
             QTextEdit, QListWidget, QLineEdit, QComboBox { background: #091528; border: 1px solid #1e3a5f; border-radius: 6px; padding: 6px; color: #f1f5f9; }
             QPushButton { background: #0c2748; border: 1px solid #1e4976; border-radius: 6px; padding: 7px 14px; color: #bae6fd; font-weight: bold; }
             QPushButton:hover { background: #143d6b; }
+            QPushButton:disabled { background: #0a1729; border-color: #1e293b; color: #64748b; }
         """)
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        root_lay = QVBoxLayout(central)
-
-        # Top operational governance & emergency bar
+    def _build_top_bar(self) -> QHBoxLayout:
+        runtime = self.runtime
         top_bar = QHBoxLayout()
+
         title_lbl = QLabel("◈ NOVA v4.0")
         title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: bold;")
         top_bar.addWidget(title_lbl)
@@ -128,6 +157,11 @@ class JarvisMainWindow(QMainWindow):
         self.lbl_active_voice.setStyleSheet("color: #7dd3fc; font-size: 11px;")
         top_bar.addWidget(self.lbl_active_voice)
 
+        self._add_top_bar_action_buttons(top_bar)
+        return top_bar
+
+    def _add_top_bar_action_buttons(self, top_bar: QHBoxLayout) -> None:
+        runtime = self.runtime
         self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
@@ -144,7 +178,9 @@ class JarvisMainWindow(QMainWindow):
         self.btn_screen.clicked.connect(self._toggle_screen)
         top_bar.addWidget(self.btn_screen)
 
-        self.btn_perc_pause = QPushButton("▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA")
+        self.btn_perc_pause = QPushButton(
+            "▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA"
+        )
         self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
         top_bar.addWidget(self.btn_perc_pause)
 
@@ -168,13 +204,18 @@ class JarvisMainWindow(QMainWindow):
         self.btn_close_total.setStyleSheet("background: #450a0a; border: 1px solid #f87171; color: #fecaca; font-weight: bold;")
         self.btn_close_total.clicked.connect(self.close_cleanly)
         top_bar.addWidget(self.btn_close_total)
-        root_lay.addLayout(top_bar)
 
-        # Operational Tabs
-        self.tabs = QTabWidget()
-        root_lay.addWidget(self.tabs)
+    def _populate_tabs(self) -> None:
+        self.tabs.addTab(self._build_mission_tab(), "Centro de Misión")
+        self.tabs.addTab(self._build_approvals_tab(), "Aprobaciones (R2)")
+        self.tabs.addTab(self._build_telemetry_tab(), "Telemetría y Proveedores")
+        self.tabs.addTab(self._build_memory_and_learning_tab(), "Memoria, Aprendizaje y Skills")
+        self.tabs.addTab(self._build_audit_tab(), "Auditoría y Rutinas")
+        self.tabs.addTab(self._build_permissions_tab(), "Permisos y Apps")
+        self.tabs.addTab(self._build_trading_tab(), "Trading y Simulador")
+        self.tabs.addTab(self._build_ecosystem_tab(), "Visión, Meet y Conectores")
 
-        # Tab 1: Mission & Verification
+    def _build_mission_tab(self) -> QWidget:
         tab_chat = QWidget()
         chat_lay = QVBoxLayout(tab_chat)
         self.chat_log = QTextEdit()
@@ -188,16 +229,18 @@ class JarvisMainWindow(QMainWindow):
 
         input_row = QHBoxLayout()
         self.prompt_input = QLineEdit()
-        self.prompt_input.setPlaceholderText("Escribe una orden o pregunta para NOVA (ej. 'Estado del hardware' o 'Abre notepad')...")
+        self.prompt_input.setPlaceholderText(
+            "Escribe una orden o pregunta para NOVA (ej. 'Estado del hardware' o 'Abre notepad')..."
+        )
         self.prompt_input.returnPressed.connect(self._send_prompt)
         input_row.addWidget(self.prompt_input)
         btn_send = QPushButton("Ejecutar Misión")
         btn_send.clicked.connect(self._send_prompt)
         input_row.addWidget(btn_send)
         chat_lay.addLayout(input_row)
-        self.tabs.addTab(tab_chat, "Centro de Misión")
+        return tab_chat
 
-        # Tab 2: R2 Approvals
+    def _build_approvals_tab(self) -> QWidget:
         tab_apr = QWidget()
         apr_lay = QVBoxLayout(tab_apr)
         self.apr_list = QListWidget()
@@ -212,9 +255,9 @@ class JarvisMainWindow(QMainWindow):
         apr_btns.addWidget(b_approve)
         apr_btns.addWidget(b_reject)
         apr_lay.addLayout(apr_btns)
-        self.tabs.addTab(tab_apr, "Aprobaciones (R2)")
+        return tab_apr
 
-        # Tab 3: Real Telemetry & Providers
+    def _build_telemetry_tab(self) -> QWidget:
         tab_tel = QWidget()
         tel_lay = QVBoxLayout(tab_tel)
         self.tel_view = QTextEdit()
@@ -223,11 +266,12 @@ class JarvisMainWindow(QMainWindow):
         btn_ref_tel = QPushButton("Actualizar Telemetría Real")
         btn_ref_tel.clicked.connect(self._refresh_telemetry)
         tel_lay.addWidget(btn_ref_tel)
-        self.tabs.addTab(tab_tel, "Telemetría y Proveedores")
+        return tab_tel
 
-        # Tab 4: Memory & RAG Explorer + Quick Continuous Learning
+    def _build_memory_and_learning_tab(self) -> QWidget:
         tab_mem = QWidget()
         mem_lay = QVBoxLayout(tab_mem)
+
         mem_top = QHBoxLayout()
         self.mem_search = QLineEdit()
         self.mem_search.setPlaceholderText("Buscar recuerdos, conocimiento aprendido o fragmentos RAG...")
@@ -236,6 +280,7 @@ class JarvisMainWindow(QMainWindow):
         b_mem_q.clicked.connect(self._refresh_memory)
         mem_top.addWidget(b_mem_q)
         mem_lay.addLayout(mem_top)
+
         learn_row = QHBoxLayout()
         self.learn_topic_in = QLineEdit()
         self.learn_topic_in.setPlaceholderText("Tema (ej. Regla Trading)")
@@ -253,11 +298,76 @@ class JarvisMainWindow(QMainWindow):
         learn_row.addWidget(b_deep_learn)
         learn_row.addWidget(b_deep_reason)
         mem_lay.addLayout(learn_row)
-        self.mem_list = QListWidget()
-        mem_lay.addWidget(self.mem_list)
-        self.tabs.addTab(tab_mem, "Memoria, Aprendizaje y Skills")
 
-        # Tab 5: Audit & Schedules
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.mem_list = QListWidget()
+        splitter.addWidget(self.mem_list)
+        splitter.addWidget(self._build_self_improve_panel())
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        mem_lay.addWidget(splitter)
+        return tab_mem
+
+    def _build_self_improve_panel(self) -> QGroupBox:
+        group = QGroupBox("Automejora Supervisada y Aprendizaje Continuo")
+        self.si_group = group
+        lay = QVBoxLayout(group)
+
+        self.si_status_lbl = QLabel("Automejora Supervisada: listo (núcleo de seguridad inmutable)")
+        self.si_status_lbl.setStyleSheet("color: #93c5fd; font-weight: normal;")
+        self.si_status_lbl.setWordWrap(True)
+        lay.addWidget(self.si_status_lbl)
+
+        btn_row = QHBoxLayout()
+        self.btn_si_cycle = QPushButton("Ejecutar ciclo de aprendizaje")
+        self.btn_si_cycle.setToolTip("Audita código, patrones de fallo y genera o selecciona una propuesta supervisada.")
+        self.btn_si_cycle.clicked.connect(self._run_self_improve_cycle_from_ui)
+
+        self.btn_si_apply = QPushButton("Aprobar y Aplicar")
+        self.btn_si_apply.setStyleSheet("background: #065f46; border-color: #10b981; color: white;")
+        self.btn_si_apply.setToolTip("Autoriza explícitamente (R2) y aplica el parche seleccionado con verificación automática y respaldo.")
+        self.btn_si_apply.clicked.connect(self._approve_and_apply_selected_proposal)
+
+        self.btn_si_reject = QPushButton("Rechazar")
+        self.btn_si_reject.setStyleSheet("background: #7f1d1d; border-color: #ef4444; color: white;")
+        self.btn_si_reject.setToolTip("Descarta la propuesta pendiente seleccionada sin modificar archivos.")
+        self.btn_si_reject.clicked.connect(self._reject_selected_proposal)
+
+        self.btn_si_rollback = QPushButton("Revertir último cambio")
+        self.btn_si_rollback.setStyleSheet("background: #78350f; border-color: #f59e0b; color: #fef3c7;")
+        self.btn_si_rollback.setToolTip("Restaura desde respaldo (.bak) la mejora aplicada seleccionada o el último cambio aplicado.")
+        self.btn_si_rollback.clicked.connect(self._rollback_last_self_improve)
+
+        self.btn_si_refresh = QPushButton("Actualizar Propuestas")
+        self.btn_si_refresh.clicked.connect(lambda: self._refresh_self_improve_proposals())
+
+        for btn in (
+            self.btn_si_cycle,
+            self.btn_si_apply,
+            self.btn_si_reject,
+            self.btn_si_rollback,
+            self.btn_si_refresh,
+        ):
+            btn_row.addWidget(btn)
+        lay.addLayout(btn_row)
+
+        detail_split = QSplitter(Qt.Orientation.Horizontal)
+        self.si_proposals_list = QListWidget()
+        self.si_proposals_list.currentItemChanged.connect(self._on_self_improve_proposal_selected)
+        self.si_diff_preview = QTextEdit()
+        self.si_diff_preview.setReadOnly(True)
+        self.si_diff_preview.setFont(QFont("Consolas", 10))
+        self.si_diff_preview.setPlaceholderText(
+            "Selecciona una propuesta pendiente para ver el diff unificado y los detalles de verificación..."
+        )
+        detail_split.addWidget(self.si_proposals_list)
+        detail_split.addWidget(self.si_diff_preview)
+        detail_split.setStretchFactor(0, 2)
+        detail_split.setStretchFactor(1, 3)
+        lay.addWidget(detail_split)
+        return group
+
+    def _build_audit_tab(self) -> QWidget:
         tab_aud = QWidget()
         aud_lay = QVBoxLayout(tab_aud)
         self.aud_view = QTextEdit()
@@ -271,12 +381,14 @@ class JarvisMainWindow(QMainWindow):
         aud_btns.addWidget(b_aud_ref)
         aud_btns.addWidget(b_cog_eval)
         aud_lay.addLayout(aud_btns)
-        self.tabs.addTab(tab_aud, "Auditoría y Rutinas")
+        return tab_aud
 
-        # Tab 6: Persistent Permissions & Allowed Apps
+    def _build_permissions_tab(self) -> QWidget:
+        runtime = self.runtime
         tab_perm = QWidget()
         self._tab_perm = tab_perm
         perm_lay = QVBoxLayout(tab_perm)
+
         perm_res_row = QHBoxLayout()
         self._res_checks: dict[str, QCheckBox] = {}
         for rkey, rlabel in (
@@ -327,43 +439,34 @@ class JarvisMainWindow(QMainWindow):
         self.perm_view = QTextEdit()
         self.perm_view.setReadOnly(True)
         perm_lay.addWidget(self.perm_view)
-        self.tabs.addTab(tab_perm, "Permisos y Apps")
+        return tab_perm
 
-        # Tab 7: Trading & Paper Simulator
+    def _build_trading_tab(self) -> QWidget:
         tab_trd = QWidget()
         trd_lay = QVBoxLayout(tab_trd)
         trd_top = QHBoxLayout()
         self.trd_symbol = QLineEdit("BTC")
         trd_top.addWidget(QLabel("Activo:"))
         trd_top.addWidget(self.trd_symbol)
-        b_trd_an = QPushButton("Analizar y Backtest")
-        b_trd_an.clicked.connect(self._run_trading_preview)
-        b_trd_dec = QPushButton("Decisión IA (Activo)")
-        b_trd_dec.clicked.connect(self._run_investment_decision)
-        b_trd_scan = QPushButton("Escáner Global + Portafolio")
-        b_trd_scan.clicked.connect(self._run_global_scanner)
-        b_trd_pred = QPushButton("Predicción Escenarios")
-        b_trd_pred.clicked.connect(self._run_scenario_prediction)
-        b_trd_quant = QPushButton("Quant Predictivo (CVaR/Hurst)")
-        b_trd_quant.clicked.connect(self._run_quant_forecast_from_ui)
-        b_trd_exec = QPushButton("Ejecutar Decisión en Paper")
-        b_trd_exec.clicked.connect(self._execute_ai_paper_decision)
-        b_trd_rst = QPushButton("Reiniciar Paper $10,000")
-        b_trd_rst.clicked.connect(self._reset_paper_portfolio)
-        trd_top.addWidget(b_trd_an)
-        trd_top.addWidget(b_trd_dec)
-        trd_top.addWidget(b_trd_scan)
-        trd_top.addWidget(b_trd_pred)
-        trd_top.addWidget(b_trd_quant)
-        trd_top.addWidget(b_trd_exec)
-        trd_top.addWidget(b_trd_rst)
+        for label, handler in (
+            ("Analizar y Backtest", self._run_trading_preview),
+            ("Decisión IA (Activo)", self._run_investment_decision),
+            ("Escáner Global + Portafolio", self._run_global_scanner),
+            ("Predicción Escenarios", self._run_scenario_prediction),
+            ("Quant Predictivo (CVaR/Hurst)", self._run_quant_forecast_from_ui),
+            ("Ejecutar Decisión en Paper", self._execute_ai_paper_decision),
+            ("Reiniciar Paper $10,000", self._reset_paper_portfolio),
+        ):
+            btn = QPushButton(label)
+            btn.clicked.connect(handler)
+            trd_top.addWidget(btn)
         trd_lay.addLayout(trd_top)
         self.trd_view = QTextEdit()
         self.trd_view.setReadOnly(True)
         trd_lay.addWidget(self.trd_view)
-        self.tabs.addTab(tab_trd, "Trading y Simulador")
+        return tab_trd
 
-        # Tab 8: Vision, Meet, Chrome & Tools/Connectors
+    def _build_ecosystem_tab(self) -> QWidget:
         tab_eco = QWidget()
         eco_lay = QVBoxLayout(tab_eco)
         meet_bar = QHBoxLayout()
@@ -383,14 +486,17 @@ class JarvisMainWindow(QMainWindow):
         meet_bar.addWidget(b_meet_mic)
         meet_bar.addWidget(b_meet_leave)
         eco_lay.addLayout(meet_bar)
+
         self.eco_view = QTextEdit()
         self.eco_view.setReadOnly(True)
         eco_lay.addWidget(self.eco_view)
         b_eco_ref = QPushButton("Refrescar Visión, Meet, Chrome e Integraciones")
         b_eco_ref.clicked.connect(self._refresh_ecosystem)
         eco_lay.addWidget(b_eco_ref)
-        self.tabs.addTab(tab_eco, "Visión, Meet y Conectores")
+        return tab_eco
 
+    def _init_overlays_and_events(self) -> None:
+        runtime = self.runtime
         self.compact_orb = CompactOrbWidget(
             runtime,
             on_expand=self.restore_from_compact,
@@ -407,6 +513,7 @@ class JarvisMainWindow(QMainWindow):
         if self.indicator is not None:
             self.indicator.show()
         self.tray = self._setup_tray()
+
         self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
         self._chat_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=2,
@@ -414,24 +521,59 @@ class JarvisMainWindow(QMainWindow):
         )
         self._chat_result_q: queue.Queue[dict[str, Any]] = queue.Queue()
         self._pending_chat_futures: set[concurrent.futures.Future[Any]] = set()
-        self._voice_sub_id = runtime.event_bus.subscribe(
+
+        self._bg_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="jarvis-ui-self-improve",
+        )
+        self._bg_result_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._pending_bg_futures: set[concurrent.futures.Future[Any]] = set()
+
+        self._voice_sub_id: str | None = runtime.event_bus.subscribe(
             "voice.transcript",
             lambda _t, p: self._voice_q.put({"kind": "transcript", **p}),
         )
-        self._voice_out_sub_id = runtime.event_bus.subscribe(
+        self._voice_out_sub_id: str | None = runtime.event_bus.subscribe(
             "voice.active_output",
             lambda _t, p: self._voice_q.put({"kind": "active_output", **p}),
         )
+        self._si_sub_id: str | None = runtime.event_bus.subscribe(
+            "self_improve.",
+            lambda t, p: self._voice_q.put({"kind": "self_improve_event", "topic": t, **p}),
+        )
+
         self._voice_timer = QTimer(self)
         self._voice_timer.timeout.connect(self._poll_voice_events)
         self._voice_timer.start(80)
+
+    def _initial_refresh(self) -> None:
         self._refresh_telemetry()
         self._refresh_memory()
+        self._refresh_self_improve_proposals()
         self._refresh_permissions()
         self._refresh_trading()
         self._refresh_ecosystem()
         self._restore_chat_history()
 
+    # ------------------------------------------------------------------ executor helper
+    def _execute_ui_step(
+        self,
+        task_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> tuple[Any, dict[str, Any]]:
+        res, _, _ = self.runtime.executor.execute_step(
+            task_id=task_id,
+            step_id="s1",
+            correlation_id="ui",
+            tool_name=tool_name,
+            arguments=arguments,
+            mode=OperatingMode.OPERATOR,
+        )
+        out = res.output if isinstance(res.output, dict) else {}
+        return res, out
+
+    # ------------------------------------------------------------------ chat history & tray
     def _restore_chat_history(self) -> None:
         try:
             turns = self.runtime.store.get_recent_conversation_turns(limit=20)
@@ -447,7 +589,7 @@ class JarvisMainWindow(QMainWindow):
                 col = "#38bdf8" if spk == "Tú" else "#fbbf24"
                 ch = str(t.get("channel") or "voice")
                 tag = "voz" if ch == "voice" else ch
-                self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {txt}")
+                self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {html.escape(txt)}")
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
@@ -555,6 +697,7 @@ class JarvisMainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    # ------------------------------------------------------------------ event polling & cleanup
     def _drain_chat_results(self) -> bool:
         handled = False
         try:
@@ -571,15 +714,37 @@ class JarvisMainWindow(QMainWindow):
             pass
         return handled
 
+    def _drain_bg_results(self) -> bool:
+        handled = False
+        try:
+            while True:
+                item = self._bg_result_q.get_nowait()
+                if item.get("kind") == "self_improve_result":
+                    self._handle_self_improve_result(
+                        action=str(item.get("action") or ""),
+                        ok=bool(item.get("ok")),
+                        out=item.get("out") if isinstance(item.get("out"), dict) else {},
+                        error=str(item.get("error") or ""),
+                    )
+                handled = True
+        except queue.Empty:
+            pass
+        return handled
+
     def _poll_voice_events(self) -> None:
         updated = False
+        si_updated = False
         try:
             while True:
                 ev = self._voice_q.get_nowait()
-                if ev.get("kind") == "active_output":
+                kind = ev.get("kind")
+                if kind == "active_output":
                     lbl = str(ev.get("voice_label") or ev.get("voice_name") or "").strip()
                     if lbl:
                         self.lbl_active_voice.setText(f"Voz activa: {lbl}")
+                    continue
+                if kind == "self_improve_event":
+                    si_updated = True
                     continue
                 spk = str(ev.get("speaker") or "NOVA")
                 txt = str(ev.get("text") or "").strip()
@@ -595,16 +760,57 @@ class JarvisMainWindow(QMainWindow):
                     updated = True
         except queue.Empty:
             pass
+
         chat_handled = self._drain_chat_results()
+        bg_handled = self._drain_bg_results()
+        if si_updated and not bg_handled:
+            self._refresh_self_improve_proposals()
         if updated and not chat_handled:
             self._refresh_approvals()
             self._refresh_audit()
+
+    def _release_ui_resources(self) -> None:
+        if self._resources_released:
+            return
+        self._resources_released = True
+        self._voice_timer.stop()
+        for pool_attr, futs_attr in (
+            ("_chat_pool", "_pending_chat_futures"),
+            ("_bg_pool", "_pending_bg_futures"),
+        ):
+            pool = getattr(self, pool_attr, None)
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+            futs = getattr(self, futs_attr, None)
+            if isinstance(futs, set):
+                futs.clear()
+
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "unsubscribe"):
+            for sub_attr in ("_voice_sub_id", "_voice_out_sub_id", "_si_sub_id"):
+                sub_id = getattr(self, sub_attr, None)
+                if sub_id is not None:
+                    try:
+                        bus.unsubscribe(sub_id)
+                    except Exception:
+                        pass
+                    setattr(self, sub_attr, None)
+
+        if self.indicator is not None:
+            self.indicator.close()
+        self.agent_cursor.close()
+        self.compact_orb.close()
+        self.tray.hide()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and not self._closing:
             event.accept()
             self.close_cleanly()
             return
+        self._release_ui_resources()
         super().closeEvent(event)
 
     def close_cleanly(self) -> None:
@@ -613,20 +819,7 @@ class JarvisMainWindow(QMainWindow):
         self._closing = True
         self._force_quit = True
         self.runtime.voice.set_muted(True)
-        self._voice_timer.stop()
-        try:
-            self._chat_pool.shutdown(wait=False, cancel_futures=True)
-            self._pending_chat_futures.clear()
-        except Exception:
-            pass
-        self.runtime.event_bus.unsubscribe(self._voice_sub_id)
-        if hasattr(self, "_voice_out_sub_id"):
-            self.runtime.event_bus.unsubscribe(self._voice_out_sub_id)
-        if self.indicator is not None:
-            self.indicator.close()
-        self.agent_cursor.close()
-        self.compact_orb.close()
-        self.tray.hide()
+        self._release_ui_resources()
         self.runtime.shutdown()
         try:
             pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
@@ -640,6 +833,7 @@ class JarvisMainWindow(QMainWindow):
             killer.daemon = True
             killer.start()
 
+    # ------------------------------------------------------------------ top bar handlers
     def _on_mode_changed(self) -> None:
         mode = self.mode_combo.currentData()
         if isinstance(mode, OperatingMode):
@@ -664,299 +858,6 @@ class JarvisMainWindow(QMainWindow):
         fbid = str(self.fallback_voice_combo.currentData() or "Microsoft Sabina Desktop")
         chosen_fb = self.runtime.voice.set_fallback_voice(fbid)
         self.chat_log.append(f"<i>[Voz] Voz de respaldo configurada: {chosen_fb}</i>")
-
-    def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
-        self.runtime.persistent_permissions.set_resource_permission(resource, enabled)
-        if resource == "screen":
-            self.runtime.capture.screen_enabled = enabled
-            self.btn_screen.setText("👁 PANTALLA ON" if enabled else "👁 PANTALLA OFF")
-        elif resource == "microphone":
-            self.runtime.voice.set_muted(not enabled)
-            self.btn_mute.setText("🔇 SILENCIADO" if not enabled else "🎙 VOZ ACTIVA")
-        self._refresh_permissions()
-
-    def _grant_selected_tool(self, ttl_minutes: int | None) -> None:
-        tname = str(self.perm_tool_combo.currentData() or "")
-        try:
-            self.runtime.persistent_permissions.grant_tool_permission(tname, ttl_minutes=ttl_minutes)
-            self.chat_log.append(f"<i>[Permisos] Concedido '{tname}' ({'permanente' if not ttl_minutes else f'{ttl_minutes} min'}).</i>")
-        except ValueError as exc:
-            self.chat_log.append(f"<span style='color:#f87171'>[Permisos] {exc}</span>")
-        self._refresh_permissions()
-
-    def _revoke_selected_tool(self) -> None:
-        tname = str(self.perm_tool_combo.currentData() or "")
-        self.runtime.persistent_permissions.revoke_tool_permission(tname)
-        self._refresh_permissions()
-
-    def _revoke_all_perms(self) -> None:
-        self.runtime.persistent_permissions.revoke_all()
-        self._refresh_permissions()
-
-    def _add_allowed_app(self) -> None:
-        app_name = self.perm_app_input.text().strip()
-        if app_name:
-            self.runtime.persistent_permissions.allow_application(app_name)
-            self.perm_app_input.clear()
-            self._refresh_permissions()
-
-    def _refresh_permissions(self) -> None:
-        snap = self.runtime.persistent_permissions.snapshot()
-        lines = [
-            f"Recursos activos: {snap['resources']}",
-            f"Aplicaciones permitidas: {snap['allowed_applications']}",
-            "\nPermisos por herramienta (persistentes / temporales):",
-        ]
-        for k, v in snap["tool_grants"].items():
-            lines.append(f"  - {k}: scope={v['scope']} | expires={v['expires_at']}")
-        if not snap["tool_grants"]:
-            lines.append("  (ninguno extra otorgado todavía; aplican reglas base R0-R3)")
-        self.perm_view.setPlainText("\n".join(lines))
-
-    def _refresh_trading(self) -> None:
-        rep = self.runtime.paper_trading.report()
-        lines = [
-            f"Modo: {rep['mode']} (sin dinero real)",
-            f"Saldo Paper: ${rep['cash_usd']} USD | PnL Realizado: ${rep['realized_pnl']} USD",
-            f"Posiciones abiertas: {rep['positions']}",
-            f"Operaciones cerradas: {len(rep['closed_trades'])}",
-        ]
-        self.trd_view.setPlainText("\n".join(lines))
-
-    def _run_quant_forecast_from_ui(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_quant_forecast",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="forecast_market_regime_and_risk",
-            arguments={"symbol": sym, "horizon_days": 21},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        tr = out["tail_risk"]
-        pp = out["position_plan"]
-        pr = out["probabilities"]
-        sc = out["scenarios"]
-        self.trd_view.setPlainText(
-            "\n".join([
-                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
-                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
-                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
-                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
-                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
-                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
-            ])
-        )
-
-    def _reset_paper_portfolio(self) -> None:
-        self.runtime.paper_trading.reset(10000.0)
-        self._refresh_trading()
-
-    def _run_trading_preview(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        mkt = fetch_market_analysis(sym, interval="1d", range_period="6mo")
-        if not mkt.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo consultar mercado para {sym}: {mkt.get('error')}")
-            return
-        bt = run_strategy_backtest(mkt["closes"])
-        ind = mkt["indicators"]
-        self.trd_view.setPlainText(
-            f"Activo: {mkt['symbol']} | Precio: {ind['last_price']} | Tendencia: {ind['trend']} | RSI(14): {ind['rsi_14']}\n"
-            f"Backtest EMA 9/21+RSI ({bt['candles']} velas): Retorno={bt['total_return_pct']}% vs Buy&Hold={bt['buy_and_hold_pct']}%\n"
-            f"Max Drawdown: {bt['max_drawdown_pct']}% | Win Rate: {bt['win_rate_pct']}% | Trades: {bt['trades_count']}"
-        )
-
-    def _run_investment_decision(self, *, auto_execute_paper: bool = False) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_trading_decision",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="evaluate_investment_decision",
-            arguments={"symbol": sym, "risk_percent": 1.5, "auto_execute_paper": auto_execute_paper},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo evaluar decisión para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        lines = [
-            f"VEREDICTO {out['symbol']}: {out['verdict']} | Score: {out['conviction_score']}/100 (Confianza {out['confidence_pct']}%)",
-            f"Entrada: {out['entry_price']} | Stop Loss: {out['stop_loss']} | TP1: {out['take_profit_1']} | TP2: {out['take_profit_2']}",
-            f"Capital sugerido: ${out['recommended_capital_usd']} USD | R:R {out['position_plan'].get('rr_ratio')}:1 | Sharpe: {out['risk_metrics'].get('sharpe_ratio')}",
-            "Tesis cuantitativa:",
-            *[f"  • {t}" for t in out.get("thesis", [])],
-        ]
-        if out.get("paper_execution"):
-            lines.append(f"Ejecución Paper: {out['paper_execution']}")
-        rep = self.runtime.paper_trading.report()
-        lines.append(f"Portafolio Paper -> Cash: ${rep['cash_usd']} USD | Posiciones: {rep['positions']}")
-        self.trd_view.setPlainText("\n".join(lines))
-
-    def _run_quant_forecast_from_ui(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_quant_forecast",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="forecast_market_regime_and_risk",
-            arguments={"symbol": sym, "horizon_days": 21},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        tr = out["tail_risk"]
-        pp = out["position_plan"]
-        pr = out["probabilities"]
-        sc = out["scenarios"]
-        self.trd_view.setPlainText(
-            "\n".join([
-                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
-                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
-                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
-                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
-                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
-                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
-            ])
-        )
-
-    def _run_global_scanner(self) -> None:
-        cash = float(self.runtime.paper_trading.report().get("cash_usd") or 10000.0)
-        res = scan_market_opportunities(capital_usd=cash)
-        if not res.get("ok"):
-            self.trd_view.setPlainText(f"Error en escáner global: {res.get('error')}")
-            return
-        lines = [
-            f"Régimen de mercado: {res['market_regime']} | Activos analizados: {res['scanned_count']} | Capital: ${res['capital_usd']} USD",
-            f"Mejor oportunidad: {res['top_pick']['symbol']} ({res['top_pick']['verdict']}, Score {res['top_pick']['conviction_score']})",
-            "\nAsignación recomendada de portafolio:",
-        ]
-        for a in res.get("portfolio_allocation", []):
-            lines.append(f"  - {a['symbol']}: {a['allocation_pct']}% (${a['amount_usd']} USD) — {a['verdict']}")
-        lines.append("\nRanking completo:")
-        for r in res.get("ranking", []):
-            lines.append(f"  * {r['symbol']}: {r['verdict']} | Score {r['conviction_score']} | Sharpe {r['sharpe_ratio']} | Entrada {r['entry_price']}")
-        self.trd_view.setPlainText("\n".join(lines))
-
-    def _run_quant_forecast_from_ui(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_quant_forecast",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="forecast_market_regime_and_risk",
-            arguments={"symbol": sym, "horizon_days": 21},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        tr = out["tail_risk"]
-        pp = out["position_plan"]
-        pr = out["probabilities"]
-        sc = out["scenarios"]
-        self.trd_view.setPlainText(
-            "\n".join([
-                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
-                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
-                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
-                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
-                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
-                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
-            ])
-        )
-
-    def _execute_ai_paper_decision(self) -> None:
-        self._run_investment_decision(auto_execute_paper=True)
-
-    def _run_scenario_prediction(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_scenario_prediction",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="simulate_future_scenarios",
-            arguments={"symbol": sym, "horizon_days": 30},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo simular escenarios para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        bull, base, bear = out["bull_case"], out["base_case"], out["bear_case"]
-        plan_if = out.get("if_then_plan") or {}
-        lines = [
-            f"DECISIÓN AUTÓNOMA {out['symbol']} ({out['horizon_days']}d): {out['own_decision']} | Score {out['conviction_score']}/100",
-            f"Probabilidad ganancia: {out['prob_profit_pct']}% | TP antes SL: {out['prob_hit_tp_before_sl_pct']}% | EV: {out['expected_value_pct']}%",
-            f"Escenario Alcista (P80): {bull['target_price']} ({bull['return_pct']}%) | {bull['catalyst']}",
-            f"Escenario Base (P50): {base['target_price']} ({base['return_pct']}%) | Banda {base['band_p35_p65']}",
-            f"Escenario Bajista (P20 / VaR95): {bear['target_price']} ({bear['return_pct']}%) | VaR95={bear['var95_price']} | SL={bear['invalidation_sl']}",
-            f"Si rompe arriba: {plan_if.get('if_bull_breakout', '')}",
-            f"Si retrocede: {plan_if.get('if_pullback', '')}",
-            f"Si invalida: {plan_if.get('if_invalidation', '')}",
-        ]
-        self.trd_view.setPlainText("\n".join(lines))
-
-    def _run_quant_forecast_from_ui(self) -> None:
-        sym = self.trd_symbol.text().strip() or "BTC"
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_quant_forecast",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="forecast_market_regime_and_risk",
-            arguments={"symbol": sym, "horizon_days": 21},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        if not res.ok or not out.get("ok"):
-            self.trd_view.setPlainText(f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}")
-            return
-        tr = out["tail_risk"]
-        pp = out["position_plan"]
-        pr = out["probabilities"]
-        sc = out["scenarios"]
-        self.trd_view.setPlainText(
-            "\n".join([
-                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
-                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
-                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
-                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
-                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
-                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
-            ])
-        )
-
-    def _refresh_ecosystem(self) -> None:
-        mons = self.runtime.capture.list_monitors()
-        profs = list_chrome_profiles()
-        mp_st = self.runtime.meet_participant.status()
-        perc_health = self.runtime.perception.health_snapshot()
-        perc_summary = self.runtime.perception.context_store.compact_voice_summary()
-        conns = self.runtime.integrations.list_status()
-        tools = self.runtime.registry.list_specs()
-        lines = [
-            f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
-            f"Percepción Continua v5.0: running={perc_health['running']} | paused={perc_health['paused']} | recuperaciones={perc_health['suspend_recoveries']} | backend={perc_health['vision_backends']['active_backend']}",
-            perc_summary,
-            f"Monitores detectados ({len(mons)}): {mons[:4]}",
-            f"Perfiles Chrome descubiertos: {len(profs)}",
-            f"Malla Multiagente Activa: {len(self.runtime.supervisor.specialists)} roles especializados (router único de baja RAM)",
-            f"Participante Meet Autónomo: perfil='{mp_st['profile_dir']}' | sesion_guardada={mp_st['has_saved_profile_state']} | en_llamada={mp_st['is_active_in_call']} | integrantes={mp_st['participants']}",
-            "\nConectores e Integraciones Modulares:",
-        ]
-        for c in conns:
-            lines.append(f"  - {c['name']} [{c['category']}]: configured={c['configured']} (faltantes={c['missing_secrets']})")
-        lines.append(f"\nCatálogo de Herramientas ({len(tools)}):")
-        for sp in tools:
-            lines.append(f"  - [{sp.risk_level.value}] {sp.name}: {sp.description}")
-        self.eco_view.setPlainText("\n".join(lines))
 
     @staticmethod
     def _call_audio_label(mode: str) -> str:
@@ -1001,6 +902,259 @@ class JarvisMainWindow(QMainWindow):
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
         self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
 
+    # ------------------------------------------------------------------ permissions
+    def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
+        self.runtime.persistent_permissions.set_resource_permission(resource, enabled)
+        if resource == "screen":
+            self.runtime.capture.screen_enabled = enabled
+            self.btn_screen.setText("👁 PANTALLA ON" if enabled else "👁 PANTALLA OFF")
+        elif resource == "microphone":
+            self.runtime.voice.set_muted(not enabled)
+            self.btn_mute.setText("🔇 SILENCIADO" if not enabled else "🎙 VOZ ACTIVA")
+        self._refresh_permissions()
+
+    def _grant_selected_tool(self, ttl_minutes: int | None) -> None:
+        tname = str(self.perm_tool_combo.currentData() or "")
+        try:
+            self.runtime.persistent_permissions.grant_tool_permission(tname, ttl_minutes=ttl_minutes)
+            self.chat_log.append(
+                f"<i>[Permisos] Concedido '{tname}' ({'permanente' if not ttl_minutes else f'{ttl_minutes} min'}).</i>"
+            )
+        except ValueError as exc:
+            self.chat_log.append(f"<span style='color:#f87171'>[Permisos] {exc}</span>")
+        self._refresh_permissions()
+
+    def _revoke_selected_tool(self) -> None:
+        tname = str(self.perm_tool_combo.currentData() or "")
+        self.runtime.persistent_permissions.revoke_tool_permission(tname)
+        self._refresh_permissions()
+
+    def _revoke_all_perms(self) -> None:
+        self.runtime.persistent_permissions.revoke_all()
+        self._refresh_permissions()
+
+    def _add_allowed_app(self) -> None:
+        app_name = self.perm_app_input.text().strip()
+        if app_name:
+            self.runtime.persistent_permissions.allow_application(app_name)
+            self.perm_app_input.clear()
+            self._refresh_permissions()
+
+    def _refresh_permissions(self) -> None:
+        snap = self.runtime.persistent_permissions.snapshot()
+        lines = [
+            f"Recursos activos: {snap['resources']}",
+            f"Aplicaciones permitidas: {snap['allowed_applications']}",
+            "\nPermisos por herramienta (persistentes / temporales):",
+        ]
+        for k, v in snap["tool_grants"].items():
+            lines.append(f"  - {k}: scope={v['scope']} | expires={v['expires_at']}")
+        if not snap["tool_grants"]:
+            lines.append("  (ninguno extra otorgado todavía; aplican reglas base R0-R3)")
+        self.perm_view.setPlainText("\n".join(lines))
+
+    # ------------------------------------------------------------------ trading
+    def _refresh_trading(self) -> None:
+        rep = self.runtime.paper_trading.report()
+        lines = [
+            f"Modo: {rep['mode']} (sin dinero real)",
+            f"Saldo Paper: ${rep['cash_usd']} USD | PnL Realizado: ${rep['realized_pnl']} USD",
+            f"Posiciones abiertas: {rep['positions']}",
+            f"Operaciones cerradas: {len(rep['closed_trades'])}",
+        ]
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _reset_paper_portfolio(self) -> None:
+        self.runtime.paper_trading.reset(10000.0)
+        self._refresh_trading()
+
+    def _run_trading_preview(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        mkt = fetch_market_analysis(sym, interval="1d", range_period="6mo")
+        if not mkt.get("ok"):
+            self.trd_view.setPlainText(f"No se pudo consultar mercado para {sym}: {mkt.get('error')}")
+            return
+        bt = run_strategy_backtest(mkt["closes"])
+        ind = mkt["indicators"]
+        self.trd_view.setPlainText(
+            f"Activo: {mkt['symbol']} | Precio: {ind['last_price']} | Tendencia: {ind['trend']} | RSI(14): {ind['rsi_14']}\n"
+            f"Backtest EMA 9/21+RSI ({bt['candles']} velas): Retorno={bt['total_return_pct']}% vs Buy&Hold={bt['buy_and_hold_pct']}%\n"
+            f"Max Drawdown: {bt['max_drawdown_pct']}% | Win Rate: {bt['win_rate_pct']}% | Trades: {bt['trades_count']}"
+        )
+
+    def _run_investment_decision(self, *, auto_execute_paper: bool = False) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, out = self._execute_ui_step(
+            "ui_trading_decision",
+            "evaluate_investment_decision",
+            {"symbol": sym, "risk_percent": 1.5, "auto_execute_paper": auto_execute_paper},
+        )
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(
+                f"No se pudo evaluar decisión para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}"
+            )
+            return
+        lines = [
+            f"VEREDICTO {out['symbol']}: {out['verdict']} | Score: {out['conviction_score']}/100 (Confianza {out['confidence_pct']}%)",
+            f"Entrada: {out['entry_price']} | Stop Loss: {out['stop_loss']} | TP1: {out['take_profit_1']} | TP2: {out['take_profit_2']}",
+            f"Capital sugerido: ${out['recommended_capital_usd']} USD | R:R {out['position_plan'].get('rr_ratio')}:1 | Sharpe: {out['risk_metrics'].get('sharpe_ratio')}",
+            "Tesis cuantitativa:",
+            *[f"  • {t}" for t in out.get("thesis", [])],
+        ]
+        if out.get("paper_execution"):
+            lines.append(f"Ejecución Paper: {out['paper_execution']}")
+        rep = self.runtime.paper_trading.report()
+        lines.append(f"Portafolio Paper -> Cash: ${rep['cash_usd']} USD | Posiciones: {rep['positions']}")
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _run_quant_forecast_from_ui(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, out = self._execute_ui_step(
+            "ui_quant_forecast",
+            "forecast_market_regime_and_risk",
+            {"symbol": sym, "horizon_days": 21},
+        )
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(
+                f"No se pudo calcular pronóstico quant para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}"
+            )
+            return
+        tr = out["tail_risk"]
+        pp = out["position_plan"]
+        pr = out["probabilities"]
+        sc = out["scenarios"]
+        self.trd_view.setPlainText(
+            "\n".join([
+                f"QUANT INSTITUCIONAL {out['symbol']} ({out['horizon_days']}d): {out['strategic_verdict']} (Score {out['conviction_score']}/100)",
+                f"Hurst={out['hurst_exponent']} ({out['market_dynamics']}) | {out['volatility_regime']} ({out['annualized_volatility_pct']}% anual)",
+                f"VaR95={tr['var_95_pct']}% | CVaR95={tr['cvar_95_pct']}% | CVaR99={tr['cvar_99_pct']}% | MaxDD={tr['max_expected_drawdown_pct']}%",
+                f"Prob. Alcista={pr['prob_upside_pct']}% | Retorno esperado={pr['expected_return_pct']}% | Half-Kelly={pp['half_kelly_pct']}% (${pp['recommended_position_usd']})",
+                f"Entrada={pp['entry_price']} | SL={pp['stop_loss']} | TP1={pp['take_profit_1']} | TP2={pp['take_profit_2']}",
+                f"Escenario Alcista P85={sc['bull_breakout_p85']['target_price']} | Base P50={sc['base_trajectory_p50']['target_price']}",
+            ])
+        )
+
+    def _run_global_scanner(self) -> None:
+        cash = float(self.runtime.paper_trading.report().get("cash_usd") or 10000.0)
+        res = scan_market_opportunities(capital_usd=cash)
+        if not res.get("ok"):
+            self.trd_view.setPlainText(f"Error en escáner global: {res.get('error')}")
+            return
+        lines = [
+            f"Régimen de mercado: {res['market_regime']} | Activos analizados: {res['scanned_count']} | Capital: ${res['capital_usd']} USD",
+            f"Mejor oportunidad: {res['top_pick']['symbol']} ({res['top_pick']['verdict']}, Score {res['top_pick']['conviction_score']})",
+            "\nAsignación recomendada de portafolio:",
+        ]
+        for a in res.get("portfolio_allocation", []):
+            lines.append(f"  - {a['symbol']}: {a['allocation_pct']}% (${a['amount_usd']} USD) — {a['verdict']}")
+        lines.append("\nRanking completo:")
+        for r in res.get("ranking", []):
+            lines.append(
+                f"  * {r['symbol']}: {r['verdict']} | Score {r['conviction_score']} | Sharpe {r['sharpe_ratio']} | Entrada {r['entry_price']}"
+            )
+        self.trd_view.setPlainText("\n".join(lines))
+
+    def _execute_ai_paper_decision(self) -> None:
+        self._run_investment_decision(auto_execute_paper=True)
+
+    def _run_scenario_prediction(self) -> None:
+        sym = self.trd_symbol.text().strip() or "BTC"
+        res, out = self._execute_ui_step(
+            "ui_scenario_prediction",
+            "simulate_future_scenarios",
+            {"symbol": sym, "horizon_days": 30},
+        )
+        if not res.ok or not out.get("ok"):
+            self.trd_view.setPlainText(
+                f"No se pudo simular escenarios para {sym}: {out.get('error') or (res.error.message if res.error else 'Error')}"
+            )
+            return
+        bull, base, bear = out["bull_case"], out["base_case"], out["bear_case"]
+        plan_if = out.get("if_then_plan") or {}
+        lines = [
+            f"DECISIÓN AUTÓNOMA {out['symbol']} ({out['horizon_days']}d): {out['own_decision']} | Score {out['conviction_score']}/100",
+            f"Probabilidad ganancia: {out['prob_profit_pct']}% | TP antes SL: {out['prob_hit_tp_before_sl_pct']}% | EV: {out['expected_value_pct']}%",
+            f"Escenario Alcista (P80): {bull['target_price']} ({bull['return_pct']}%) | {bull['catalyst']}",
+            f"Escenario Base (P50): {base['target_price']} ({base['return_pct']}%) | Banda {base['band_p35_p65']}",
+            f"Escenario Bajista (P20 / VaR95): {bear['target_price']} ({bear['return_pct']}%) | VaR95={bear['var95_price']} | SL={bear['invalidation_sl']}",
+            f"Si rompe arriba: {plan_if.get('if_bull_breakout', '')}",
+            f"Si retrocede: {plan_if.get('if_pullback', '')}",
+            f"Si invalida: {plan_if.get('if_invalidation', '')}",
+        ]
+        self.trd_view.setPlainText("\n".join(lines))
+
+    # ------------------------------------------------------------------ ecosystem & meetings
+    def _refresh_ecosystem(self) -> None:
+        mons = self.runtime.capture.list_monitors()
+        profs = list_chrome_profiles()
+        mp_st = self.runtime.meet_participant.status()
+        perc_health = self.runtime.perception.health_snapshot()
+        perc_summary = self.runtime.perception.context_store.compact_voice_summary()
+        conns = self.runtime.integrations.list_status()
+        tools = self.runtime.registry.list_specs()
+        lines = [
+            f"Visión pantalla: enabled={self.runtime.capture.screen_enabled} | last_ok={self.runtime.capture.last_capture_ok} | ventana='{self.runtime.capture.last_window_title}'",
+            f"Percepción Continua v5.0: running={perc_health['running']} | paused={perc_health['paused']} | recuperaciones={perc_health['suspend_recoveries']} | backend={perc_health['vision_backends']['active_backend']}",
+            perc_summary,
+            f"Monitores detectados ({len(mons)}): {mons[:4]}",
+            f"Perfiles Chrome descubiertos: {len(profs)}",
+            f"Malla Multiagente Activa: {len(self.runtime.supervisor.specialists)} roles especializados (router único de baja RAM)",
+            f"Participante Meet Autónomo: perfil='{mp_st['profile_dir']}' | sesion_guardada={mp_st['has_saved_profile_state']} | en_llamada={mp_st['is_active_in_call']} | integrantes={mp_st['participants']}",
+            "\nConectores e Integraciones Modulares:",
+        ]
+        for c in conns:
+            lines.append(
+                f"  - {c['name']} [{c['category']}]: configured={c['configured']} (faltantes={c['missing_secrets']})"
+            )
+        lines.append(f"\nCatálogo de Herramientas ({len(tools)}):")
+        for sp in tools:
+            lines.append(f"  - [{sp.risk_level.value}] {sp.name}: {sp.description}")
+        self.eco_view.setPlainText("\n".join(lines))
+
+    def _join_meeting_from_ui(self) -> None:
+        link = self.meet_link_in.text().strip()
+        res, out = self._execute_ui_step(
+            "ui_meet_join",
+            "join_video_meeting",
+            {
+                "link_or_code": link,
+                "as_participant": True,
+                "participant_name": "NOVA",
+                "mute_mic_on_join": False,
+                "disable_cam_on_join": True,
+            },
+        )
+        self.chat_log.append(
+            f"<i>[Videollamada Participante] {out.get('platform', 'meet')}: estado={out.get('meeting_status', res.ok)}</i>"
+        )
+
+    def _setup_agent_meet_account_from_ui(self) -> None:
+        _res, out = self._execute_ui_step(
+            "ui_meet_acct",
+            "setup_agent_meeting_account",
+            {"url": "https://accounts.google.com"},
+        )
+        self.chat_log.append(
+            f"<i>[Cuenta Propia NOVA] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
+        )
+
+    def _toggle_meeting_mic_from_ui(self) -> None:
+        _res, out = self._execute_ui_step(
+            "ui_meet_mic",
+            "control_video_meeting",
+            {"action": "toggle_mic"},
+        )
+        self.chat_log.append(f"<i>[Videollamada] Micrófono alternado ({out.get('method', 'ok')}).</i>")
+
+    def _leave_meeting_from_ui(self) -> None:
+        _res, out = self._execute_ui_step(
+            "ui_meet_leave",
+            "control_video_meeting",
+            {"action": "leave"},
+        )
+        self.chat_log.append(f"<i>[Videollamada] Salida solicitada ({out.get('method', 'ok')}).</i>")
+
+    # ------------------------------------------------------------------ chat & missions
     def _apply_chat_task_result(self, task: Any) -> None:
         if task is None:
             return
@@ -1025,6 +1179,19 @@ class JarvisMainWindow(QMainWindow):
                 return False
             concurrent.futures.wait(pending, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED)
             self._drain_chat_results()
+
+    def wait_for_pending_background_tasks(self, timeout_s: float = 15.0) -> bool:
+        deadline = time.perf_counter() + max(0.05, float(timeout_s))
+        while True:
+            pending = [f for f in list(self._pending_bg_futures) if not f.done()]
+            if not pending:
+                self._drain_bg_results()
+                return True
+            if time.perf_counter() >= deadline:
+                self._drain_bg_results()
+                return False
+            concurrent.futures.wait(pending, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED)
+            self._drain_bg_results()
 
     def _send_prompt(self, _checked: bool = False, *, async_mode: bool | None = None) -> None:
         text = self.prompt_input.text().strip()
@@ -1066,13 +1233,16 @@ class JarvisMainWindow(QMainWindow):
         lines = [f"Misión: {task.task_id} | Estado: {task.status.value}"]
         if task.plan:
             for st in task.plan.steps:
-                lines.append(f"  - Paso {st.step_id} ({st.tool_name}): estado={st.status.value} | esperado={st.expected_outcome}")
+                lines.append(
+                    f"  - Paso {st.step_id} ({st.tool_name}): estado={st.status.value} | esperado={st.expected_outcome}"
+                )
         for ev in task.evidence:
             lines.append(
                 f"  ✓ Evidencia [{ev['tool_name']}]: verificado={ev['verified']} | estrategia={ev['verification_strategy']} | {ev['evidence']}"
             )
         self.evidence_box.setPlainText("\n".join(lines))
 
+    # ------------------------------------------------------------------ approvals & telemetry
     def _refresh_approvals(self) -> None:
         self.apr_list.clear()
         for a in self.runtime.approvals.list_pending():
@@ -1112,6 +1282,7 @@ class JarvisMainWindow(QMainWindow):
             lines.append(f"  - {k}: kind={v['kind']} | available={v['available']} | circuit={v['state']}")
         self.tel_view.setPlainText("\n".join(lines))
 
+    # ------------------------------------------------------------------ memory & learning
     def _refresh_memory(self) -> None:
         self.mem_list.clear()
         q = self.mem_search.text().strip()
@@ -1120,7 +1291,9 @@ class JarvisMainWindow(QMainWindow):
         q_low = q.lower()
         for s in self.runtime.hermes.list_skills():
             if not q_low or q_low in f"{s['name']} {s['description']}".lower():
-                self.mem_list.addItem(f"[SKILL v{s['version']}] {s['name']} — {s['description']} (usos={s['usage_count']})")
+                self.mem_list.addItem(
+                    f"[SKILL v{s['version']}] {s['name']} — {s['description']} (usos={s['usage_count']})"
+                )
         for p in self.runtime.hermes.profile.compact_summary(max_items=6):
             if not q_low or q_low in p.lower():
                 self.mem_list.addItem(f"[PERFIL] {p}")
@@ -1142,15 +1315,11 @@ class JarvisMainWindow(QMainWindow):
         if not txt:
             return
         topic = self.learn_topic_in.text().strip()
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_deep_learn",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="deep_self_learn",
-            arguments={"topic": topic or txt[:48], "experience_or_text": txt, "domain": "general"},
-            mode=OperatingMode.OPERATOR,
+        res, out = self._execute_ui_step(
+            "ui_deep_learn",
+            "deep_self_learn",
+            {"topic": topic or txt[:48], "experience_or_text": txt, "domain": "general"},
         )
-        out = res.output if isinstance(res.output, dict) else {}
         if res.ok and out.get("ok"):
             self.learn_topic_in.clear()
             self.learn_text_in.clear()
@@ -1163,79 +1332,320 @@ class JarvisMainWindow(QMainWindow):
         q = self.learn_text_in.text().strip() or self.learn_topic_in.text().strip()
         if not q:
             return
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_deep_reason",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="deep_reason_world_model",
-            arguments={"problem_or_question": q, "domain": "general"},
-            mode=OperatingMode.OPERATOR,
+        res, out = self._execute_ui_step(
+            "ui_deep_reason",
+            "deep_reason_world_model",
+            {"problem_or_question": q, "domain": "general"},
         )
-        out = res.output if isinstance(res.output, dict) else {}
         if res.ok and out.get("ok"):
             self.chat_log.append(
                 f"<b style='color:#38bdf8'>[Razonamiento Profundo ({out.get('confidence_pct')}%)]</b> {out.get('recommended_decision', '')}"
             )
 
-    def _join_meeting_from_ui(self) -> None:
-        link = self.meet_link_in.text().strip()
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_meet_join",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="join_video_meeting",
-            arguments={
-                "link_or_code": link,
-                "as_participant": True,
-                "participant_name": "NOVA",
-                "mute_mic_on_join": False,
-                "disable_cam_on_join": True,
-            },
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        self.chat_log.append(
-            f"<i>[Videollamada Participante] {out.get('platform', 'meet')}: estado={out.get('meeting_status', res.ok)}</i>"
+    # ------------------------------------------------------------------ supervised self-improvement
+    def _set_self_improve_busy(self, busy: bool, status_text: str | None = None) -> None:
+        self._si_busy = busy
+        for btn in (
+            self.btn_si_cycle,
+            self.btn_si_apply,
+            self.btn_si_reject,
+            self.btn_si_rollback,
+            self.btn_si_refresh,
+        ):
+            btn.setEnabled(not busy)
+        if status_text is not None:
+            self.si_status_lbl.setText(status_text)
+
+    def _format_proposal_preview(self, prop: dict[str, Any]) -> str:
+        pid = str(prop.get("proposal_id") or "")
+        status = str(prop.get("status") or "unknown")
+        badge = _PROPOSAL_STATUS_BADGES.get(status, status.upper())
+        target = str(prop.get("target_file") or "")
+        goal = str(prop.get("improvement_goal") or "")
+        source = str(prop.get("source") or "user_request")
+        has_patch = bool(prop.get("has_concrete_patch"))
+        lines = [
+            f"Propuesta: {pid}  [{badge}]",
+            f"Archivo:   {target}",
+            f"Objetivo:  {goal}",
+            f"Origen:    {source} | Parche concreto: {'Sí' if has_patch else 'No (conceptual)'}",
+        ]
+        if prop.get("created_at"):
+            lines.append(f"Creada:    {prop['created_at']}")
+        if prop.get("rejection_reason"):
+            lines.append(f"Motivo rechazo: {prop['rejection_reason']}")
+        if prop.get("verification_output"):
+            lines.append(f"Verificación: {prop['verification_output']}")
+        diff = str(prop.get("diff_preview") or "").strip()
+        if diff:
+            lines.append("\n--- Vista previa de diff ---")
+            lines.append(diff)
+        else:
+            lines.append(
+                "\n(Propuesta conceptual sin parche concreto todavía; requiere `patch_target` antes de aplicar.)"
+            )
+        return "\n".join(lines)
+
+    def _on_self_improve_proposal_selected(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None = None,
+    ) -> None:
+        if current is None:
+            self.si_diff_preview.clear()
+            return
+        prop = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(prop, dict):
+            self.si_diff_preview.setPlainText(self._format_proposal_preview(prop))
+        else:
+            self.si_diff_preview.clear()
+
+    def _selected_proposal(self) -> dict[str, Any] | None:
+        item = self.si_proposals_list.currentItem()
+        if item is None:
+            return None
+        data = item.data(Qt.ItemDataRole.UserRole)
+        return data if isinstance(data, dict) else None
+
+    def _find_first_proposal_with_status(self, status: str) -> dict[str, Any] | None:
+        for idx in range(self.si_proposals_list.count()):
+            it = self.si_proposals_list.item(idx)
+            data = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if isinstance(data, dict) and str(data.get("status") or "") == status:
+                return data
+        return None
+
+    def _refresh_self_improve_proposals(
+        self,
+        *,
+        select_proposal_id: str = "",
+        preserve_status: bool = False,
+    ) -> None:
+        prev_selected = select_proposal_id
+        if not prev_selected:
+            cur = self._selected_proposal()
+            if cur is not None:
+                prev_selected = str(cur.get("proposal_id") or "")
+
+        eng = getattr(self.runtime, "self_improver", None)
+        if eng is None:
+            self.si_proposals_list.clear()
+            self.si_diff_preview.clear()
+            self.si_status_lbl.setText("Automejora Supervisada no inicializada en este runtime.")
+            return
+
+        listing = eng.list_proposals()
+        raw_proposals = list(listing.get("proposals") or [])
+        pending = [p for p in reversed(raw_proposals) if p.get("status") == "pending_approval"]
+        others = [p for p in reversed(raw_proposals) if p.get("status") != "pending_approval"]
+        ordered = pending + others
+
+        self.si_proposals_list.blockSignals(True)
+        self.si_proposals_list.clear()
+        target_row = -1
+        for idx, prop in enumerate(ordered):
+            pid = str(prop.get("proposal_id") or "")
+            st = str(prop.get("status") or "")
+            badge = _PROPOSAL_STATUS_BADGES.get(st, st.upper())
+            patch_tag = " · parche" if prop.get("has_concrete_patch") else " · conceptual"
+            target = str(prop.get("target_file") or "")
+            goal = str(prop.get("improvement_goal") or "")[:64]
+            item = QListWidgetItem(f"[{badge}{patch_tag}] {pid} — {target}: {goal}")
+            item.setData(Qt.ItemDataRole.UserRole, dict(prop))
+            self.si_proposals_list.addItem(item)
+            if prev_selected and pid == prev_selected:
+                target_row = idx
+        self.si_proposals_list.blockSignals(False)
+
+        if target_row < 0 and self.si_proposals_list.count() > 0:
+            target_row = 0
+        if target_row >= 0:
+            self.si_proposals_list.setCurrentRow(target_row)
+            self._on_self_improve_proposal_selected(self.si_proposals_list.item(target_row))
+        else:
+            self.si_diff_preview.setPlainText(
+                "No hay propuestas de automejora registradas todavía. Pulsa 'Ejecutar ciclo de aprendizaje' para auditar y detectar mejoras."
+            )
+
+        if not self._si_busy and not preserve_status:
+            self.si_status_lbl.setText(
+                f"Automejora Supervisada: {listing.get('pending_count', 0)} pendiente(s), "
+                f"{listing.get('applied_count', 0)} aplicada(s), "
+                f"{listing.get('failure_signals_count', 0)} señal(es) de fallo | Núcleo de seguridad inmutable"
+            )
+
+    def _submit_self_improve_action(
+        self,
+        *,
+        action: str,
+        arguments: dict[str, Any],
+        busy_label: str,
+        async_mode: bool = True,
+    ) -> None:
+        if self._si_busy:
+            return
+        self._set_self_improve_busy(True, busy_label)
+        payload = {"action": action, **arguments}
+
+        def _worker() -> tuple[bool, dict[str, Any], str]:
+            res, out = self._execute_ui_step(f"ui_si_{action}", "supervised_self_improve", payload)
+            err = ""
+            if not res.ok:
+                err = res.error.message if res.error else str(out.get("reason") or out.get("error") or "Error")
+            elif not out.get("ok") and not out.get("awaiting_user_permission"):
+                err = str(out.get("reason") or out.get("error") or "Operación no completada")
+            return bool(res.ok and out.get("ok")), out, err
+
+        if not async_mode:
+            try:
+                ok, out, err = _worker()
+            except Exception as exc:
+                ok, out, err = False, {}, f"{type(exc).__name__}: {str(exc)[:180]}"
+            self._handle_self_improve_result(action=action, ok=ok, out=out, error=err)
+            return
+
+        fut = self._bg_pool.submit(_worker)
+        self._pending_bg_futures.add(fut)
+
+        def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
+            self._pending_bg_futures.discard(done_fut)
+            try:
+                ok, out, err = done_fut.result()
+                self._bg_result_q.put(
+                    {"kind": "self_improve_result", "action": action, "ok": ok, "out": out, "error": err}
+                )
+            except Exception as exc:
+                self._bg_result_q.put(
+                    {
+                        "kind": "self_improve_result",
+                        "action": action,
+                        "ok": False,
+                        "out": {},
+                        "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                    }
+                )
+
+        fut.add_done_callback(_on_done)
+
+    def _handle_self_improve_result(
+        self,
+        *,
+        action: str,
+        ok: bool,
+        out: dict[str, Any],
+        error: str,
+    ) -> None:
+        self._set_self_improve_busy(False)
+        select_pid = str(out.get("proposal_id") or "")
+        if not select_pid and isinstance(out.get("proposal"), dict):
+            select_pid = str(out["proposal"].get("proposal_id") or "")
+
+        if action == "run_learning_and_improve_cycle" and ok:
+            msg = (
+                f"Ciclo completado: {out.get('files_scanned', 0)} archivos auditados, "
+                f"{out.get('opportunities_count', 0)} oportunidades. {out.get('permission_prompt_es', '')}"
+            ).strip()
+            self.si_status_lbl.setText(msg)
+            self.chat_log.append(f"<b style='color:#38bdf8'>[Automejora]</b> {html.escape(msg)}")
+        elif action == "apply_upgrade" and ok:
+            msg = f"✓ Mejora {select_pid} aplicada y verificada en '{out.get('target_file', '')}'."
+            self.si_status_lbl.setText(msg)
+            self.chat_log.append(f"<b style='color:#34d399'>[Automejora]</b> {html.escape(msg)}")
+        elif action == "apply_upgrade" and out.get("rolled_back"):
+            msg = f"⚠ Verificación falló en {select_pid}; archivo revertido automáticamente."
+            self.si_status_lbl.setText(msg)
+            self.chat_log.append(f"<b style='color:#f59e0b'>[Automejora]</b> {html.escape(msg)}")
+        elif action == "reject_upgrade" and ok:
+            msg = f"✕ Propuesta {select_pid} rechazada sin cambios."
+            self.si_status_lbl.setText(msg)
+            self.chat_log.append(f"<i>[Automejora] {html.escape(msg)}</i>")
+        elif action == "rollback_upgrade" and ok:
+            msg = f"↩ Cambio {select_pid} revertido en '{out.get('target_file', '')}'."
+            self.si_status_lbl.setText(msg)
+            self.chat_log.append(f"<b style='color:#fbbf24'>[Automejora]</b> {html.escape(msg)}")
+        else:
+            err_txt = error or str(out.get("reason") or out.get("error") or "No se pudo completar la acción.")
+            self.si_status_lbl.setText(f"Aviso Automejora: {err_txt}")
+            self.chat_log.append(f"<span style='color:#f87171'>[Automejora] {html.escape(err_txt)}</span>")
+
+        self._refresh_self_improve_proposals(select_proposal_id=select_pid, preserve_status=True)
+        self._refresh_memory()
+        self._refresh_audit()
+
+    def _run_self_improve_cycle_from_ui(self, _checked: bool = False, *, async_mode: bool = True) -> None:
+        self._submit_self_improve_action(
+            action="run_learning_and_improve_cycle",
+            arguments={},
+            busy_label="Ejecutando ciclo de aprendizaje continuo y auditoría supervisada...",
+            async_mode=async_mode,
         )
 
-    def _setup_agent_meet_account_from_ui(self) -> None:
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_meet_acct",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="setup_agent_meeting_account",
-            arguments={"url": "https://accounts.google.com"},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
-        self.chat_log.append(
-            f"<i>[Cuenta Propia NOVA] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
+    def _approve_and_apply_selected_proposal(
+        self,
+        _checked: bool = False,
+        *,
+        run_tests: bool = True,
+        test_command: list[str] | None = None,
+        async_mode: bool = True,
+    ) -> None:
+        prop = self._selected_proposal()
+        if prop is None or prop.get("status") != "pending_approval":
+            prop = self._find_first_proposal_with_status("pending_approval")
+        if prop is None:
+            self.si_status_lbl.setText("No hay ninguna propuesta pendiente para aprobar y aplicar.")
+            return
+        pid = str(prop.get("proposal_id") or "")
+        args: dict[str, Any] = {"proposal_id": pid, "approved": True, "run_tests": bool(run_tests)}
+        if test_command:
+            args["test_command"] = list(test_command)
+        self._submit_self_improve_action(
+            action="apply_upgrade",
+            arguments=args,
+            busy_label=f"Aplicando y verificando propuesta {pid} con respaldo automático...",
+            async_mode=async_mode,
         )
 
-    def _toggle_meeting_mic_from_ui(self) -> None:
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_meet_mic",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="control_video_meeting",
-            arguments={"action": "toggle_mic"},
-            mode=OperatingMode.OPERATOR,
+    def _reject_selected_proposal(
+        self,
+        _checked: bool = False,
+        *,
+        reason: str = "Rechazada desde panel de escritorio",
+        async_mode: bool = True,
+    ) -> None:
+        prop = self._selected_proposal()
+        if prop is None or prop.get("status") != "pending_approval":
+            prop = self._find_first_proposal_with_status("pending_approval")
+        if prop is None:
+            self.si_status_lbl.setText("No hay ninguna propuesta pendiente para rechazar.")
+            return
+        pid = str(prop.get("proposal_id") or "")
+        self._submit_self_improve_action(
+            action="reject_upgrade",
+            arguments={"proposal_id": pid, "reason": reason},
+            busy_label=f"Rechazando propuesta {pid}...",
+            async_mode=async_mode,
         )
-        out = res.output if isinstance(res.output, dict) else {}
-        self.chat_log.append(f"<i>[Videollamada] Micrófono alternado ({out.get('method', 'ok')}).</i>")
 
-    def _leave_meeting_from_ui(self) -> None:
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_meet_leave",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="control_video_meeting",
-            arguments={"action": "leave"},
-            mode=OperatingMode.OPERATOR,
+    def _rollback_last_self_improve(
+        self,
+        _checked: bool = False,
+        *,
+        proposal_id: str = "",
+        async_mode: bool = True,
+    ) -> None:
+        pid = (proposal_id or "").strip()
+        if not pid:
+            sel = self._selected_proposal()
+            if sel is not None and sel.get("status") == "applied":
+                pid = str(sel.get("proposal_id") or "")
+        self._submit_self_improve_action(
+            action="rollback_upgrade",
+            arguments={"proposal_id": pid},
+            busy_label="Revirtiendo último cambio aplicado desde respaldo (.bak)...",
+            async_mode=async_mode,
         )
-        out = res.output if isinstance(res.output, dict) else {}
-        self.chat_log.append(f"<i>[Videollamada] Salida solicitada ({out.get('method', 'ok')}).</i>")
 
+    # ------------------------------------------------------------------ audit & cognitive eval
     def _refresh_audit(self) -> None:
         lines = [
             f"{e.timestamp.isoformat()} | {e.category} | {e.action} | {e.risk_level.value} | {e.decision} | {e.details}"
@@ -1244,15 +1654,7 @@ class JarvisMainWindow(QMainWindow):
         self.aud_view.setPlainText("\n".join(lines))
 
     def _run_cognitive_eval_from_ui(self) -> None:
-        res, _, _ = self.runtime.executor.execute_step(
-            task_id="ui_cog_eval",
-            step_id="s1",
-            correlation_id="ui",
-            tool_name="evaluate_cognitive_maturity",
-            arguments={},
-            mode=OperatingMode.OPERATOR,
-        )
-        out = res.output if isinstance(res.output, dict) else {}
+        res, out = self._execute_ui_step("ui_cog_eval", "evaluate_cognitive_maturity", {})
         if res.ok and out.get("ok"):
             axes = "\n".join(f"  • {k}: {v}/100" for k, v in (out.get("benchmark_axes") or {}).items())
             self.aud_view.setPlainText(

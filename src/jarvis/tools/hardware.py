@@ -5,6 +5,7 @@ import platform
 import shutil
 import subprocess
 import threading
+import time
 from typing import Any
 
 import psutil
@@ -16,6 +17,24 @@ CREATE_NO_WINDOW = 0x08000000
 
 _STATIC_HW_LOCK = threading.Lock()
 _STATIC_HW_CACHE: dict[str, Any] | None = None
+_STATIC_HW_FALLBACK: dict[str, Any] | None = None
+_STATIC_HW_RETRY_AFTER: float = 0.0
+_STATIC_HW_FAIL_COOLDOWN_S: float = 30.0
+
+
+def clear_hardware_cache() -> None:
+    """Resets cached static hardware info and WMI retry cooldown (for isolated tests or refresh)."""
+    global _STATIC_HW_CACHE, _STATIC_HW_FALLBACK, _STATIC_HW_RETRY_AFTER
+    with _STATIC_HW_LOCK:
+        _STATIC_HW_CACHE = None
+        _STATIC_HW_FALLBACK = None
+        _STATIC_HW_RETRY_AFTER = 0.0
+
+
+def _system_drive_root() -> str:
+    raw = (os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/")
+    return f"{raw}\\" if raw else "C:\\"
+
 
 # Prime non-blocking CPU percent delta once at import so subsequent calls take <0.2 ms
 try:
@@ -25,13 +44,16 @@ except Exception:
 
 
 def _get_static_hw_info() -> dict[str, Any]:
-    global _STATIC_HW_CACHE
+    global _STATIC_HW_CACHE, _STATIC_HW_FALLBACK, _STATIC_HW_RETRY_AFTER
     with _STATIC_HW_LOCK:
         if _STATIC_HW_CACHE is not None:
-            return _STATIC_HW_CACHE
+            return dict(_STATIC_HW_CACHE)
+        if _STATIC_HW_FALLBACK is not None and time.monotonic() < _STATIC_HW_RETRY_AFTER:
+            return dict(_STATIC_HW_FALLBACK)
 
         cpu_name = platform.processor() or "Unknown CPU"
         gpu_names: list[str] = []
+        wmi_ok = os.name != "nt"
         if os.name == "nt":
             try:
                 r = subprocess.run(
@@ -39,35 +61,48 @@ def _get_static_hw_info() -> dict[str, Any]:
                         "powershell",
                         "-NoProfile",
                         "-Command",
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                         "(Get-CimInstance Win32_Processor).Name; '---'; (Get-CimInstance Win32_VideoController).Name",
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=2.5,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3.5,
                     creationflags=CREATE_NO_WINDOW,
                 )
-                parts = (r.stdout or "").split("---")
-                if parts[0].strip():
-                    cpu_name = parts[0].strip().splitlines()[0].strip()
-                if len(parts) > 1:
-                    gpu_names = [ln.strip() for ln in parts[1].splitlines() if ln.strip()]
-            except Exception:
-                pass
+                if r.returncode == 0:
+                    wmi_ok = True
+                    parts = (r.stdout or "").split("---")
+                    if parts[0].strip():
+                        cpu_name = parts[0].strip().splitlines()[0].strip()
+                    if len(parts) > 1:
+                        gpu_names = [ln.strip() for ln in parts[1].splitlines() if ln.strip()]
+            except (subprocess.TimeoutExpired, OSError, Exception):
+                wmi_ok = False
 
-        _STATIC_HW_CACHE = {
+        info = {
             "os": f"{platform.system()} {platform.release()}",
             "cpu_name": cpu_name,
             "physical_cores": psutil.cpu_count(logical=False),
             "logical_cores": psutil.cpu_count(logical=True),
             "gpu_names": gpu_names,
+            "wmi_ok": wmi_ok,
         }
-        return _STATIC_HW_CACHE
+        if wmi_ok:
+            _STATIC_HW_CACHE = dict(info)
+            _STATIC_HW_FALLBACK = None
+            _STATIC_HW_RETRY_AFTER = 0.0
+        else:
+            _STATIC_HW_FALLBACK = dict(info)
+            _STATIC_HW_RETRY_AFTER = time.monotonic() + _STATIC_HW_FAIL_COOLDOWN_S
+        return info
 
 
 def collect_fast_world_facts() -> dict[str, Any]:
     """Sub-millisecond real RAM & disk snapshot without spawning WMI/CIM subprocesses."""
     vm = psutil.virtual_memory()
-    disk = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+    disk = shutil.disk_usage(_system_drive_root())
     return {
         "ram_used_pct": vm.percent,
         "disk_free_gb": round(disk.free / (1024**3), 2),
@@ -81,7 +116,7 @@ def collect_real_hardware_telemetry() -> dict[str, Any]:
     """
     static_hw = _get_static_hw_info()
     vm = psutil.virtual_memory()
-    disk = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+    disk = shutil.disk_usage(_system_drive_root())
 
     temps: dict[str, Any] = {"available": False, "readings": []}
     if hasattr(psutil, "sensors_temperatures"):
@@ -104,7 +139,10 @@ def collect_real_hardware_telemetry() -> dict[str, Any]:
     except Exception:
         pass
 
-    net = psutil.net_io_counters()
+    try:
+        net = psutil.net_io_counters()
+    except Exception:
+        net = None
     return {
         "os": static_hw["os"],
         "cpu": {
@@ -129,7 +167,10 @@ def collect_real_hardware_telemetry() -> dict[str, Any]:
         },
         "temperatures": temps,
         "battery": battery_info,
-        "network_bytes": {"sent": int(net.bytes_sent), "recv": int(net.bytes_recv)},
+        "network_bytes": {
+            "sent": int(net.bytes_sent) if net is not None else 0,
+            "recv": int(net.bytes_recv) if net is not None else 0,
+        },
     }
 
 
