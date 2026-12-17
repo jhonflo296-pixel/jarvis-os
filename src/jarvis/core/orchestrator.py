@@ -377,6 +377,18 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Carpeta lista: {out.get('app')} ({out.get('folder_path') or out.get('window') or ''})"
             )
+        elif "mode" in out and out.get("mode") == "launched_uwp_app":
+            app_lbl = out.get("app") or "Aplicación"
+            app_id = out.get("app_id") or out.get("executable") or "UWP/MSIX"
+            lines.append(f"Aplicación independiente abierta: {app_lbl} (AppID: {app_id}).")
+        elif "mode" in out and out.get("mode") == "launched_application":
+            app_lbl = out.get("app") or "Aplicación"
+            exe_lbl = out.get("executable") or out.get("target_kind") or "escritorio"
+            lines.append(f"Aplicación de escritorio abierta: {app_lbl} (ventana/ejecutable: {exe_lbl}).")
+        elif "mode" in out and out.get("mode") == "focused_existing_window":
+            app_lbl = out.get("app") or "Aplicación"
+            win_lbl = out.get("window") or app_lbl
+            lines.append(f"Aplicación enfocada en pantalla: {app_lbl} (ventana: {win_lbl}).")
         elif "mode" in out and out.get("mode") in ("math", "bayes", "logic", "temporal", "spatial", "audit_hallucination", "multidisciplinary"):
             lines.append(f"Neuro-Simbólico [{out['mode']}]: {out.get('verdict') or out.get('guidance') or out.get('result') or out.get('posterior_h_given_e') or out.get('consistent')}")
         elif out.get("action") == "repair_continuity" and "before_score" in out and "after_score" in out:

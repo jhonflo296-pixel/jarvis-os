@@ -20,7 +20,6 @@ import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.interfaces import SecretStore
-from jarvis.perception.desktop_controller import manage_clipboard
 from jarvis.tools.browser import (
     CHROME_EXE,
     _resolve_target_url,
@@ -28,7 +27,15 @@ from jarvis.tools.browser import (
     resolve_chrome_profile,
 )
 from jarvis.tools.registry import InMemoryToolRegistry
-from jarvis.tools.windows_control import perform_click_at, send_unicode_text, send_vk_combo
+from jarvis.tools.windows_control import (
+    _enum_visible_windows,
+    _find_matching_desktop_window,
+    _focus_hwnd_win32,
+    _resolve_installed_app_launch_target,
+    perform_click_at,
+    send_unicode_text,
+    send_vk_combo,
+)
 from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
 
 _VISION_HTTP = httpx.Client(
@@ -330,6 +337,8 @@ def _paste_or_type_text(text: str, *, replace_text: bool = False, prefer_paste: 
     if not text:
         return "noop"
     if prefer_paste:
+        from jarvis.perception.desktop_controller import manage_clipboard
+
         clip_res = manage_clipboard(action="write", text=text)
         if clip_res.get("ok") and os.name == "nt" and send_vk_combo("ctrl+v"):
             return "clipboard_ctrl_v"
@@ -338,12 +347,149 @@ def _paste_or_type_text(text: str, *, replace_text: bool = False, prefer_paste: 
     return "unicode_sendinput"
 
 
-def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 1.2, dry_run: bool = False) -> dict[str, Any]:
-    """Validates http/https URL, opens it in Chrome with optional profile, and focuses foreground."""
-    target_url = _resolve_target_url(url, "")
+_CHROME_TARGET_APP_NAMES = frozenset({"chrome", "google chrome"})
+_NON_CHROME_BROWSER_APP_NAMES = frozenset({"edge", "microsoft edge", "firefox", "mozilla firefox", "brave"})
+_BROWSER_TARGET_APP_NAMES = _CHROME_TARGET_APP_NAMES | _NON_CHROME_BROWSER_APP_NAMES
+_DESKTOP_GOAL_HINTS = (
+    "aplicación de escritorio",
+    "aplicacion de escritorio",
+    "app de escritorio",
+    "en escritorio",
+    "en el escritorio",
+    "ventana independiente",
+    "sin abrir google chrome",
+    "sin abrir chrome",
+    "sin chrome",
+    "en la app ",
+    "el aplicativo",
+    "codex",
+)
+
+
+def _is_browser_target_app(target_app: str) -> bool:
+    norm = re.sub(r"\s+", " ", (target_app or "").strip().lower())
+    return norm in _BROWSER_TARGET_APP_NAMES
+
+
+def _goal_implies_desktop_app(goal: str) -> bool:
+    low = re.sub(r"\s+", " ", (goal or "").strip().lower())
+    return any(hint in low for hint in _DESKTOP_GOAL_HINTS) or low.endswith("en la app")
+
+
+def _validate_http_url(raw_url: str, *, context: str = "navegación") -> str:
+    raw = (raw_url or "").strip()
+    if not raw:
+        raise ValueError(f"Debes indicar una URL válida para {context}.")
+    target_url = _resolve_target_url(raw, "")
     parsed = urllib.parse.urlparse(target_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"URL no válida para el operador visual: '{url}'")
+        raise ValueError(f"Solo se permiten URLs http/https válidas para {context}: '{raw_url}'")
+    return target_url
+
+
+def _navigate_chrome_tab_url(
+    url: str,
+    *,
+    title_hint: str = "",
+    dry_run: bool = False,
+) -> str:
+    """Validates http/https URL and navigates the active Chrome tab via Ctrl+L without spawning duplicate windows."""
+    target_url = _validate_http_url(url, context="navigate_tab")
+    if dry_run:
+        return target_url
+    if title_hint:
+        focus_chrome_foreground(title_hint=title_hint)
+    else:
+        focus_chrome_foreground()
+    time.sleep(0.12)
+    send_vk_combo("ctrl+l")
+    time.sleep(0.08)
+    _paste_or_type_text(target_url, replace_text=False, prefer_paste=True)
+    time.sleep(0.08)
+    send_vk_combo("enter")
+    time.sleep(0.25)
+    return target_url
+
+
+def _focus_target_environment(
+    *,
+    target_app: str = "",
+    focus_browser: bool = False,
+    browser_title_hint: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Focuses or launches either a native desktop application or Google Chrome without cross-hijacking."""
+    app_clean = (target_app or "").strip()
+    app_low = re.sub(r"\s+", " ", app_clean.lower())
+
+    if app_clean and app_low not in _CHROME_TARGET_APP_NAMES:
+        if dry_run or os.name != "nt":
+            return {"ok": True, "mode": "desktop_dry_run", "target_app": app_clean, "focused": False, "dry_run": dry_run}
+        wins = _enum_visible_windows()
+        match = _find_matching_desktop_window(app_clean, wins)
+        if match is not None:
+            hwnd = int(match.get("hwnd") or 0)
+            focused = _focus_hwnd_win32(hwnd) if hwnd else False
+            if focused:
+                time.sleep(0.25)
+            return {
+                "ok": bool(focused),
+                "mode": "focused_desktop_window",
+                "target_app": app_clean,
+                "window": str(match.get("title") or app_clean),
+                "hwnd": hwnd,
+                "focused": bool(focused),
+            }
+        target = _resolve_installed_app_launch_target(app_clean)
+        if target is not None:
+            kind, path = target
+            try:
+                if kind == "lnk":
+                    os.startfile(path)
+                elif kind == "appx":
+                    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{path}"], shell=False)
+                else:
+                    subprocess.Popen([path], shell=False)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "mode": "desktop_launch_failed",
+                    "target_app": app_clean,
+                    "error": f"No se pudo iniciar '{app_clean}': {type(exc).__name__}",
+                }
+            time.sleep(0.5)
+            return {
+                "ok": True,
+                "mode": "launched_desktop_app",
+                "target_app": app_clean,
+                "target_kind": kind,
+                "executable": path,
+                "focused": True,
+            }
+        return {"ok": False, "mode": "desktop_app_not_found", "target_app": app_clean, "focused": False}
+
+    wants_chrome = focus_browser or (app_low in _CHROME_TARGET_APP_NAMES)
+    if dry_run or not wants_chrome or os.name != "nt":
+        return {"ok": True, "mode": "noop", "target_app": app_clean, "focused": False, "dry_run": dry_run}
+
+    fg = get_foreground_window_title()
+    hint_clean = (browser_title_hint or "").strip()
+    if hint_clean:
+        focused = focus_chrome_foreground(title_hint=hint_clean)
+        if focused:
+            time.sleep(0.25)
+        return {"ok": bool(focused), "mode": "focused_chrome", "title_hint": hint_clean, "focused": bool(focused)}
+    if is_jarvis_own_window(fg) or "chrome" not in fg.lower():
+        focused = focus_chrome_foreground()
+        if focused:
+            time.sleep(0.25)
+        return {"ok": bool(focused), "mode": "focused_chrome", "title_hint": "", "focused": bool(focused)}
+    return {"ok": True, "mode": "chrome_already_focused", "title_hint": "", "focused": True}
+
+
+def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 1.2, dry_run: bool = False) -> dict[str, Any]:
+    """Validates http/https URL, opens it in Chrome with optional profile, and focuses foreground."""
+    target_url = _validate_http_url(url, context="el operador visual")
 
     profile_dir = ""
     profile_label = "default"
@@ -459,6 +605,8 @@ _VALID_OPERATOR_ACTIONS = frozenset(
         "scroll_down",
         "scroll_up",
         "open_url",
+        "open_app",
+        "navigate_tab",
         "switch_tab",
         "wait",
         "done",
@@ -531,6 +679,7 @@ def parse_visual_operator_step(raw_text: str | dict[str, Any], width: int, heigh
         "press_enter": bool(data.get("press_enter", False)),
         "hotkey": str(data.get("hotkey") or "").strip(),
         "url": str(data.get("url") or "").strip(),
+        "app_name": str(data.get("app_name") or data.get("target_app") or "").strip(),
         "scroll_amount": int(data.get("scroll_amount") or 420),
         "wait_seconds": min(5.0, max(0.2, float(data.get("wait_seconds") or 1.0))),
     }
@@ -593,6 +742,7 @@ def decide_next_visual_step(
     *,
     api_key: str,
     window_title: str = "",
+    target_app: str = "",
     step_index: int = 1,
     max_steps: int = 8,
     history: list[dict[str, Any]] | None = None,
@@ -618,33 +768,36 @@ def decide_next_visual_step(
     recent_lines = []
     for item in (history or [])[-6:]:
         recent_lines.append(
-            f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or ''} "
+            f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or item.get('app_name') or ''} "
             f"(cambio_pantalla={item.get('screen_changed')})"
         )
     history_block = "\n".join(recent_lines) if recent_lines else "(ningún paso previo todavía)"
     resume_block = f"\nNota reciente del usuario tras pausa: {resume_note}" if resume_note else ""
+    app_block = f"Aplicación objetivo: {target_app}\n" if target_app else ""
 
     prompt = (
         f"Eres el operador visual autónomo de NOVA con cursor propio en Windows 11.\n"
         f"Ventana activa ({width}x{height}): '{window_title or 'desconocida'}'\n"
+        f"{app_block}"
         f"Objetivo del usuario: {goal}{resume_block}\n"
         f"Paso actual: {step_index} de {max_steps}\n"
         f"Historial reciente:\n{history_block}\n\n"
         "REGLAS ESTRICTAS:\n"
-        "1. Ejecuta un único paso atómico preciso en pantalla (click, double_click, right_click, type_text, paste_text, hotkey, scroll_down, scroll_up, open_url, switch_tab, wait, done).\n"
+        "1. Ejecuta un único paso atómico preciso en pantalla (click, double_click, right_click, type_text, paste_text, hotkey, scroll_down, scroll_up, open_url, open_app, navigate_tab, switch_tab, wait, done).\n"
         "2. Coordenadas normalizadas (x_norm, y_norm) entre 0 y 1000 en el centro exacto del botón, enlace o campo visible.\n"
         "3. Si ves un inicio de sesión, contraseña, código 2FA/OTP, CAPTCHA/Turnstile o pantalla de pago que requiera intervención humana, NO intentes adivinar ni evadirlo: "
         "devuelve status='awaiting_user_input', el blocker_type correcto y un user_action_prompt claro en español indicando exactamente qué debe poner el usuario.\n"
         "4. Si el objetivo ya está visualmente completado en pantalla, devuelve status='completed' y action='done'.\n"
-        "5. Si necesitas ir a un dominio web y aún no está abierto o te piden enlazar otro portal, usa action='open_url' con 'url'.\n\n"
+        "5. Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa action='open_app' con 'app_name'.\n"
+        "6. Si necesitas navegar en la pestaña actual de Chrome sin abrir otra ventana, usa action='navigate_tab' con 'url'; si necesitas abrir un nuevo portal en Chrome, usa action='open_url' con 'url'.\n\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
         '{"status": "continue|completed|awaiting_user_input|failed", '
         '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required", '
         '"user_action_prompt": "", "thought": "observación breve en español", '
         '"element_label": "etiqueta del control", '
-        '"action": "click|double_click|right_click|type_text|paste_text|hotkey|scroll_down|scroll_up|open_url|switch_tab|wait|done", '
+        '"action": "click|double_click|right_click|type_text|paste_text|hotkey|scroll_down|scroll_up|open_url|open_app|navigate_tab|switch_tab|wait|done", '
         '"x_norm": 0..1000, "y_norm": 0..1000, "text": "", "replace_text": false, "press_enter": false, '
-        '"hotkey": "", "url": "", "scroll_amount": 420, "wait_seconds": 1.0}'
+        '"hotkey": "", "url": "", "app_name": "", "scroll_amount": 420, "wait_seconds": 1.0}'
     )
 
     b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes, max_w=1280, max_h=720, quality=72)).decode("ascii")
@@ -1073,14 +1226,6 @@ def register_visual_agent_tools(
             tmp.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, visual_session_path)
 
-    def _focus_target_window_if_needed(*, focus_browser: bool, dry_run: bool) -> None:
-        if dry_run or not focus_browser or os.name != "nt":
-            return
-        fg = get_foreground_window_title()
-        if is_jarvis_own_window(fg) or "chrome" not in fg.lower():
-            focus_chrome_foreground()
-            time.sleep(0.25)
-
     def _execute_physical_visual_step(
         step: dict[str, Any],
         *,
@@ -1101,6 +1246,19 @@ def register_visual_agent_tools(
         if action == "open_url" and step.get("url"):
             _emit_cursor("thinking", label=f"Abriendo {step['url'][:28]}")
             _open_url_for_operator(str(step["url"]), profile_hint, dry_run=dry_run)
+            return
+
+        if action == "open_app":
+            app_name = str(step.get("app_name") or step.get("element_label") or text or "").strip()
+            _emit_cursor("thinking", label=f"Abriendo {app_name[:28]}" if app_name else "Abriendo app")
+            if app_name:
+                _focus_target_environment(target_app=app_name, focus_browser=False, dry_run=dry_run)
+            return
+
+        if action == "navigate_tab":
+            raw_nav = str(step.get("url") or "").strip()
+            _emit_cursor("thinking", label=f"Navegando {raw_nav[:26]}" if raw_nav else "Navegando pestaña")
+            _navigate_chrome_tab_url(raw_nav, dry_run=dry_run)
             return
 
         if action == "wait":
@@ -1175,10 +1333,20 @@ def register_visual_agent_tools(
         verify_after = bool(args.get("verify_after", default_verify))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
+        target_app = str(args.get("target_app") or "").strip()
+        browser_title_hint = str(args.get("browser_title_hint") or args.get("tab_hint") or "").strip()
+        focus_raw = args.get("focus_browser")
 
         _emit_cursor("thinking", label=target_desc[:36] or "Analizando pantalla")
-        if bool(args.get("focus_browser")):
-            _focus_target_window_if_needed(focus_browser=True, dry_run=dry_run)
+        has_desktop_target = bool(target_app) and not _is_browser_target_app(target_app)
+        should_focus_browser = False if has_desktop_target else bool(focus_raw)
+        if target_app or should_focus_browser:
+            _focus_target_environment(
+                target_app=target_app,
+                focus_browser=should_focus_browser,
+                browser_title_hint=browser_title_hint,
+                dry_run=dry_run,
+            )
 
         if hotkey and not target_desc:
             if not dry_run:
@@ -1236,7 +1404,7 @@ def register_visual_agent_tools(
         if dry_run:
             _execute_physical_visual_step(step_payload, dry_run=True, profile_hint="")
             _emit_cursor("idle", x=px, y=py, label="")
-            return {
+            out_dry: dict[str, Any] = {
                 "ok": True,
                 "dry_run": True,
                 "thought": loc.get("thought", ""),
@@ -1245,6 +1413,9 @@ def register_visual_agent_tools(
                 "action": raw_action,
                 "window_title": cap.get("window_title", ""),
             }
+            if target_app:
+                out_dry["target_app"] = target_app
+            return out_dry
 
         _execute_physical_visual_step(step_payload, dry_run=False, profile_hint="")
         post_changed = False
@@ -1255,7 +1426,7 @@ def register_visual_agent_tools(
             post_changed = bool(post_cap.get("screen_changed"))
             post_title = str(post_cap.get("window_title") or post_title)
         _emit_cursor("idle", x=px, y=py, label="")
-        return {
+        out_real: dict[str, Any] = {
             "ok": True,
             "thought": loc.get("thought", ""),
             "element_label": label,
@@ -1264,6 +1435,9 @@ def register_visual_agent_tools(
             "screen_changed": post_changed,
             "window_title": post_title,
         }
+        if target_app:
+            out_real["target_app"] = target_app
+        return out_real
 
     def verify_interact(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -1285,6 +1459,8 @@ def register_visual_agent_tools(
         start_url = str(args.get("start_url") or args.get("url") or "").strip()
         resume_note = str(args.get("resume_note") or "").strip()
         profile_hint = str(args.get("profile_hint") or "").strip()
+        target_app = str(args.get("target_app") or "").strip()
+        browser_title_hint = str(args.get("browser_title_hint") or args.get("tab_hint") or "").strip()
         dry_run = bool(args.get("dry_run", False))
         override_steps = list(args.get("override_steps") or [])
         try:
@@ -1318,6 +1494,7 @@ def register_visual_agent_tools(
                 goal = goal or str(saved["goal"])
                 start_url = start_url or str(saved.get("start_url") or "")
                 profile_hint = profile_hint or str(saved.get("profile_hint") or "")
+                target_app = target_app or str(saved.get("target_app") or "")
                 prior_steps = list(saved.get("steps_log") or [])
             elif not goal:
                 return {
@@ -1351,13 +1528,28 @@ def register_visual_agent_tools(
                 return {"ok": False, "status": "failed", "error": f"No se pudo abrir URL inicial: {exc}"}
 
         focus_raw = args.get("focus_browser")
-        should_focus_browser = bool(focus_raw) if focus_raw is not None else bool(
-            start_url or any(k in goal.lower() for k in ("chrome", "web", "sitio", "pagina", "página", "cloudflare", "yunamo"))
+        has_desktop_target = bool(target_app) and not _is_browser_target_app(target_app)
+        if has_desktop_target:
+            should_focus_browser = False
+        elif focus_raw is not None:
+            should_focus_browser = bool(focus_raw)
+        elif start_url:
+            should_focus_browser = True
+        elif _goal_implies_desktop_app(goal):
+            should_focus_browser = False
+        else:
+            should_focus_browser = any(
+                k in goal.lower() for k in ("chrome", "web", "sitio", "pagina", "página", "cloudflare", "yunamo")
+            )
+        _focus_target_environment(
+            target_app=target_app,
+            focus_browser=should_focus_browser,
+            browser_title_hint=browser_title_hint,
+            dry_run=dry_run,
         )
-        _focus_target_window_if_needed(focus_browser=should_focus_browser, dry_run=dry_run)
 
         api_key = secrets.get_secret("GEMINI_API_KEY") or ""
-        last_fp: tuple[str, int, int, str, str] | None = None
+        last_fp: tuple[str, int, int, str, str, str] | None = None
         repeat_count = 0
 
         for idx in range(1, max_steps + 1):
@@ -1384,6 +1576,7 @@ def register_visual_agent_tools(
                 goal,
                 api_key=api_key,
                 window_title=win_title,
+                target_app=target_app,
                 step_index=idx,
                 max_steps=max_steps,
                 history=steps_log,
@@ -1408,7 +1601,7 @@ def register_visual_agent_tools(
             if st == "awaiting_user_input":
                 prompt_es = str(decision.get("user_action_prompt") or "Completa el acceso o verificación en pantalla y dime 'listo'.")
                 blocker = str(decision.get("blocker_type") or "credentials_required")
-                paused_state = {
+                paused_state: dict[str, Any] = {
                     "ok": True,
                     "session_id": session_id,
                     "goal": goal,
@@ -1423,6 +1616,8 @@ def register_visual_agent_tools(
                     "steps_log": steps_log,
                     "summary_es": prompt_es,
                 }
+                if target_app:
+                    paused_state["target_app"] = target_app
                 _save_visual_session(paused_state)
                 _emit_cursor(
                     "waiting_user",
@@ -1434,7 +1629,7 @@ def register_visual_agent_tools(
 
             if st == "completed" or decision.get("action") == "done":
                 done_msg = str(decision.get("thought") or f"Tarea visual completada en {len(steps_log)} pasos.")
-                done_state = {
+                done_state: dict[str, Any] = {
                     "ok": True,
                     "session_id": session_id,
                     "goal": goal,
@@ -1446,6 +1641,8 @@ def register_visual_agent_tools(
                     "steps_log": steps_log,
                     "summary_es": done_msg,
                 }
+                if target_app:
+                    done_state["target_app"] = target_app
                 _save_visual_session(done_state)
                 _emit_cursor("idle", label="")
                 return done_state
@@ -1470,6 +1667,7 @@ def register_visual_agent_tools(
                 int(round((decision.get("y_norm") or 0) / 25)),
                 str(decision.get("text") or "")[:24],
                 str(decision.get("element_label") or "")[:24],
+                str(decision.get("url") or decision.get("app_name") or "")[:32],
             )
             _execute_physical_visual_step(decision, dry_run=dry_run, profile_hint=profile_hint)
 
@@ -1488,27 +1686,28 @@ def register_visual_agent_tools(
                 last_fp = fp
                 repeat_count = 1
 
-            steps_log.append(
-                {
-                    "step": len(steps_log) + 1,
-                    "action": act_name,
-                    "element_label": decision.get("element_label") or "",
-                    "target_xy": [decision["px"], decision["py"]] if decision.get("px") is not None else None,
-                    "text_len": len(str(decision.get("text") or "")),
-                    "url": decision.get("url") or "",
-                    "thought": decision.get("thought") or "",
-                    "screen_changed": post_changed,
-                    "window_title": post_title,
-                    "dry_run": dry_run,
-                }
-            )
+            step_entry: dict[str, Any] = {
+                "step": len(steps_log) + 1,
+                "action": act_name,
+                "element_label": decision.get("element_label") or decision.get("app_name") or "",
+                "target_xy": [decision["px"], decision["py"]] if decision.get("px") is not None else None,
+                "text_len": len(str(decision.get("text") or "")),
+                "url": decision.get("url") or "",
+                "thought": decision.get("thought") or "",
+                "screen_changed": post_changed,
+                "window_title": post_title,
+                "dry_run": dry_run,
+            }
+            if decision.get("app_name"):
+                step_entry["app_name"] = decision["app_name"]
+            steps_log.append(step_entry)
 
             if repeat_count >= 3:
                 guidance_msg = (
                     f"La pantalla no cambió tras 3 intentos sobre '{decision.get('element_label') or act_name}'. "
                     "Indícame si debo hacer clic en otro lado o continuar."
                 )
-                stuck_state = {
+                stuck_state: dict[str, Any] = {
                     "ok": True,
                     "session_id": session_id,
                     "goal": goal,
@@ -1522,11 +1721,13 @@ def register_visual_agent_tools(
                     "steps_log": steps_log,
                     "summary_es": guidance_msg,
                 }
+                if target_app:
+                    stuck_state["target_app"] = target_app
                 _save_visual_session(stuck_state)
                 _emit_cursor("idle", label="")
                 return stuck_state
 
-        progress_state = {
+        progress_state: dict[str, Any] = {
             "ok": True,
             "session_id": session_id,
             "goal": goal,
@@ -1539,6 +1740,8 @@ def register_visual_agent_tools(
             "steps_log": steps_log,
             "summary_es": f"Ejecuté {len(steps_log)} pasos en pantalla para '{goal[:60]}'. Dime 'continúa' si quieres que avance más pasos.",
         }
+        if target_app:
+            progress_state["target_app"] = target_app
         _save_visual_session(progress_state)
         _emit_cursor("idle", label="")
         return progress_state
@@ -1659,9 +1862,6 @@ def register_visual_agent_tools(
         grounding_ov = args.get("grounding_override")
 
         _emit_cursor("thinking", label=f"Pestaña Chrome: {tab_hint or action}")
-        if not dry_run:
-            focus_chrome_foreground()
-            time.sleep(0.12)
 
         combo_map = {
             "next": "ctrl+tab",
@@ -1672,6 +1872,8 @@ def register_visual_agent_tools(
         }
         if action in combo_map:
             if not dry_run:
+                focus_chrome_foreground()
+                time.sleep(0.12)
                 send_vk_combo(combo_map[action])
                 if action == "new" and url:
                     time.sleep(0.2)
@@ -1685,12 +1887,33 @@ def register_visual_agent_tools(
         if action == "index":
             idx = max(1, min(9, int(args.get("tab_index") or 1)))
             if not dry_run:
+                focus_chrome_foreground()
+                time.sleep(0.12)
                 send_vk_combo(f"ctrl+{idx}")
                 time.sleep(0.25)
             _emit_cursor("idle", label="")
             return {"ok": True, "action": action, "tab_index": idx, "dry_run": dry_run}
 
+        if action == "navigate":
+            try:
+                target_url = _navigate_chrome_tab_url(url, title_hint=tab_hint, dry_run=dry_run)
+            except Exception:
+                _emit_cursor("idle", label="")
+                raise
+            _emit_cursor("idle", label="")
+            cap = capture_service.capture_screen(with_local_ocr=False) if not dry_run else {}
+            return {
+                "ok": True,
+                "action": "navigate",
+                "url": target_url,
+                "dry_run": dry_run,
+                "window_title": str(cap.get("window_title") or ""),
+            }
+
         if action == "goto":
+            if not dry_run:
+                focus_chrome_foreground(title_hint=tab_hint)
+                time.sleep(0.12)
             cap = capture_service.capture_screen(with_local_ocr=False)
             if not cap.get("ok"):
                 _emit_cursor("idle", label="")
@@ -2328,6 +2551,7 @@ def register_visual_agent_tools(
                 "goal": "string",
                 "action": "string",
                 "start_url": "string",
+                "target_app": "string",
                 "resume_note": "string",
                 "profile_hint": "string",
                 "max_steps": "integer",
@@ -2346,7 +2570,13 @@ def register_visual_agent_tools(
             side_effects=["visual_gui_interaction"],
             reversible=True,
             verification_strategy="visual_action_post_check",
-            parameters_schema={"goal": "string", "target_description": "string", "action": "string", "text_to_type": "string"},
+            parameters_schema={
+                "goal": "string",
+                "target_description": "string",
+                "action": "string",
+                "text_to_type": "string",
+                "target_app": "string",
+            },
         ),
         interact_with_screen,
         verify_interact,

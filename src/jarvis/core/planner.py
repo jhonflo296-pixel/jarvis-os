@@ -92,6 +92,8 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "llena el formulario", "rellena el formulario", "completa el formulario",
     "ya inicie sesion", "ya puse mis datos", "ya ingrese",
     "continua con la tarea", "continua la tarea", "sigue con la tarea",
+    "aplicacion de escritorio", "app de escritorio", "aplicativo",
+    "menu inicio", "menu de inicio", "ventana independiente", "codex",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.

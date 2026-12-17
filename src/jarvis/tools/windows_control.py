@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+import unicodedata
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -214,13 +216,28 @@ enum_visible_windows = _enum_visible_windows
 
 _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "antigravity": ("antigravity",),
+    "chatgpt": ("chatgpt", "openai.codex"),
+    "codex": ("codex", "chatgpt", "openai.codex"),
+    "openai codex": ("codex", "chatgpt", "openai.codex"),
+    "opencode": ("opencode", "ai.opencode.desktop"),
+    "open code": ("opencode", "ai.opencode.desktop"),
+    "tiktok live studio": ("tiktok live studio", "com.tiktok.livestudio.desktop"),
+    "tiktok studio": ("tiktok live studio", "com.tiktok.livestudio.desktop"),
     "vscode": ("visual studio code", "code"),
     "vs code": ("visual studio code", "code"),
     "code": ("visual studio code", "code"),
     "chrome": ("google chrome", "chrome"),
     "google chrome": ("google chrome", "chrome"),
     "edge": ("microsoft edge", "msedge"),
+    "microsoft edge": ("microsoft edge", "msedge"),
     "msedge": ("microsoft edge", "msedge"),
+    "brave": ("brave",),
+    "brave browser": ("brave",),
+    "firefox": ("firefox", "mozilla firefox"),
+    "mozilla firefox": ("firefox", "mozilla firefox"),
+    "steam": ("steam",),
+    "vlc": ("vlc media player", "vlc"),
+    "vlc media player": ("vlc media player", "vlc"),
     "bloc de notas": ("bloc de notas", "notepad"),
     "notepad": ("notepad", "bloc de notas"),
     "calculadora": ("calculadora", "calculator", "calc"),
@@ -231,6 +248,44 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "telegram": ("telegram",),
     "word": ("word", "winword"),
     "excel": ("excel",),
+    "powerpoint": ("powerpoint", "powerpnt"),
+    "power point": ("powerpoint", "powerpnt"),
+    "outlook": ("outlook",),
+    "access": ("access", "msaccess"),
+    "visio": ("visio",),
+    "publisher": ("publisher", "mspub"),
+    "project": ("project", "winproj"),
+    "onenote": ("onenote",),
+    "mumuplayer": ("mumuplayer", "mumu"),
+    "mumu": ("mumuplayer", "mumu"),
+    "winrar": ("winrar",),
+    "aimp": ("aimp",),
+    "cursor": ("cursor", "anysphere.cursor"),
+    "hermes": ("hermes", "com.nousresearch.hermes"),
+    "microsoft teams": ("microsoft teams", "msteams"),
+    "teams": ("microsoft teams", "msteams"),
+    "clipchamp": ("microsoft clipchamp", "clipchamp"),
+    "microsoft clipchamp": ("microsoft clipchamp", "clipchamp"),
+    "microsoft store": ("microsoft store", "windowsstore"),
+    "google earth": ("google earth pro", "google earth"),
+    "google earth pro": ("google earth pro", "google earth"),
+    "android studio": ("android studio", "studio64"),
+    "nitro pro": ("nitro pro", "nitropdf"),
+    "nitro": ("nitro pro", "nitropdf"),
+    "flexipdf": ("flexipdf",),
+    "swifdoo pdf": ("swifdoo pdf", "swifdoo"),
+    "swifdoo": ("swifdoo pdf", "swifdoo"),
+    "geekerhd": ("geekerhd",),
+    "obsidian": ("obsidian",),
+    "notion": ("notion",),
+    "blender": ("blender",),
+    "canva": ("canva",),
+    "camara": ("cámara", "camera"),
+    "cámara": ("cámara", "camera"),
+    "fotos": ("fotos", "photos"),
+    "reloj": ("reloj", "alarms"),
+    "tiempo": ("el tiempo", "weather"),
+    "el tiempo": ("el tiempo", "weather"),
     "explorador": ("explorador", "file explorer", "explorer"),
     "explorer": ("explorador", "file explorer", "explorer"),
     "administrador de tareas": ("administrador de tareas", "task manager", "taskmgr"),
@@ -262,6 +317,7 @@ _BROWSER_OR_CHAT_TOKENS = (
     "chrome",
     "edge",
     "firefox",
+    "brave",
     "whatsapp",
     "youtube",
     "messenger",
@@ -272,21 +328,370 @@ _BROWSER_OR_CHAT_TOKENS = (
     "discord",
 )
 
-_BROWSER_TITLE_SUFFIXES = (" - google chrome", " - microsoft edge", " - mozilla firefox")
+_BROWSER_TITLE_SUFFIXES = (
+    " - google chrome",
+    " — google chrome",
+    " - microsoft edge",
+    " — microsoft edge",
+    " - mozilla firefox",
+    " — mozilla firefox",
+    " - brave",
+    " — brave",
+)
+
+_DESKTOP_QUERY_LEAD_VERB_RE = re.compile(
+    r"^(?:por\s+favor\s+)?(?:abre|[aá]breme|abrir|enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame|pasa\s+a)\s+",
+    flags=re.IGNORECASE,
+)
+
+_DESKTOP_QUERY_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:la\s+|una\s+|mi\s+|tu\s+)?carpeta\s+(?:d(?:el|e)\s+)?|"
+    r"(?:el\s+|un\s+|mi\s+)?directorio\s+(?:d(?:el|e)\s+)?|"
+    r"(?:el|la|los|las|un|una|mi|mis|tu)\s+"
+    r"(?:"
+    r"(?:app|aplicaci[oó]n|aplicativo|programa|software|herramienta|ventana|acceso\s+directo)\s+"
+    r"(?:(?:de\s+escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
+    r"(?:d(?:el|e)|a|llamad[oa])?\s*"
+    r"|"
+    r"panel\s+(?!de\s+control\b)(?:d(?:el|e)\s+)?"
+    r"|"
+    r"navegador\s+"
+    r")?|"
+    r"(?:app|aplicaci[oó]n|aplicativo|programa|software|herramienta|ventana|acceso\s+directo)\s+"
+    r"(?:(?:de\s+escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
+    r"(?:d(?:el|e)|a|llamad[oa])?\s*"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_DESKTOP_QUERY_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:[,;:\s]+(?:por\s+favor|por\s+fa|gracias|ahora\s+mismo|de\s+inmediato|al\s+instante|r[aá]pido|ya))\s*$",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*\((?:ventana\s+independiente|app\s+de\s+escritorio|aplicaci[oó]n\s+de\s+escritorio|escritorio|windows|sin\s+(?:abrir\s+)?(?:google\s+)?(?:chrome|navegador)|no\s+(?:google\s+)?chrome)\)\s*$",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:[,;:\s]+(?:(?:pero|y)\s+)?(?:"
+        r"sin\s+(?:abrir|usar|entrar\s+(?:a|en)|pasar\s+por|iniciar|lanzar|utilizar)\b.*|"
+        r"sin\s+(?:el\s+)?(?:google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|navegador)\b.*|"
+        r"(?:y|pero)\s+no\s+(?:en\s+|dentro\s+d(?:el|e)\s+|como\s+|el\s+)?(?:navegador|google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|web)\b.*|"
+        r"no\s+(?:en|dentro\s+d(?:el|e)|mediante|por|v[ií]a)\s+(?:el\s+)?(?:navegador|google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|web)\b.*|"
+        r",\s*no\s+(?:google\s+chrome|chrome|edge|firefox|navegador)\b.*"
+        r"))\s*$",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:[,;:\s]+(?:"
+        r"de\s+(?:manera|forma|modo)\s+que\s+.*|"
+        r"para\s+que\s+se\s+(?:ejecute|abra)\b.*|"
+        r"(?:como|en)\s+(?:una\s+)?ventana\s+(?:independiente|propia|nativa|aparte|separada)(?:\s+(?:de\s+windows|nativa))?|"
+        r"(?:como|en)\s+(?:una\s+)?(?:app|aplicaci[oó]n)\s+(?:de\s+escritorio|nativa|independiente)"
+        r")|[\s\-—]+(?:como\s+)?(?:una\s+)?ventana\s+(?:independiente|propia|nativa))\s*$",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:[,;:\s]+(?:"
+        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:en|desde|d(?:el|e))\s+(?:el\s+)?escritorio(?:\s+de\s+windows(?:\s+1[01])?)?|"
+        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:desde|en|d(?:el|e))\s+(?:el\s+)?men[uú]\s+(?:de\s+)?inicio(?:\s+de\s+windows(?:\s+1[01])?)?|"
+        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:(?:fijad[oa]|anclad[oa]|puest[oa]|ubicad[oa])\s+)?(?:en|de)\s+(?:la\s+)?barra\s+de\s+tareas(?:\s+de\s+windows(?:\s+1[01])?)?|"
+        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo)\s+)?(?:instalad[oa]\s+)?(?:en|para)\s+windows(?:\s+1[01])?|"
+        r"(?:fijad[oa]|anclad[oa]|instalad[oa])(?:\s+en\s+windows)?"
+        r"))\s*$",
+        flags=re.IGNORECASE,
+    ),
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_NON_APP_START_EXTS = (".chm", ".txt", ".url", ".rtf", ".html", ".htm")
+_JUNK_APP_TOKENS = (
+    "uninstall",
+    "desinstalar",
+    "ayuda",
+    "help",
+    "manual",
+    "readme",
+    "read me",
+    "license",
+    "documentation",
+    "release notes",
+    "website",
+    "support center",
+    "reset preferences",
+)
+
+_START_APPS_CACHE_TTL_S = 60.0
+_START_APPS_LOCK = threading.Lock()
+_START_APPS_CACHE: list[dict[str, str]] = []
+_START_APPS_CACHE_TS: float = 0.0
+_START_APPS_CACHE_VALID: bool = False
+_WINREG_APPS_CACHE: list[dict[str, str]] = []
+_WINREG_APPS_CACHE_TS: float = 0.0
+_WINREG_APPS_CACHE_VALID: bool = False
+
+
+def _fold_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    no_acc = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", no_acc).strip()
+
+
+def normalize_desktop_app_query(raw: str) -> str:
+    """Normalizes natural-language Spanish/English desktop app requests into a clean target name."""
+    text = re.sub(r"\s+", " ", (raw or "").strip()).strip(" \t\r\n.,:;!?")
+    if not text:
+        return ""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "«", "»"):
+        text = text[1:-1].strip()
+
+    lead_stripped = _DESKTOP_QUERY_LEAD_VERB_RE.sub("", text, count=1).strip()
+    if lead_stripped:
+        text = lead_stripped
+
+    for _ in range(2):
+        pref_stripped = _DESKTOP_QUERY_PREFIX_RE.sub("", text, count=1).strip(" \t\r\n.,:;!?")
+        if pref_stripped and pref_stripped != text:
+            text = pref_stripped
+            if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "«", "»"):
+                text = text[1:-1].strip()
+        else:
+            break
+
+    if _fold_text(text) == "escritorio de windows":
+        return "escritorio"
+
+    for _ in range(8):
+        changed = False
+        for pat in _DESKTOP_QUERY_SUFFIX_PATTERNS:
+            cand = pat.sub("", text).strip(" \t\r\n.,:;!?-")
+            if cand and cand != text:
+                text = cand
+                changed = True
+                break
+        if not changed:
+            break
+
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "«", "»"):
+        text = text[1:-1].strip()
+    return text
+
+
+def _build_app_hints(norm: str) -> list[str]:
+    clean = re.sub(r"\s+", " ", (norm or "").strip().lower())
+    if not clean:
+        return []
+    folded = _fold_text(clean)
+    aliases = _APP_WINDOW_ALIASES.get(clean) or _APP_WINDOW_ALIASES.get(folded) or ()
+    hints: list[str] = []
+    for cand in (clean, folded, *aliases):
+        c = re.sub(r"\s+", " ", (cand or "").strip().lower())
+        if c and c not in hints:
+            hints.append(c)
+    return hints
+
+
+def clear_start_apps_cache() -> None:
+    """Clears the cached StartApps discovery list (primarily for deterministic tests)."""
+    global _START_APPS_CACHE, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
+    global _WINREG_APPS_CACHE, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
+    with _START_APPS_LOCK:
+        _START_APPS_CACHE = []
+        _START_APPS_CACHE_TS = 0.0
+        _START_APPS_CACHE_VALID = False
+        _WINREG_APPS_CACHE = []
+        _WINREG_APPS_CACHE_TS = 0.0
+        _WINREG_APPS_CACHE_VALID = False
+
+
+def _discover_uwp_apps_from_winreg() -> list[dict[str, str]]:
+    """Fast (<35ms) Windows registry scan of MSIX/UWP apps with human-readable DisplayNames."""
+    global _WINREG_APPS_CACHE, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
+    if os.name != "nt":
+        return []
+    now = time.monotonic()
+    with _START_APPS_LOCK:
+        if _WINREG_APPS_CACHE_VALID and (now - _WINREG_APPS_CACHE_TS) < _START_APPS_CACHE_TTL_S:
+            return [dict(item) for item in _WINREG_APPS_CACHE]
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    base = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    discovered: list[dict[str, str]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as rk:
+            pkg_count = winreg.QueryInfoKey(rk)[0]
+            for i in range(pkg_count):
+                pkg = winreg.EnumKey(rk, i)
+                parts = pkg.split("_")
+                if len(parts) < 5:
+                    continue
+                fam = f"{parts[0]}_{parts[-1]}"
+                try:
+                    with winreg.OpenKey(rk, pkg) as pk:
+                        disp = ""
+                        try:
+                            disp = str(winreg.QueryValueEx(pk, "DisplayName")[0]).strip()
+                        except OSError:
+                            pass
+                        if not disp or disp.startswith(("ms-resource:", "@{")):
+                            continue
+                        sub_count = winreg.QueryInfoKey(pk)[0]
+                        for j in range(sub_count):
+                            sub = winreg.EnumKey(pk, j)
+                            if sub in ("Applications", "SystemMetadata"):
+                                continue
+                            try:
+                                with winreg.OpenKey(pk, sub) as sk:
+                                    sdisp = disp
+                                    try:
+                                        sdisp = str(winreg.QueryValueEx(sk, "DisplayName")[0]).strip() or disp
+                                    except OSError:
+                                        pass
+                                    if sdisp and not sdisp.startswith(("ms-resource:", "@{")):
+                                        discovered.append({"Name": sdisp, "AppID": f"{fam}!{sub}"})
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+    except OSError:
+        return []
+
+    with _START_APPS_LOCK:
+        _WINREG_APPS_CACHE = [dict(item) for item in discovered]
+        _WINREG_APPS_CACHE_TS = time.monotonic()
+        _WINREG_APPS_CACHE_VALID = True
+    return discovered
+
+
+def _list_windows_start_apps(*, refresh: bool = False) -> list[dict[str, str]]:
+    """Lists installed Windows Start Menu / UWP / MSIX apps via Get-StartApps with a 60s TTL cache."""
+    global _START_APPS_CACHE, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
+    if os.name != "nt":
+        return []
+    now = time.monotonic()
+    with _START_APPS_LOCK:
+        if (
+            not refresh
+            and _START_APPS_CACHE_VALID
+            and (now - _START_APPS_CACHE_TS) < _START_APPS_CACHE_TTL_S
+        ):
+            return [dict(item) for item in _START_APPS_CACHE]
+
+    ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+
+    raw_out = (proc.stdout or "").strip().lstrip("\ufeff")
+    if proc.returncode != 0 and not raw_out:
+        return []
+    try:
+        parsed = json.loads(raw_out) if raw_out else []
+    except (json.JSONDecodeError, ValueError):
+        return []
+
+    raw_items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    cleaned_items: list[dict[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or item.get("name") or "").strip()
+        app_id = str(item.get("AppID") or item.get("app_id") or item.get("appid") or "").strip()
+        if name or app_id:
+            cleaned_items.append({"Name": name, "AppID": app_id})
+
+    with _START_APPS_LOCK:
+        _START_APPS_CACHE = [dict(item) for item in cleaned_items]
+        _START_APPS_CACHE_TS = time.monotonic()
+        _START_APPS_CACHE_VALID = True
+    return cleaned_items
+
+
+def _is_junk_candidate(stem_folded: str, norm_folded: str) -> bool:
+    if ("jarvis" in stem_folded and "jarvis" not in norm_folded) or (
+        (stem_folded == "nova" or stem_folded.startswith("nova ")) and "nova" not in norm_folded
+    ):
+        return True
+    return any(tok in stem_folded and tok not in norm_folded for tok in _JUNK_APP_TOKENS)
+
+
+def _score_candidate_text(cand_text: str, hints: list[str]) -> int:
+    cand_f = _fold_text(cand_text)
+    if not cand_f:
+        return 0
+    cand_tokens = _TOKEN_RE.findall(cand_f)
+    best = 0
+    for idx, hint in enumerate(hints):
+        hint_f = _fold_text(hint)
+        if not hint_f:
+            continue
+        hint_tokens = _TOKEN_RE.findall(hint_f)
+        penalty = min(200, idx * 25)
+        score = 0
+        if cand_f == hint_f:
+            score = 1000
+        elif cand_f.startswith(hint_f + " ") or cand_f.startswith(hint_f + ".") or cand_f.startswith(hint_f + "-"):
+            score = 850
+        elif f" {hint_f} " in f" {cand_f} ":
+            score = 800
+        elif hint_tokens and all(tok in cand_tokens for tok in hint_tokens):
+            score = 650 + len(hint_tokens) * 30 - min(100, len(cand_tokens) * 5)
+        elif len(hint_f) >= 4 and cand_f.startswith(hint_f):
+            score = 500
+        elif len(hint_f) >= 5 and hint_f in cand_f:
+            score = 350
+        if score > 0:
+            best = max(best, max(1, score - penalty))
+    return best
+
+
+def _hint_matches_title(hint: str, title_lower: str) -> int:
+    """Scores how strongly a hint matches a visible desktop window title (0 = no match)."""
+    h_f = _fold_text(hint)
+    t_f = _fold_text(title_lower)
+    if not h_f or not t_f:
+        return 0
+    if t_f == h_f:
+        return 1000
+    if len(h_f) <= 4:
+        if re.search(rf"(?<![a-z0-9]){re.escape(h_f)}(?![a-z0-9])", t_f):
+            return 700
+        return 0
+    if t_f.startswith(h_f + " ") or t_f.startswith(h_f + " -") or t_f.startswith(h_f + " —"):
+        return 850
+    if h_f in t_f:
+        return 600
+    return 0
 
 
 def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Finds an existing desktop window matching app_name while strictly avoiding browser/WhatsApp hijacks."""
-    norm = re.sub(r"\s+", " ", (app_name or "").strip().lower())
+    cleaned = normalize_desktop_app_query(app_name)
+    norm = re.sub(r"\s+", " ", (cleaned or app_name or "").strip().lower())
     if not norm:
         return None
-    hints = list(_APP_WINDOW_ALIASES.get(norm, (norm,)))
-    if norm not in hints:
-        hints.insert(0, norm)
-    wants_browser_or_chat = any(tok in norm for tok in _BROWSER_OR_CHAT_TOKENS)
+    hints = _build_app_hints(norm)
+    wants_browser_or_chat = any(tok in _fold_text(norm) for tok in _BROWSER_OR_CHAT_TOKENS)
 
-    native_matches: list[dict[str, Any]] = []
-    browser_matches: list[dict[str, Any]] = []
+    native_matches: list[tuple[int, dict[str, Any]]] = []
+    browser_matches: list[tuple[int, dict[str, Any]]] = []
     for win in windows:
         title = str(win.get("title") or "").strip()
         tl = title.lower()
@@ -306,42 +711,96 @@ def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) 
             )
         ):
             continue
-        if not any(h in tl for h in hints):
+        best_h_score = 0
+        for idx, h in enumerate(hints):
+            sc = _hint_matches_title(h, tl)
+            if sc > 0:
+                best_h_score = max(best_h_score, max(1, sc - idx * 20))
+        if best_h_score <= 0:
             continue
         is_browser_tab = ("whatsapp" in tl) or any(tl.endswith(sfx) for sfx in _BROWSER_TITLE_SUFFIXES)
         if not wants_browser_or_chat:
             if is_browser_tab:
                 continue
-            native_matches.append(win)
+            native_matches.append((best_h_score, win))
         else:
             if is_browser_tab:
-                browser_matches.append(win)
+                browser_matches.append((best_h_score, win))
             else:
-                native_matches.append(win)
+                native_matches.append((best_h_score, win))
 
     if native_matches:
-        return native_matches[0]
+        native_matches.sort(key=lambda item: item[0], reverse=True)
+        return native_matches[0][1]
     if wants_browser_or_chat and browser_matches:
-        return browser_matches[0]
+        browser_matches.sort(key=lambda item: item[0], reverse=True)
+        return browser_matches[0][1]
     return None
 
 
-def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | None:
-    """Resolves a local executable or Start Menu/Desktop .lnk shortcut for app_name without opening web chats."""
-    norm = re.sub(r"\s+", " ", (app_name or "").strip().lower())
+def _select_best_start_app(
+    start_apps: list[dict[str, str]],
+    hints: list[str],
+    norm_f: str,
+) -> tuple[int, str] | None:
+    """Scores StartApps/UWP entries by Name and AppID and returns (score, app_id) for the best match."""
+    best: tuple[int, int, str] | None = None
+    for item in start_apps:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or item.get("name") or "").strip()
+        app_id = str(item.get("AppID") or item.get("app_id") or item.get("appid") or "").strip()
+        if not app_id:
+            continue
+        app_id_low = app_id.lower()
+        if app_id_low.startswith(("http://", "https://")) or app_id_low.endswith(_NON_APP_START_EXTS):
+            continue
+        name_f = _fold_text(name)
+        if name_f and _is_junk_candidate(name_f, norm_f):
+            continue
+        if "_crx_" in app_id_low and "chrome" not in norm_f:
+            continue
+        s_name = _score_candidate_text(name, hints)
+        s_appid = _score_candidate_text(app_id, hints)
+        if s_name <= 0 and s_appid <= 0:
+            continue
+        total = max(s_name, s_appid) + (min(s_name, s_appid) // 4)
+        if s_name > 0:
+            total += 25
+        if "!" in app_id:
+            total += 20
+        if app_id_low.endswith("!app"):
+            total += 5
+        cand = (total, -len(app_id), app_id)
+        if best is None or cand[:2] > best[:2]:
+            best = cand
+    if best is None:
+        return None
+    return (best[0], best[2])
+
+
+def _resolve_installed_app_launch_target(
+    app_name: str,
+    *,
+    start_apps_override: list[dict[str, str]] | None = None,
+) -> tuple[str, str] | None:
+    """Resolves a local executable, Desktop/Start Menu shortcut, or Windows StartApp (UWP/MSIX) target."""
+    cleaned = normalize_desktop_app_query(app_name)
+    norm = re.sub(r"\s+", " ", (cleaned or "").strip().lower())
     if not norm:
         return None
-    hints = list(_APP_WINDOW_ALIASES.get(norm, (norm,)))
-    if norm not in hints:
-        hints.insert(0, norm)
+    norm_f = _fold_text(norm)
+    hints = _build_app_hints(norm)
 
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     prog_files = os.environ.get("PROGRAMFILES", "").strip()
     prog_files_x86 = os.environ.get("PROGRAMFILES(X86)", "").strip()
+    sys_root = os.environ.get("SYSTEMROOT", "").strip() or "C:\\Windows"
 
     def _p(base: str, *parts: str) -> str:
         return str(Path(base).joinpath(*parts)) if base else ""
 
+    # 1) Direct known executables (<0.5 ms)
     known_exes: dict[str, tuple[str, ...]] = {
         "antigravity": (
             _p(local_app, "Programs", "Antigravity", "Antigravity.exe"),
@@ -351,37 +810,120 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
             _p(prog_files, "Google", "Chrome", "Application", "chrome.exe"),
             _p(prog_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
         ),
+        "google chrome": (
+            _p(prog_files, "Google", "Chrome", "Application", "chrome.exe"),
+            _p(prog_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
+        ),
         "vscode": (
             _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
             _p(prog_files, "Microsoft VS Code", "Code.exe"),
         ),
         "vs code": (
             _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
+            _p(prog_files, "Microsoft VS Code", "Code.exe"),
         ),
-        "notepad": ("C:\\Windows\\System32\\notepad.exe",),
-        "bloc de notas": ("C:\\Windows\\System32\\notepad.exe",),
-        "calculadora": ("C:\\Windows\\System32\\calc.exe",),
-        "calc": ("C:\\Windows\\System32\\calc.exe",),
+        "code": (
+            _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
+            _p(prog_files, "Microsoft VS Code", "Code.exe"),
+        ),
+        "notepad": (_p(sys_root, "System32", "notepad.exe"),),
+        "bloc de notas": (_p(sys_root, "System32", "notepad.exe"),),
+        "calculadora": (_p(sys_root, "System32", "calc.exe"),),
+        "calc": (_p(sys_root, "System32", "calc.exe"),),
         "edge": (
             _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
             _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
         ),
-        "taskmgr": ("C:\\Windows\\System32\\Taskmgr.exe",),
-        "administrador de tareas": ("C:\\Windows\\System32\\Taskmgr.exe",),
-        "panel de control": ("C:\\Windows\\System32\\control.exe",),
-        "cmd": ("C:\\Windows\\System32\\cmd.exe",),
-        "powershell": ("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",),
-        "paint": ("C:\\Windows\\System32\\mspaint.exe",),
-        "mspaint": ("C:\\Windows\\System32\\mspaint.exe",),
+        "microsoft edge": (
+            _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ),
+        "msedge": (
+            _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ),
+        "taskmgr": (_p(sys_root, "System32", "Taskmgr.exe"),),
+        "administrador de tareas": (_p(sys_root, "System32", "Taskmgr.exe"),),
+        "panel de control": (_p(sys_root, "System32", "control.exe"),),
+        "cmd": (_p(sys_root, "System32", "cmd.exe"),),
+        "powershell": (_p(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),),
+        "paint": (_p(sys_root, "System32", "mspaint.exe"),),
+        "mspaint": (_p(sys_root, "System32", "mspaint.exe"),),
     }
-    for cand in known_exes.get(norm, ()):
+    for cand in known_exes.get(norm) or known_exes.get(norm_f) or ():
         if cand and Path(cand).is_file():
             return ("exe", cand)
 
+    # 2) Direct non-recursive Desktop scan (USERPROFILE\Desktop and PUBLIC\Desktop) for .lnk and .exe
+    best_desktop: tuple[int, int, str, str] | None = None
+    for env_key in ("USERPROFILE", "PUBLIC"):
+        env_val = os.environ.get(env_key, "").strip()
+        if not env_val:
+            continue
+        desk_dir = Path(env_val) / "Desktop"
+        if not desk_dir.is_dir():
+            continue
+        try:
+            for entry in desk_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                ext = entry.suffix.lower()
+                if ext not in (".lnk", ".exe"):
+                    continue
+                stem_f = _fold_text(entry.stem)
+                if _is_junk_candidate(stem_f, norm_f):
+                    continue
+                sc = _score_candidate_text(entry.stem, hints)
+                if sc <= 0:
+                    continue
+                kind = "exe" if ext == ".exe" else "lnk"
+                tie = 1 if ext == ".exe" else 0
+                cand_tuple = (sc, tie, kind, str(entry))
+                if best_desktop is None or cand_tuple[:2] > best_desktop[:2]:
+                    best_desktop = cand_tuple
+        except OSError:
+            continue
+    if best_desktop is not None:
+        return (best_desktop[2], best_desktop[3])
+
+    # 3) Start Menu Programs scan (.lnk)
+    best_start_menu: tuple[int, str] | None = None
+    for env_key in ("APPDATA", "PROGRAMDATA"):
+        env_val = os.environ.get(env_key, "").strip()
+        if not env_val:
+            continue
+        sm_root = Path(env_val) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        if not sm_root.is_dir():
+            continue
+        try:
+            for dirpath, _dirnames, filenames in os.walk(sm_root):
+                for fname in filenames:
+                    if not fname.lower().endswith(".lnk"):
+                        continue
+                    stem = Path(fname).stem
+                    stem_f = _fold_text(stem)
+                    if _is_junk_candidate(stem_f, norm_f):
+                        continue
+                    sc = _score_candidate_text(stem, hints)
+                    if sc <= 0:
+                        continue
+                    full_path = str(Path(dirpath) / fname)
+                    if best_start_menu is None or sc > best_start_menu[0]:
+                        best_start_menu = (sc, full_path)
+        except OSError:
+            continue
+    if best_start_menu is not None:
+        return ("lnk", best_start_menu[1])
+
+    # 4) PATH executables (.exe) & LocalAppData\Programs
     for h in hints:
-        exe_cand = shutil.which(h) or shutil.which(f"{h}.exe")
-        if exe_cand and Path(exe_cand).is_file():
-            return ("exe", exe_cand)
+        if len(h) < 3 or ("." in h and not h.endswith(".exe")):
+            continue
+        exe_cand = shutil.which(h)
+        if exe_cand:
+            exe_path = Path(exe_cand)
+            if exe_path.is_file() and exe_path.suffix.lower() == ".exe":
+                return ("exe", exe_cand)
 
     if local_app:
         titled = norm.replace(" ", "")
@@ -390,28 +932,39 @@ def _resolve_installed_app_launch_target(app_name: str) -> tuple[str, str] | Non
             if p.is_file():
                 return ("exe", str(p))
 
-    search_roots: list[Path] = []
-    for env_key, rel_parts in (
-        ("APPDATA", ("Microsoft", "Windows", "Start Menu", "Programs")),
-        ("PROGRAMDATA", ("Microsoft", "Windows", "Start Menu", "Programs")),
-        ("USERPROFILE", ("Desktop",)),
-    ):
-        env_val = os.environ.get(env_key, "").strip()
-        if env_val:
-            search_roots.append(Path(env_val).joinpath(*rel_parts))
-    for root in search_roots:
-        if not root.exists():
-            continue
-        try:
-            for lnk in root.rglob("*.lnk"):
-                stem_low = lnk.stem.lower()
-                if "jarvis" in stem_low and "jarvis" not in norm:
-                    continue
-                if any(h in stem_low for h in hints):
-                    return ("lnk", str(lnk))
-        except Exception:
-            continue
+    # 5) Windows StartApps / UWP / MSIX discovery (override -> cached StartApps -> fast winreg -> Get-StartApps)
+    if start_apps_override is not None:
+        best_override = _select_best_start_app(list(start_apps_override), hints, norm_f)
+        return ("appx", best_override[1]) if best_override is not None else None
+
+    if _START_APPS_CACHE_VALID:
+        best_cached = _select_best_start_app(_list_windows_start_apps(), hints, norm_f)
+        if best_cached is not None:
+            return ("appx", best_cached[1])
+
+    winreg_apps = _discover_uwp_apps_from_winreg()
+    if winreg_apps:
+        best_reg = _select_best_start_app(winreg_apps, hints, norm_f)
+        if best_reg is not None and best_reg[0] >= 650:
+            return ("appx", best_reg[1])
+
+    start_apps = _list_windows_start_apps()
+    best_ps = _select_best_start_app(start_apps, hints, norm_f)
+    if best_ps is not None:
+        return ("appx", best_ps[1])
     return None
+
+
+def is_installed_desktop_app(
+    app_name: str,
+    *,
+    start_apps_override: list[dict[str, str]] | None = None,
+) -> bool:
+    """Returns True if app_name resolves to an installed local executable, shortcut, or StartApps UWP/MSIX app."""
+    cleaned = normalize_desktop_app_query(app_name)
+    if not cleaned:
+        return False
+    return _resolve_installed_app_launch_target(cleaned, start_apps_override=start_apps_override) is not None
 
 
 def _focus_hwnd_win32(hwnd: int) -> bool:
@@ -663,18 +1216,17 @@ def register_advanced_windows_tools(
         return VerificationResult(verified=ok, strategy="win32_hwnd_action", evidence={"window": (out or {}).get("window")})
 
     def open_or_focus_app(args: dict[str, Any]) -> dict[str, Any]:
-        raw_req = str(args.get("app_name") or args.get("app") or "").strip()
+        raw_req = str(
+            args.get("app_name") or args.get("app") or args.get("query") or args.get("name") or ""
+        ).strip()
         if not raw_req:
             raise ValueError("Debes indicar el nombre de la aplicación o carpeta a abrir o enfocar.")
-        app_name = re.sub(
-            r"^(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+|ventana\s+|panel\s+)?|mi\s+(?:carpeta\s+|app\s+)?|mis\s+)",
-            "",
-            raw_req,
-            flags=re.IGNORECASE,
-        ).strip() or raw_req
+        app_name = normalize_desktop_app_query(raw_req) or raw_req
         dry_run = bool(args.get("dry_run", False))
         win_override = args.get("windows_override")
         wins = list(win_override) if isinstance(win_override, list) else _enum_visible_windows()
+        raw_start_apps = args.get("start_apps_override")
+        start_apps_override = list(raw_start_apps) if isinstance(raw_start_apps, list) else None
 
         folder_res = _open_or_focus_known_folder(
             app_name.lower(),
@@ -713,9 +1265,35 @@ def register_advanced_windows_tools(
                     "dry_run": dry_run,
                 }
 
-        target = _resolve_installed_app_launch_target(app_name) if win_override is None else None
+        if win_override is None or start_apps_override is not None:
+            target = _resolve_installed_app_launch_target(
+                app_name,
+                start_apps_override=start_apps_override,
+            )
+        else:
+            target = None
         if target is not None:
             kind, path = target
+            if kind == "appx":
+                if not dry_run and os.name == "nt":
+                    try:
+                        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{path}"], shell=False)
+                    except OSError as exc:
+                        return {
+                            "ok": False,
+                            "found": True,
+                            "app": app_name,
+                            "error": f"No se pudo iniciar '{app_name}': {type(exc).__name__}",
+                        }
+                return {
+                    "ok": True,
+                    "mode": "launched_uwp_app",
+                    "app": app_name,
+                    "target_kind": "appx",
+                    "app_id": path,
+                    "executable": f"shell:AppsFolder\\{path}",
+                    "dry_run": dry_run,
+                }
             if not dry_run and os.name == "nt":
                 try:
                     if kind == "lnk":
@@ -921,12 +1499,12 @@ def register_advanced_windows_tools(
     registry.register(
         ToolSpec(
             name="open_or_focus_app",
-            description="Abre o enfoca cualquier aplicación o ventana local de Windows (ej. 'Antigravity', 'Chrome', 'VS Code', 'Spotify', 'Calculadora') sin confundirla con chats ni WhatsApp.",
+            description="Abre o enfoca cualquier aplicación o ventana local de Windows (ej. 'Antigravity', 'ChatGPT', 'Codex', 'Chrome', 'VS Code', 'Spotify', 'Calculadora') sin confundirla con pestañas del navegador ni chats.",
             risk_level=RiskLevel.R1,
             side_effects=["window_focus_or_app_launch"],
             reversible=True,
             verification_strategy="app_focused_or_launched",
-            parameters_schema={"app_name": "string", "dry_run": "boolean"},
+            parameters_schema={"app_name": "string", "query": "string", "dry_run": "boolean"},
         ),
         open_or_focus_app,
         verify_open_or_focus_app,

@@ -283,6 +283,177 @@ _NAV_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|entra|muestrame|llevame)\b|\b
 _ANALYZE_VERB_RE = re.compile(r"\banaliza\b")
 _MARKET_WORD_RE = re.compile(r"\b(?:btc|eth|rsi|macd)\b")
 _OPEN_APP_VERB_RE = re.compile(r"\b(?:abre|abrir|abreme|ejecuta|inicia|enfoca)\b")
+_DESKTOP_OPEN_VERB_RE = re.compile(
+    r"\b(?:abre|abrir|abreme|ejecuta|ejecutar|inicia|iniciar|enfoca|enfocar|lanza|lanzar|muestrame|mostrar|pasa\s+a)\b"
+)
+_NEGATED_BROWSER_RE = re.compile(
+    r"\b(?:"
+    r"sin\s+(?:(?:abrir|usar|entrar\s+(?:a|en))\s+)?(?:el\s+)?(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+    r"|(?:y\s+)?no\s+(?:(?:(?:la|lo|se)\s+)?(?:abras?|ejecutes?|abra|ejecute)\s+)?(?:(?:en|dentro\s+de(?:l)?)\s+)?(?:el\s+)?(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+    r"|(?:y\s+)?no\s+abras?\s+(?:el\s+)?(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+    r"|(?:en\s+(?:vez|lugar)\s+de)\s+(?:(?:abrir|usar)\s+)?(?:el\s+)?(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+    r"|fuera\s+de(?:l)?\s+(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_APP_INTENT_RE = re.compile(
+    r"\(\s*(?:app|aplicaci[oó]n|escritorio|desktop|ventana\s+independiente)[^)]*\)"
+    r"|\b(?:"
+    r"aplicaci[oó]n\s+de\s+escritorio"
+    r"|app\s+de\s+escritorio"
+    r"|aplicativo"
+    r"|(?:en|de|del|desde)\s+(?:el\s+|mi\s+)?escritorio(?:\s+de\s+windows)?"
+    r"|en\s+escritorio"
+    r"|men[uú]\s+(?:de\s+)?inicio"
+    r"|(?:como\s+)?ventana\s+independiente"
+    r"|(?:fijad[oa]|anclad[oa])\s+en\s+(?:la\s+)?barra\s+de\s+tareas"
+    r"|la\s+aplicaci[oó]n(?:\s+de)?"
+    r"|la\s+app(?:\s+de)?"
+    r"|el\s+programa(?:\s+de)?"
+    r"|codex"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_WEB_INTENT_RE = re.compile(
+    r"https?://|\bwww\."
+    r"|\b(?:"
+    r"p[aá]gina\s+web|sitio\s+web|aplicaci[oó]n\s+web|app\s+web|"
+    r"en\s+(?:google\s+)?chrome|en\s+(?:el\s+|mi\s+|tu\s+)?navegador|"
+    r"en\s+(?:una|la)\s+pesta[ñn]a|en\s+(?:mi|tu)\s+perfil|perfil\s+(?:de\s+)?chrome"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_TASKBAR_SETTINGS_HEAD_RE = re.compile(
+    r"\b(?:abre|abrir|abreme|inicia|ejecuta|enfoca)\s+"
+    r"(?!(?:la\s+)?barra\s+de\s+tareas\b|(?:los\s+)?ajustes\b|(?:la\s+)?configuracion\b|el\s+estado\b)",
+)
+_BARE_OPEN_TARGET_RE = re.compile(
+    r"^(?:por\s+favor\s+)?(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta|lanza|mu[eé]strame)\s+"
+    r"(?:la\s+carpeta|el\s+directorio|la\s+app(?:\s+de\s+escritorio)?|la\s+aplicaci[oó]n(?:\s+de\s+escritorio)?|el\s+aplicativo|el\s+programa)?\s*$",
+    flags=re.IGNORECASE,
+)
+_FALLBACK_APP_EXTRACT_RE = re.compile(
+    r"\b(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta)\s+"
+    r"(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+)?|mi\s+)?"
+    r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_LEAD_FILLER_RE = re.compile(
+    r"^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?(?:por\s+favor[,\s]+)?",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_KNOWN_FOLDER_RE = re.compile(
+    r"^(?:(?:abre|abrir|[aá]breme|enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame)\s+)?"
+    r"(?:(?:la\s+)?carpeta\s+(?:de\s+|del\s+)?|(?:el\s+)?directorio\s+(?:de\s+|del\s+)?|(?:el|la)\s+)?"
+    r"(escritorio|desktop|descargas|downloads|documentos|documents|im[aá]genes|imagenes|pictures|m[uú]sica|musica|music|v[ií]deos|videos)"
+    r"(?:\s+(?:por\s+favor|ahora\s+mismo|de\s+inmediato))?[.\s,;:?!\"']*$",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_VISUAL_WORD_RE = re.compile(r"\b(?:cursor|clic|click|automatiza\w*|opera\w*)\b", flags=re.IGNORECASE)
+_DESKTOP_VISUAL_PREAMBLE_RE = re.compile(
+    r"^(?:usa(?:ndo)?\s+(?:tu|el)\s+(?:propio\s+)?cursor(?:\s+para\s+\S+)?\s*(?:en|dentro\s+de|sobre)?\s*|"
+    r"automatiza(?:r)?\s+(?:en|dentro\s+de|sobre)\s+|"
+    r"opera(?:r)?\s+(?:en|dentro\s+de|sobre)\s+)",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_VISUAL_APP_ANCHOR_RE = re.compile(
+    r"\b(?:en|dentro\s+de|sobre)\s+(?=(?:la\s+)?(?:app|aplicaci[oó]n)|(?:el\s+)?aplicativo|(?:el\s+)?programa|(?:una?\s+)?ventana\s+independiente|codex\b)",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_OPEN_VERB_HEAD_RE = re.compile(
+    r"^(?:abre|abrir|[aá]breme|enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame|pasa\s+a|ve\s+a|entra\s+(?:a|en))\s+",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:la\s+)?carpeta\s+(?:de\s+|del\s+)?"
+    r"|(?:el\s+)?directorio\s+(?:de\s+|del\s+)?"
+    r"|(?:la\s+)?(?:app|aplicaci[oó]n)\s+(?:de\s+escritorio|independiente|nativa|local)(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:el\s+)?aplicativo(?:\s+(?:de\s+escritorio|independiente|nativo|local))?(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:la\s+)?(?:app|aplicaci[oó]n)(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:el\s+)?(?:programa|software)(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:una?\s+)?ventana(?:\s+independiente)?(?:\s+de)?\s+"
+    r"|(?:el|la|los|las|mi|tu)\s+"
+    r")",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_BARE_DESCRIPTOR_RE = re.compile(
+    r"^(?:"
+    r"(?:la\s+)?carpeta(?:\s+de)?|"
+    r"(?:el\s+)?directorio(?:\s+de)?|"
+    r"(?:la\s+)?(?:app|aplicaci[oó]n)(?:\s+de\s+escritorio)?(?:\s+de)?|"
+    r"(?:el\s+)?aplicativo(?:\s+de)?|"
+    r"(?:el\s+)?programa(?:\s+de)?|"
+    r"(?:una?\s+)?ventana(?:\s+independiente)?"
+    r")\s*$",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_PAREN_QUALIFIER_RE = re.compile(
+    r"\s*\([^)]*\b(?:"
+    r"app(?:\s+de\s+escritorio)?|aplicaci[oó]n(?:\s+de\s+escritorio)?|aplicativo|"
+    r"escritorio(?:\s+de\s+windows)?|desktop|ventana\s+independiente|"
+    r"men[uú]\s+(?:de\s+)?inicio|barra\s+de\s+tareas|windows(?:\s+(?:11|10))?|"
+    r"sin\s+(?:abrir\s+|usar\s+)?(?:google\s+)?chrome|no\s+(?:en\s+)?(?:el\s+)?(?:navegador|chrome)"
+    r")\b[^)]*\)",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_TAIL_RE = re.compile(
+    r"(?:"
+    r"\s*,?\s*(?:de\s+(?:manera|modo|forma)\s+que|para\s+que)\b.*"
+    r"|\s*,?\s*(?:como|en)\s+(?:una?\s+)?ventana\s+independiente\b.*"
+    r"|\s*,?\s*(?:que\s+(?:aparece|est[aá]|se\s+encuentra)\s+)?(?:desde|en)\s+(?:el\s+)?men[uú]\s+(?:de\s+)?inicio\b.*"
+    r"|\s*,?\s*(?:que\s+(?:est[aá]|aparece|se\s+encuentra)\s+)?(?:fijad[oa]|anclad[oa])\s+en\s+(?:la\s+)?barra\s+de\s+tareas\b.*"
+    r"|\s*,?\s*(?:desde|en|de)\s+(?:la\s+)?barra\s+de\s+tareas\b.*"
+    r"|\s*,?\s*(?:que\s+(?:aparece|est[aá]|se\s+encuentra)\s+)?(?:desde|en|de|del)\s+(?:el\s+|mi\s+)?escritorio(?:\s+de\s+windows)?\b.*"
+    r"|\s*,?\s*(?:en|de|para)\s+windows(?:\s+(?:11|10))?\b.*"
+    r"|\s*,?\s*(?:sin\s+(?:abrir|usar|entrar\b)|no\s+(?:en|dentro|abras)|y\s+no\b|en\s+(?:vez|lugar)\s+de\b|fuera\s+de(?:l)?\s+(?:navegador|chrome)\b).*"
+    r"|\s+\bpara\s+(?:[a-záéíóúñ]{1,}(?:ar|er|ir)(?:se|lo|la|le|me|te|nos)?)\b.*"
+    r"|\s*,?\s*(?:por\s+favor|ahora\s+mismo|de\s+inmediato|al\s+instante)\b.*"
+    r")$",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_NON_TARGET_HEAD_RE = re.compile(
+    r"^(?:haz|dar|dale|cliquear|clickea|presiona|pulsa|usa|automatiza)\b",
+    flags=re.IGNORECASE,
+)
+_DESKTOP_BROWSER_NAMES = frozenset({"chrome", "google chrome", "navegador", "el navegador"})
+
+
+def _extract_clean_desktop_app_name(goal_text: str) -> str:
+    """Extracts a clean Windows desktop app or known-folder name from natural Spanish commands."""
+    raw = _DESKTOP_LEAD_FILLER_RE.sub("", (goal_text or "").strip()).strip()
+    if not raw:
+        return ""
+
+    m_folder = _DESKTOP_KNOWN_FOLDER_RE.match(raw)
+    if m_folder:
+        return m_folder.group(1).strip()
+
+    if _DESKTOP_VISUAL_PREAMBLE_RE.match(raw) or _DESKTOP_VISUAL_WORD_RE.search(raw):
+        m_anchor = _DESKTOP_VISUAL_APP_ANCHOR_RE.search(raw)
+        if m_anchor:
+            raw = raw[m_anchor.end() :].strip()
+        else:
+            raw = _DESKTOP_VISUAL_PREAMBLE_RE.sub("", raw).strip()
+
+    raw = _DESKTOP_OPEN_VERB_HEAD_RE.sub("", raw).strip()
+    if not raw or _DESKTOP_BARE_DESCRIPTOR_RE.match(raw.rstrip(" .,:;\"'?!")):
+        return ""
+
+    cleaned = _DESKTOP_PAREN_QUALIFIER_RE.sub("", raw).strip()
+    cleaned = _DESKTOP_PREFIX_RE.sub("", cleaned).strip()
+    if not cleaned or _DESKTOP_BARE_DESCRIPTOR_RE.match(cleaned.rstrip(" .,:;\"'?!")):
+        return ""
+
+    cleaned = _DESKTOP_TAIL_RE.sub("", cleaned)
+    cleaned = _DESKTOP_PAREN_QUALIFIER_RE.sub("", cleaned).strip(" .,:;\"'?!")
+    if not cleaned or _DESKTOP_BARE_DESCRIPTOR_RE.match(cleaned):
+        return ""
+
+    cleaned2 = _DESKTOP_PREFIX_RE.sub("", cleaned).strip(" .,:;\"'?!")
+    if not cleaned2 or _DESKTOP_BARE_DESCRIPTOR_RE.match(cleaned2):
+        return ""
+    return cleaned2
 _RAG_WORD_RE = re.compile(r"\brag\b")
 _VISUAL_RESUME_RE = re.compile(
     r"\b(?:ya\s+inicie\s+sesion|ya\s+puse\s+mis\s+datos|ya\s+ingrese|"
@@ -292,7 +463,7 @@ _VISUAL_RESUME_RE = re.compile(
 _VISUAL_WEB_AUTO_RE = re.compile(
     r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
     r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
-    r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor\s+para)\b"
+    r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor(?:\s+(?:para|en|dentro\s+de|sobre))\b)"
 )
 _VISUAL_CLICK_RE = re.compile(
     r"\b(?:(?:haz|dar|dale)\s+(?:un\s+)?clics?|cliquear|clickea|presiona|pulsa)\b"
@@ -1772,19 +1943,51 @@ class LocalHeuristicPlannerProvider:
         if not (has_web_auto or has_click):
             return None
 
-        web_targets = self._extract_web_targets(goal_text)
-        prof_hint = self._extract_chrome_profile_hint(goal_text)
+        if "chrome" in f_unq or "navegador" in f_unq:
+            f_unq_no_neg, neg_count = _NEGATED_BROWSER_RE.subn(" ", f_unq)
+            has_negated_browser = neg_count > 0
+        else:
+            f_unq_no_neg = f_unq
+            has_negated_browser = False
+        has_desktop_cue = bool(_DESKTOP_APP_INTENT_RE.search(f_unq_no_neg))
+        has_explicit_url = bool(
+            ("://" in goal_text and _HTTP_URL_RE.search(goal_text))
+            or ("www." in f_unq_no_neg and _WWW_URL_RE.search(goal_text))
+            or ("." in goal_text and self._BARE_DOMAIN_RE.search(goal_text))
+        )
+        has_explicit_web = has_explicit_url or bool(_EXPLICIT_WEB_INTENT_RE.search(f_unq_no_neg))
+        is_desktop_visual = (has_desktop_cue or has_negated_browser) and not has_explicit_web
+
+        target_app = ""
+        if is_desktop_visual:
+            cand_app = _extract_clean_desktop_app_name(goal_text)
+            if (
+                cand_app
+                and len(cand_app) <= 48
+                and cand_app.lower() not in _DESKTOP_BROWSER_NAMES
+                and not _DESKTOP_NON_TARGET_HEAD_RE.match(cand_app)
+            ):
+                target_app = cand_app
+
+        web_targets = [] if target_app else self._extract_web_targets(goal_text)
+        prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
         first_url = web_targets[0] if web_targets else ""
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
-            if first_url:
+            if target_app:
+                op_args["target_app"] = target_app
+            elif first_url:
                 op_args["start_url"] = first_url
             if prof_hint:
                 op_args["profile_hint"] = prof_hint
             return [{
                 "step_id": f"{p}1",
-                "title": "Automatizar sitio web o app con cursor visual propio",
+                "title": (
+                    f"Operar app de escritorio ({target_app}) con cursor visual"
+                    if target_app
+                    else "Automatizar sitio web o app con cursor visual propio"
+                ),
                 "tool_name": "operate_screen_and_web",
                 "arguments": op_args,
                 "expected_outcome": "Acciones en pantalla ejecutadas con cursor visual (o pausa clara para credenciales)",
@@ -1793,16 +1996,19 @@ class LocalHeuristicPlannerProvider:
 
         m_tgt = _VISUAL_CLICK_TARGET_RE.search(goal_text)
         target_desc = (m_tgt.group(1).strip(" .,:;\"'") if m_tgt else goal_text).strip()
+        click_args: dict[str, Any] = {
+            "goal": goal_text,
+            "target_description": target_desc or goal_text,
+            "action": "click",
+            "focus_browser": not bool(target_app),
+        }
+        if target_app:
+            click_args["target_app"] = target_app
         return [{
             "step_id": f"{p}1",
             "title": f"Hacer clic visual en ({(target_desc or 'elemento')[:36]})",
             "tool_name": "interact_with_screen",
-            "arguments": {
-                "goal": goal_text,
-                "target_description": target_desc or goal_text,
-                "action": "click",
-                "focus_browser": True,
-            },
+            "arguments": click_args,
             "expected_outcome": "Control ubicado visualmente y clic ejecutado con cursor propio",
             "idempotent": False,
         }]
@@ -2144,15 +2350,35 @@ class LocalHeuristicPlannerProvider:
             }]
 
         if any(k in f_unq for k in ("barra de tareas", "taskbar")):
-            is_open_tb = any(v in f_unq for v in ("abre", "abrir", "configura", "ajustes"))
-            return [{
-                "step_id": f"{p}1",
-                "title": "Abrir ajustes de barra de tareas" if is_open_tb else "Inspeccionar estado de la barra de tareas",
-                "tool_name": "manage_background_apps",
-                "arguments": {"action": "open_panel" if is_open_tb else "taskbar_state", "target": "taskbar" if is_open_tb else ""},
-                "expected_outcome": "Estado real o panel de configuración de la barra de tareas",
-                "idempotent": True,
-            }]
+            is_pinned_app = (
+                any(
+                    k in f_unq
+                    for k in (
+                        "fijada en la barra de tareas",
+                        "fijado en la barra de tareas",
+                        "anclada en la barra de tareas",
+                        "anclado en la barra de tareas",
+                        "aplicacion",
+                        "aplicativo",
+                        "programa",
+                    )
+                )
+                or bool(_DESKTOP_APP_INTENT_RE.search(f_unq))
+                or (
+                    bool(_TASKBAR_SETTINGS_HEAD_RE.search(f_unq))
+                    and not any(k in f_unq for k in ("ajustes", "configura", "estado", "inspecciona", "muestra"))
+                )
+            )
+            if not is_pinned_app:
+                is_open_tb = any(v in f_unq for v in ("abre", "abrir", "configura", "ajustes"))
+                return [{
+                    "step_id": f"{p}1",
+                    "title": "Abrir ajustes de barra de tareas" if is_open_tb else "Inspeccionar estado de la barra de tareas",
+                    "tool_name": "manage_background_apps",
+                    "arguments": {"action": "open_panel" if is_open_tb else "taskbar_state", "target": "taskbar" if is_open_tb else ""},
+                    "expected_outcome": "Estado real o panel de configuración de la barra de tareas",
+                    "idempotent": True,
+                }]
 
         panel_match = next((label for key, label in _WINDOWS_PANEL_CANDIDATES if key in f_unq), None)
         if panel_match is not None:
@@ -2306,10 +2532,39 @@ class LocalHeuristicPlannerProvider:
         goal_text = ctx.goal_text
         p = ctx.step_prefix
 
-        has_browser_kw = any(
-            k in f_unq for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")
+        if "chrome" in f_unq or "navegador" in f_unq:
+            f_unq_no_neg, neg_count = _NEGATED_BROWSER_RE.subn(" ", f_unq)
+            has_negated_browser = neg_count > 0
+        else:
+            f_unq_no_neg = f_unq
+            has_negated_browser = False
+        has_desktop_cue = bool(_DESKTOP_APP_INTENT_RE.search(f_unq_no_neg))
+        has_explicit_url = bool(
+            ("://" in goal_text and _HTTP_URL_RE.search(goal_text))
+            or ("www." in f_unq_no_neg and _WWW_URL_RE.search(goal_text))
+            or ("." in goal_text and self._BARE_DOMAIN_RE.search(goal_text))
         )
-        has_nav_verb = bool(_NAV_VERB_RE.search(f_unq))
+        has_explicit_web = has_explicit_url or bool(_EXPLICIT_WEB_INTENT_RE.search(f_unq_no_neg))
+        wants_desktop_app = (has_desktop_cue or has_negated_browser) and not has_explicit_web
+
+        if wants_desktop_app and bool(_DESKTOP_OPEN_VERB_RE.search(f_unq_no_neg)):
+            clean_app = _extract_clean_desktop_app_name(goal_text)
+            if not clean_app:
+                return []
+            if clean_app.lower() not in _DESKTOP_BROWSER_NAMES:
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Abrir o enfocar ({clean_app})",
+                    "tool_name": "open_or_focus_app",
+                    "arguments": {"app_name": clean_app},
+                    "expected_outcome": "Ventana, carpeta o aplicación de escritorio abierta en Windows",
+                    "idempotent": False,
+                }]
+
+        has_browser_kw = any(
+            k in f_unq_no_neg for k in ("chrome", "tradingview", "trading", "binance", "perfil", "chanchito", "@gmail.com")
+        )
+        has_nav_verb = bool(_NAV_VERB_RE.search(f_unq_no_neg))
         web_targets = self._extract_web_targets(goal_text) if (has_browser_kw or has_nav_verb) else []
         if has_browser_kw or (has_nav_verb and bool(web_targets)):
             prof_hint = self._extract_chrome_profile_hint(goal_text)
@@ -2344,10 +2599,15 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": True,
             }]
 
-        if bool(_OPEN_APP_VERB_RE.search(f_unq)):
+        if bool(_OPEN_APP_VERB_RE.search(f_unq_no_neg)):
+            f_non_no_neg = (
+                _NEGATED_BROWSER_RE.sub(" ", f_non)
+                if ("chrome" in f_non or "navegador" in f_non)
+                else f_non
+            )
             app_name = ""
             for pat, canonical in _APP_CANDIDATE_PATTERNS:
-                if pat.search(f_non):
+                if pat.search(f_non_no_neg):
                     app_name = canonical
                     break
             if app_name:
@@ -2359,18 +2619,12 @@ class LocalHeuristicPlannerProvider:
                     "expected_outcome": "Proceso iniciado y verificado por PID real",
                     "idempotent": False,
                 }]
-            if re.match(
-                r"^(?:por\s+favor\s+)?(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta)\s+(?:la\s+carpeta|el\s+directorio|la\s+app|la\s+aplicaci[oó]n|el\s+programa)?\s*$",
-                goal_text.strip(),
-                flags=re.IGNORECASE,
-            ):
+            if _BARE_OPEN_TARGET_RE.match(goal_text.strip()):
                 return []
-            m_app = re.search(
-                r"\b(?:abre|abrir|[aá]breme|enfoca|inicia|ejecuta)\s+(?:(?:la\s+)?carpeta\s+|(?:el\s+)?directorio\s+|(?:el|la|los|las)\s+(?:app\s+|aplicaci[oó]n\s+|programa\s+)?|mi\s+)?([A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{2,40})",
-                goal_text,
-                flags=re.IGNORECASE,
-            )
-            target_app = (m_app.group(1).strip(" .,:;\"'") if m_app else "").strip()
+            target_app = _extract_clean_desktop_app_name(goal_text)
+            if not target_app:
+                m_app = _FALLBACK_APP_EXTRACT_RE.search(goal_text)
+                target_app = (m_app.group(1).strip(" .,:;\"'") if m_app else "").strip()
             if target_app:
                 return [{
                     "step_id": f"{p}1",

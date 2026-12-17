@@ -266,11 +266,12 @@ def resolve_chrome_profile(
     return None
 
 
-def focus_chrome_foreground() -> bool:
+def focus_chrome_foreground(title_hint: str = "") -> bool:
     if os.name != "nt":
         return False
     user32 = ctypes.windll.user32
-    found = {"hwnd": 0}
+    hint = (title_hint or "").strip().lower()
+    found: dict[str, int] = {"matched_hwnd": 0, "fallback_hwnd": 0}
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     def _cb(hwnd: int, _lp: int) -> bool:
@@ -279,14 +280,21 @@ def focus_chrome_foreground() -> bool:
             if ln > 0:
                 buf = ctypes.create_unicode_buffer(ln + 1)
                 user32.GetWindowTextW(hwnd, buf, ln + 1)
-                if "Chrome" in buf.value:
-                    found["hwnd"] = hwnd
-                    return False
+                low = buf.value.lower()
+                if "chrome" in low:
+                    if not hint:
+                        found["fallback_hwnd"] = hwnd
+                        return False
+                    if hint in low:
+                        found["matched_hwnd"] = hwnd
+                        return False
+                    if not found["fallback_hwnd"]:
+                        found["fallback_hwnd"] = hwnd
         return True
 
     try:
         user32.EnumWindows(_cb, 0)
-        hwnd = found["hwnd"]
+        hwnd = found["matched_hwnd"] or found["fallback_hwnd"]
         if hwnd:
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)

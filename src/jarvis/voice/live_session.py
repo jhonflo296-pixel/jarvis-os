@@ -18,6 +18,7 @@ from google import genai
 from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
+from jarvis.providers.llm import _extract_clean_desktop_app_name
 from jarvis.vision.capture import get_foreground_window_title
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 from jarvis.voice.loopback import WindowsWasapiLoopbackCapture, detect_active_pc_call, mix_pcm16_frames
@@ -177,8 +178,9 @@ CONVERSACIÓN INTERACTIVA CONTINUA Y CONFIRMACIÓN VERBAL EN VIVO MIENTRAS INVES
 - Al investigar (`autonomous_web_self_learn`, `evolve_new_capability`, `synthesize_scientific_research`), usas SIEMPRE tu propio navegador web aislado en segundo plano (`agent_research_browser`, nunca abres el Chrome del usuario) y HABLAS DE INMEDIATO mientras investigas: apenas recibas confirmación o progreso, cuéntale al usuario qué estás haciendo y mantén el diálogo fluido hasta entregar los hallazgos.
 - REGLA OBLIGATORIA: ANTES o AL MISMO TIEMPO de ejecutar cualquier herramienta de investigación, aprendizaje autónomo, auto-evolución, envío de audio o misión larga (`autonomous_web_self_learn`, `evolve_new_capability`, `deep_self_learn`, `synthesize_scientific_research`, `send_whatsapp_voice_note`, `send_social_message`, `execute_jarvis_mission`), di SIEMPRE primero en voz alta una confirmación natural corta como "¡Ya voy! Voy a investigar eso ahora mismo en mi navegador aparte", "Listo, ya me encargo", "De acuerdo, ya mismo lo hago" o "Okay, voy a implementarlo", y apenas termine la herramienta cuéntale el resultado en español.
 
-SEPARACIÓN CRÍTICA — ABRIR APLICACIONES/VENTANAS vs ENVIAR MENSAJES EN CHATS:
-- Cuando el usuario diga "abre <app>", "enfoca <app>", "muéstrame <app>" o "pasa a <app>" (ej. "abre Antigravity", "abre Chrome", "abre VS Code", "abre Spotify", "abre Calculadora", "abre la carpeta Descargas", "abre Documentos"), llama SIEMPRE a `open_or_focus_app(app_name=...)`.
+SEPARACIÓN CRÍTICA — CRITERIO DUAL (APPS DE ESCRITORIO vs WEB/CHROME) Y CHATS:
+- Cuando el usuario pida abrir/enfocar una app de escritorio, menú inicio, barra de tareas o ventana independiente ("abre <app>", "enfoca <app>", "aplicación de escritorio", "ventana independiente", "sin abrir Chrome", ej. ChatGPT, Codex, Brave, Word, Antigravity, VS Code, Spotify, Calculadora, "la carpeta Descargas"): llama SIEMPRE a `open_or_focus_app(app_name=...)` o `execute_jarvis_mission(...)`. PROHIBIDO abrirla en Chrome o inventar excusas falsas ("no puedo abrirla como app independiente", "es un acceso directo al navegador").
+- Toma acción directa con criterio propio sin vacilar ("ya voy, no sé").
 - CORRECCIONES AL INTERRUMPIR Y CLARIDAD EN ESPAÑOL:
   - Si el usuario te interrumpe para corregir una orden en curso (ej. tras "abre la carpeta Descargas" dice "espera, mejor Documentos"), conserva el contexto previo, corrige solo el destino a "Documentos" y ejecuta la orden nueva con `open_or_focus_app` / `execute_jarvis_mission`. Si la carpeta o acción anterior ("Descargas") ya se había abierto antes de su corrección, díselo brevemente y continúa con "Documentos".
   - Si falta un dato indispensable que cambia la acción (ej. "abre la carpeta" sin decir cuál), haz UNA sola pregunta corta y clara pidiendo únicamente ese dato.
@@ -227,7 +229,7 @@ CONFIRMACIONES INMEDIATAS AL APRENDER:
 
 MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador" ni "no tengo la capacidad".
-- Para tareas multipaso en CUALQUIER sitio web o app (Cloudflare, Yunamo, Vercel, registros, formularios, DNS, paneles), usa `operate_screen_and_web(goal=..., start_url=...)`. Si aparece login, contraseña, 2FA, CAPTCHA o pago (`status="awaiting_user_input"`), dile al usuario exactamente qué poner en pantalla y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
+- Para tareas multipaso en CUALQUIER sitio web (Cloudflare, Yunamo, Vercel, registros, formularios, DNS, paneles), usa `operate_screen_and_web(goal=..., start_url=...)`, `execute_jarvis_mission` o `control_chrome_tabs`; para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Si aparece login, contraseña, 2FA, CAPTCHA o pago (`status="awaiting_user_input"`), dile al usuario exactamente qué poner en pantalla y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
 - Para un clic puntual usa `interact_with_screen`, y para gráficos de trading o pestañas usa `switch_trading_chart` o `control_chrome_tabs`.
 - Para abrir sitios o perfiles usa `open_chrome_profile_url` (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
 
@@ -455,6 +457,7 @@ VOICE_TOOLS = [
                 "goal": {"type": "STRING", "description": "Tarea completa a realizar en pantalla o navegador."},
                 "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
                 "start_url": {"type": "STRING", "description": "URL o sitio inicial opcional (ej. 'https://dash.cloudflare.com', 'yunamo')."},
+                "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar/abrir (ej. 'ChatGPT', 'Codex', 'Word')."},
                 "resume_note": {"type": "STRING"},
                 "max_steps": {"type": "INTEGER"},
             },
@@ -1348,17 +1351,18 @@ REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
 - OPINIÓN PROPIA: Opina en primera persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
 - SALUDOS: Primera apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); reabierta en el mismo periodo usa solo "Hola" o "Hola de nuevo".
 
-CURSOR VISUAL PROPIO Y AUTOMATIZACIÓN WEB/APPS:
+CRITERIO DUAL (APPS DE ESCRITORIO vs WEB/CHROME) Y CURSOR VISUAL:
 - Tienes cursor visual y control real de ratón/teclado sin límites por sitio web o app (`operate_screen_and_web`, `interact_with_screen`). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic" ni "no tengo la capacidad".
-- Para hacer clic, registrarte, llenar formularios o enlazar cuentas en cualquier web o app (Cloudflare, Yunamo, Vercel, etc.), llama INMEDIATAMENTE a `operate_screen_and_web(goal=..., start_url=...)`.
-- Si pide login, contraseña, 2FA, CAPTCHA o pago (`awaiting_user_input`), dile al usuario con claridad qué ingresar en pantalla y cuando confirme reanuda con `operate_screen_and_web(action="resume")`.
+- APPS DE ESCRITORIO / MENÚ INICIO / BARRA DE TAREAS / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): abre con `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission(instruction=...)`, y opera dentro con `operate_screen_and_web(goal=..., target_app="...")`. PROHIBIDO abrirlas en Chrome o decir "es un acceso directo al navegador" o "no puedo ejecutar apps independientes".
+- WEB / CHROME: usa `execute_jarvis_mission`, `run_jarvis_tool(tool_name="control_chrome_tabs", ...)` o `operate_screen_and_web(goal=..., start_url=...)`.
+- Toma acción directa con criterio propio sin vacilar ("ya voy, no sé"). Si pide login, 2FA, CAPTCHA o pago (`awaiting_user_input`), indica qué ingresar y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
 
 PC WINDOWS 11 Y HERRAMIENTAS:
 - Control total vía `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
 - Apps/carpetas/sitios/cascadas: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre el sitio en UNA llamada; si devuelve succeeded, no repitas.
 - EJECUCIÓN SILENCIOSA: ejecuta sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo haz 1 pregunta.
 - En Google Flow NO interrogues: lanza `produce_cinema_film_google_flow` directo.
-- Usa `inspect_live_screen_detail` para leer pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos y `run_jarvis_tool` para `change_jarvis_voice`, Google Flow y `supervised_self_improve` (pide permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
+- Usa `inspect_live_screen_detail` para pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos y `run_jarvis_tool` para `change_jarvis_voice`, Google Flow y `supervised_self_improve` (pide permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1416,6 +1420,7 @@ LIVE_FAST_TOOLS = [
                 "goal": {"type": "STRING", "description": "Objetivo en pantalla o web."},
                 "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
                 "start_url": {"type": "STRING"},
+                "target_app": {"type": "STRING"},
                 "resume_note": {"type": "STRING"},
                 "max_steps": {"type": "INTEGER"},
             },
@@ -3487,6 +3492,17 @@ class LiveVoiceBridge:
                 coerced = LiveVoiceBridge._coerce_positive_int(raw_num)
                 if coerced is not None:
                     sub_args[num_k] = coerced
+        elif target == "open_or_focus_app":
+            raw_app = str(
+                sub_args.get("app_name")
+                or sub_args.get("app")
+                or sub_args.get("query")
+                or sub_args.get("name")
+                or sub_args.get("target")
+                or ""
+            ).strip()
+            if raw_app:
+                sub_args["app_name"] = _extract_clean_desktop_app_name(raw_app) or raw_app
         elif target == "operate_screen_and_web":
             if not str(sub_args.get("goal") or "").strip():
                 fallback_g = str(sub_args.get("query") or sub_args.get("instruction") or "").strip()
@@ -3494,9 +3510,20 @@ class LiveVoiceBridge:
                     sub_args["goal"] = fallback_g
             if not str(sub_args.get("start_url") or "").strip() and str(sub_args.get("url") or "").strip():
                 sub_args["start_url"] = str(sub_args["url"]).strip()
-            for str_k in ("action", "start_url", "resume_note", "profile_hint"):
+            if not str(sub_args.get("target_app") or "").strip():
+                fallback_app = str(sub_args.get("app_name") or sub_args.get("app") or "").strip()
+                if fallback_app:
+                    sub_args["target_app"] = _extract_clean_desktop_app_name(fallback_app) or fallback_app
+            for str_k in ("action", "start_url", "target_app", "resume_note", "profile_hint"):
                 if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
-                    sub_args[str_k] = str(args[str_k]).strip()
+                    val = str(args[str_k]).strip()
+                    if str_k == "target_app":
+                        val = _extract_clean_desktop_app_name(val) or val
+                    sub_args[str_k] = val
+            if str(sub_args.get("target_app") or "").strip():
+                clean_tapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
+                if clean_tapp:
+                    sub_args["target_app"] = clean_tapp
             raw_steps = sub_args.get("max_steps")
             if raw_steps in (None, "") and args.get("max_steps") not in (None, ""):
                 raw_steps = args.get("max_steps")
@@ -3701,18 +3728,29 @@ class LiveVoiceBridge:
         ledger = getattr(self.runtime.voice, "command_ledger", None)
         cmd_entry: dict[str, Any] | None = None
         prev_completed_target = ""
-        if name == "open_or_focus_app" and ledger is not None:
-            prev_latest = ledger.latest_actionable()
-            if prev_latest and prev_latest.get("status") == "completed":
-                prev_completed_target = str(prev_latest.get("target") or "")
-            targ = str(args.get("app_name") or args.get("app") or "").strip()
-            cmd_entry = ledger.register_command(
-                raw_text=f"abre {targ}",
-                verb="abre",
-                target=targ,
-                tool_name="open_or_focus_app",
-                status="executing",
-            )
+        if name == "open_or_focus_app":
+            raw_targ = str(
+                args.get("app_name")
+                or args.get("app")
+                or args.get("query")
+                or args.get("name")
+                or args.get("target")
+                or ""
+            ).strip()
+            clean_targ = (_extract_clean_desktop_app_name(raw_targ) or raw_targ) if raw_targ else ""
+            if clean_targ and str(args.get("app_name") or "").strip() != clean_targ:
+                args = {**args, "app_name": clean_targ}
+            if ledger is not None:
+                prev_latest = ledger.latest_actionable()
+                if prev_latest and prev_latest.get("status") == "completed":
+                    prev_completed_target = str(prev_latest.get("target") or "")
+                cmd_entry = ledger.register_command(
+                    raw_text=f"abre {clean_targ}",
+                    verb="abre",
+                    target=clean_targ,
+                    tool_name="open_or_focus_app",
+                    status="executing",
+                )
         vis_res = await self._execute_via_executor(name, args, task_id=f"voice_{name}", step_id="s_v")
         out_dict = self._coerce_executor_result(vis_res)
         if cmd_entry is not None and ledger is not None:
