@@ -62,7 +62,7 @@ from jarvis.ui.minimal_orb import (
     _draw_orb_vector,
     build_minimal_orb_icon,
 )
-from jarvis.ui.skydive_bar import SkydiveFloatingBarWidget
+from jarvis.ui.skydive_bar import GlobalSkydiveHotkeyListener, SkydiveFloatingBarWidget
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
@@ -975,14 +975,23 @@ class JarvisMainWindow(QMainWindow):
         self.skydive_bar = SkydiveFloatingBarWidget(
             runtime,
             on_exit_silent=lambda: self._set_skydive_silent_mode(False),
+            on_submit_text=self._submit_skydive_bar_text,
         )
+        self._skydive_hotkey = GlobalSkydiveHotkeyListener(self)
+        self._skydive_hotkey.triggered.connect(self._on_global_skydive_hotkey, Qt.ConnectionType.QueuedConnection)
+        self._skydive_hotkey.start()
         self._esc_stop_detector = DoubleEscapeStopDetector()
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
         )
-        if self.indicator is not None:
+        silent_boot = bool(getattr(runtime.voice, "skydive_silent_mode", False))
+        if self.indicator is not None and not silent_boot:
             self.indicator.show()
         self.tray = self._setup_tray()
+        if silent_boot:
+            self._sync_skydive_silent_ui(True)
+            runtime.event_bus.publish("agent.skydive_bar", {"action": "show", "status": "Escuchando", "text": ""})
+            self.skydive_bar.process_pending_events()
 
         self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
         self._chat_pool = concurrent.futures.ThreadPoolExecutor(
@@ -1075,6 +1084,8 @@ class JarvisMainWindow(QMainWindow):
         tray.setToolTip("NOVA v4.0 — Agente Autónomo (Clic para abrir y configurar)")
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
+        act_sky_bar = menu.addAction("⚡ Mostrar / Escribir en Skydive (Ctrl+Space)")
+        act_sky_mode = menu.addAction("⚡ Alternar Skydive Silencioso / Voz")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
         act_orb = menu.addAction("Modo Orbe Ligero")
         act_mute = menu.addAction("Silenciar / Activar Voz")
@@ -1083,6 +1094,8 @@ class JarvisMainWindow(QMainWindow):
         act_stop = menu.addAction("STOP de Emergencia")
         act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
         act_show.triggered.connect(self.restore_from_compact)
+        act_sky_bar.triggered.connect(self._on_global_skydive_hotkey)
+        act_sky_mode.triggered.connect(self._toggle_skydive_silent_mode)
         act_cfg.triggered.connect(self._open_permissions_tab)
         act_orb.triggered.connect(self.switch_to_compact)
         act_mute.triggered.connect(self._toggle_mute)
@@ -1110,8 +1123,51 @@ class JarvisMainWindow(QMainWindow):
 
     def switch_to_compact(self) -> None:
         self.hide()
+        if (
+            bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        ):
+            self.compact_orb.hide()
+            self.runtime.event_bus.publish("agent.skydive_bar", {"action": "show", "status": "Escuchando", "text": ""})
+            self.skydive_bar.process_pending_events()
+            return
         self.compact_orb.show()
         self.compact_orb.raise_()
+
+    def _on_global_skydive_hotkey(self) -> None:
+        if not bool(getattr(self.runtime.voice, "skydive_silent_mode", False)):
+            self._set_skydive_silent_mode(True)
+        self.skydive_bar.toggle_quick_composer()
+
+    def _submit_skydive_bar_text(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        self.chat_log.append(f"<b style='color:#38bdf8'>Tú (Skydive):</b> {html.escape(clean)}")
+        lv = getattr(self.runtime, "live_voice", None)
+        if lv is not None and hasattr(lv, "submit_text_command"):
+            lv.submit_text_command(clean)
+            return
+        req = UserRequest(text=clean, source="skydive_bar", mode=self.runtime.session.mode)
+        self.runtime.event_bus.publish("agent.skydive_bar", {"action": "user", "text": clean[-90:]})
+        self.runtime.event_bus.publish("agent.thinking", {"active": True})
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            task = self.runtime.orchestrator.run_mission(req)
+            self.runtime.event_bus.publish("agent.thinking", {"active": False})
+            self._apply_chat_task_result(task)
+            return
+        fut = self._chat_pool.submit(self.runtime.orchestrator.run_mission, req)
+        self._pending_chat_futures.add(fut)
+
+        def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
+            self._pending_chat_futures.discard(done_fut)
+            self.runtime.event_bus.publish("agent.thinking", {"active": False})
+            try:
+                self._chat_result_q.put({"kind": "task", "task": done_fut.result()})
+            except Exception as exc:
+                self._chat_result_q.put({"kind": "error", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+        fut.add_done_callback(_on_done)
 
     def _show_mobile_bridge_dialog(self) -> None:
         lan_ips = _discover_local_lan_ips()
@@ -1288,6 +1344,8 @@ class JarvisMainWindow(QMainWindow):
                         pass
                     setattr(self, sub_attr, None)
 
+        if hasattr(self, "_skydive_hotkey") and self._skydive_hotkey is not None:
+            self._skydive_hotkey.stop()
         if self.indicator is not None:
             self.indicator.close()
         self.skydive_bar.close()
@@ -1394,11 +1452,20 @@ class JarvisMainWindow(QMainWindow):
                 "background: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe; font-weight: bold;"
             )
             self.lbl_active_voice.setText("Voz activa: Skydive · Solo texto")
+            if getattr(self, "indicator", None) is not None and self.indicator.isVisible():
+                self.indicator.hide()
         else:
             self.btn_skydive_silent.setText("⚡ SKYDIVE: VOZ")
             self.btn_skydive_silent.setStyleSheet("")
             cur_v = str(getattr(self.runtime.voice, "voice_name", "Kore") or "Kore")
             self.lbl_active_voice.setText(f"Voz activa: {cur_v} (en vivo)")
+            if (
+                getattr(self, "indicator", None) is not None
+                and indicator_enabled()
+                and not self._closing
+                and not self._resources_released
+            ):
+                self.indicator.show()
 
     def _set_skydive_silent_mode(self, enabled: bool) -> None:
         lv = getattr(self.runtime, "live_voice", None)
@@ -1697,6 +1764,11 @@ class JarvisMainWindow(QMainWindow):
         self.chat_log.append(f"<b style='color:#fbbf24'>NOVA [{status_val}]:</b> {html.escape(resp_text)}")
         if self.runtime.live_voice is not None and not self.runtime.voice.gate.muted:
             self.runtime.live_voice.say_text(resp_text)
+        elif bool(getattr(self.runtime.voice, "skydive_silent_mode", False)) and resp_text.strip():
+            self.runtime.event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "text", "text": resp_text.strip()[:420], "streaming": False},
+            )
         self._render_task_evidence(task)
         self._refresh_approvals()
         self._refresh_audit()

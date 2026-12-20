@@ -2580,9 +2580,14 @@ def register_visual_agent_tools(
         mode = str(args.get("mode") or "act").strip().lower()
         if mode not in ("act", "guide"):
             mode = "act"
-        speed = str(args.get("speed") or "fast").strip().lower()
-        if speed not in _SPEED_WAIT_S:
-            speed = "fast"
+        raw_speed = args.get("speed")
+        if raw_speed is None or not str(raw_speed).strip():
+            default_speed = str(getattr(voice, "skydive_speed", "fast") or "fast").strip().lower()
+            speed = default_speed if default_speed in _SPEED_WAIT_S else "fast"
+        else:
+            speed = str(raw_speed).strip().lower()
+            if speed not in _SPEED_WAIT_S:
+                speed = "fast"
 
         goal = str(args.get("goal") or args.get("instruction") or "").strip()
         start_url = str(args.get("start_url") or args.get("url") or "").strip()
@@ -2830,6 +2835,8 @@ def register_visual_agent_tools(
             )
             _save_session_preserving_guide(yield_state)
             _emit_cursor("idle", label="")
+            if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
+                event_bus.publish("agent.skydive_bar", {"action": "text", "text": yield_state["summary_es"], "streaming": False})
             return yield_state
 
         def _handle_superseded() -> dict[str, Any]:
@@ -2970,6 +2977,8 @@ def register_visual_agent_tools(
                         y=decision.get("py"),
                         label="Tu turno: ingresa datos",
                     )
+                    if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)) and prompt_es:
+                        event_bus.publish("agent.skydive_bar", {"action": "text", "text": prompt_es, "streaming": False})
                     return paused_state
 
                 if st == "completed" or decision.get("action") == "done":
@@ -3092,6 +3101,21 @@ def register_visual_agent_tools(
                     live_overlay_shown = True
 
                 pre_phys = _get_physical_cursor_pos() if (not dry_run and cursor_pos_fn is None) else None
+                if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
+                    lbl_step = str(decision.get("element_label") or decision.get("app_name") or "")[:24]
+                    if act_name in ("click", "double_click", "right_click"):
+                        st_txt = f"Clic: {lbl_step}" if lbl_step else "Haciendo clic"
+                    elif act_name in ("type_text", "paste_text"):
+                        st_txt = "Escribiendo"
+                    elif act_name in ("scroll_down", "scroll_up"):
+                        st_txt = "Deslizando"
+                    elif act_name == "open_url":
+                        st_txt = "Abriendo web"
+                    elif act_name == "hotkey":
+                        st_txt = f"Atajo {str(decision.get('hotkey') or '')[:12]}"
+                    else:
+                        st_txt = "Actuando"
+                    event_bus.publish("agent.skydive_bar", {"action": "status", "status": st_txt[:48]})
                 step_target_xy = _execute_physical_visual_step(decision, dry_run=dry_run, profile_hint=profile_hint)
                 if step_target_xy is not None:
                     if cursor_pos_fn is not None or dry_run:
@@ -3239,6 +3263,8 @@ def register_visual_agent_tools(
                     )
                     _save_session_preserving_guide(stuck_state)
                     _emit_cursor("idle", label="")
+                    if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
+                        event_bus.publish("agent.skydive_bar", {"action": "text", "text": guidance_msg, "streaming": False})
                     return stuck_state
 
             progress_state = _attach_meta(

@@ -627,14 +627,22 @@ _SKYDIVE_SILENT_ON_RE = re.compile(
     r"(?:en\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)(?:\s+silencioso)?|"
     r"sky\s*(?:dive|drive)\s+silencioso|"
     r"solo\s+escucha\s+y\s+escribe|"
-    r"responde\s+solo\s+(?:escribiendo|con\s+texto))\b",
+    r"responde\s+solo\s+(?:escribiendo|con\s+texto)|"
+    r"desactiva(?:r)?\s+(?:el\s+)?(?:modo\s+(?:de\s+)?)?(?:la\s+)?voz|"
+    r"apaga(?:r)?\s+(?:tu\s+|la\s+)?voz|"
+    r"modo\s+silencioso|"
+    r"sin\s+voz|"
+    r"solo\s+texto|"
+    r"no\s+hables)\b",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_SILENT_OFF_RE = re.compile(
     r"\b(?:sal(?:ir)?\s+del?\s+modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
     r"desactiva(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
     r"apaga(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
-    r"modo\s+voz\s+normal|vuelve\s+a\s+hablar|habla\s+normal|activa(?:r)?\s+(?:tu\s+)?voz)\b",
+    r"modo\s+voz\s+normal|vuelve\s+a\s+hablar|habla\s+normal|"
+    r"activa(?:r)?\s+(?:el\s+)?modo\s+(?:de\s+)?voz|"
+    r"activa(?:r)?\s+(?:tu\s+|la\s+)?voz)\b",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_GUIDANCE_TASK_CUE_RE = re.compile(

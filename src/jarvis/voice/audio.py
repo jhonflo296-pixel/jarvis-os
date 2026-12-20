@@ -247,13 +247,18 @@ class VoiceSubsystem:
         mood: str = "natural_expresiva",
         fallback_voice_name: str = "Microsoft Sabina Desktop",
         call_audio_mode: str = "auto",
+        skydive_silent_mode: bool = False,
+        skydive_action_mode: str = "act",
+        skydive_speed: str = "turbo",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
         self.call_audio_mode = self._normalize_call_audio_mode(call_audio_mode)  # auto | on | off
-        self.skydive_silent_mode: bool = False
+        self.skydive_silent_mode: bool = bool(skydive_silent_mode)
+        self.skydive_action_mode: str = self._normalize_skydive_action_mode(skydive_action_mode)
+        self.skydive_speed: str = self._normalize_skydive_speed(skydive_speed)
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -279,6 +284,14 @@ class VoiceSubsystem:
                         loaded_sens = str(saved["turn_sensitivity"])
                     if saved.get("call_audio_mode"):
                         self.call_audio_mode = self._normalize_call_audio_mode(str(saved["call_audio_mode"]))
+                    if isinstance(saved.get("skydive_silent_mode"), bool):
+                        self.skydive_silent_mode = bool(saved["skydive_silent_mode"])
+                    if saved.get("skydive_action_mode"):
+                        self.skydive_action_mode = self._normalize_skydive_action_mode(
+                            str(saved["skydive_action_mode"])
+                        )
+                    if saved.get("skydive_speed"):
+                        self.skydive_speed = self._normalize_skydive_speed(str(saved["skydive_speed"]))
             except Exception:
                 pass
         self.voice_name = initial_voice
@@ -327,6 +340,9 @@ class VoiceSubsystem:
                         "speech_pitch": self.speech_pitch,
                         "turn_sensitivity": self.turn_detector.sensitivity,
                         "call_audio_mode": self.call_audio_mode,
+                        "skydive_silent_mode": self.skydive_silent_mode,
+                        "skydive_action_mode": self.skydive_action_mode,
+                        "skydive_speed": self.skydive_speed,
                     },
                 )
             except Exception:
@@ -425,6 +441,61 @@ class VoiceSubsystem:
         self.mood = self._normalize_mood(mood)
         return self.mood
 
+    @staticmethod
+    def _normalize_skydive_action_mode(mode: str) -> str:
+        raw = (mode or "act").strip().lower()
+        if raw in ("guide", "guia", "guía", "show", "mostrar"):
+            return "guide"
+        return "act"
+
+    @staticmethod
+    def _normalize_skydive_speed(speed: str) -> str:
+        raw = (speed or "turbo").strip().lower()
+        if raw in ("fast", "rapido", "rápido"):
+            return "fast"
+        if raw in ("normal", "default", "estandar", "estándar"):
+            return "normal"
+        return "turbo"
+
+    def set_skydive_action_mode(
+        self,
+        mode: str,
+        *,
+        event_bus: Any = None,
+    ) -> str:
+        chosen = self._normalize_skydive_action_mode(mode)
+        self.skydive_action_mode = chosen
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {
+                    "action": "mode",
+                    "mode": chosen,
+                    "status": "Guía" if chosen == "guide" else "Escuchando",
+                },
+            )
+        return self.skydive_action_mode
+
+    def set_skydive_speed(
+        self,
+        speed: str,
+        *,
+        event_bus: Any = None,
+    ) -> str:
+        chosen = self._normalize_skydive_speed(speed)
+        self.skydive_speed = chosen
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {
+                    "action": "speed",
+                    "speed": chosen,
+                },
+            )
+        return self.skydive_speed
+
     def set_skydive_silent_mode(
         self,
         enabled: bool,
@@ -438,6 +509,7 @@ class VoiceSubsystem:
         if target:
             self.gate.is_speaking = False
             self.cognitive_state.update(speaking=False)
+        self._save_voice_prefs()
         if event_bus is not None and hasattr(event_bus, "publish"):
             event_bus.publish(
                 "agent.skydive_mode",
@@ -448,8 +520,8 @@ class VoiceSubsystem:
                     "agent.skydive_bar",
                     {
                         "action": "show",
-                        "status": "Escuchando… (solo texto)",
-                        "text": "Modo Skydive activo. Háblame y te responderé por escrito aquí.",
+                        "status": "Escuchando",
+                        "text": "",
                     },
                 )
             else:
@@ -507,5 +579,12 @@ class VoiceSubsystem:
             "stt_installed": self.stt.is_available(),
             "tts_installed": self.tts.is_available(),
             "save_raw_audio": self.save_raw_audio,
-            "mode": "voice+text" if self.devices.get("available") else "text_fallback",
+            "skydive_silent_mode": self.skydive_silent_mode,
+            "skydive_action_mode": self.skydive_action_mode,
+            "skydive_speed": self.skydive_speed,
+            "mode": (
+                "skydive_silent"
+                if self.skydive_silent_mode
+                else ("voice+text" if self.devices.get("available") else "text_fallback")
+            ),
         }

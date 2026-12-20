@@ -117,7 +117,7 @@ def _bring_existing_jarvis_to_front() -> bool:
                 return True
             buf = ctypes.create_unicode_buffer(ln + 1)
             u32.GetWindowTextW(hwnd, buf, ln + 1)
-            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Holograma", "NOVA — Orbe", "JARVIS v", "JARVIS — Orbe")):
+            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Holograma", "NOVA — Orbe", "NOVA — Skydive Bar", "JARVIS v", "JARVIS — Orbe")):
                 u32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 u32.SetForegroundWindow(hwnd)
                 brought["ok"] = True
