@@ -437,7 +437,22 @@ def _format_mission_results(task: TaskState) -> str:
             lines.append(
                 f"Estado Google Flow: {pj.get('project_slug', 'sin proyecto')} ({pj.get('completed_shots', 0)}/{pj.get('total_shots', 0)} planos, {pj.get('production_status', 'idle')}{eta_suffix})"
             )
-        elif "steps_completed" in out and ("can_resume" in out or "blocker_type" in out):
+        elif out.get("mode") == "guide" and isinstance(out.get("annotations"), list):
+            anns = out.get("annotations") or []
+            summary = str(out.get("summary_es") or f"Señalé {len(anns)} elemento(s) en pantalla.").strip()
+            labels = [
+                str(a.get("label") or "").strip()
+                for a in anns[:3]
+                if isinstance(a, dict) and str(a.get("label") or "").strip()
+            ]
+            lbl_suffix = f" ({', '.join(labels)})" if labels else ""
+            lines.append(f"Guía visual [{len(anns)} marcas]{lbl_suffix}: {summary}")
+        elif out.get("mode") == "guide_cleared":
+            lines.append("Guía visual limpiada de la pantalla.")
+        elif (
+            out.get("status") in ("yielded_to_user", "stopped_by_user")
+            or ("steps_completed" in out and ("can_resume" in out or "blocker_type" in out))
+        ):
             st_op = str(out.get("status") or "")
             if st_op == "awaiting_user_input":
                 prompt_es = str(
@@ -445,6 +460,18 @@ def _format_mission_results(task: TaskState) -> str:
                     or "Ingresa los datos o verificación en pantalla y dime 'listo' para continuar."
                 )
                 lines.append(f"Pausa visual ({out.get('blocker_type', 'credenciales')}): {prompt_es}")
+            elif st_op == "yielded_to_user":
+                summary = str(
+                    out.get("summary_es")
+                    or "Detecté que moviste el mouse y te cedí el control al instante. Dime 'continúa' cuando quieras que retome."
+                )
+                lines.append(f"Control cedido al usuario: {summary}")
+            elif st_op == "stopped_by_user":
+                summary = str(
+                    out.get("summary_es")
+                    or "Detuve el control visual al instante por tu señal de seguridad."
+                )
+                lines.append(f"Control visual detenido: {summary}")
             else:
                 steps_n = int(out.get("steps_completed") or 0)
                 summary = str(out.get("summary_es") or f"Automatización visual en {steps_n} pasos.")

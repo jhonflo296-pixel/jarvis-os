@@ -484,6 +484,37 @@ _VISUAL_EXCLUDE_RE = re.compile(
     r"evalua\s+(?:mi|la)\s+laptop)\b"
 )
 _VISUAL_MULTI_STEP_CUE_RE = re.compile(r"\b(?:y\s+(?:crea|llena|completa|configura|enlaza|vincula|entra|pulsa|escribe|selecciona))\b")
+_SKYDIVE_CLEAR_GUIDE_RE = re.compile(
+    r"\b(?:limpia|limpiar|borra|borrar|quita|quitar|oculta|ocultar|elimina|eliminar)\s+"
+    r"(?:las?\s+)?(?:gu[ií]as?|flechas?|anotaciones?|marcas?|se[ñn]ales?)\b"
+    r"|\blimpia(?:r)?\s+la\s+pantalla\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_RELEASE_MOUSE_RE = re.compile(
+    r"\b(?:suelta|soltar|libera|liberar|deja|dejar)\s+(?:el\s+)?(?:mouse|rat[oó]n|cursor)\b"
+    r"|\b(?:det[eé]n|detener|para|parar|frena|frenar)\s+(?:el\s+)?(?:cursor|mouse|rat[oó]n|control\s+visual)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_ESCALATE_RE = re.compile(
+    r"\b(?:hazlo\s+(?:t[uú]\s+)?por\s+m[ií]|hazlo\s+t[uú]|cl[ií]calo\s+t[uú]|click[eé]alo\s+t[uú]|"
+    r"dale\s+clic\s+t[uú]|ejec[uú]talo\s+t[uú]|haz\s+el\s+clic\s+t[uú]|"
+    r"mejor\s+hazlo\s+t[uú]|toma\s+el\s+control\s+y\s+hazlo)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_STEER_RE = re.compile(
+    r"\b(?:cambia(?:r)?\s+el\s+objetivo(?:\s+a)?|mejor\s+haz\s+en\s+pantalla|"
+    r"redirige\s+(?:el\s+)?(?:objetivo|control\s+visual)(?:\s+a)?|"
+    r"nuevo\s+objetivo\s+en\s+pantalla)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_GUIDE_RE = re.compile(
+    r"\b(?:mu[eé]strame\s+d[oó]nde|ens[eé][ñn]ame\s+d[oó]nde|ind[ií]came\s+d[oó]nde|"
+    r"d[oó]nde\s+(?:hago\s+clic|dar\s+clic|presiono|pulso|tengo\s+que\s+clicar|debo\s+clicar|est[aá]\s+el\s+bot[oó]n)|"
+    r"se[ñn]ala(?:r|me)?\s+en\s+(?:la\s+)?pantalla|gu[ií]ame\s+en\s+(?:la\s+)?pantalla|"
+    r"resalta(?:r|me)?\s+(?:el\s+bot[oó]n|la\s+opci[oó]n|el\s+campo|el\s+enlace|en\s+pantalla)|"
+    r"modo\s+skydive)\b",
+    flags=re.IGNORECASE,
+)
 _APP_CANDIDATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"\b{re.escape(pattern)}\b"), canonical) for pattern, canonical in _APP_CANDIDATES
 )
@@ -1925,8 +1956,58 @@ class LocalHeuristicPlannerProvider:
         goal_text = ctx.goal_text
         p = ctx.step_prefix
 
+        if _SKYDIVE_CLEAR_GUIDE_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Limpiar guías visuales de la pantalla",
+                "tool_name": "guide_on_screen",
+                "arguments": {"action": "clear"},
+                "expected_outcome": "Anotaciones y flechas de guía eliminadas de la pantalla",
+                "idempotent": True,
+            }]
+
+        if _SKYDIVE_RELEASE_MOUSE_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Detener cursor visual y devolver control del mouse",
+                "tool_name": "operate_screen_and_web",
+                "arguments": {"action": "cancel"},
+                "expected_outcome": "Control visual cancelado y mouse cedido al usuario",
+                "idempotent": True,
+            }]
+
+        if _SKYDIVE_ESCALATE_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Ejecutar con cursor visual el objetivo guiado",
+                "tool_name": "operate_screen_and_web",
+                "arguments": {"action": "escalate_last_guide", "mode": "act", "goal": goal_text},
+                "expected_outcome": "Objetivo previamente señalado ejecutado con el cursor visual",
+                "idempotent": False,
+            }]
+
+        if _SKYDIVE_STEER_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Redirigir objetivo visual en caliente",
+                "tool_name": "operate_screen_and_web",
+                "arguments": {"action": "steer", "goal": goal_text, "resume_note": goal_text},
+                "expected_outcome": "Sesión visual redirigida al nuevo objetivo",
+                "idempotent": False,
+            }]
+
         if _VISUAL_EXCLUDE_RE.search(f_unq):
             return None
+
+        if _SKYDIVE_GUIDE_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Señalar visualmente en pantalla (modo guía Skydive)",
+                "tool_name": "guide_on_screen",
+                "arguments": {"action": "show", "goal": goal_text},
+                "expected_outcome": "Anotaciones de guía mostradas en pantalla sin mover el mouse",
+                "idempotent": True,
+            }]
 
         if _VISUAL_RESUME_RE.search(f_unq):
             return [{

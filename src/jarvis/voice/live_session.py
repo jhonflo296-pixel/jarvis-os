@@ -230,6 +230,7 @@ CONFIRMACIONES INMEDIATAS AL APRENDER:
 MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador" ni "no tengo la capacidad".
 - Para tareas multipaso en CUALQUIER sitio web (Cloudflare, Yunamo, Vercel, registros, formularios, DNS, paneles), usa `operate_screen_and_web(goal=..., start_url=...)`, `execute_jarvis_mission` o `control_chrome_tabs`; para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Si aparece login, contraseña, 2FA, CAPTCHA o pago (`status="awaiting_user_input"`), dile al usuario exactamente qué poner en pantalla y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
+- MODO DUAL SKYDIVE ("Show Me" / "Do It for Me"): si piden dónde clicar ("muéstrame dónde", "señala en pantalla", "guíame en pantalla", "resalta el botón"), usa `guide_on_screen(action="show", goal=...)` o `operate_screen_and_web(mode="guide", goal=...)` (flechas, anillos y notas sin mover el mouse); para limpiar usa `guide_on_screen(action="clear")`. Si dicen "hazlo por mí" / "clícalo tú", escala con `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si piden "cambia el objetivo", usa `operate_screen_and_web(action="steer", goal=..., resume_note=...)`. Cede el control al instante si el usuario mueve el mouse o pulsa `Esc` x2 (`yielded_to_user` / `stopped_by_user`).
 - Para un clic puntual usa `interact_with_screen`, y para gráficos de trading o pestañas usa `switch_trading_chart` o `control_chrome_tabs`.
 - Para abrir sitios o perfiles usa `open_chrome_profile_url` (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
 
@@ -449,17 +450,32 @@ VOICE_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="operate_screen_and_web",
-        description="Operador visual multipaso con cursor propio de NOVA: navega, hace clic, escribe y automatiza cualquier sitio web o app en Windows, pausando con aviso claro si pide credenciales, login o CAPTCHA.",
+        description="Operador visual multipaso con cursor propio de NOVA: navega, hace clic, escribe, guía o automatiza cualquier sitio web o app en Windows, pausando con aviso claro si pide credenciales, login o CAPTCHA.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
                 "goal": {"type": "STRING", "description": "Tarea completa a realizar en pantalla o navegador."},
-                "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
+                "action": {"type": "STRING", "enum": ["run", "resume", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
+                "mode": {"type": "STRING", "enum": ["act", "guide"]},
+                "speed": {"type": "STRING", "enum": ["turbo", "fast", "normal"]},
                 "start_url": {"type": "STRING", "description": "URL o sitio inicial opcional (ej. 'https://dash.cloudflare.com', 'yunamo')."},
                 "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar/abrir (ej. 'ChatGPT', 'Codex', 'Word')."},
                 "resume_note": {"type": "STRING"},
                 "max_steps": {"type": "INTEGER"},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="guide_on_screen",
+        description="Modo guía Skydive ('Show Me'): dibuja flechas, anillos y notas sobre la pantalla para señalar dónde hacer clic sin mover ni clicar el mouse.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "goal": {"type": "STRING", "description": "Elemento o paso a señalar en pantalla."},
+                "action": {"type": "STRING", "enum": ["show", "clear"]},
+                "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar antes de señalar."},
             },
         },
     ),
@@ -1356,6 +1372,7 @@ CRITERIO DUAL (APPS DE ESCRITORIO vs WEB/CHROME) Y CURSOR VISUAL:
 - APPS DE ESCRITORIO / MENÚ INICIO / BARRA DE TAREAS / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): abre con `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission(instruction=...)`, y opera dentro con `operate_screen_and_web(goal=..., target_app="...")`. PROHIBIDO abrirlas en Chrome o decir "es un acceso directo al navegador" o "no puedo ejecutar apps independientes".
 - WEB / CHROME: usa `execute_jarvis_mission`, `run_jarvis_tool(tool_name="control_chrome_tabs", ...)` o `operate_screen_and_web(goal=..., start_url=...)`.
 - Toma acción directa con criterio propio sin vacilar ("ya voy, no sé"). Si pide login, 2FA, CAPTCHA o pago (`awaiting_user_input`), indica qué ingresar y al confirmar reanuda con `operate_screen_and_web(action="resume")`.
+- MODO DUAL SKYDIVE: para señalar sin mover el mouse usa `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (flechas/notas); "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; "cambia el objetivo" -> `action="steer"`; cede el mouse si el usuario lo mueve o pulsa `Esc` x2.
 
 PC WINDOWS 11 Y HERRAMIENTAS:
 - Control total vía `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
@@ -1367,17 +1384,17 @@ PC WINDOWS 11 Y HERRAMIENTAS:
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
         name="execute_jarvis_mission",
-        description="Ejecuta misiones en PC: abrir apps/carpetas, archivos, hardware, memoria, trading, código o análisis generales.",
+        description="Misiones PC: apps/carpetas, archivos, hardware, memoria, trading, código o análisis.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
-            "properties": {"instruction": {"type": "STRING", "description": "Orden o consulta exacta en español."}},
+            "properties": {"instruction": {"type": "STRING", "description": "Orden en español."}},
             "required": ["instruction"],
         },
     ),
     types.FunctionDeclaration(
         name="inspect_live_screen_detail",
-        description="Captura Full-HD y lee precios, velas, pestañas o textos visibles en pantalla.",
+        description="Lee precios, velas, pestañas o textos HD en pantalla.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1387,7 +1404,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="send_social_message",
-        description="Escribe o envía un mensaje en WhatsApp, Messenger, Instagram, Telegram, Discord o chat abierto.",
+        description="Envía/escribe mensaje en WhatsApp, Messenger, IG, Telegram, Discord o chat.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1402,7 +1419,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="type_instant_message",
-        description="Escribe texto de inmediato en la caja enfocada actual (<15 ms).",
+        description="Escribe texto en la caja enfocada (<15 ms).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1412,13 +1429,15 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="operate_screen_and_web",
-        description="Controla el cursor visual de NOVA para clicar, escribir y automatizar cualquier web/app; pausa si pide login/CAPTCHA.",
+        description="Cursor visual para clicar, escribir, guiar o automatizar web/app.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
-                "goal": {"type": "STRING", "description": "Objetivo en pantalla o web."},
-                "action": {"type": "STRING", "enum": ["run", "resume", "status", "cancel"]},
+                "goal": {"type": "STRING"},
+                "action": {"type": "STRING", "enum": ["run", "resume", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
+                "mode": {"type": "STRING", "enum": ["act", "guide"]},
+                "speed": {"type": "STRING", "enum": ["turbo", "fast", "normal"]},
                 "start_url": {"type": "STRING"},
                 "target_app": {"type": "STRING"},
                 "resume_note": {"type": "STRING"},
@@ -1428,7 +1447,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="generate_document",
-        description="Genera documentos completos (monografía, artículo, ensayo, informe) en Word (.docx), PDF, TXT o MD con citas reales (APA 7, IEEE, Vancouver, Chicago).",
+        description="Crea documentos (monografía, artículo, ensayo, informe) DOCX/PDF/TXT/MD con citas (APA7, IEEE, Vancouver, Chicago).",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1444,7 +1463,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="control_laptop_system",
-        description="Evalúa laptop, lee barra de tareas, abre paneles (`taskmgr`, `taskbar`, `settings`) o cierra/desactiva apps no críticas.",
+        description="Evalúa PC, barra de tareas, paneles o cierra/desactiva apps.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1470,14 +1489,14 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Herramientas especializadas por nombre (`web_search`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`).",
+        description="Tool por nombre: `web_search`, `guide_on_screen`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
             "properties": {
                 "tool_name": {"type": "STRING"},
-                "query": {"type": "STRING", "description": "Consulta web o parámetro principal."},
-                "arguments_json": {"type": "STRING", "description": "JSON opcional con args extra."},
+                "query": {"type": "STRING"},
+                "arguments_json": {"type": "STRING"},
                 "arguments": {"type": "OBJECT"},
             },
             "required": ["tool_name"],
@@ -1493,6 +1512,18 @@ class LiveVoiceBridge:
     """
 
     BARGE_IN_SUPPRESS_SECONDS: float = 0.35
+    SCREEN_IDLE_INTERVAL_S: float = 3.5
+    SCREEN_BOOST_INTERVAL_S: float = 0.85
+    SCREEN_BOOST_WINDOW_S: float = 12.0
+    _VISUAL_BOOST_TOOLS: frozenset[str] = frozenset(
+        {
+            "operate_screen_and_web",
+            "interact_with_screen",
+            "guide_on_screen",
+            "control_chrome_tabs",
+            "open_or_focus_app",
+        }
+    )
 
     def __init__(
         self,
@@ -1562,6 +1593,7 @@ class LiveVoiceBridge:
         self._enable_google_search_grounding: bool = os.environ.get("NOVA_LIVE_NATIVE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
         self._recent_mission_execs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._suppress_screen_until: float = 0.0
+        self._active_visual_boost_until: float = 0.0
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -3139,17 +3171,24 @@ class LiveVoiceBridge:
                         pass
                 continue
 
+            in_visual_boost = now < self._active_visual_boost_until
+            if in_visual_boost and self._greeting_pending_since is not None and not self._greeting_spoken:
+                continue
             if (
                 self._pending_user_speech_since is not None
                 or self._model_turn_active
                 or self._model_thinking
-                or (now - self._last_user_audio_ts) < 3.0
+                or (now - self._last_user_audio_ts) < (1.0 if in_visual_boost else 3.0)
             ):
                 continue
-            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < 3.5:
+            interval_s = self.SCREEN_BOOST_INTERVAL_S if in_visual_boost else self.SCREEN_IDLE_INTERVAL_S
+            if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < interval_s:
                 continue
             last_periodic_ts = now
-            await _capture_and_send_frame(640, 360, 44, only_if_changed=True)
+            if in_visual_boost:
+                await _capture_and_send_frame(800, 450, 55, only_if_changed=True)
+            else:
+                await _capture_and_send_frame(640, 360, 44, only_if_changed=True)
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
@@ -3233,6 +3272,7 @@ class LiveVoiceBridge:
         "google_flow_chrome_action",
         "google_flow_project_control",
         "operate_screen_and_web",
+        "guide_on_screen",
         "web_search",
         "supervised_self_improve",
     }
@@ -3284,6 +3324,7 @@ class LiveVoiceBridge:
     _DELEGATED_EXECUTOR_TOOLS: frozenset[str] = frozenset(
         {
             "operate_screen_and_web",
+            "guide_on_screen",
             "interact_with_screen",
             "switch_trading_chart",
             "control_chrome_tabs",
@@ -3514,12 +3555,17 @@ class LiveVoiceBridge:
                 fallback_app = str(sub_args.get("app_name") or sub_args.get("app") or "").strip()
                 if fallback_app:
                     sub_args["target_app"] = _extract_clean_desktop_app_name(fallback_app) or fallback_app
-            for str_k in ("action", "start_url", "target_app", "resume_note", "profile_hint"):
+            for str_k in ("action", "mode", "speed", "start_url", "target_app", "resume_note", "profile_hint"):
                 if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
                     val = str(args[str_k]).strip()
                     if str_k == "target_app":
                         val = _extract_clean_desktop_app_name(val) or val
+                    elif str_k in ("mode", "speed"):
+                        val = val.lower()
                     sub_args[str_k] = val
+            for norm_k in ("mode", "speed"):
+                if str(sub_args.get(norm_k) or "").strip():
+                    sub_args[norm_k] = str(sub_args[norm_k]).strip().lower()
             if str(sub_args.get("target_app") or "").strip():
                 clean_tapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
                 if clean_tapp:
@@ -3530,6 +3576,21 @@ class LiveVoiceBridge:
             coerced_steps = LiveVoiceBridge._coerce_positive_int(raw_steps)
             if coerced_steps is not None:
                 sub_args["max_steps"] = coerced_steps
+        elif target == "guide_on_screen":
+            if not str(sub_args.get("goal") or "").strip():
+                fallback_g = str(sub_args.get("query") or sub_args.get("instruction") or "").strip()
+                if fallback_g:
+                    sub_args["goal"] = fallback_g
+            for str_k in ("action", "target_app"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    val = str(args[str_k]).strip()
+                    if str_k == "target_app":
+                        val = _extract_clean_desktop_app_name(val) or val
+                    sub_args[str_k] = val
+            if str(sub_args.get("target_app") or "").strip():
+                clean_gtapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
+                if clean_gtapp:
+                    sub_args["target_app"] = clean_gtapp
         elif target == "interact_with_screen":
             if not str(sub_args.get("target_description") or "").strip():
                 fallback_td = str(sub_args.get("query") or sub_args.get("goal") or sub_args.get("instruction") or "").strip()
@@ -3771,6 +3832,11 @@ class LiveVoiceBridge:
                 "circuit_open": True,
                 "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
             }
+        if name in self._VISUAL_BOOST_TOOLS:
+            self._active_visual_boost_until = max(
+                self._active_visual_boost_until,
+                time.monotonic() + self.SCREEN_BOOST_WINDOW_S,
+            )
         if name == "run_jarvis_tool":
             return await self._dispatch_run_jarvis_tool(args)
         if name == "change_jarvis_voice":

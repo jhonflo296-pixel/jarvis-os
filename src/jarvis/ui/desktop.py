@@ -49,6 +49,10 @@ from jarvis.tools.trading import (
     scan_market_opportunities,
 )
 from jarvis.ui.agent_cursor import JarvisAgentCursorWidget
+from jarvis.ui.guidance_overlay import (
+    DoubleEscapeStopDetector,
+    ScreenGuidanceOverlayWidget,
+)
 from jarvis.ui.indicator import DesktopIndicatorWidget, indicator_enabled
 from jarvis.ui.minimal_orb import (
     _STATE_LABELS as _ORB_STATE_LABELS,
@@ -955,6 +959,8 @@ class JarvisMainWindow(QMainWindow):
             on_stop=self._trigger_stop,
         )
         self.agent_cursor = JarvisAgentCursorWidget(runtime)
+        self.guidance_overlay = ScreenGuidanceOverlayWidget(runtime)
+        self._esc_stop_detector = DoubleEscapeStopDetector()
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
         )
@@ -1260,9 +1266,24 @@ class JarvisMainWindow(QMainWindow):
 
         if self.indicator is not None:
             self.indicator.close()
+        self.guidance_overlay.close()
         self.agent_cursor.close()
         self.compact_orb.close()
         self.tray.hide()
+
+    def _handle_escape_key(self) -> bool:
+        bus = getattr(self.runtime, "event_bus", None)
+        if not self._esc_stop_detector.handle_escape_key(event_bus=bus):
+            return False
+        self._trigger_stop()
+        return True
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - API de Qt
+        if event.key() == Qt.Key.Key_Escape and not event.isAutoRepeat():
+            if self._handle_escape_key():
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - API de Qt
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and not self._closing:
