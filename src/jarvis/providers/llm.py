@@ -463,8 +463,57 @@ _VISUAL_RESUME_RE = re.compile(
 _VISUAL_WEB_AUTO_RE = re.compile(
     r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
     r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
-    r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor(?:\s+(?:para|en|dentro\s+de|sobre))\b)"
+    r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor(?:\s+(?:para|en|dentro\s+de|sobre))\b|"
+    r"(?:mira|revisa|verifica|checa|comprueba|consulta)\s+(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+|qu[eé]\s+)"
+    r"(?:suscripci[oó]n\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|pedidos?|plan(?:es)?|membres[ií]a\w*|"
+    r"portal|panel|facebook|youtube|instagram|gmail|netflix|amazon|cloudflare|spotify|discord|mercadolibre|pagina|sitio))"
 )
+_PORTAL_INSPECT_RE = re.compile(
+    r"\b(?:mira|revisa|verifica|checa|comprueba|consulta|ver)\s+(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|qu[eé]\s+|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+)"
+    r"(?:suscripci[oó]n\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|pedidos?|plan(?:es)?|membres[ií]a\w*)",
+    flags=re.IGNORECASE,
+)
+_PORTAL_TITLE_HINT_RE = re.compile(
+    r"\b(facebook|youtube|instagram|messenger|whatsapp|gmail|netflix|amazon|cloudflare|yunamo|spotify|discord|mercadolibre|vercel|github|paypal|stripe)\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_OPEN_SITE_VERB_RE = re.compile(r"\b(?:abre|abrir|ve\s+a|navega\s+a)\b", flags=re.IGNORECASE)
+_SKYDIVE_ESCALATE_FILLER_WORDS = frozenset(
+    {
+        "por",
+        "favor",
+        "ahora",
+        "ya",
+        "puedes",
+        "tu",
+        "mejor",
+        "dale",
+        "anda",
+        "eso",
+        "esto",
+        "ahi",
+        "aqui",
+        "un",
+        "una",
+        "el",
+        "la",
+        "de",
+        "en",
+        "a",
+        "y",
+        "ver",
+        "que",
+        "lo",
+        "me",
+    }
+)
+
+
+def _is_bare_skydive_escalation(folded_unquoted: str) -> bool:
+    """Returns True for bare 'hazlo por mí' style escalation, False when a full new task follows."""
+    stripped = _SKYDIVE_ESCALATE_RE.sub(" ", folded_unquoted or "")
+    rem = [tok for tok in re.findall(r"[a-z0-9]+", stripped) if tok not in _SKYDIVE_ESCALATE_FILLER_WORDS]
+    return len(rem) <= 1
 _VISUAL_CLICK_RE = re.compile(
     r"\b(?:(?:haz|dar|dale)\s+(?:un\s+)?clics?|cliquear|clickea|presiona|pulsa)\b"
 )
@@ -1976,15 +2025,18 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": True,
             }]
 
+        from_task_escalation = False
         if _SKYDIVE_ESCALATE_RE.search(f_unq):
-            return [{
-                "step_id": f"{p}1",
-                "title": "Ejecutar con cursor visual el objetivo guiado",
-                "tool_name": "operate_screen_and_web",
-                "arguments": {"action": "escalate_last_guide", "mode": "act", "goal": goal_text},
-                "expected_outcome": "Objetivo previamente señalado ejecutado con el cursor visual",
-                "idempotent": False,
-            }]
+            if _is_bare_skydive_escalation(f_unq):
+                return [{
+                    "step_id": f"{p}1",
+                    "title": "Ejecutar con cursor visual el objetivo guiado",
+                    "tool_name": "operate_screen_and_web",
+                    "arguments": {"action": "escalate_last_guide", "mode": "act", "goal": goal_text},
+                    "expected_outcome": "Objetivo previamente señalado ejecutado con el cursor visual",
+                    "idempotent": False,
+                }]
+            from_task_escalation = True
 
         if _SKYDIVE_STEER_RE.search(f_unq):
             return [{
@@ -2019,7 +2071,7 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": False,
             }]
 
-        has_web_auto = bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
+        has_web_auto = from_task_escalation or bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
         has_click = bool(_VISUAL_CLICK_RE.search(f_unq))
         if not (has_web_auto or has_click):
             return None
@@ -2050,16 +2102,30 @@ class LocalHeuristicPlannerProvider:
             ):
                 target_app = cand_app
 
-        web_targets = [] if target_app else self._extract_web_targets(goal_text)
+        is_in_session_inspect = (
+            not target_app
+            and not has_explicit_url
+            and not _EXPLICIT_OPEN_SITE_VERB_RE.search(f_unq_no_neg)
+            and bool(_PORTAL_INSPECT_RE.search(f_unq_no_neg))
+        )
+        web_targets = [] if (target_app or is_in_session_inspect) else self._extract_web_targets(goal_text)
         prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
         first_url = web_targets[0] if web_targets else ""
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
+            if from_task_escalation or is_in_session_inspect:
+                op_args["mode"] = "act"
+                op_args["speed"] = "turbo"
             if target_app:
                 op_args["target_app"] = target_app
             elif first_url:
                 op_args["start_url"] = first_url
+            elif is_in_session_inspect:
+                op_args["focus_browser"] = True
+                m_portal = _PORTAL_TITLE_HINT_RE.search(f_unq_no_neg)
+                if m_portal:
+                    op_args["browser_title_hint"] = m_portal.group(1).lower()
             if prof_hint:
                 op_args["profile_hint"] = prof_hint
             return [{

@@ -14,13 +14,34 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
 DEFAULT_TTL_SECONDS = 12.0
 _VALID_KINDS = frozenset({"circle", "box", "arrow", "note"})
+_COLOR_NAME_MAP: dict[str, str] = {
+    "cian": "#38bdf8",
+    "cyan": "#38bdf8",
+    "celeste": "#38bdf8",
+    "azul": "#3b82f6",
+    "blue": "#3b82f6",
+    "rojo": "#f43f5e",
+    "red": "#f43f5e",
+    "verde": "#22c55e",
+    "green": "#22c55e",
+    "amarillo": "#facc15",
+    "yellow": "#facc15",
+    "naranja": "#fb923c",
+    "orange": "#fb923c",
+    "morado": "#a855f7",
+    "violeta": "#a855f7",
+    "purple": "#a855f7",
+    "rosa": "#ec4899",
+    "pink": "#ec4899",
+    "blanco": "#f8fafc",
+    "white": "#f8fafc",
+}
 
 
 def _safe_float(value: Any, default: float) -> float:
@@ -34,6 +55,9 @@ def _safe_float(value: Any, default: float) -> float:
 def _safe_color(raw: Any, default: str = DEFAULT_GUIDE_COLOR) -> QColor:
     text = str(raw or "").strip()
     if text:
+        mapped = _COLOR_NAME_MAP.get(text.lower())
+        if mapped:
+            return QColor(mapped)
         col = QColor(text)
         if col.isValid():
             return col
@@ -86,6 +110,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
     """Full-screen transparent, click-through Skydive ('Show Me') guidance overlay."""
 
     TICK_MS = 60
+    DRAW_DURATION_S = 0.36
     MAX_ANNOTATIONS = 12
     DEFAULT_CIRCLE_RADIUS = 30.0
     DEFAULT_BOX_W = 148.0
@@ -234,6 +259,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "step_number": step_num,
             "color": col_hex,
             "ttl_seconds": ttl_s,
+            "created_at": now,
             "expires_at": now + ttl_s,
         }
 
@@ -376,7 +402,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 self.width(),
                 self.height(),
                 dpr=self._get_dpr(),
-                phase=self._phase,
+                phase=None,
             )
         finally:
             p.end()
@@ -389,8 +415,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         dpr: float | None = None,
         phase: float | None = None,
+        draw_progress: float | None = None,
     ) -> None:
-        """Draws all active Skydive annotations onto any QPainter surface."""
+        """Draws all active Skydive hand-drawn annotations onto any QPainter surface."""
         if not self._annotations or view_w <= 0 or view_h <= 0:
             return
         p.save()
@@ -401,8 +428,19 @@ class ScreenGuidanceOverlayWidget(QWidget):
         cur_phase = self._phase if phase is None else phase
         pulse = 0.5 + 0.5 * math.sin(cur_phase)
         scale = self._get_dpr() if dpr is None else max(1.0, _safe_float(dpr, 1.0))
+        now = time.monotonic()
+        multi_step = len(self._annotations) > 1
 
-        for idx, ann in enumerate(self._annotations):
+        for ann in self._annotations:
+            if draw_progress is not None:
+                prog = _clamp(_safe_float(draw_progress, 1.0), 0.05, 1.0)
+            elif phase is not None:
+                prog = 1.0
+            else:
+                created_at = _safe_float(ann.get("created_at"), now - self.DRAW_DURATION_S)
+                t = _clamp((now - created_at) / self.DRAW_DURATION_S, 0.08, 1.0)
+                prog = 1.0 - (1.0 - t) ** 3
+
             self._paint_single_annotation(
                 p,
                 ann,
@@ -410,7 +448,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 view_h=float(view_h),
                 dpr=scale,
                 pulse=pulse,
-                show_stop_hint=(idx == 0),
+                progress=prog,
+                multi_step=multi_step,
             )
         p.restore()
 
@@ -423,7 +462,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
         view_h: float,
         dpr: float,
         pulse: float,
-        show_stop_hint: bool,
+        progress: float,
+        multi_step: bool,
     ) -> None:
         kind = ann["kind"]
         color = _safe_color(ann.get("color"))
@@ -436,53 +476,88 @@ class ScreenGuidanceOverlayWidget(QWidget):
         )
         lx = _clamp(lx, 8.0, max(8.0, view_w - 8.0))
         ly = _clamp(ly, 8.0, max(8.0, view_h - 8.0))
+        seed = int(ann["step_number"]) * 73 + int(round(lx)) * 13 + int(round(ly)) * 29
 
         target_rect = self._compute_target_rect(kind, lx, ly, lw, lh, pulse=pulse)
-        card_rect = self._measure_card_rect(ann, target_rect, view_w=view_w, view_h=view_h, show_stop_hint=show_stop_hint)
+        pill_rect = self._measure_pill_rect(
+            ann,
+            target_rect,
+            view_w=view_w,
+            view_h=view_h,
+            multi_step=multi_step,
+        )
 
-        # Draw highlight shape around target
+        # Draw organic hand-drawn ink highlight around target
         if kind == "circle":
-            self._draw_circle_highlight(p, target_rect.center(), target_rect.width() / 2.0, color, pulse)
+            self._draw_hand_drawn_loop(
+                p,
+                target_rect.center(),
+                target_rect.width() / 2.0,
+                color,
+                pulse=pulse,
+                progress=progress,
+                seed=seed,
+            )
         elif kind == "box":
-            self._draw_box_highlight(p, target_rect, color, pulse)
+            self._draw_hand_drawn_box(
+                p,
+                target_rect,
+                color,
+                pulse=pulse,
+                progress=progress,
+                seed=seed,
+            )
         elif kind == "arrow":
-            self._draw_circle_highlight(p, QPointF(lx, ly), 22.0, color, pulse)
+            self._draw_hand_drawn_loop(
+                p,
+                QPointF(lx, ly),
+                22.0 + pulse * 1.5,
+                color,
+                pulse=pulse,
+                progress=progress,
+                seed=seed,
+            )
         else:
-            # 'note': crisp anchor beacon
+            # 'note': crisp soft ink dot beacon
             self._draw_anchor_beacon(p, QPointF(lx, ly), color, pulse)
 
-        # Draw directional connector / arrow between card and target
-        if card_rect is not None:
-            start_pt, end_pt = self._connector_points(card_rect, target_rect, kind=kind, anchor=QPointF(lx, ly))
+        # Draw fluid curved hand-drawn swoop arrow + compact floating pill
+        if pill_rect is not None:
+            start_pt, end_pt = self._connector_points(pill_rect, target_rect, kind=kind, anchor=QPointF(lx, ly))
             if kind in ("arrow", "circle", "box"):
-                self._draw_directional_arrow(p, start_pt, end_pt, color, bold=(kind == "arrow"))
+                self._draw_curved_hand_arrow(
+                    p,
+                    start_pt,
+                    end_pt,
+                    color,
+                    bold=(kind == "arrow"),
+                    progress=progress,
+                    seed=seed,
+                    view_h=view_h,
+                )
             else:
-                pen = QPen(QColor(color.red(), color.green(), color.blue(), 190), 1.8)
-                pen.setStyle(Qt.PenStyle.DashLine)
-                p.setPen(pen)
-                p.drawLine(start_pt, end_pt)
+                self._draw_soft_dotted_curve(p, start_pt, end_pt, color, progress=progress)
 
-            self._draw_glass_card(
-                p,
-                card_rect,
-                ann=ann,
-                color=color,
-                show_stop_hint=show_stop_hint,
-            )
+            if progress > 0.12:
+                pill_opacity = _clamp((progress - 0.12) / 0.55, 0.25, 1.0)
+                p.save()
+                p.setOpacity(pill_opacity)
+                self._draw_floating_pill(
+                    p,
+                    pill_rect,
+                    ann=ann,
+                    color=color,
+                    multi_step=multi_step,
+                )
+                p.restore()
 
-        # Draw numbered circular badge on the highlight corner (or card corner for standalone note)
-        badge_center = (
-            QPointF(
-                _clamp(target_rect.left() + 4.0, 18.0, view_w - 18.0),
-                _clamp(target_rect.top() + 4.0, 18.0, view_h - 18.0),
+        # Draw corner numbered badge only for standalone notes (multi-step numbers sit inside the pill)
+        if kind == "note":
+            badge_center = QPointF(
+                _clamp((pill_rect.left() + 4.0) if pill_rect is not None else lx, 18.0, view_w - 18.0),
+                _clamp((pill_rect.top() + 4.0) if pill_rect is not None else ly, 18.0, view_h - 18.0),
             )
-            if kind != "note"
-            else QPointF(
-                _clamp((card_rect.left() + 4.0) if card_rect is not None else lx, 18.0, view_w - 18.0),
-                _clamp((card_rect.top() + 4.0) if card_rect is not None else ly, 18.0, view_h - 18.0),
-            )
-        )
-        self._draw_step_badge(p, badge_center, int(ann["step_number"]), color)
+            self._draw_step_badge(p, badge_center, int(ann["step_number"]), color)
 
     def _compute_target_rect(
         self,
@@ -500,96 +575,97 @@ class ScreenGuidanceOverlayWidget(QWidget):
             return QRectF(lx - bw / 2.0, ly - bh / 2.0, bw, bh)
         if kind == "circle":
             base_r = max(lw, lh) / 2.0 if max(lw, lh) >= 24.0 else self.DEFAULT_CIRCLE_RADIUS
-            r = base_r + pulse * 2.5
+            r = base_r + pulse * 1.8
             return QRectF(lx - r, ly - r, r * 2.0, r * 2.0)
         if kind == "arrow":
-            r = 22.0 + pulse * 2.0
+            r = 22.0 + pulse * 1.5
             return QRectF(lx - r, ly - r, r * 2.0, r * 2.0)
         return QRectF(lx - 8.0, ly - 8.0, 16.0, 16.0)
 
-    def _measure_card_rect(
+    def _measure_pill_rect(
         self,
         ann: dict[str, Any],
         target_rect: QRectF,
         *,
         view_w: float,
         view_h: float,
-        show_stop_hint: bool,
+        multi_step: bool,
     ) -> QRectF | None:
-        label = ann["label"] or self._goal or "Guía visual"
-        note = ann["note"]
+        label = (ann["label"] or self._goal or "Aquí").strip()
+        raw_note = (ann["note"] or "").strip()
+        note = raw_note[:90] if (raw_note and raw_note.lower() != label.lower()) else ""
         if not label and not note:
             return None
 
-        max_card_w = min(296.0, max(170.0, view_w - 36.0))
-        inner_w = max_card_w - 34.0
+        max_pill_w = min(256.0, max(120.0, view_w - 36.0))
+        dot_reserve = 24.0 if multi_step else 0.0
+        pad_x = 14.0
+        pad_y = 8.0
+        inner_w = max(72.0, max_pill_w - pad_x * 2.0 - dot_reserve)
 
-        title_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
-        body_font = QFont("Segoe UI", 9, QFont.Weight.Normal)
-        hint_font = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
+        title_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        note_font = QFont("Segoe UI", 8, QFont.Weight.Normal)
 
         title_rect = QFontMetricsF(title_font).boundingRect(
-            QRectF(0.0, 0.0, inner_w, 120.0),
+            QRectF(0.0, 0.0, inner_w, 90.0),
             int(Qt.TextFlag.TextWordWrap),
             label,
         )
-        body_h = 0.0
-        body_w = 0.0
+        note_h = 0.0
+        note_w = 0.0
         if note:
-            body_rect = QFontMetricsF(body_font).boundingRect(
-                QRectF(0.0, 0.0, inner_w, 180.0),
+            n_rect = QFontMetricsF(note_font).boundingRect(
+                QRectF(0.0, 0.0, inner_w, 90.0),
                 int(Qt.TextFlag.TextWordWrap),
                 note,
             )
-            body_h = body_rect.height() + 6.0
-            body_w = body_rect.width()
+            note_h = n_rect.height() + 2.0
+            note_w = n_rect.width()
 
-        hint_h = QFontMetricsF(hint_font).height() + 6.0 if show_stop_hint else 0.0
-        eyebrow_h = 16.0
+        content_w = max(title_rect.width(), note_w)
+        pill_w = _clamp(content_w + pad_x * 2.0 + dot_reserve + 6.0, 88.0, max_pill_w)
+        pill_h = max(32.0, pad_y * 2.0 + title_rect.height() + note_h)
 
-        card_w = _clamp(max(title_rect.width(), body_w, 150.0) + 38.0, 188.0, max_card_w)
-        card_h = max(62.0, 12.0 + eyebrow_h + title_rect.height() + 4.0 + body_h + hint_h + 10.0)
-
-        gap = 34.0
-        margin = 14.0
+        gap = 42.0
+        margin = 16.0
         cx_right = target_rect.right() + gap
-        cx_left = target_rect.left() - gap - card_w
+        cx_left = target_rect.left() - gap - pill_w
 
-        if cx_right + card_w + margin <= view_w:
+        if cx_right + pill_w + margin <= view_w:
             cx = cx_right
-            cy = target_rect.center().y() - card_h * 0.45
+            cy = target_rect.center().y() - pill_h * 0.55
         elif cx_left >= margin:
             cx = cx_left
-            cy = target_rect.center().y() - card_h * 0.45
+            cy = target_rect.center().y() - pill_h * 0.55
         else:
-            cx = target_rect.center().x() - card_w / 2.0
-            if target_rect.bottom() + gap + card_h + margin <= view_h:
+            cx = target_rect.center().x() - pill_w / 2.0
+            if target_rect.bottom() + gap + pill_h + margin <= view_h:
                 cy = target_rect.bottom() + gap
             else:
-                cy = target_rect.top() - gap - card_h
+                cy = target_rect.top() - gap - pill_h
 
-        cx = _clamp(cx, margin, max(margin, view_w - card_w - margin))
-        cy = _clamp(cy, margin, max(margin, view_h - card_h - margin))
-        return QRectF(cx, cy, card_w, card_h)
+        cx = _clamp(cx, margin, max(margin, view_w - pill_w - margin))
+        cy = _clamp(cy, margin, max(margin, view_h - pill_h - margin))
+        return QRectF(cx, cy, pill_w, pill_h)
 
     @staticmethod
     def _connector_points(
-        card_rect: QRectF,
+        pill_rect: QRectF,
         target_rect: QRectF,
         *,
         kind: str,
         anchor: QPointF,
     ) -> tuple[QPointF, QPointF]:
         tc = anchor if kind == "note" else target_rect.center()
-        cc = card_rect.center()
-        if card_rect.left() >= target_rect.right() - 4.0:
-            start = QPointF(card_rect.left(), _clamp(tc.y(), card_rect.top() + 18.0, card_rect.bottom() - 18.0))
-        elif card_rect.right() <= target_rect.left() + 4.0:
-            start = QPointF(card_rect.right(), _clamp(tc.y(), card_rect.top() + 18.0, card_rect.bottom() - 18.0))
-        elif card_rect.top() >= target_rect.bottom() - 4.0:
-            start = QPointF(_clamp(tc.x(), card_rect.left() + 22.0, card_rect.right() - 22.0), card_rect.top())
+        cc = pill_rect.center()
+        if pill_rect.left() >= target_rect.right() - 4.0:
+            start = QPointF(pill_rect.left() - 2.0, _clamp(tc.y(), pill_rect.top() + 12.0, pill_rect.bottom() - 12.0))
+        elif pill_rect.right() <= target_rect.left() + 4.0:
+            start = QPointF(pill_rect.right() + 2.0, _clamp(tc.y(), pill_rect.top() + 12.0, pill_rect.bottom() - 12.0))
+        elif pill_rect.top() >= target_rect.bottom() - 4.0:
+            start = QPointF(_clamp(tc.x(), pill_rect.left() + 18.0, pill_rect.right() - 18.0), pill_rect.top() - 2.0)
         else:
-            start = QPointF(_clamp(tc.x(), card_rect.left() + 22.0, card_rect.right() - 22.0), card_rect.bottom())
+            start = QPointF(_clamp(tc.x(), pill_rect.left() + 18.0, pill_rect.right() - 18.0), pill_rect.bottom() + 2.0)
 
         dx = tc.x() - start.x()
         dy = tc.y() - start.y()
@@ -603,11 +679,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
             half_h = max(12.0, target_rect.height() / 2.0)
             tx = half_w / abs(ux) if abs(ux) > 1e-4 else float("inf")
             ty = half_h / abs(uy) if abs(uy) > 1e-4 else float("inf")
-            inset = min(tx, ty) + 6.0
+            inset = min(tx, ty) + 8.0
         elif kind == "note":
             inset = 10.0
         else:
-            inset = max(16.0, target_rect.width() / 2.0) + 6.0
+            inset = max(16.0, target_rect.width() / 2.0) * 1.12 + 7.0
 
         end = QPointF(tc.x() - ux * inset, tc.y() - uy * inset)
         if math.hypot(end.x() - start.x(), end.y() - start.y()) < 8.0:
@@ -615,228 +691,362 @@ class ScreenGuidanceOverlayWidget(QWidget):
         return start, end
 
     @staticmethod
-    def _draw_circle_highlight(
+    def _smooth_polyline_path(points: list[QPointF]) -> QPainterPath:
+        path = QPainterPath()
+        if not points:
+            return path
+        path.moveTo(points[0])
+        if len(points) == 2:
+            path.lineTo(points[1])
+            return path
+        for i in range(1, len(points) - 1):
+            mid = QPointF(
+                (points[i].x() + points[i + 1].x()) * 0.5,
+                (points[i].y() + points[i + 1].y()) * 0.5,
+            )
+            path.quadTo(points[i], mid)
+        path.lineTo(points[-1])
+        return path
+
+    @classmethod
+    def _build_hand_drawn_loop_path(
+        cls,
+        center: QPointF,
+        base_r: float,
+        *,
+        progress: float = 1.0,
+        seed: int = 1,
+    ) -> QPainterPath:
+        """Builds an organic hand-sketched marker loop with subtle wobble and natural tail overlap."""
+        n_total = 44
+        count = max(4, int(round(n_total * _clamp(progress, 0.08, 1.0))))
+        start_angle = -0.45 + (seed % 7) * 0.11
+        phi = (seed % 19) * 0.37
+        total_sweep = math.tau * 1.09  # ~392 degrees for human overlap
+        rx_base = max(18.0, base_r * 1.12)
+        ry_base = max(16.0, base_r * 0.96)
+        pts: list[QPointF] = []
+        for i in range(count):
+            frac = i / float(n_total - 1)
+            ang = start_angle + total_sweep * frac
+            wobble = (
+                1.0
+                + 0.048 * math.sin(2.0 * ang + phi)
+                + 0.030 * math.cos(3.0 * ang - 1.3 * phi)
+                + 0.016 * math.sin(5.0 * ang + 0.7 * phi)
+            )
+            # Slight outward spiral lift on the final 10% pen tail
+            tail_lift = 1.0 + 0.075 * max(0.0, (frac - 0.88) / 0.12)
+            r_mult = wobble * tail_lift
+            pts.append(QPointF(center.x() + math.cos(ang) * rx_base * r_mult, center.y() + math.sin(ang) * ry_base * r_mult))
+        return cls._smooth_polyline_path(pts)
+
+    @classmethod
+    def _draw_hand_drawn_loop(
+        cls,
         p: QPainter,
         center: QPointF,
         radius: float,
         color: QColor,
+        *,
         pulse: float,
+        progress: float,
+        seed: int,
     ) -> None:
-        # Radial translucent glow wash inside ring
-        grad = QRadialGradient(center, radius + 14.0)
-        c_inner = QColor(color.red(), color.green(), color.blue(), 18)
-        c_mid = QColor(color.red(), color.green(), color.blue(), int(46 + pulse * 26))
-        c_edge = QColor(color.red(), color.green(), color.blue(), 0)
-        grad.setColorAt(0.0, c_inner)
-        grad.setColorAt(0.76, c_mid)
-        grad.setColorAt(1.0, c_edge)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(grad)
-        p.drawEllipse(center, radius + 14.0, radius + 14.0)
-
-        # Outer pulse halo
-        halo = QColor(color.red(), color.green(), color.blue(), int(65 + pulse * 55))
+        path = cls._build_hand_drawn_loop_path(center, radius, progress=progress, seed=seed)
+        cap = Qt.PenCapStyle.RoundCap
+        join = Qt.PenJoinStyle.RoundJoin
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(halo, 7.0 + pulse * 2.5))
-        p.drawEllipse(center, radius + 4.0 + pulse * 2.0, radius + 4.0 + pulse * 2.0)
 
-        # Crisp dark contrast under-ring so cyan pops on light UIs too
-        p.setPen(QPen(QColor(15, 23, 42, 200), 4.6))
-        p.drawEllipse(center, radius, radius)
+        # Pass 1: soft luminous marker halo
+        halo = QColor(color.red(), color.green(), color.blue(), int(72 + pulse * 42))
+        p.setPen(QPen(halo, 9.8 + pulse * 1.4, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
-        # Primary luminous ring
-        core = QColor(color)
-        core.setAlpha(245)
-        p.setPen(QPen(core, 2.6))
-        p.drawEllipse(center, radius, radius)
+        # Pass 2: subtle contrast shadow so marker ink reads cleanly on bright white pages
+        p.setPen(QPen(QColor(10, 15, 28, 108), 5.0, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
-        # Delicate cardinal reticle ticks
-        tick_pen = QPen(QColor(224, 242, 254, 220), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        p.setPen(tick_pen)
-        for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-            p.drawLine(
-                QPointF(center.x() + dx * (radius - 4.0), center.y() + dy * (radius - 4.0)),
-                QPointF(center.x() + dx * (radius + 6.0), center.y() + dy * (radius + 6.0)),
-            )
+        # Pass 3: vibrant hand-drawn ink stroke + delicate inner highlight sheen
+        core = QColor(color.red(), color.green(), color.blue(), 250)
+        p.setPen(QPen(core, 4.0, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
-    @staticmethod
-    def _draw_box_highlight(
+        sheen = QColor(240, 249, 255, 165)
+        p.setPen(QPen(sheen, 1.3, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
+
+    @classmethod
+    def _build_hand_drawn_box_path(
+        cls,
+        rect: QRectF,
+        *,
+        progress: float = 1.0,
+        seed: int = 1,
+    ) -> QPainterPath:
+        """Builds an organic hand-sketched rounded rectangle with slight bow and corner overlap."""
+        left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+        w = max(12.0, rect.width())
+        h = max(12.0, rect.height())
+        bow_h = _clamp(w * 0.009, 0.7, 1.6)
+        bow_v = _clamp(h * 0.015, 0.6, 1.3)
+        s1 = 1.0 if (seed % 2 == 0) else -1.0
+        s2 = 1.0 if ((seed // 3) % 2 == 0) else -1.0
+        cr = min(10.0, w * 0.14, h * 0.22)
+
+        # Gentle hand-sketched rounded rectangle with natural ~6% pen overlap past start
+        anchors = [
+            QPointF(left + cr, top - s1 * 0.6),
+            QPointF(left + w * 0.50, top - bow_h * s1),
+            QPointF(right - cr, top + s2 * 0.4),
+            QPointF(right - cr * 0.25, top + cr * 0.25),
+            QPointF(right + bow_v * s2, top + h * 0.50),
+            QPointF(right - cr * 0.25, bottom - cr * 0.25),
+            QPointF(right - cr, bottom + s1 * 0.4),
+            QPointF(left + w * 0.50, bottom + bow_h * s1),
+            QPointF(left + cr, bottom - s2 * 0.5),
+            QPointF(left + cr * 0.25, bottom - cr * 0.25),
+            QPointF(left - bow_v * s2, top + h * 0.50),
+            QPointF(left + cr * 0.25, top + cr * 0.25),
+            QPointF(left + cr * 1.15, top + s1 * 1.0),
+            QPointF(left + cr + w * 0.09, top - s1 * 0.3),
+        ]
+        # Subdivide each segment for smooth progressive draw-in trimming
+        pts: list[QPointF] = []
+        sub = 4
+        for i in range(len(anchors) - 1):
+            a, b = anchors[i], anchors[i + 1]
+            for j in range(sub):
+                t = j / float(sub)
+                pts.append(QPointF(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t))
+        pts.append(anchors[-1])
+        keep = max(3, int(round(len(pts) * _clamp(progress, 0.08, 1.0))))
+        return cls._smooth_polyline_path(pts[:keep])
+
+    @classmethod
+    def _draw_hand_drawn_box(
+        cls,
         p: QPainter,
         rect: QRectF,
         color: QColor,
+        *,
         pulse: float,
+        progress: float,
+        seed: int,
     ) -> None:
-        rad = 11.0
-        # Soft outer glow
-        outer = QColor(color.red(), color.green(), color.blue(), int(55 + pulse * 48))
+        if progress > 0.6:
+            fill_alpha = int(22 * _clamp((progress - 0.6) / 0.4, 0.0, 1.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), fill_alpha))
+            p.drawRoundedRect(rect, 10.0, 10.0)
+
+        path = cls._build_hand_drawn_box_path(rect, progress=progress, seed=seed)
+        cap = Qt.PenCapStyle.RoundCap
+        join = Qt.PenJoinStyle.RoundJoin
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(outer, 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawRoundedRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5), rad + 2.0, rad + 2.0)
 
-        # Subtle interior tint + dark outline + crisp inner frame
-        p.setBrush(QColor(color.red(), color.green(), color.blue(), int(22 + pulse * 14)))
-        p.setPen(QPen(QColor(15, 23, 42, 210), 4.2))
-        p.drawRoundedRect(rect, rad, rad)
+        outer = QColor(color.red(), color.green(), color.blue(), int(68 + pulse * 40))
+        p.setPen(QPen(outer, 8.8 + pulse * 1.2, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 245), 2.4))
-        p.drawRoundedRect(rect, rad, rad)
+        p.setPen(QPen(QColor(10, 15, 28, 108), 4.8, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
-        # Bright HUD corner brackets
-        b_len = min(14.0, rect.width() * 0.25, rect.height() * 0.35)
-        b_pen = QPen(QColor(224, 242, 254, 235), 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        p.setPen(b_pen)
-        left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
-        for x0, y0, sx, sy in (
-            (left, top, 1.0, 1.0),
-            (right, top, -1.0, 1.0),
-            (left, bottom, 1.0, -1.0),
-            (right, bottom, -1.0, -1.0),
-        ):
-            p.drawLine(QPointF(x0, y0), QPointF(x0 + sx * b_len, y0))
-            p.drawLine(QPointF(x0, y0), QPointF(x0, y0 + sy * b_len))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 248), 3.8, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(path)
 
     @staticmethod
     def _draw_anchor_beacon(p: QPainter, center: QPointF, color: QColor, pulse: float) -> None:
-        halo = QColor(color.red(), color.green(), color.blue(), int(70 + pulse * 60))
+        halo = QColor(color.red(), color.green(), color.blue(), int(72 + pulse * 54))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(halo)
-        p.drawEllipse(center, 11.0 + pulse * 4.0, 11.0 + pulse * 4.0)
-        p.setBrush(QColor(15, 23, 42, 240))
-        p.setPen(QPen(color, 2.2))
-        p.drawEllipse(center, 6.0, 6.0)
+        p.drawEllipse(center, 11.0 + pulse * 3.5, 11.0 + pulse * 3.5)
+        p.setBrush(QColor(15, 23, 42, 235))
+        p.setPen(QPen(color, 2.4))
+        p.drawEllipse(center, 5.5, 5.5)
 
     @staticmethod
-    def _draw_directional_arrow(
+    def _quad_point(p0: QPointF, ctrl: QPointF, p1: QPointF, t: float) -> QPointF:
+        u = 1.0 - t
+        return QPointF(
+            u * u * p0.x() + 2.0 * u * t * ctrl.x() + t * t * p1.x(),
+            u * u * p0.y() + 2.0 * u * t * ctrl.y() + t * t * p1.y(),
+        )
+
+    @classmethod
+    def _draw_curved_hand_arrow(
+        cls,
         p: QPainter,
         start: QPointF,
         end: QPointF,
         color: QColor,
         *,
         bold: bool = False,
+        progress: float = 1.0,
+        seed: int = 1,
+        view_h: float = 720.0,
     ) -> None:
         dx = end.x() - start.x()
         dy = end.y() - start.y()
         dist = math.hypot(dx, dy)
-        if dist < 8.0:
+        if dist < 10.0:
             return
-        ux, uy = dx / dist, dy / dist
-        head_len = 13.0 if bold else 10.5
-        head_w = 6.5 if bold else 5.2
-        shaft_end = QPointF(end.x() - ux * (head_len * 0.72), end.y() - uy * (head_len * 0.72))
+        mid = QPointF((start.x() + end.x()) * 0.5, (start.y() + end.y()) * 0.5)
+        nx, ny = -dy / dist, dx / dist
+        # Prefer curving subtly upward/outward into open space
+        if ny > 0.25 or (mid.y() > view_h * 0.72 and ny > 0):
+            nx, ny = -nx, -ny
+        elif abs(ny) <= 0.25 and seed % 2 == 1:
+            nx, ny = -nx, -ny
+        bend = _clamp(dist * 0.24, 14.0, 44.0)
+        ctrl = QPointF(mid.x() + nx * bend, mid.y() + ny * bend)
 
-        # Glow + contrast backing + crisp cyan shaft
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 85), 7.5 if bold else 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(start, shaft_end)
-        p.setPen(QPen(QColor(15, 23, 42, 210), 4.6 if bold else 3.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(start, shaft_end)
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 245), 2.8 if bold else 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(start, shaft_end)
+        t_max = _clamp(progress, 0.12, 1.0)
+        n_seg = 18
+        pts = [cls._quad_point(start, ctrl, end, (i / float(n_seg)) * t_max) for i in range(n_seg + 1)]
+        shaft = cls._smooth_polyline_path(pts)
 
-        # Arrowhead triangle
-        px, py = -uy, ux
-        head = QPainterPath()
-        head.moveTo(end)
-        head.lineTo(end.x() - ux * head_len + px * head_w, end.y() - uy * head_len + py * head_w)
-        head.lineTo(end.x() - ux * head_len - px * head_w, end.y() - uy * head_len - py * head_w)
-        head.closeSubpath()
+        cap = Qt.PenCapStyle.RoundCap
+        join = Qt.PenJoinStyle.RoundJoin
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
-        p.setPen(QPen(QColor(15, 23, 42, 220), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(QColor(color.red(), color.green(), color.blue(), 250))
-        p.drawPath(head)
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 86), 7.2 if bold else 6.2, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(shaft)
+        p.setPen(QPen(QColor(10, 15, 28, 112), 4.2 if bold else 3.8, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(shaft)
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 250), 3.2 if bold else 2.8, Qt.PenStyle.SolidLine, cap, join))
+        p.drawPath(shaft)
+
+        # Open hand-drawn chevron arrowhead aligned with true Bezier end tangent
+        if t_max >= 0.72:
+            tip = pts[-1]
+            tx = tip.x() - pts[-2].x()
+            ty = tip.y() - pts[-2].y()
+            tlen = math.hypot(tx, ty)
+            if tlen > 1e-4:
+                tx, ty = tx / tlen, ty / tlen
+            else:
+                tx, ty = dx / dist, dy / dist
+            head_len = 13.0 if bold else 11.0
+            wing_angle = math.radians(28.0)
+            chev = QPainterPath()
+            for sign in (1.0, -1.0):
+                ang = wing_angle * sign
+                ca, sa = math.cos(ang), math.sin(ang)
+                wx = -(tx * ca - ty * sa) * head_len
+                wy = -(tx * sa + ty * ca) * head_len
+                wing_end = QPointF(tip.x() + wx, tip.y() + wy)
+                wing_mid = QPointF(tip.x() + wx * 0.5 + (-wy * 0.08 * sign), tip.y() + wy * 0.5 + (wx * 0.08 * sign))
+                chev.moveTo(tip)
+                chev.quadTo(wing_mid, wing_end)
+            p.setPen(QPen(QColor(10, 15, 28, 112), 4.2 if bold else 3.8, Qt.PenStyle.SolidLine, cap, join))
+            p.drawPath(chev)
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 3.2 if bold else 2.8, Qt.PenStyle.SolidLine, cap, join))
+            p.drawPath(chev)
+
+    @classmethod
+    def _draw_soft_dotted_curve(
+        cls,
+        p: QPainter,
+        start: QPointF,
+        end: QPointF,
+        color: QColor,
+        *,
+        progress: float,
+    ) -> None:
+        mid = QPointF((start.x() + end.x()) * 0.5, (start.y() + end.y()) * 0.5 - 12.0)
+        t_max = _clamp(progress, 0.15, 1.0)
+        pts = [cls._quad_point(start, mid, end, (i / 14.0) * t_max) for i in range(15)]
+        path = cls._smooth_polyline_path(pts)
+        pen = QPen(QColor(color.red(), color.green(), color.blue(), 205), 2.2, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(pen)
+        p.drawPath(path)
 
     @staticmethod
     def _draw_step_badge(p: QPainter, center: QPointF, step_number: int, color: QColor) -> None:
-        r = 13.0
-        # Outer shadow/halo
+        r = 11.5
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 125))
-        p.drawEllipse(QPointF(center.x(), center.y() + 1.5), r + 2.5, r + 2.5)
-        p.setBrush(QColor(color.red(), color.green(), color.blue(), 90))
-        p.drawEllipse(center, r + 4.0, r + 4.0)
-
-        # Badge fill + crisp dark rim
+        p.setBrush(QColor(0, 0, 0, 120))
+        p.drawEllipse(QPointF(center.x(), center.y() + 1.5), r + 2.0, r + 2.0)
         p.setBrush(QColor(color.red(), color.green(), color.blue(), 250))
-        p.setPen(QPen(QColor(15, 23, 42, 240), 2.2))
+        p.setPen(QPen(QColor(10, 15, 28, 235), 2.0))
         p.drawEllipse(center, r, r)
-
-        # Number glyph
-        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Black))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Black))
         p.setPen(QColor("#04111f"))
-        text_rect = QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0)
-        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignCenter), str(step_number))
+        p.drawText(QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0), int(Qt.AlignmentFlag.AlignCenter), str(step_number))
 
-    def _draw_glass_card(
+    def _draw_floating_pill(
         self,
         p: QPainter,
         rect: QRectF,
         *,
         ann: dict[str, Any],
         color: QColor,
-        show_stop_hint: bool,
+        multi_step: bool,
     ) -> None:
-        rad = 11.0
-        # Soft layered shadow
-        for grow, alpha in ((6.0, 38), (3.0, 68)):
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(2, 6, 23, alpha))
-            p.drawRoundedRect(rect.adjusted(-grow, -grow + 2.0, grow, grow + 3.0), rad + grow * 0.5, rad + grow * 0.5)
+        rad = min(18.0, rect.height() * 0.5)
+        # Soft floating drop shadow
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(2, 6, 23, 88))
+        p.drawRoundedRect(rect.adjusted(-1.0, 2.0, 1.0, 4.0), rad, rad)
 
-        # Glassmorphic dark slate surface (#0f172a translucent)
-        bg = QColor(15, 23, 42, 224)
-        border = QColor(color.red(), color.green(), color.blue(), 208)
-        p.setBrush(bg)
-        p.setPen(QPen(border, 1.4))
+        # Compact translucent dark slate pill with thin luminous accent rim
+        p.setBrush(QColor(15, 23, 42, 218))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 210), 1.5))
         p.drawRoundedRect(rect, rad, rad)
 
-        # Subtle top specular line
-        p.setPen(QPen(QColor(224, 242, 254, 52), 1.0))
-        p.drawLine(QPointF(rect.left() + 12.0, rect.top() + 1.5), QPointF(rect.right() - 12.0, rect.top() + 1.5))
+        text_x = rect.left() + 14.0
+        if multi_step:
+            dot_r = 9.0
+            dot_c = QPointF(rect.left() + 18.0, rect.center().y())
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), 245))
+            p.drawEllipse(dot_c, dot_r, dot_r)
+            p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            p.setPen(QColor("#04111f"))
+            p.drawText(
+                QRectF(dot_c.x() - dot_r, dot_c.y() - dot_r, dot_r * 2.0, dot_r * 2.0),
+                int(Qt.AlignmentFlag.AlignCenter),
+                str(ann["step_number"]),
+            )
+            text_x = rect.left() + 34.0
 
-        # Left accent stripe
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(color.red(), color.green(), color.blue(), 235))
-        p.drawRoundedRect(QRectF(rect.left() + 8.0, rect.top() + 11.0, 3.5, max(20.0, rect.height() - 22.0)), 1.8, 1.8)
+        text_w = max(56.0, rect.right() - text_x - 14.0)
+        label = (ann["label"] or self._goal or "Aquí").strip()
+        raw_note = (ann["note"] or "").strip()
+        note = raw_note[:90] if (raw_note and raw_note.lower() != label.lower()) else ""
 
-        text_x = rect.left() + 20.0
-        text_w = max(80.0, rect.width() - 32.0)
-        y = rect.top() + 10.0
-
-        # Eyebrow
-        p.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        p.setPen(QColor(color.red(), color.green(), color.blue(), 240))
-        eyebrow = f"NOVA GUÍA · PASO {ann['step_number']}"
-        p.drawText(QRectF(text_x, y, text_w, 14.0), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), eyebrow)
-        y += 16.0
-
-        # Title
-        label = ann["label"] or self._goal or "Guía visual"
-        title_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
-        p.setFont(title_font)
-        p.setPen(QColor("#f8fafc"))
+        title_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
         t_rect = QFontMetricsF(title_font).boundingRect(
-            QRectF(text_x, y, text_w, 120.0),
+            QRectF(text_x, rect.top() + 8.0, text_w, 90.0),
             int(Qt.TextFlag.TextWordWrap),
             label,
         )
-        p.drawText(QRectF(text_x, y, text_w, t_rect.height() + 2.0), int(Qt.TextFlag.TextWordWrap), label)
-        y += t_rect.height() + 5.0
-
-        # Note body in Spanish
-        note = ann["note"]
-        if note:
-            body_font = QFont("Segoe UI", 9, QFont.Weight.Normal)
-            p.setFont(body_font)
-            p.setPen(QColor("#cbd5e1"))
-            b_h = max(18.0, rect.bottom() - y - (20.0 if show_stop_hint else 10.0))
-            p.drawText(QRectF(text_x, y, text_w, b_h), int(Qt.TextFlag.TextWordWrap), note)
-
-        if show_stop_hint:
-            hint_font = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
-            p.setFont(hint_font)
-            p.setPen(QColor("#94a3b8"))
+        if not note:
+            p.setFont(title_font)
+            p.setPen(QColor("#f8fafc"))
             p.drawText(
-                QRectF(text_x, rect.bottom() - 18.0, text_w, 14.0),
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                "ESC ×2 para detener al instante",
+                QRectF(text_x, rect.top(), text_w, rect.height()),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
+                label,
             )
+            return
+
+        y = rect.top() + 8.0
+        p.setFont(title_font)
+        p.setPen(QColor("#f8fafc"))
+        p.drawText(
+            QRectF(text_x, y, text_w, t_rect.height() + 2.0),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+            label,
+        )
+        y += t_rect.height() + 2.0
+        note_font = QFont("Segoe UI", 8, QFont.Weight.Normal)
+        p.setFont(note_font)
+        p.setPen(QColor("#cbd5e1"))
+        p.drawText(
+            QRectF(text_x, y, text_w, max(14.0, rect.bottom() - y - 6.0)),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+            note,
+        )
