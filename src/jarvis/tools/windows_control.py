@@ -28,7 +28,12 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 VK_MENU = 0x12
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
@@ -104,6 +109,14 @@ VK_MAP: dict[str, int] = {
     "down": 0x28,
     "left": 0x25,
     "right": 0x27,
+    "pagedown": 0x22,
+    "pageup": 0x21,
+    "pgdn": 0x22,
+    "pgup": 0x21,
+    "home": 0x24,
+    "end": 0x23,
+    "delete": 0x2E,
+    "del": 0x2E,
     "slash": 0xBF,
     "/": 0xBF,
     **{str(i): 0x30 + i for i in range(10)},
@@ -188,6 +201,175 @@ def perform_click_at(
         user32.mouse_event(0x0008, 0, 0, 0, 0)
         user32.mouse_event(0x0010, 0, 0, 0, 0)
     return ax, ay
+
+
+def _get_foreground_window_center() -> tuple[int, int] | None:
+    """Returns the screen center (cx, cy) of the active foreground window on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow())
+        if hwnd <= 0:
+            return None
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = int(rect.right) - int(rect.left)
+        h = int(rect.bottom) - int(rect.top)
+        if w < 20 or h < 20:
+            return None
+        return int(rect.left + w // 2), int(rect.top + h // 2)
+    except Exception:
+        return None
+
+
+def send_mouse_wheel(
+    delta: int,
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    horizontal: bool = False,
+    steps: int = 4,
+    step_delay_s: float = 0.018,
+    event_bus: Any = None,
+    label: str = "",
+) -> dict[str, Any]:
+    """Dispatches smooth multi-notch Win32 SendInput wheel bursts with unsigned DWORD delta."""
+    total_delta = int(delta)
+    if total_delta == 0 or os.name != "nt":
+        return {
+            "ok": False,
+            "sent": 0,
+            "steps": 0,
+            "delta": total_delta,
+            "x": int(x) if x is not None else None,
+            "y": int(y) if y is not None else None,
+            "horizontal": bool(horizontal),
+        }
+
+    user32 = ctypes.windll.user32
+    tx: int | None = int(x) if x is not None else None
+    ty: int | None = int(y) if y is not None else None
+    if tx is None or ty is None:
+        center = _get_foreground_window_center()
+        if center is not None:
+            tx = center[0] if tx is None else tx
+            ty = center[1] if ty is None else ty
+        else:
+            pt = wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                tx = int(pt.x) if tx is None else tx
+                ty = int(pt.y) if ty is None else ty
+
+    ax, ay = tx, ty
+    if tx is not None and ty is not None:
+        ax, ay = smooth_move_cursor(
+            tx,
+            ty,
+            event_bus=event_bus,
+            label=label or "Desplazando",
+            steps=4,
+            duration_s=0.032,
+        )
+        if event_bus is not None:
+            event_bus.publish("agent.cursor", {"state": "move", "x": ax, "y": ay, "label": label or "Desplazando"})
+
+    sign = 1 if total_delta > 0 else -1
+    abs_delta = abs(total_delta)
+    steps_n = max(1, int(steps))
+    if abs_delta >= 120:
+        notches = max(1, abs_delta // 120)
+        rem = abs_delta - (notches * 120)
+        bursts = min(steps_n, notches)
+        per_burst, extra = divmod(notches, bursts)
+        chunks = [sign * ((per_burst + (1 if i < extra else 0)) * 120) for i in range(bursts)]
+        if rem:
+            chunks[-1] += sign * rem
+    else:
+        chunks = [total_delta]
+
+    flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
+    delay_s = max(0.0, float(step_delay_s))
+    sent_total = 0
+    for idx, notch_delta in enumerate(chunks):
+        mouse_data = int(notch_delta) & 0xFFFFFFFF
+        inp = _INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, mouse_data, flag, 0, 0)),
+        )
+        sent_total += int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+        if delay_s > 0.0 and idx < len(chunks) - 1:
+            time.sleep(delay_s)
+
+    return {
+        "ok": sent_total > 0,
+        "sent": sent_total,
+        "steps": len(chunks),
+        "delta": total_delta,
+        "x": ax,
+        "y": ay,
+        "horizontal": bool(horizontal),
+    }
+
+
+def perform_drag_drop(
+    sx: int,
+    sy: int,
+    ex: int,
+    ey: int,
+    *,
+    event_bus: Any = None,
+    label: str = "",
+    steps: int = 16,
+    duration_s: float = 0.24,
+) -> tuple[int, int]:
+    """Performs a reliable Win32 SendInput left-button drag-and-drop with settle delays and guaranteed release."""
+    sx_i, sy_i, ex_i, ey_i = int(sx), int(sy), int(ex), int(ey)
+    if os.name != "nt":
+        return ex_i, ey_i
+    user32 = ctypes.windll.user32
+    smooth_move_cursor(
+        sx_i,
+        sy_i,
+        event_bus=event_bus,
+        label=label or "Arrastrar",
+        steps=8,
+        duration_s=0.075,
+    )
+    if event_bus is not None:
+        event_bus.publish("agent.cursor", {"state": "click", "x": sx_i, "y": sy_i, "label": label or "Arrastrar"})
+
+    down_inp = _INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, 0)),
+    )
+    up_inp = _INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)),
+    )
+    user32.SendInput(1, ctypes.byref(down_inp), ctypes.sizeof(_INPUT))
+    time.sleep(0.06)
+    try:
+        steps_n = max(2, int(steps))
+        delay = max(0.004, float(duration_s) / steps_n)
+        for i in range(1, steps_n + 1):
+            t = i / steps_n
+            ease = 3.0 * (t**2) - 2.0 * (t**3)
+            cx = int(round(sx_i + (ex_i - sx_i) * ease))
+            cy = int(round(sy_i + (ey_i - sy_i) * ease))
+            user32.SetCursorPos(cx, cy)
+            if event_bus is not None and (i == 1 or i % 2 == 0 or i == steps_n):
+                event_bus.publish("agent.cursor", {"state": "move", "x": cx, "y": cy, "label": label or "Arrastrando"})
+            time.sleep(delay)
+        time.sleep(0.05)
+    finally:
+        user32.SendInput(1, ctypes.byref(up_inp), ctypes.sizeof(_INPUT))
+
+    after_pt = wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(after_pt)):
+        return int(after_pt.x), int(after_pt.y)
+    return ex_i, ey_i
 
 
 def _enum_visible_windows() -> list[dict[str, Any]]:
@@ -1088,9 +1270,13 @@ def register_advanced_windows_tools(
             elif action in ("click", "double_click", "right_click"):
                 perform_click_at(tx, ty, action=action, event_bus=event_bus, label=label)
             elif action == "scroll":
-                if event_bus is not None:
-                    event_bus.publish("agent.cursor", {"state": "move", "x": tx, "y": ty, "label": "Desplazando"})
-                user32.mouse_event(0x0800, 0, 0, scroll_delta, 0)
+                send_mouse_wheel(
+                    scroll_delta,
+                    x=tx if x is not None else None,
+                    y=ty if y is not None else None,
+                    event_bus=event_bus,
+                    label=label or "Desplazando",
+                )
             elif action == "type_text":
                 if x is not None and y is not None:
                     perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)

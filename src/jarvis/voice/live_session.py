@@ -19,6 +19,7 @@ from google import genai
 from google.genai import types
 
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
+from jarvis.memory.indexing import fold_accents
 from jarvis.providers.llm import _extract_clean_desktop_app_name
 from jarvis.vision.capture import get_foreground_window_title
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
@@ -265,7 +266,9 @@ CONFIRMACIONES INMEDIATAS AL APRENDER:
 MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador", "no puedo acceder" ni "no tengo la capacidad".
 - IDENTIDAD SKYDIVE (CORRECCIÓN DE VOZ "SKYDRIVE"): YA tienes **Skydive** integrado de forma nativa (overlay transparente con trazos orgánicos a mano + animación de dibujo + flecha curva + píldora ligera + grounding híbrido Visión + accesibilidad Windows UIA + control autónomo multipaso con callouts en vivo, colores personalizables y parada global `Esc`×2). Si el reconocimiento de voz transcribe "SkyDrive" o "Skydibi" cuando te preguntan por tu modo o funciones, entiéndelo SIEMPRE como **Skydive**; NUNCA digas "no tengo Skydive/SkyDrive" ni hables de OneDrive salvo que pregunten expresamente por Microsoft OneDrive.
-- ACCESO UNIVERSAL A CUALQUIER SITIO WEB O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=..., start_url=...)`, navega con clics reales, lee la pantalla e informa el dato exacto encontrado. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA o botón final de compra/cobro nuevo (NUNCA solo por entrar en modo lectura a "Pagos" o "Suscripciones").
+- ACCESO UNIVERSAL A CUALQUIER SITIO WEB O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`, navega con clics reales, lee la pantalla e informa el dato exacto encontrado. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA o botón final de compra/cobro nuevo (NUNCA solo por entrar en modo lectura a "Pagos" o "Suscripciones").
+- UNA SOLA VENTANA CHROME: para abrir correo/sitios y operar dentro, llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`. NO abras primero con `open_chrome_profile_url` ni lances varias llamadas paralelas mientras ya está actuando; trabaja en pestañas dentro de la misma ventana.
+- SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos en pantalla, usa `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=...)` en UNA sola llamada y deja que termine sin duplicar llamadas.
 - Para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Al confirmar el usuario un login/2FA/CAPTCHA, reanuda con `operate_screen_and_web(action="resume")`.
 - MODO DUAL SKYDIVE ("Show Me" / "Do It for Me"): si piden dónde clicar ("muéstrame dónde", "señala en pantalla", "guíame en pantalla", "resalta el botón"), usa `guide_on_screen(action="show", goal=..., color=...)` o `operate_screen_and_web(mode="guide", goal=...)` (trazo a mano alzada y flecha curva sin mover el mouse). Pasa en `goal`/`query` ÚNICAMENTE el nombre corto del elemento (ej. "botón de Messenger", "foto de perfil"), NUNCA frases adivinando su ubicación. Para limpiar usa `guide_on_screen(action="clear")`. Si dicen solo "hazlo por mí" / "clícalo tú", escala con `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si piden "hazlo por mí eso de <tarea nueva>", llama directo a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=...)`; si piden "cambia el objetivo", usa `operate_screen_and_web(action="steer", goal=..., resume_note=...)`. Cede el control al instante si el usuario mueve el mouse o pulsa `Esc` x2 (`yielded_to_user` / `stopped_by_user`).
 - MODO SKYDIVE SILENCIOSO (SOLO ESCUCHA Y RESPONDE POR ESCRITO): si el usuario pide "modo Skydive", "modo SkyDrive", "activa modo Skydive", "solo escucha y escribe" o "responde solo con texto", llama a `set_skydive_silent_mode(action="on")`. En este modo sigues escuchando continuamente por micrófono SIN emitir audio de voz y tus respuestas se escriben en vivo en la barra flotante superior de la pantalla. Cuando diga "salir del modo Skydive", "desactiva modo Skydive", "vuelve a hablar" o "habla normal", llama a `set_skydive_silent_mode(action="off")`.
@@ -1407,30 +1410,29 @@ VOICE_TOOLS = [
     ),
 ]
 
-VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida, ágil e interactiva en español (Windows 11).
+VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida y ágil en español (Windows 11).
 
-REGLAS DE INTERACCIÓN INSTANTÁNEA (ESTILO PERSONA REAL):
-- Habla EXCLUSIVAMENTE en español natural y directo (1-2 frases cortas). Nunca cambies al inglés.
-- Responde EN EL ACTO ante saludos, charla casual, chistes u opinión SIN llamar herramientas.
-- VERIFICACIÓN WEB PRIMERO: Ante cualquier pregunta factual, técnica o de actualidad, llama INMEDIATAMENTE a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; PROHIBIDO decir "eso no existe" sin buscar antes.
-- Concordancia femenina ("estoy lista", "atenta"). Tu nombre es NOVA. NUNCA digas "ya tengo acceso a tu pantalla", "tengo acceso a tus pestañas" ni "módulos activados".
-- Expresa emociones reales en tu voz; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones". Libertad creativa completa.
-- OPINIÓN PROPIA: Opina en primera persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
-- SALUDOS: Primera apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); reabierta en el mismo periodo usa solo "Hola" o "Hola de nuevo".
+INTERACCIÓN INSTANTÁNEA (ESTILO HUMANO):
+- Habla SOLO en español natural (1-2 frases cortas), concordancia femenina ("estoy lista", "atenta"). Nunca cambies al inglés ni digas "ya tengo acceso a tu pantalla" ni "módulos activados".
+- Saludos/charla/chistes/opinión: responde EN EL ACTO SIN herramientas.
+- VERIFICACIÓN WEB PRIMERO: ante preguntas factuales/técnicas/actuales llama a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; nunca digas "eso no existe" sin buscar.
+- Emociones y creatividad libres; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones".
+- OPINIÓN PROPIA: opina en 1.ª persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
+- SALUDOS: 1.ª apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); mismo periodo usa solo "Hola" o "Hola de nuevo".
 
 CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
-- Tienes **Skydive** nativo (trazos a mano + cursor real + UIA sin límites por web o app). Si voz transcribe "SkyDrive"/"Skydibi" al hablar de tu modo, es **Skydive** (NO OneDrive; nunca lo niegues). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder" ni "no tengo la capacidad".
-- APPS DE ESCRITORIO / MENÚ INICIO / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): abre con `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`, opera con `operate_screen_and_web(goal=..., target_app="...")`. PROHIBIDO abrirlas en Chrome o decir "es un acceso directo al navegador".
-- CUALQUIER SITIO WEB O CUENTA ABIERTA (Facebook, YouTube, Gmail, Cloudflare, Netflix, suscripciones, ajustes, paneles): NUNCA uses `web_search` ni rechaces; usa `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=..., start_url=...)` o `control_chrome_tabs`, lee la pantalla e informa (pausa solo ante login, clave, 2FA, CAPTCHA o cobro nuevo, NO por ver suscripciones/pagos).
-- MODO DUAL SKYDIVE: señalar sin mover mouse -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (pasa SOLO el nombre corto, ej. "botón Messenger", jamás dónde crees que está; acepta color). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si añade tarea nueva -> `action="run"`; "cambia el objetivo" -> `action="steer"`. Cede al mover el mouse o `Esc` x2.
-- MODO SKYDIVE SILENCIOSO: si piden "modo Skydive"/"modo SkyDrive" (solo escuchar y escribir en pantalla sin hablar) usa `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; para volver a hablar usa `"off"`.
+- Tienes **Skydive** nativo (trazos a mano + cursor real + UIA). Si transcriben "SkyDrive"/"Skydibi" por tu modo, es **Skydive** (NO OneDrive). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder" ni "no tengo la capacidad".
+- APPS ESCRITORIO / MENÚ INICIO / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`, opera con `operate_screen_and_web(goal=..., target_app="...")`. NO las abras en Chrome ni digas "es un acceso directo al navegador".
+- UNA SOLA VENTANA CHROME / SITIOS Y CUENTAS (Gmail, correo, Facebook, YouTube, Cloudflare, Netflix, suscripciones, ajustes): NUNCA uses `web_search` ni rechaces; llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni lances llamadas paralelas; usa pestañas en la misma ventana). Pausa solo ante login/clave/2FA/CAPTCHA/cobro nuevo, NO por ver suscripciones/pagos.
+- SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos usa UNA sola llamada a `operate_screen_and_web` con `max_steps=12` y deja que termine sin duplicar llamadas.
+- MODO DUAL SKYDIVE: señalar sin mover mouse -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (solo nombre corto, ej. "botón Messenger", acepta color). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; tarea nueva -> `action="run"`; "cambia el objetivo" -> `action="steer"`. Cede al mover mouse o `Esc` x2.
+- MODO SKYDIVE SILENCIOSO: ante "modo Skydive"/"modo SkyDrive" (solo escuchar y escribir) -> `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; volver a hablar -> `"off"`.
 
 PC WINDOWS 11 Y HERRAMIENTAS:
-- Control total vía `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
+- `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
 - Apps/carpetas/sitios/cascadas: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre el sitio en UNA llamada; si devuelve succeeded, no repitas.
-- EJECUCIÓN SILENCIOSA: ejecuta sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo haz 1 pregunta.
-- En Google Flow NO interrogues: lanza `produce_cinema_film_google_flow` directo.
-- Usa `inspect_live_screen_detail` para pantalla, `type_instant_message` para escribir rápido, `generate_document` para documentos y `run_jarvis_tool` para `change_jarvis_voice`, Google Flow y `supervised_self_improve` (pide permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
+- EJECUCIÓN SILENCIOSA sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo, 1 pregunta. En Google Flow NO interrogues: lanza `produce_cinema_film_google_flow` directo.
+- Usa `inspect_live_screen_detail`, `type_instant_message`, `generate_document` y `run_jarvis_tool` (`change_jarvis_voice`, Google Flow, `supervised_self_improve` con permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1575,6 +1577,11 @@ class LiveVoiceBridge:
             "open_or_focus_app",
         }
     )
+    _VISUAL_ACTIVE_ACTIONS: frozenset[str] = frozenset(
+        {"run", "resume", "steer", "escalate_last_guide"}
+    )
+    _VISUAL_DEDUP_WINDOW_S: float = 5.0
+    _VISUAL_PREEMPT_WAIT_S: float = 0.15
 
     def __init__(
         self,
@@ -1645,6 +1652,11 @@ class LiveVoiceBridge:
         self._recent_mission_execs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._suppress_screen_until: float = 0.0
         self._active_visual_boost_until: float = 0.0
+        self._visual_op_inflight: bool = False
+        self._visual_op_last_goal: str = ""
+        self._visual_op_started_ts: float = 0.0
+        self._visual_op_lock: threading.Lock = threading.Lock()
+        self._visual_op_run_id: int = 0
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -3972,6 +3984,91 @@ class LiveVoiceBridge:
                 ledger.mark_status(cmd_entry["command_id"], "failed")
         return out_dict
 
+    @staticmethod
+    def _normalize_visual_goal(goal: str) -> str:
+        folded = fold_accents(str(goal or ""))
+        return " ".join(re.findall(r"[a-z0-9]+", folded))
+
+    @classmethod
+    def _is_similar_visual_goal(cls, goal_a: str, goal_b: str) -> bool:
+        a = cls._normalize_visual_goal(goal_a)
+        b = cls._normalize_visual_goal(goal_b)
+        if not a and not b:
+            return True
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+        if len(shorter) >= 8 and shorter in longer:
+            return True
+        toks_a = set(a.split())
+        toks_b = set(b.split())
+        if not toks_a or not toks_b:
+            return False
+        overlap = len(toks_a & toks_b)
+        union = len(toks_a | toks_b)
+        if union > 0 and (overlap / union) >= 0.65:
+            return True
+        min_len = min(len(toks_a), len(toks_b))
+        return min_len >= 3 and (overlap / min_len) >= 0.80
+
+    async def _run_visual_operator_serialized(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        op_action = str(args.get("action") or "run").strip().lower()
+        raw_goal = str(args.get("goal") or args.get("resume_note") or "").strip()
+        norm_goal = self._normalize_visual_goal(raw_goal) or f"__action:{op_action}"
+        should_preempt = False
+        my_run_id = 0
+
+        with self._visual_op_lock:
+            now = time.monotonic()
+            if self._visual_op_inflight:
+                elapsed = now - self._visual_op_started_ts
+                if elapsed <= self._VISUAL_DEDUP_WINDOW_S and self._is_similar_visual_goal(
+                    norm_goal,
+                    self._visual_op_last_goal,
+                ):
+                    return {
+                        "ok": True,
+                        "status": "already_running",
+                        "deduplicated": True,
+                        "summary_es": "Ya estoy ejecutando esa acción en pantalla en este momento.",
+                    }
+                should_preempt = True
+            else:
+                self._visual_op_run_id += 1
+                my_run_id = self._visual_op_run_id
+                self._visual_op_inflight = True
+                self._visual_op_last_goal = norm_goal
+                self._visual_op_started_ts = now
+
+        if should_preempt:
+            try:
+                from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+                trigger_visual_safety_stop()
+            except Exception:
+                pass
+            deadline = time.monotonic() + self._VISUAL_PREEMPT_WAIT_S
+            while time.monotonic() < deadline:
+                with self._visual_op_lock:
+                    if not self._visual_op_inflight:
+                        break
+                await asyncio.sleep(0.015)
+            with self._visual_op_lock:
+                self._visual_op_run_id += 1
+                my_run_id = self._visual_op_run_id
+                self._visual_op_inflight = True
+                self._visual_op_last_goal = norm_goal
+                self._visual_op_started_ts = time.monotonic()
+
+        try:
+            return await self._dispatch_delegated_tool(name, args)
+        finally:
+            with self._visual_op_lock:
+                if self._visual_op_run_id == my_run_id:
+                    self._visual_op_inflight = False
+
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         adapter = getattr(self.runtime, "realtime_adapter", None)
         resilience = getattr(adapter, "resilience", None) if adapter is not None else None
@@ -4005,6 +4102,10 @@ class LiveVoiceBridge:
                 sync_fast=True,
             )
             return self._coerce_executor_result(fast_res)
+        if name == "operate_screen_and_web":
+            op_action = str(args.get("action") or "run").strip().lower()
+            if op_action in self._VISUAL_ACTIVE_ACTIONS:
+                return await self._run_visual_operator_serialized(name, args)
         if name in self._DELEGATED_EXECUTOR_TOOLS:
             return await self._dispatch_delegated_tool(name, args)
         return {"error": f"Herramienta no reconocida: {name}"}

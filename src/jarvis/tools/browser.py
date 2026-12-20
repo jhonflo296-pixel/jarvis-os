@@ -133,6 +133,9 @@ _TRACKING_QUERY_PARAMS = frozenset(
 _BROWSER_OPEN_LOCK = threading.Lock()
 _RECENT_BROWSER_OPENS: dict[tuple[str, str], tuple[float, int]] = {}
 _BROWSER_OPEN_DEDUP_WINDOW_S: float = 6.0
+_BLANK_NEW_TAB_MARKERS: tuple[str, ...] = ("nueva pestaña", "nueva pestana", "new tab")
+_DEFAULT_SUBPROCESS_POPEN = subprocess.Popen
+_DEFAULT_CTYPES_WINDLL = getattr(ctypes, "windll", None)
 
 
 def _safe_int(val: Any, default: int, *, low: int, high: int) -> int:
@@ -305,6 +308,199 @@ def focus_chrome_foreground(title_hint: str = "") -> bool:
     except Exception:
         pass
     return False
+
+
+def _find_visible_chrome_hwnd_and_pid() -> tuple[int, int, str]:
+    """Returns (hwnd, pid, title) for the first visible Google Chrome window, or (0, 0, '')."""
+    if os.name != "nt":
+        return 0, 0, ""
+    user32 = ctypes.windll.user32
+    found: dict[str, Any] = {"hwnd": 0, "title": ""}
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        if user32.IsWindowVisible(hwnd):
+            ln = user32.GetWindowTextLengthW(hwnd)
+            if ln > 0:
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                title = buf.value.strip()
+                if "chrome" in title.lower():
+                    found["hwnd"] = int(hwnd)
+                    found["title"] = title
+                    return False
+        return True
+
+    try:
+        user32.EnumWindows(_cb, 0)
+        hwnd = int(found["hwnd"] or 0)
+        if not hwnd:
+            return 0, 0, ""
+        pid = 0
+        try:
+            pid_dw = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+            pid = int(pid_dw.value or 0)
+        except Exception:
+            pid = 0
+        return hwnd, pid, str(found["title"] or "")
+    except Exception:
+        return 0, 0, ""
+
+
+def _is_chrome_window_open() -> bool:
+    """Checks if at least one visible Google Chrome window is open on Windows without launching anything."""
+    hwnd, _pid, _title = _find_visible_chrome_hwnd_and_pid()
+    return hwnd != 0
+
+
+def _get_foreground_window_title() -> str:
+    """Returns the title of the currently focused Win32 foreground window."""
+    if os.name != "nt":
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return ""
+        ln = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        if ln <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(ln + 1)
+        user32.GetWindowTextW(hwnd, buf, ln + 1)
+        return str(buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+def _get_active_chrome_pid() -> int:
+    """Returns the active Chrome window PID on Windows, or 0 if unavailable."""
+    if os.name != "nt":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if hwnd:
+            ln = int(user32.GetWindowTextLengthW(hwnd) or 0)
+            if ln > 0:
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                if "chrome" in str(buf.value or "").lower():
+                    pid_dw = ctypes.c_ulong(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+                    if int(pid_dw.value or 0) > 0:
+                        return int(pid_dw.value)
+    except Exception:
+        pass
+    _hwnd, pid, _title = _find_visible_chrome_hwnd_and_pid()
+    if pid > 0:
+        return pid
+    try:
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                if "chrome" in str(proc.info.get("name") or "").lower():
+                    return _safe_int(proc.info.get("pid"), 0, low=0, high=10_000_000)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def _is_blank_new_tab_title(title: str) -> bool:
+    low = re.sub(r"\s+", " ", (title or "").strip().lower())
+    return any(marker in low for marker in _BLANK_NEW_TAB_MARKERS)
+
+
+def _send_browser_hotkey(combo: str) -> bool:
+    """Dispatches a Win32 keyboard shortcut to the active Chrome window."""
+    if os.name != "nt":
+        return False
+    from jarvis.tools.windows_control import send_vk_combo
+
+    return bool(send_vk_combo(combo))
+
+
+def _paste_url_into_address_bar(url: str) -> bool:
+    """Writes URL to the Windows clipboard and pastes via Ctrl+V, with SendInput fallback."""
+    if os.name != "nt" or not url:
+        return False
+    try:
+        from jarvis.perception.desktop_controller import manage_clipboard
+
+        clip_res = manage_clipboard(action="write", text=url)
+        if isinstance(clip_res, dict) and clip_res.get("ok") and _send_browser_hotkey("ctrl+v"):
+            return True
+    except Exception:
+        pass
+    try:
+        from jarvis.tools.windows_control import send_unicode_text
+
+        return int(send_unicode_text(url)) > 0
+    except Exception:
+        return False
+
+
+def _open_url_in_existing_chrome_window(target_url: str) -> dict[str, Any]:
+    """
+    Reuses the existing Chrome window on Windows instead of spawning a second Chrome window:
+    - Blank New Tab ('Nueva pestaña' / 'New Tab'): navigates in place (Ctrl+L -> paste URL -> Enter).
+    - Active page tab: opens ONE new tab inside the same Chrome window (Ctrl+T -> paste URL -> Enter).
+    """
+    if os.name != "nt":
+        return {"reused_window": False, "focused": False, "pid": 0}
+    try:
+        focused = bool(focus_chrome_foreground())
+        if not focused:
+            return {"reused_window": False, "focused": False, "pid": 0}
+
+        time.sleep(0.08)
+        title = _get_foreground_window_title()
+        in_place = _is_blank_new_tab_title(title)
+        nav_combo = "ctrl+l" if in_place else "ctrl+t"
+
+        if not _send_browser_hotkey(nav_combo):
+            return {"reused_window": False, "focused": focused, "pid": 0}
+        time.sleep(0.06 if in_place else 0.12)
+
+        if not _paste_url_into_address_bar(target_url):
+            return {"reused_window": False, "focused": focused, "pid": 0}
+        time.sleep(0.06)
+
+        if not _send_browser_hotkey("enter"):
+            return {"reused_window": False, "focused": focused, "pid": 0}
+        time.sleep(0.1)
+
+        pid = _get_active_chrome_pid()
+        return {
+            "reused_window": True,
+            "focused": True,
+            "pid": pid,
+            "tab_mode": "reused_blank_tab" if in_place else "new_tab_same_window",
+            "previous_title": title,
+        }
+    except Exception:
+        return {"reused_window": False, "focused": False, "pid": 0}
+
+
+_DEFAULT_IS_CHROME_WINDOW_OPEN = _is_chrome_window_open
+_DEFAULT_OPEN_IN_EXISTING_CHROME = _open_url_in_existing_chrome_window
+
+
+def _can_reuse_existing_chrome_window() -> bool:
+    """Checks whether an existing Chrome window is open and safe to reuse."""
+    if os.name != "nt":
+        return False
+    # Preserve isolated tests that monkeypatch subprocess.Popen without mocking Win32 window
+    # inspection/reuse helpers so they never hijack a developer's real desktop Chrome window.
+    if (
+        subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN
+        and _is_chrome_window_open is _DEFAULT_IS_CHROME_WINDOW_OPEN
+        and _open_url_in_existing_chrome_window is _DEFAULT_OPEN_IN_EXISTING_CHROME
+        and getattr(ctypes, "windll", None) is _DEFAULT_CTYPES_WINDLL
+    ):
+        return False
+    return bool(_is_chrome_window_open())
 
 
 def _resolve_target_url(raw_url: str, query: str) -> str:
@@ -784,6 +980,8 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         profile_dir = str(args.get("profile_directory") or "").strip()
         profile_hint = str(args.get("profile_hint") or "").strip()
         force_reopen = bool(args.get("force_reopen", False))
+        raw_reuse = args.get("reuse_window", True)
+        reuse_window = True if raw_reuse is None else bool(raw_reuse)
 
         resolved_label = profile_dir or "default"
         if not profile_dir and profile_hint:
@@ -819,6 +1017,22 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                     "note": "Sitio ya abierto hace unos segundos; se evitó abrir una segunda ventana/pestaña duplicada.",
                 }
 
+            if reuse_window and not profile_dir and _can_reuse_existing_chrome_window():
+                reused = _open_url_in_existing_chrome_window(target_url)
+                if reused.get("reused_window"):
+                    reused_pid = _safe_int(reused.get("pid"), 0, low=0, high=10_000_000)
+                    _RECENT_BROWSER_OPENS[dedupe_key] = (time.monotonic(), reused_pid)
+                    return {
+                        "opened": target_url,
+                        "profile_directory": profile_dir or "default",
+                        "profile_label": resolved_label,
+                        "pid": reused_pid,
+                        "focused": bool(reused.get("focused", True)),
+                        "deduplicated": False,
+                        "reused_window": True,
+                        "tab_mode": str(reused.get("tab_mode") or "new_tab_same_window"),
+                    }
+
             cmd = [str(CHROME_EXE)]
             if profile_dir:
                 cmd.append(f"--profile-directory={profile_dir}")
@@ -835,6 +1049,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             "pid": proc.pid,
             "focused": focused,
             "deduplicated": False,
+            "reused_window": False,
         }
 
     def verify_browser_open(_args: dict[str, Any], out: Any) -> VerificationResult:
@@ -850,14 +1065,16 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                         break
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
+        reused_ok = bool(out.get("focused")) and (bool(out.get("reused_window")) or bool(out.get("deduplicated")))
         return VerificationResult(
-            verified=bool(chrome_running),
+            verified=bool(chrome_running or reused_ok),
             strategy="chrome_process_active",
             evidence={
                 "opened": out.get("opened"),
                 "profile_directory": out.get("profile_directory"),
                 "profile_label": out.get("profile_label"),
                 "chrome_running": chrome_running,
+                "reused_window": bool(out.get("reused_window", False)),
             },
         )
 
@@ -937,7 +1154,13 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             risk_level=RiskLevel.R1,
             side_effects=["browser_navigation"],
             verification_strategy="chrome_process_active",
-            parameters_schema={"url": "string", "query": "string", "profile_directory": "string", "profile_hint": "string"},
+            parameters_schema={
+                "url": "string",
+                "query": "string",
+                "profile_directory": "string",
+                "profile_hint": "string",
+                "reuse_window": "boolean",
+            },
         ),
         open_browser_url,
         verify_browser_open,

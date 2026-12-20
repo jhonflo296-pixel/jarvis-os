@@ -460,21 +460,33 @@ _VISUAL_RESUME_RE = re.compile(
     r"ya\s+(?:resolvi|complete)\s+el\s+captcha|continua\s+con\s+la\s+tarea|"
     r"continua\s+la\s+tarea|sigue\s+con\s+la\s+tarea|continua\s+enlazando|continua\s+registrandote)\b"
 )
+_VISUAL_SCROLL_RE = re.compile(
+    r"\b(?:desliza\w*|desplaza\w*|haz\s+scroll|hacer\s+scroll|scrollea\w*|scroll\s+(?:hacia\s+)?(?:arriba|abajo|en\b)|"
+    r"baja\s+(?:la\s+lista|la\s+pagina|mas\s+abajo|hacia\s+abajo)|"
+    r"sube\s+(?:la\s+lista|la\s+pagina|mas\s+arriba|hacia\s+arriba))\b"
+)
 _VISUAL_WEB_AUTO_RE = re.compile(
     r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
     r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
     r"automatiza\w*\s+en|usa\s+(?:tu|el)\s+(?:propio\s+)?cursor(?:\s+(?:para|en|dentro\s+de|sobre))\b|"
-    r"(?:mira|revisa|verifica|checa|comprueba|consulta)\s+(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+|qu[eé]\s+)"
-    r"(?:suscripci[oó]n\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|pedidos?|plan(?:es)?|membres[ií]a\w*|"
+    r"desliza\w*|desplaza\w*|haz\s+scroll|hacer\s+scroll|scrollea\w*|scroll\s+(?:hacia\s+)?(?:arriba|abajo|en\b)|"
+    r"baja\s+la\s+lista|sube\s+la\s+lista|"
+    r"(?:mira|mirar|revisa|revisar|verifica|verificar|checa|checar|comprueba|comprobar|consulta|consultar|cuenta|contar)\s+"
+    r"(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|"
+    r"cuant[ao]s?\s+|las?\s+|los?\s+|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+|qu[eé]\s+)"
+    r"(?:suscripci[oó]n\w*|correo\w*|bandeja\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|"
+    r"pedidos?|plan(?:es)?|membres[ií]a\w*|elementos?|mensajes?|"
     r"portal|panel|facebook|youtube|instagram|gmail|netflix|amazon|cloudflare|spotify|discord|mercadolibre|pagina|sitio))"
 )
 _PORTAL_INSPECT_RE = re.compile(
-    r"\b(?:mira|revisa|verifica|checa|comprueba|consulta|ver)\s+(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|qu[eé]\s+|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+)"
-    r"(?:suscripci[oó]n\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|pedidos?|plan(?:es)?|membres[ií]a\w*)",
+    r"\b(?:mira|mirar|revisa|revisar|verifica|verificar|checa|checar|comprueba|comprobar|consulta|consultar|ver|cuenta|contar)\s+"
+    r"(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|"
+    r"cuant[ao]s?\s+|las?\s+|los?\s+|qu[eé]\s+|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+)"
+    r"(?:suscripci[oó]n\w*|correo\w*|bandeja\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|pedidos?|plan(?:es)?|membres[ií]a\w*|elementos?)",
     flags=re.IGNORECASE,
 )
 _PORTAL_TITLE_HINT_RE = re.compile(
-    r"\b(facebook|youtube|instagram|messenger|whatsapp|gmail|netflix|amazon|cloudflare|yunamo|spotify|discord|mercadolibre|vercel|github|paypal|stripe)\b",
+    r"\b(facebook|youtube|instagram|messenger|whatsapp|gmail|correo|netflix|amazon|cloudflare|yunamo|spotify|discord|mercadolibre|vercel|github|paypal|stripe)\b",
     flags=re.IGNORECASE,
 )
 _EXPLICIT_OPEN_SITE_VERB_RE = re.compile(r"\b(?:abre|abrir|ve\s+a|navega\s+a)\b", flags=re.IGNORECASE)
@@ -525,7 +537,8 @@ _VISUAL_CLICK_TARGET_RE = re.compile(
 )
 _VISUAL_EXCLUDE_RE = re.compile(
     r"\b(?:busca\s+en\s+(?:la\s+)?(?:web|internet)|buscar\s+en\s+(?:la\s+)?(?:web|internet)|"
-    r"investiga\s+en\s+(?:la\s+)?(?:web|internet)|verifica\s+en\s+internet|averigua\s+en\s+internet|"
+    r"investiga\s+en\s+(?:la\s+)?(?:web|internet)|revisa\s+en\s+(?:la\s+)?(?:web|internet)|"
+    r"verifica\s+en\s+internet|averigua\s+en\s+internet|"
     r"monografia|articulo|ensayo|tesis|en\s+(?:pdf|word|docx|txt)|genera\s+un\s+informe|"
     r"borra|borrar|elimina|eliminar|cambia\s+(?:el\s+)?grafico|"
     r"cambia\s+de\s+pestana|otra\s+pestana|siguiente\s+pestana|pestana\s+anterior|"
@@ -631,6 +644,10 @@ class LocalHeuristicPlannerProvider:
         ("whatsapp", "https://web.whatsapp.com"),
         ("messenger", "https://www.messenger.com"),
         ("gmail", "https://mail.google.com"),
+        ("mi correo", "https://mail.google.com"),
+        ("el correo", "https://mail.google.com"),
+        ("correo electronico", "https://mail.google.com"),
+        ("correo electrónico", "https://mail.google.com"),
         ("chatgpt", "https://chatgpt.com"),
         ("github", "https://github.com"),
         ("twitter", "https://x.com/messages"),
@@ -961,6 +978,71 @@ class LocalHeuristicPlannerProvider:
             parts.append((tail, next_is_seq))
         return parts[:6] if parts else ([(clean, False)] if clean else [])
 
+    @staticmethod
+    def _merge_browser_and_visual_cascade(
+        all_steps: list[dict[str, Any]],
+        full_goal: str = "",
+    ) -> list[dict[str, Any]]:
+        """Collapses an `open_browser_url` followed by a web `operate_screen_and_web(action='run')` into one single step."""
+        if len(all_steps) < 2:
+            return all_steps
+        dropped_ids: set[str] = set()
+        merged_out: list[dict[str, Any]] = []
+        idx = 0
+        while idx < len(all_steps):
+            st = all_steps[idx]
+            if (
+                idx + 1 < len(all_steps)
+                and st.get("tool_name") == "open_browser_url"
+                and all_steps[idx + 1].get("tool_name") == "operate_screen_and_web"
+            ):
+                nxt = all_steps[idx + 1]
+                nxt_args = dict(nxt.get("arguments") or {})
+                nxt_action = str(nxt_args.get("action") or "run").strip().lower()
+                nxt_target_app = str(nxt_args.get("target_app") or "").strip()
+                if nxt_action == "run" and not nxt_target_app:
+                    open_id = str(st.get("step_id") or "")
+                    open_args = st.get("arguments") or {}
+                    open_url = str(open_args.get("url") or "").strip()
+                    open_prof = str(open_args.get("profile_hint") or "").strip()
+                    is_bare_google = open_url.lower() in (
+                        "",
+                        "https://www.google.com",
+                        "https://www.google.com/",
+                    )
+                    nxt_args["action"] = "run"
+                    nxt_args["mode"] = "act"
+                    nxt_args["speed"] = "turbo"
+                    nxt_args["max_steps"] = max(12, int(nxt_args.get("max_steps") or 12))
+                    if full_goal.strip():
+                        nxt_args["goal"] = full_goal.strip()
+                    if not is_bare_google and not str(nxt_args.get("start_url") or "").strip():
+                        nxt_args["start_url"] = open_url
+                        nxt_args.pop("focus_browser", None)
+                        nxt_args.pop("browser_title_hint", None)
+                    elif is_bare_google and not str(nxt_args.get("start_url") or "").strip():
+                        nxt_args["focus_browser"] = True
+                    if open_prof and not str(nxt_args.get("profile_hint") or "").strip():
+                        nxt_args["profile_hint"] = open_prof
+
+                    combined = dict(nxt)
+                    combined["arguments"] = nxt_args
+                    open_deps = [str(d) for d in (st.get("depends_on") or []) if str(d) != open_id]
+                    nxt_deps = [str(d) for d in (nxt.get("depends_on") or []) if str(d) != open_id]
+                    combined["depends_on"] = list(dict.fromkeys([*open_deps, *nxt_deps]))
+                    dropped_ids.add(open_id)
+                    merged_out.append(combined)
+                    idx += 2
+                    continue
+            merged_out.append(dict(st))
+            idx += 1
+
+        if dropped_ids:
+            for sc in merged_out:
+                if sc.get("depends_on"):
+                    sc["depends_on"] = [d for d in sc["depends_on"] if d not in dropped_ids]
+        return merged_out
+
     def _plan_clauses(self, goal_text: str) -> tuple[list[dict[str, Any]], bool]:
         clauses = self._split_compound_clauses(goal_text)
         if len(clauses) <= 1:
@@ -987,6 +1069,7 @@ class LocalHeuristicPlannerProvider:
             all_steps.extend(remapped)
             last_step_ids = [s["step_id"] for s in remapped]
         merged = self._merge_browser_cascade(all_steps)
+        merged = self._merge_browser_and_visual_cascade(merged, full_goal=goal_text)
         return merged, complete and len(merged) > 0
 
     def try_fast_plan(self, goal_text: str, registry: Any) -> list[dict[str, Any]] | None:
@@ -2143,11 +2226,13 @@ class LocalHeuristicPlannerProvider:
             ):
                 target_app = cand_app
 
+        is_scroll_cmd = bool(_VISUAL_SCROLL_RE.search(f_unq_no_neg))
+        is_portal_inspect = bool(_PORTAL_INSPECT_RE.search(f_unq_no_neg))
         is_in_session_inspect = (
             not target_app
             and not has_explicit_url
             and not _EXPLICIT_OPEN_SITE_VERB_RE.search(f_unq_no_neg)
-            and bool(_PORTAL_INSPECT_RE.search(f_unq_no_neg))
+            and is_portal_inspect
         )
         web_targets = [] if (target_app or is_in_session_inspect) else self._extract_web_targets(goal_text)
         prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
@@ -2155,9 +2240,11 @@ class LocalHeuristicPlannerProvider:
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
-            if from_task_escalation or is_in_session_inspect:
+            if from_task_escalation or is_in_session_inspect or is_scroll_cmd or is_portal_inspect:
                 op_args["mode"] = "act"
                 op_args["speed"] = "turbo"
+            if is_scroll_cmd or is_portal_inspect or is_in_session_inspect:
+                op_args["max_steps"] = 12
             if target_app:
                 op_args["target_app"] = target_app
             elif first_url:

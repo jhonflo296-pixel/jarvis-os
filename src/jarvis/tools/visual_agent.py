@@ -34,6 +34,8 @@ from jarvis.tools.windows_control import (
     _focus_hwnd_win32,
     _resolve_installed_app_launch_target,
     perform_click_at,
+    perform_drag_drop,
+    send_mouse_wheel,
     send_unicode_text,
     send_vk_combo,
     smooth_move_cursor,
@@ -47,6 +49,22 @@ _VISION_HTTP = httpx.Client(
 
 _VISUAL_SESSION_LOCK = threading.Lock()
 _VISUAL_SAFETY_STOP_EVENT = threading.Event()
+_VISUAL_OP_GEN_LOCK = threading.Lock()
+_VISUAL_OP_GEN = 0
+
+
+def _claim_visual_op_generation() -> int:
+    """Increments and returns the active visual operator generation for single-flight preemption."""
+    global _VISUAL_OP_GEN
+    with _VISUAL_OP_GEN_LOCK:
+        _VISUAL_OP_GEN += 1
+        return _VISUAL_OP_GEN
+
+
+def _is_visual_op_superseded(my_gen: int) -> bool:
+    """Returns True when a newer visual operator run has preempted my_gen."""
+    with _VISUAL_OP_GEN_LOCK:
+        return my_gen != _VISUAL_OP_GEN
 
 _SPEED_WAIT_S: dict[str, float] = {
     "turbo": 0.08,
@@ -225,24 +243,23 @@ def _snapshot_foreground_uia_controls(
     height: int,
     *,
     max_elements: int = 28,
-    timeout_s: float = 0.9,
+    timeout_s: float = 0.45,
 ) -> list[dict[str, Any]]:
-    """Fast bounded Windows UI Automation snapshot of visible interactive controls in the foreground window."""
+    """Fast bounded Windows UI Automation snapshot (zero C# compilation) of visible interactive controls."""
     if os.name != "nt" or width <= 0 or height <= 0:
+        return []
+    try:
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        hwnd = 0
+    if hwnd <= 0:
         return []
     limit = max(4, min(60, int(max_elements)))
     ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WinFgUia {{
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-}}
-"@
-$hwnd = [WinFgUia]::GetForegroundWindow()
+$hwnd = [IntPtr]::new([int64]{hwnd})
 if ($hwnd -eq [IntPtr]::Zero) {{ '[]'; exit 0 }}
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 if ($null -eq $root) {{ '[]'; exit 0 }}
@@ -284,7 +301,7 @@ $out | ConvertTo-Json -Compress
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(0.4, float(timeout_s)),
+            timeout=max(0.25, float(timeout_s)),
             creationflags=0x08000000,
         )
         raw = (proc.stdout or "").strip()
@@ -884,8 +901,52 @@ def _focus_any_browser_or_previous_window(
     return {"ok": False, "mode": "no_target_window", "focused": False}
 
 
+_BLANK_TAB_TITLE_MARKERS: tuple[str, ...] = (
+    "nueva pestaña",
+    "nueva pestana",
+    "new tab",
+    "about:blank",
+    "chrome://newtab",
+)
+_HOST_TITLE_ALIASES: dict[str, tuple[str, ...]] = {
+    "mail.google.com": ("gmail", "mail.google.com"),
+    "web.whatsapp.com": ("whatsapp",),
+    "web.telegram.org": ("telegram",),
+    "dash.cloudflare.com": ("cloudflare",),
+    "console.firebase.google.com": ("firebase",),
+    "open.spotify.com": ("spotify",),
+}
+
+
+def _title_matches_target_url(window_title: str, target_url: str) -> bool:
+    """Returns True if an active Chrome window title already reflects the target URL's host/service."""
+    tl = (window_title or "").strip().lower()
+    if not tl or "chrome" not in tl:
+        return False
+    parsed = urllib.parse.urlparse(target_url)
+    host = (parsed.netloc or "").lower().split(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    if host in tl:
+        return True
+    if host in _HOST_TITLE_ALIASES:
+        return any(tok in tl for tok in _HOST_TITLE_ALIASES[host])
+    parts = [
+        p
+        for p in host.split(".")
+        if p and p not in ("com", "org", "net", "io", "ai", "co", "app", "dev", "www", "web", "mail")
+    ]
+    if parts:
+        root_tok = max(parts, key=len)
+        if len(root_tok) >= 4 and root_tok in tl:
+            return True
+    return False
+
+
 def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 1.2, dry_run: bool = False) -> dict[str, Any]:
-    """Validates http/https URL, opens it in Chrome with optional profile, and focuses foreground."""
+    """Validates http/https URL, reuses ONE existing Chrome window via tab/Ctrl+L when possible, or launches Chrome."""
     target_url = _validate_http_url(url, context="el operador visual")
 
     profile_dir = ""
@@ -903,6 +964,46 @@ def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 
             "dry_run": True,
         }
 
+    if not profile_dir and os.name == "nt":
+        focused_existing = focus_chrome_foreground()
+        if focused_existing:
+            time.sleep(0.12)
+            fg_title = get_foreground_window_title()
+            fg_low = (fg_title or "").strip().lower()
+            parsed = urllib.parse.urlparse(target_url)
+            is_root_url = (parsed.path in ("", "/")) and not parsed.query and not parsed.fragment
+            if is_root_url and _title_matches_target_url(fg_title, target_url):
+                return {
+                    "opened": target_url,
+                    "profile_directory": "default",
+                    "profile_label": profile_label,
+                    "reused_window": True,
+                    "already_open": True,
+                    "focused": True,
+                    "window_title": fg_title,
+                }
+            is_blank_tab = any(m in fg_low for m in _BLANK_TAB_TITLE_MARKERS)
+            if is_blank_tab:
+                send_vk_combo("ctrl+l")
+                time.sleep(0.08)
+            else:
+                send_vk_combo("ctrl+t")
+                time.sleep(0.10)
+            _paste_or_type_text(target_url, replace_text=False, prefer_paste=True)
+            time.sleep(0.08)
+            send_vk_combo("enter")
+            time.sleep(min(0.65, max(0.2, float(wait_s))))
+            return {
+                "opened": target_url,
+                "profile_directory": "default",
+                "profile_label": profile_label,
+                "reused_window": True,
+                "already_open": False,
+                "reused_blank_tab": is_blank_tab,
+                "focused": True,
+                "window_title": get_foreground_window_title() or fg_title,
+            }
+
     if not CHROME_EXE.exists():
         raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
     cmd = [str(CHROME_EXE)]
@@ -917,6 +1018,7 @@ def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 
         "opened": target_url,
         "profile_directory": profile_dir or "default",
         "profile_label": profile_label,
+        "reused_window": False,
         "pid": proc.pid,
         "focused": focused,
     }
@@ -990,18 +1092,30 @@ _VALID_OPERATOR_STATUSES = frozenset({"continue", "completed", "awaiting_user_in
 _VALID_BLOCKER_TYPES = frozenset(
     {"none", "login_required", "credentials_required", "captcha_required", "2fa_required", "payment_required"}
 )
-_OPERATOR_ACTION_ALIASES = {"scroll": "scroll_down", "paste": "paste_text", "type": "type_text"}
+_OPERATOR_ACTION_ALIASES = {
+    "scroll": "scroll_down",
+    "paste": "paste_text",
+    "type": "type_text",
+    "pagedown": "page_down",
+    "pageup": "page_up",
+    "move": "hover",
+}
 _VALID_OPERATOR_ACTIONS = frozenset(
     {
         "click",
         "double_click",
         "right_click",
+        "hover",
         "drag_drop",
         "type_text",
         "paste_text",
         "hotkey",
         "scroll_down",
         "scroll_up",
+        "scroll_left",
+        "scroll_right",
+        "page_down",
+        "page_up",
         "open_url",
         "open_app",
         "navigate_tab",
@@ -1061,6 +1175,16 @@ def parse_visual_operator_step(raw_text: str | dict[str, Any], width: int, heigh
     end_scaled = _scale_norm_coords(data.get("end_x_norm"), data.get("end_y_norm"), width, height)
     end_xn, end_yn, end_px, end_py = end_scaled if end_scaled is not None else (None, None, None, None)
 
+    try:
+        raw_scroll = int(data.get("scroll_amount") or 600)
+    except (TypeError, ValueError):
+        raw_scroll = 600
+    scroll_amount = max(120, min(2400, abs(raw_scroll)))
+    try:
+        wait_seconds = min(5.0, max(0.2, float(data.get("wait_seconds") or 1.0)))
+    except (TypeError, ValueError):
+        wait_seconds = 1.0
+
     return {
         "ok": True,
         "status": status,
@@ -1085,8 +1209,8 @@ def parse_visual_operator_step(raw_text: str | dict[str, Any], width: int, heigh
         "hotkey": str(data.get("hotkey") or "").strip(),
         "url": str(data.get("url") or "").strip(),
         "app_name": str(data.get("app_name") or data.get("target_app") or "").strip(),
-        "scroll_amount": int(data.get("scroll_amount") or 420),
-        "wait_seconds": min(5.0, max(0.2, float(data.get("wait_seconds") or 1.0))),
+        "scroll_amount": scroll_amount,
+        "wait_seconds": wait_seconds,
     }
 
 
@@ -1149,7 +1273,7 @@ def decide_next_visual_step(
     window_title: str = "",
     target_app: str = "",
     step_index: int = 1,
-    max_steps: int = 10,
+    max_steps: int = 12,
     history: list[dict[str, Any]] | None = None,
     resume_note: str = "",
     uia_controls: list[dict[str, Any]] | None = None,
@@ -1172,10 +1296,12 @@ def decide_next_visual_step(
         }
 
     recent_lines = []
-    for item in (history or [])[-6:]:
+    for item in (history or [])[-8:]:
+        th = str(item.get("thought") or "").strip()[:120]
+        th_part = f" | nota='{th}'" if th else ""
         recent_lines.append(
             f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or item.get('app_name') or ''} "
-            f"(cambio_pantalla={item.get('screen_changed')})"
+            f"(cambio_pantalla={item.get('screen_changed')}){th_part}"
         )
     history_block = "\n".join(recent_lines) if recent_lines else "(ningún paso previo todavía)"
     resume_block = f"\nNota reciente del usuario tras pausa: {resume_note}" if resume_note else ""
@@ -1192,20 +1318,21 @@ def decide_next_visual_step(
         f"Historial reciente:\n{history_block}\n"
         f"{uia_block}\n"
         "REGLAS ESTRICTAS:\n"
-        "1. Ejecuta un único paso atómico preciso en pantalla (click, double_click, right_click, drag_drop, type_text, paste_text, hotkey, scroll_down, scroll_up, open_url, open_app, navigate_tab, switch_tab, wait, done).\n"
+        "1. Ejecuta un único paso atómico preciso en pantalla (click, double_click, right_click, hover, drag_drop, type_text, paste_text, hotkey, scroll_down, scroll_up, scroll_left, scroll_right, page_down, page_up, open_url, open_app, navigate_tab, switch_tab, wait, done).\n"
         "2. Coordenadas normalizadas (x_norm, y_norm) entre 0 y 1000 en el centro exacto del botón, enlace o campo visible (usa los controles UIA como apoyo cuando coincidan). Para drag_drop incluye también end_x_norm y end_y_norm.\n"
-        "3. ESTÁS AUTORIZADO a navegar, hacer clic, desplazarte, abrir menús y leer datos dentro de CUALQUIER sitio web, portal, configuración, perfil, historial, panel o aplicación de escritorio donde el usuario ya tenga sesión abierta (sin restricción de sitio: redes sociales, correo, streaming, nube, SaaS, paneles, bancos/pagos en modo lectura). NO te detengas ni pidas permiso solo porque un menú se llame 'Pagos', 'Facturación', 'Suscripciones' o 'Cuenta' si el objetivo es VER, REVISAR o CONSULTAR esa información: entra, léela y devuélvela detallada en `thought` con `status='completed'` y `action='done'`.\n"
-        "4. PAUSA con `status='awaiting_user_input'` ÚNICAMENTE si aparece un muro real de inicio de sesión (`login_required`), campo de contraseña/clave/tarjeta/CVV (`credentials_required`), código 2FA/OTP (`2fa_required`), CAPTCHA/Turnstile (`captcha_required`), o un botón final de COMPRA/COBRO/PAGO NUEVO que mueva dinero (`payment_required`). NUNCA adivines ni evadas esos bloqueos.\n"
-        "5. Si el sitio pedido por el usuario no está visible todavía en la pantalla actual, ábrelo directo con `action='open_url'` o `action='navigate_tab'`. Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa `action='open_app'` con `app_name`.\n"
-        "6. Cuando el objetivo ya esté cumplido o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
+        "3. SCROLL Y CONTEO EN LISTAS: Cuando uses `scroll_down`, `scroll_up`, `scroll_left` o `scroll_right`, proporciona SIEMPRE `(x_norm, y_norm)` DENTRO del contenedor/lista desplazable (nunca en encabezados ni márgenes vacíos), y usa `scroll_amount` entre 600 y 960 (o `action='page_down'`/`'page_up'`) para recorrer rápido. Cuando cuentes elementos en una lista larga, lleva el conteo acumulado y el último elemento visto en `thought` en cada paso consultando el historial (`history`) para no duplicar.\n"
+        "4. ESTÁS AUTORIZADO a navegar, hacer clic, desplazarte, abrir menús y leer datos dentro de CUALQUIER sitio web, portal, configuración, perfil, historial, panel o aplicación de escritorio donde el usuario ya tenga sesión abierta (sin restricción de sitio: redes sociales, correo, streaming, nube, SaaS, paneles, bancos/pagos en modo lectura). NO te detengas ni pidas permiso solo porque un menú se llame 'Pagos', 'Facturación', 'Suscripciones' o 'Cuenta' si el objetivo es VER, REVISAR o CONSULTAR esa información: entra, léela y devuélvela detallada en `thought` con `status='completed'` y `action='done'`.\n"
+        "5. PAUSA con `status='awaiting_user_input'` ÚNICAMENTE si aparece un muro real de inicio de sesión (`login_required`), campo de contraseña/clave/tarjeta/CVV (`credentials_required`), código 2FA/OTP (`2fa_required`), CAPTCHA/Turnstile (`captcha_required`), o un botón final de COMPRA/COBRO/PAGO NUEVO que mueva dinero (`payment_required`). NUNCA adivines ni evadas esos bloqueos.\n"
+        "6. UNA SOLA VENTANA: Si el sitio pedido no está visible todavía, prefiere `action='navigate_tab'` o `action='open_url'` (pestañas dentro de la misma ventana de Chrome, nunca ventanas extra). Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa `action='open_app'` con `app_name`.\n"
+        "7. Cuando el objetivo ya esté cumplido o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
         '{"status": "continue|completed|awaiting_user_input|failed", '
         '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required", '
         '"user_action_prompt": "", "thought": "observación breve en español", '
         '"element_label": "etiqueta del control", '
-        '"action": "click|double_click|right_click|drag_drop|type_text|paste_text|hotkey|scroll_down|scroll_up|open_url|open_app|navigate_tab|switch_tab|wait|done", '
+        '"action": "click|double_click|right_click|hover|drag_drop|type_text|paste_text|hotkey|scroll_down|scroll_up|scroll_left|scroll_right|page_down|page_up|open_url|open_app|navigate_tab|switch_tab|wait|done", '
         '"x_norm": 0..1000, "y_norm": 0..1000, "end_x_norm": 0..1000, "end_y_norm": 0..1000, "text": "", "replace_text": false, "press_enter": false, '
-        '"hotkey": "", "url": "", "app_name": "", "scroll_amount": 420, "wait_seconds": 1.0}'
+        '"hotkey": "", "url": "", "app_name": "", "scroll_amount": 600, "wait_seconds": 1.0}'
     )
 
     b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes, max_w=1280, max_h=720, quality=72)).decode("ascii")
@@ -1851,7 +1978,7 @@ def register_visual_agent_tools(
         *,
         dry_run: bool,
         profile_hint: str,
-        default_delta: int = 420,
+        default_delta: int = 600,
     ) -> tuple[int, int] | None:
         action = str(step.get("action") or "click")
         px = step.get("px")
@@ -1913,25 +2040,14 @@ def register_visual_agent_tools(
                     return (int(end_px), int(end_py))
                 return (int(px), int(py)) if has_xy else None
             if has_xy and has_end_xy:
-                smooth_move_cursor(int(px), int(py), event_bus=event_bus, label=label or "Arrastrar", steps=8, duration_s=0.08)
-                _emit_cursor("click", x=int(px), y=int(py), label=label or "Arrastrar")
-                if os.name == "nt":
-                    ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
-                    time.sleep(0.05)
-                try:
-                    res_end = smooth_move_cursor(
-                        int(end_px),
-                        int(end_py),
-                        event_bus=event_bus,
-                        label=label or "Soltar",
-                        steps=10,
-                        duration_s=0.14,
-                    )
-                    if os.name == "nt":
-                        time.sleep(0.04)
-                finally:
-                    if os.name == "nt":
-                        ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+                res_end = perform_drag_drop(
+                    int(px),
+                    int(py),
+                    int(end_px),
+                    int(end_py),
+                    event_bus=event_bus,
+                    label=label or "Arrastrar",
+                )
                 return _resolve_cursor_return(res_end, (int(end_px), int(end_py)))
             return None
 
@@ -1952,15 +2068,43 @@ def register_visual_agent_tools(
             send_vk_combo(hotkey)
             return _resolve_cursor_return(res_xy, (int(px), int(py))) if has_xy else None
 
-        if action in ("scroll", "scroll_down", "scroll_up"):
+        if action == "hover":
+            if has_xy:
+                res_xy = smooth_move_cursor(int(px), int(py), event_bus=event_bus, label=label or "Apuntando")
+                return _resolve_cursor_return(res_xy, (int(px), int(py)))
+            return None
+
+        if action in ("page_down", "page_up"):
             res_xy = None
             if has_xy:
-                res_xy = perform_click_at(int(px), int(py), action="move", event_bus=event_bus, label=label)
-            raw_amt = abs(int(step.get("scroll_amount") or default_delta))
-            delta = raw_amt if action == "scroll_up" else -raw_amt
-            if os.name == "nt":
-                ctypes.windll.user32.mouse_event(0x0800, 0, 0, delta, 0)
+                res_xy = smooth_move_cursor(int(px), int(py), event_bus=event_bus, label=label or action)
+            send_vk_combo("pagedown" if action == "page_down" else "pageup")
             return _resolve_cursor_return(res_xy, (int(px), int(py))) if has_xy else None
+
+        if action in ("scroll", "scroll_down", "scroll_up", "scroll_left", "scroll_right"):
+            try:
+                raw_amt = abs(int(step.get("scroll_amount") or default_delta))
+            except (TypeError, ValueError):
+                raw_amt = default_delta
+            clamped_amt = max(120, min(2400, raw_amt))
+            horizontal = action in ("scroll_left", "scroll_right")
+            if horizontal:
+                delta = clamped_amt if action == "scroll_right" else -clamped_amt
+            else:
+                delta = clamped_amt if action == "scroll_up" else -clamped_amt
+            wheel_res = send_mouse_wheel(
+                delta,
+                x=int(px) if has_xy else None,
+                y=int(py) if has_xy else None,
+                horizontal=horizontal,
+                steps=max(3, min(8, clamped_amt // 120)),
+                event_bus=event_bus,
+                label=label or "Desplazando",
+            )
+            wx, wy = wheel_res.get("x"), wheel_res.get("y")
+            if wx is not None and wy is not None:
+                return (int(wx), int(wy))
+            return (int(px), int(py)) if has_xy else None
 
         if action in ("type_text", "paste_text"):
             res_xy = None
@@ -2299,9 +2443,9 @@ def register_visual_agent_tools(
             fixed_xy = (int(raw_cursor_ov[0]), int(raw_cursor_ov[1]))
             cursor_pos_fn = lambda: fixed_xy  # noqa: E731
         try:
-            max_steps = max(1, min(15, int(args.get("max_steps") or 10)))
+            max_steps = max(1, min(20, int(args.get("max_steps") or 12)))
         except (TypeError, ValueError):
-            max_steps = 10
+            max_steps = 12
 
         if action == "clear_guide":
             cleared = guide_on_screen({"action": "clear"})
@@ -2338,9 +2482,11 @@ def register_visual_agent_tools(
             _emit_cursor("idle", label="")
             return {"ok": True, **cancelled}
 
-        # Clear safety stop only at the start of an explicit new command.
+        # Clear safety stop and claim single-flight generation at the start of an explicit new command.
+        my_op_gen = 0
         if action in ("run", "resume", "steer", "escalate_last_guide"):
             clear_visual_safety_stop()
+            my_op_gen = _claim_visual_op_generation()
 
         api_key = secrets.get_secret("GEMINI_API_KEY") or ""
         prior_steps: list[dict[str, Any]] = []
@@ -2519,10 +2665,28 @@ def register_visual_agent_tools(
             _emit_cursor("idle", label="")
             return yield_state
 
+        def _handle_superseded() -> dict[str, Any]:
+            return _attach_meta(
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "status": "superseded",
+                    "blocker_type": "none",
+                    "can_resume": False,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "summary_es": "Esta operación visual fue reemplazada por una orden más reciente.",
+                }
+            )
+
+        last_uia_win_title: str | None = None
         if not dry_run:
             esc_monitor.start()
         try:
             for idx in range(1, max_steps + 1):
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return _handle_superseded()
                 if is_visual_safety_stop_set():
                     return _handle_safety_stop()
                 if (
@@ -2546,11 +2710,16 @@ def register_visual_agent_tools(
                 h = int(cap.get("height") or 1080)
                 win_title = str(cap.get("window_title") or "")
                 step_ov = override_steps[idx - 1] if (idx - 1) < len(override_steps) else None
-                uia_controls = (
-                    _snapshot_foreground_uia_controls(w, h)
-                    if (not dry_run and step_ov is None)
-                    else None
+                should_query_uia = (
+                    not dry_run
+                    and step_ov is None
+                    and (idx == 1 or win_title != last_uia_win_title)
                 )
+                if should_query_uia:
+                    uia_controls = _snapshot_foreground_uia_controls(w, h)
+                    last_uia_win_title = win_title
+                else:
+                    uia_controls = None
                 _emit_cursor("thinking", label=f"Paso {idx}/{max_steps}: evaluando")
 
                 decision = decide_next_visual_step(
@@ -2568,6 +2737,8 @@ def register_visual_agent_tools(
                     uia_controls=uia_controls,
                     override_result=step_ov,
                 )
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return _handle_superseded()
                 if is_visual_safety_stop_set():
                     return _handle_safety_stop()
 
@@ -2740,6 +2911,8 @@ def register_visual_agent_tools(
                         else:
                             last_expected_xy = step_target_xy
 
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return _handle_superseded()
                 if is_visual_safety_stop_set():
                     return _handle_safety_stop()
 
@@ -2760,6 +2933,57 @@ def register_visual_agent_tools(
                 if post_cap.get("ok"):
                     post_changed = bool(post_cap.get("screen_changed", True))
                     post_title = str(post_cap.get("window_title") or win_title)
+
+                # Smart nested-scroll fallback for stubborn scrollable web lists (e.g. Gmail Manage Subscriptions)
+                if (
+                    act_name in ("scroll_down", "scroll_up")
+                    and not dry_run
+                    and not post_changed
+                    and not is_visual_safety_stop_set()
+                    and not (my_op_gen and _is_visual_op_superseded(my_op_gen))
+                ):
+                    pg_key = "pagedown" if act_name == "scroll_down" else "pageup"
+                    burst_delta = 1080 if act_name == "scroll_up" else -1080
+                    tx = int(decision["px"]) if decision.get("px") is not None else None
+                    ty = int(decision["py"]) if decision.get("py") is not None else None
+                    fb_wheel = send_mouse_wheel(
+                        burst_delta,
+                        x=tx,
+                        y=ty,
+                        steps=6,
+                        event_bus=event_bus,
+                        label=str(decision.get("element_label") or act_name)[:36],
+                    )
+                    if fb_wheel.get("x") is not None and fb_wheel.get("y") is not None:
+                        last_expected_xy = (int(fb_wheel["x"]), int(fb_wheel["y"]))
+                    send_vk_combo(pg_key)
+                    time.sleep(0.08)
+                    fb_cap = capture_service.capture_screen(with_local_ocr=False)
+                    if fb_cap.get("ok"):
+                        post_changed = bool(fb_cap.get("screen_changed", False))
+                        post_title = str(fb_cap.get("window_title") or post_title)
+                    if (
+                        not post_changed
+                        and tx is not None
+                        and ty is not None
+                        and not is_visual_safety_stop_set()
+                        and not (my_op_gen and _is_visual_op_superseded(my_op_gen))
+                    ):
+                        res_focus_xy = perform_click_at(
+                            tx,
+                            ty,
+                            action="click",
+                            event_bus=event_bus,
+                            label=str(decision.get("element_label") or "Enfocar lista")[:36],
+                        )
+                        last_expected_xy = _resolve_cursor_return(res_focus_xy, (tx, ty))
+                        time.sleep(0.05)
+                        send_vk_combo(pg_key)
+                        time.sleep(0.08)
+                        fb_cap2 = capture_service.capture_screen(with_local_ocr=False)
+                        if fb_cap2.get("ok"):
+                            post_changed = bool(fb_cap2.get("screen_changed", False))
+                            post_title = str(fb_cap2.get("window_title") or post_title)
 
                 if fp == last_fp and not post_changed:
                     repeat_count += 1
@@ -2785,6 +3009,8 @@ def register_visual_agent_tools(
                     step_entry["app_name"] = decision["app_name"]
                 steps_log.append(step_entry)
 
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return _handle_superseded()
                 if is_visual_safety_stop_set():
                     return _handle_safety_stop()
                 if (
@@ -2839,7 +3065,7 @@ def register_visual_agent_tools(
             return progress_state
         finally:
             esc_monitor.stop()
-            if live_overlay_shown:
+            if live_overlay_shown and not (my_op_gen and _is_visual_op_superseded(my_op_gen)):
                 _clear_guidance_overlay()
 
     def verify_operate_screen_and_web(_args: dict[str, Any], out: Any) -> VerificationResult:

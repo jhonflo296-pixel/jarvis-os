@@ -104,6 +104,9 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "solo escucha y escribe",
     "mira si tengo", "revisa mi ", "revisa mis ",
     "en mi cuenta", "en mi facebook", "en mi perfil",
+    "desliza", "deslizar", "desplaza", "desplazar",
+    "haz scroll", "hacer scroll", "scroll",
+    "baja la lista", "sube la lista",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.
