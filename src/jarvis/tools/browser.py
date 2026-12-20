@@ -130,9 +130,11 @@ _TRACKING_QUERY_PARAMS = frozenset(
     }
 )
 
-_BROWSER_OPEN_LOCK = threading.Lock()
+_BROWSER_OPEN_LOCK = threading.RLock()
 _RECENT_BROWSER_OPENS: dict[tuple[str, str], tuple[float, int]] = {}
 _BROWSER_OPEN_DEDUP_WINDOW_S: float = 6.0
+_LAST_BLANK_TAB_REUSE_TS: float = 0.0
+_BLANK_TAB_REUSE_COOLDOWN_S: float = 4.0
 _BLANK_NEW_TAB_MARKERS: tuple[str, ...] = ("nueva pestaña", "nueva pestana", "new tab")
 _DEFAULT_SUBPROCESS_POPEN = subprocess.Popen
 _DEFAULT_CTYPES_WINDLL = getattr(ctypes, "windll", None)
@@ -156,10 +158,17 @@ def _safe_timeout(val: Any, default: float = 4.5) -> float:
     return max(0.5, min(30.0, parsed))
 
 
-def clear_recent_browser_opens() -> None:
-    """Clears the recent URL open deduplication cache (for isolated tests)."""
+def reset_browser_open_state() -> None:
+    """Resets recent browser open deduplication cache and blank-tab reuse cooldown (for isolated tests)."""
+    global _LAST_BLANK_TAB_REUSE_TS
     with _BROWSER_OPEN_LOCK:
         _RECENT_BROWSER_OPENS.clear()
+        _LAST_BLANK_TAB_REUSE_TS = 0.0
+
+
+def clear_recent_browser_opens() -> None:
+    """Clears the recent URL open deduplication cache and blank-tab cooldown (for isolated tests)."""
+    reset_browser_open_state()
 
 
 def _normalize_browser_dedupe_url(url: str) -> str:
@@ -441,26 +450,46 @@ def _paste_url_into_address_bar(url: str) -> bool:
         return False
 
 
-def _open_url_in_existing_chrome_window(target_url: str) -> dict[str, Any]:
+def _open_url_in_existing_chrome_window(
+    target_url: str,
+    *,
+    allow_blank_reuse: bool = True,
+    focus_window: bool = True,
+) -> dict[str, Any]:
     """
     Reuses the existing Chrome window on Windows instead of spawning a second Chrome window:
-    - Blank New Tab ('Nueva pestaña' / 'New Tab'): navigates in place (Ctrl+L -> paste URL -> Enter).
-    - Active page tab: opens ONE new tab inside the same Chrome window (Ctrl+T -> paste URL -> Enter).
+    - Blank New Tab ('Nueva pestaña' / 'New Tab'): navigates in place (Ctrl+L -> paste URL -> Enter)
+      ONLY when `allow_blank_reuse` is True and `_BLANK_TAB_REUSE_COOLDOWN_S` has elapsed since the
+      previous blank-tab reuse (prevents overwriting a still-loading tab during rapid/batch opens).
+    - Otherwise: opens ONE fresh tab inside the same Chrome window (Ctrl+T -> paste URL -> Enter).
     """
+    global _LAST_BLANK_TAB_REUSE_TS
     if os.name != "nt":
         return {"reused_window": False, "focused": False, "pid": 0}
     try:
-        focused = bool(focus_chrome_foreground())
-        if not focused:
-            return {"reused_window": False, "focused": False, "pid": 0}
+        if focus_window:
+            focused = bool(focus_chrome_foreground())
+            if not focused:
+                return {"reused_window": False, "focused": False, "pid": 0}
+            time.sleep(0.08)
+        else:
+            focused = True
 
-        time.sleep(0.08)
-        title = _get_foreground_window_title()
-        in_place = _is_blank_new_tab_title(title)
-        nav_combo = "ctrl+l" if in_place else "ctrl+t"
+        with _BROWSER_OPEN_LOCK:
+            title = _get_foreground_window_title()
+            now_mono = time.monotonic()
+            cooldown_elapsed = (
+                _LAST_BLANK_TAB_REUSE_TS <= 0.0
+                or (now_mono - _LAST_BLANK_TAB_REUSE_TS) >= _BLANK_TAB_REUSE_COOLDOWN_S
+            )
+            in_place = bool(allow_blank_reuse and _is_blank_new_tab_title(title) and cooldown_elapsed)
+            nav_combo = "ctrl+l" if in_place else "ctrl+t"
 
-        if not _send_browser_hotkey(nav_combo):
-            return {"reused_window": False, "focused": focused, "pid": 0}
+            if not _send_browser_hotkey(nav_combo):
+                return {"reused_window": False, "focused": focused, "pid": 0}
+            if in_place:
+                _LAST_BLANK_TAB_REUSE_TS = time.monotonic()
+
         time.sleep(0.06 if in_place else 0.12)
 
         if not _paste_url_into_address_bar(target_url):
@@ -483,8 +512,61 @@ def _open_url_in_existing_chrome_window(target_url: str) -> dict[str, Any]:
         return {"reused_window": False, "focused": False, "pid": 0}
 
 
+def _open_urls_in_existing_chrome_window(target_urls: list[str]) -> dict[str, Any]:
+    """
+    Opens multiple URLs sequentially as separate tabs inside ONE already-open Chrome window.
+    Focuses Chrome once, allows blank-tab reuse at most for URL #1 (subject to cooldown), and
+    forces `allow_blank_reuse=False` (Ctrl+T) with 0.15s pacing for URL #2..N to prevent overwrites.
+    """
+    if os.name != "nt" or not target_urls:
+        return {"reused_window": False, "focused": False, "pid": 0, "opened_urls": [], "remaining_urls": list(target_urls)}
+    try:
+        focused = bool(focus_chrome_foreground())
+        if not focused:
+            return {"reused_window": False, "focused": False, "pid": 0, "opened_urls": [], "remaining_urls": list(target_urls)}
+        time.sleep(0.08)
+
+        opened_urls: list[str] = []
+        tab_modes: list[str] = []
+        last_pid = 0
+        for idx, url in enumerate(target_urls):
+            step = _open_url_in_existing_chrome_window(
+                url,
+                allow_blank_reuse=(idx == 0),
+                focus_window=False,
+            )
+            if not step.get("reused_window"):
+                return {
+                    "reused_window": len(opened_urls) > 0,
+                    "focused": focused,
+                    "pid": last_pid,
+                    "opened_urls": opened_urls,
+                    "remaining_urls": target_urls[idx:],
+                    "tab_modes": tab_modes,
+                }
+            opened_urls.append(url)
+            tab_modes.append(str(step.get("tab_mode") or "new_tab_same_window"))
+            step_pid = _safe_int(step.get("pid"), 0, low=0, high=10_000_000)
+            if step_pid > 0:
+                last_pid = step_pid
+            if idx + 1 < len(target_urls):
+                time.sleep(0.15)
+
+        return {
+            "reused_window": True,
+            "focused": True,
+            "pid": last_pid or _get_active_chrome_pid(),
+            "opened_urls": opened_urls,
+            "remaining_urls": [],
+            "tab_modes": tab_modes,
+        }
+    except Exception:
+        return {"reused_window": False, "focused": False, "pid": 0, "opened_urls": [], "remaining_urls": list(target_urls)}
+
+
 _DEFAULT_IS_CHROME_WINDOW_OPEN = _is_chrome_window_open
 _DEFAULT_OPEN_IN_EXISTING_CHROME = _open_url_in_existing_chrome_window
+_DEFAULT_OPEN_URLS_IN_EXISTING_CHROME = _open_urls_in_existing_chrome_window
 
 
 def _can_reuse_existing_chrome_window() -> bool:
@@ -497,10 +579,33 @@ def _can_reuse_existing_chrome_window() -> bool:
         subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN
         and _is_chrome_window_open is _DEFAULT_IS_CHROME_WINDOW_OPEN
         and _open_url_in_existing_chrome_window is _DEFAULT_OPEN_IN_EXISTING_CHROME
+        and _open_urls_in_existing_chrome_window is _DEFAULT_OPEN_URLS_IN_EXISTING_CHROME
         and getattr(ctypes, "windll", None) is _DEFAULT_CTYPES_WINDLL
     ):
         return False
     return bool(_is_chrome_window_open())
+
+
+def _resolve_batch_urls(raw_urls: Any) -> list[str]:
+    """Resolves, validates (http/https only), and deduplicates a list of URLs/sites preserving order."""
+    if not isinstance(raw_urls, (list, tuple)):
+        return []
+    resolved_urls: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_urls:
+        candidate = str(entry or "").strip()
+        if not candidate:
+            continue
+        target = _resolve_target_url(candidate, "")
+        parsed = urllib.parse.urlparse(target)
+        if parsed.scheme not in ("https", "http"):
+            raise ValueError("Solo se permiten URLs http/https válidas.")
+        norm_key = _normalize_browser_dedupe_url(target)
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        resolved_urls.append(target)
+    return resolved_urls
 
 
 def _resolve_target_url(raw_url: str, query: str) -> str:
@@ -976,6 +1081,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
 
     def open_browser_url(args: dict[str, Any]) -> dict[str, Any]:
         raw_url = str(args.get("url") or "").strip()
+        raw_urls = args.get("urls")
         query = str(args.get("query") or "").strip()
         profile_dir = str(args.get("profile_directory") or "").strip()
         profile_hint = str(args.get("profile_hint") or "").strip()
@@ -989,7 +1095,70 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             if matched:
                 profile_dir, resolved_label = matched
 
-        target_url = _resolve_target_url(raw_url, query)
+        batch_urls = _resolve_batch_urls(raw_urls)
+        if len(batch_urls) >= 2:
+            if not CHROME_EXE.exists():
+                raise FileNotFoundError("Google Chrome no instalado en la ruta esperada.")
+
+            profile_key = (profile_dir or "default").lower()
+            with _BROWSER_OPEN_LOCK:
+                now = time.monotonic()
+                stale_before = now - max(30.0, _BROWSER_OPEN_DEDUP_WINDOW_S * 3)
+                for k in [k for k, (ts, _pid) in _RECENT_BROWSER_OPENS.items() if ts < stale_before]:
+                    _RECENT_BROWSER_OPENS.pop(k, None)
+
+                remaining_for_popen = list(batch_urls)
+                if reuse_window and not profile_dir and _can_reuse_existing_chrome_window():
+                    reused = _open_urls_in_existing_chrome_window(batch_urls)
+                    opened_in_existing = list(reused.get("opened_urls") or [])
+                    remaining_for_popen = list(reused.get("remaining_urls") or [])
+                    if reused.get("reused_window") and not remaining_for_popen:
+                        reused_pid = _safe_int(reused.get("pid"), 0, low=0, high=10_000_000)
+                        done_ts = time.monotonic()
+                        for u in batch_urls:
+                            _RECENT_BROWSER_OPENS[(_normalize_browser_dedupe_url(u), profile_key)] = (done_ts, reused_pid)
+                        return {
+                            "opened": batch_urls[0],
+                            "opened_urls": batch_urls,
+                            "count": len(batch_urls),
+                            "profile_directory": profile_dir or "default",
+                            "profile_label": resolved_label,
+                            "pid": reused_pid,
+                            "focused": bool(reused.get("focused", True)),
+                            "deduplicated": False,
+                            "reused_window": True,
+                            "tab_modes": list(reused.get("tab_modes") or []),
+                        }
+                    if opened_in_existing:
+                        partial_pid = _safe_int(reused.get("pid"), 0, low=0, high=10_000_000)
+                        partial_ts = time.monotonic()
+                        for u in opened_in_existing:
+                            _RECENT_BROWSER_OPENS[(_normalize_browser_dedupe_url(u), profile_key)] = (partial_ts, partial_pid)
+
+                cmd = [str(CHROME_EXE)]
+                if profile_dir:
+                    cmd.append(f"--profile-directory={profile_dir}")
+                cmd.extend(remaining_for_popen)
+                proc = subprocess.Popen(cmd, shell=False)
+                launch_ts = time.monotonic()
+                for u in remaining_for_popen:
+                    _RECENT_BROWSER_OPENS[(_normalize_browser_dedupe_url(u), profile_key)] = (launch_ts, proc.pid)
+
+            time.sleep(0.15)
+            focused = focus_chrome_foreground()
+            return {
+                "opened": batch_urls[0],
+                "opened_urls": batch_urls,
+                "count": len(batch_urls),
+                "profile_directory": profile_dir or "default",
+                "profile_label": resolved_label,
+                "pid": proc.pid,
+                "focused": focused,
+                "deduplicated": False,
+                "reused_window": False,
+            }
+
+        target_url = batch_urls[0] if len(batch_urls) == 1 else _resolve_target_url(raw_url, query)
         parsed = urllib.parse.urlparse(target_url)
         if parsed.scheme not in ("https", "http"):
             raise ValueError("Solo se permiten URLs http/https válidas.")
@@ -1022,7 +1191,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                 if reused.get("reused_window"):
                     reused_pid = _safe_int(reused.get("pid"), 0, low=0, high=10_000_000)
                     _RECENT_BROWSER_OPENS[dedupe_key] = (time.monotonic(), reused_pid)
-                    return {
+                    out_reused: dict[str, Any] = {
                         "opened": target_url,
                         "profile_directory": profile_dir or "default",
                         "profile_label": resolved_label,
@@ -1032,6 +1201,10 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                         "reused_window": True,
                         "tab_mode": str(reused.get("tab_mode") or "new_tab_same_window"),
                     }
+                    if len(batch_urls) == 1:
+                        out_reused["opened_urls"] = [target_url]
+                        out_reused["count"] = 1
+                    return out_reused
 
             cmd = [str(CHROME_EXE)]
             if profile_dir:
@@ -1042,7 +1215,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
 
         time.sleep(0.15)
         focused = focus_chrome_foreground()
-        return {
+        out_launched: dict[str, Any] = {
             "opened": target_url,
             "profile_directory": profile_dir or "default",
             "profile_label": resolved_label,
@@ -1051,6 +1224,10 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             "deduplicated": False,
             "reused_window": False,
         }
+        if len(batch_urls) == 1:
+            out_launched["opened_urls"] = [target_url]
+            out_launched["count"] = 1
+        return out_launched
 
     def verify_browser_open(_args: dict[str, Any], out: Any) -> VerificationResult:
         if not isinstance(out, dict):
@@ -1066,16 +1243,20 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
         reused_ok = bool(out.get("focused")) and (bool(out.get("reused_window")) or bool(out.get("deduplicated")))
+        evidence: dict[str, Any] = {
+            "opened": out.get("opened"),
+            "profile_directory": out.get("profile_directory"),
+            "profile_label": out.get("profile_label"),
+            "chrome_running": chrome_running,
+            "reused_window": bool(out.get("reused_window", False)),
+        }
+        if isinstance(out.get("opened_urls"), list):
+            evidence["opened_urls"] = list(out["opened_urls"])
+            evidence["count"] = len(out["opened_urls"])
         return VerificationResult(
             verified=bool(chrome_running or reused_ok),
             strategy="chrome_process_active",
-            evidence={
-                "opened": out.get("opened"),
-                "profile_directory": out.get("profile_directory"),
-                "profile_label": out.get("profile_label"),
-                "chrome_running": chrome_running,
-                "reused_window": bool(out.get("reused_window", False)),
-            },
+            evidence=evidence,
         )
 
     def analyze_web_handler(args: dict[str, Any]) -> dict[str, Any]:
@@ -1150,12 +1331,13 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
     registry.register(
         ToolSpec(
             name="open_browser_url",
-            description="Abre una URL, búsqueda o plataforma en un perfil de Chrome específico por directorio, correo o alias.",
+            description="Abre una o varias URLs, búsquedas o plataformas en una sola ventana de Chrome por directorio, correo o alias.",
             risk_level=RiskLevel.R1,
             side_effects=["browser_navigation"],
             verification_strategy="chrome_process_active",
             parameters_schema={
                 "url": "string",
+                "urls": "array",
                 "query": "string",
                 "profile_directory": "string",
                 "profile_hint": "string",

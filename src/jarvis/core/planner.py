@@ -107,6 +107,9 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "desliza", "deslizar", "desplaza", "desplazar",
     "haz scroll", "hacer scroll", "scroll",
     "baja la lista", "sube la lista",
+    "pon musica", "pon una musica", "ponme musica", "reproduce", "reproducir",
+    "pausa el video", "pausa la musica", "pausalo", "pausala", "pausa los videos",
+    "pausar el video", "reanuda el video", "despausa",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.

@@ -465,6 +465,58 @@ _VISUAL_SCROLL_RE = re.compile(
     r"baja\s+(?:la\s+lista|la\s+pagina|mas\s+abajo|hacia\s+abajo)|"
     r"sube\s+(?:la\s+lista|la\s+pagina|mas\s+arriba|hacia\s+arriba))\b"
 )
+_VISUAL_MEDIA_PLAY_RE = re.compile(
+    r"\b(?:"
+    r"pon(?:me|er)?\s+(?:una?\s+)?(?:m[uú]sica|canci[oó]n|video|v[ií]deo|pista|audio|playlist|mix)\b"
+    r"|pon(?:me|er)?\s+[^.,;!?]{2,60}\s+en\s+youtube\b"
+    r"|reproduc(?:e|ir)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_VISUAL_MEDIA_PAUSE_RE = re.compile(
+    r"\b(?:"
+    r"pausa(?:r)?\s+(?:el\s+v[ií]deo|el\s+video|los\s+v[ií]deos|los\s+videos|la\s+m[uú]sica|la\s+canci[oó]n|la\s+reproducci[oó]n)"
+    r"|p[aá]usal[oa]s?"
+    r"|despausa(?:r)?(?:\s+(?:el\s+v[ií]deo|el\s+video|la\s+m[uú]sica))?"
+    r"|reanuda(?:r)?\s+(?:el\s+v[ií]deo|el\s+video|la\s+m[uú]sica|la\s+canci[oó]n)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_YT_SEARCH_LEAD_RE = re.compile(
+    r"^(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?"
+    r"(?:(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a)\s+youtube\s+(?:y\s+(?:luego\s+)?)?)?"
+    r"(?:busca\s+y\s+reproduce|pon(?:me|er)?|reproduc(?:e|ir))\s+",
+    flags=re.IGNORECASE,
+)
+_YT_SEARCH_TRAIL_RE = re.compile(
+    r"\s+(?:en|de|por|desde)\s+(?:mi\s+)?(?:youtube|el\s+navegador|google\s+chrome|chrome)\b.*$",
+    flags=re.IGNORECASE,
+)
+_YT_GENERIC_MUSIC_RE = re.compile(
+    r"^(?:una?\s+)?(?:m[uú]sica|canci[oó]n|video|v[ií]deo)?\s*(?:cualquiera|random|aleatori[ao]|algo(?:\s+de\s+m[uú]sica)?)(?:\s+random)?$",
+    flags=re.IGNORECASE,
+)
+_STANDALONE_X_SITE_RE = re.compile(
+    r"(?:(?:\b(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|ir\s+a|en|y)\s+|,\s*))"
+    r"(x)"
+    r"(?=$|[\s,;!?)\"']|\.(?!\w))(?!\s*(?:[=+\-*/\d]|minutos?|segundos?|horas?|veces\b|por\b))",
+    flags=re.IGNORECASE,
+)
+_WEB_OR_OPEN_INTENT_FOR_X_RE = re.compile(
+    r"\b(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a|ir\s+a|"
+    r"navega\s+a|chrome|navegador|pesta[ñn]a|sitio|p[aá]gina|perfil|red\s+social|twitter)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _build_youtube_search_url(goal_text: str) -> str:
+    """Builds a direct YouTube search URL for spoken music/video play commands."""
+    cleaned = _YT_SEARCH_LEAD_RE.sub("", (goal_text or "").strip()).strip()
+    cleaned = _YT_SEARCH_TRAIL_RE.sub("", cleaned).strip(" .,:;\"'¿?¡!")
+    cleaned = re.sub(r"^(?:una?|el|la|los|las|algo\s+de)\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,:;\"'")
+    if not cleaned or _YT_GENERIC_MUSIC_RE.match(cleaned):
+        cleaned = "música relajante mix"
+    return "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(cleaned)
 _VISUAL_WEB_AUTO_RE = re.compile(
     r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
     r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
@@ -650,8 +702,8 @@ class LocalHeuristicPlannerProvider:
         ("correo electrónico", "https://mail.google.com"),
         ("chatgpt", "https://chatgpt.com"),
         ("github", "https://github.com"),
-        ("twitter", "https://x.com/messages"),
-        ("x.com", "https://x.com/messages"),
+        ("twitter", "https://x.com"),
+        ("x.com", "https://x.com"),
         ("discord", "https://discord.com/channels/@me"),
         ("linkedin", "https://www.linkedin.com/messaging/"),
         ("tiktok", "https://www.tiktok.com/messages"),
@@ -773,6 +825,13 @@ class LocalHeuristicPlannerProvider:
             url = cls._WEB_SITE_MAP.get(m.group(0))
             if url:
                 _record(m.start(), m.end(), url)
+
+        if "x" in low and (matches or _WEB_OR_OPEN_INTENT_FOR_X_RE.search(low)):
+            for m_x in _STANDALONE_X_SITE_RE.finditer(clean):
+                x_start, x_end = m_x.start(1), m_x.end(1)
+                if _overlaps(x_start, x_end):
+                    continue
+                _record(x_start, x_end, "https://x.com")
 
         if not seen_keys and any(t in low for t in ("acciones", "bolsa")):
             matches.append((0, "https://www.tradingview.com/chart/"))
@@ -2195,7 +2254,14 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": False,
             }]
 
-        has_web_auto = from_task_escalation or bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
+        is_media_play = bool(_VISUAL_MEDIA_PLAY_RE.search(f_unq))
+        is_media_pause = bool(_VISUAL_MEDIA_PAUSE_RE.search(f_unq))
+        has_web_auto = (
+            from_task_escalation
+            or is_media_play
+            or is_media_pause
+            or bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
+        )
         has_click = bool(_VISUAL_CLICK_RE.search(f_unq))
         if not (has_web_auto or has_click):
             return None
@@ -2234,22 +2300,41 @@ class LocalHeuristicPlannerProvider:
             and not _EXPLICIT_OPEN_SITE_VERB_RE.search(f_unq_no_neg)
             and is_portal_inspect
         )
-        web_targets = [] if (target_app or is_in_session_inspect) else self._extract_web_targets(goal_text)
+        is_in_session_media_pause = is_media_pause and not target_app and not has_explicit_url
+        web_targets = (
+            []
+            if (target_app or is_in_session_inspect or is_in_session_media_pause)
+            else self._extract_web_targets(goal_text)
+        )
         prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
         first_url = web_targets[0] if web_targets else ""
+        if (
+            is_media_play
+            and not target_app
+            and "youtube" in f_unq_no_neg
+            and not ("watch?v=" in first_url.lower() or "youtu.be/" in first_url.lower())
+        ):
+            first_url = _build_youtube_search_url(goal_text)
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
-            if from_task_escalation or is_in_session_inspect or is_scroll_cmd or is_portal_inspect:
+            if (
+                from_task_escalation
+                or is_in_session_inspect
+                or is_scroll_cmd
+                or is_portal_inspect
+                or is_media_play
+                or is_media_pause
+            ):
                 op_args["mode"] = "act"
                 op_args["speed"] = "turbo"
-            if is_scroll_cmd or is_portal_inspect or is_in_session_inspect:
+            if is_scroll_cmd or is_portal_inspect or is_in_session_inspect or is_media_play or is_media_pause:
                 op_args["max_steps"] = 12
             if target_app:
                 op_args["target_app"] = target_app
             elif first_url:
                 op_args["start_url"] = first_url
-            elif is_in_session_inspect:
+            elif is_in_session_inspect or is_in_session_media_pause:
                 op_args["focus_browser"] = True
                 m_portal = _PORTAL_TITLE_HINT_RE.search(f_unq_no_neg)
                 if m_portal:
@@ -2847,6 +2932,19 @@ class LocalHeuristicPlannerProvider:
                 if self._has_unresolved_site_intent(goal_text):
                     return []
                 web_targets = ["https://www.google.com"]
+            if len(web_targets) >= 2:
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Abrir Chrome ({prof_hint or 'perfil actual'}) en {len(web_targets)} pestañas",
+                    "tool_name": "open_browser_url",
+                    "arguments": {
+                        "url": web_targets[0],
+                        "urls": list(web_targets),
+                        "profile_hint": prof_hint,
+                    },
+                    "expected_outcome": "Ventana única de Chrome abierta con todas las pestañas solicitadas en orden",
+                    "idempotent": False,
+                }]
             steps: list[dict[str, Any]] = []
             for target_url in web_targets:
                 steps.append({

@@ -269,6 +269,7 @@ MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - ACCESO UNIVERSAL A CUALQUIER SITIO WEB O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`, navega con clics reales, lee la pantalla e informa el dato exacto encontrado. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA o botón final de compra/cobro nuevo (NUNCA solo por entrar en modo lectura a "Pagos" o "Suscripciones").
 - UNA SOLA VENTANA CHROME: para abrir correo/sitios y operar dentro, llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`. NO abras primero con `open_chrome_profile_url` ni lances varias llamadas paralelas mientras ya está actuando; trabaja en pestañas dentro de la misma ventana.
 - SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos en pantalla, usa `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=...)` en UNA sola llamada y deja que termine sin duplicar llamadas.
+- YOUTUBE / MULTIMEDIA: para reproducir música o video en YouTube usa `operate_screen_and_web` hasta hacer clic en el video y reproducirlo (JAMÁS te quedes en resultados de búsqueda ni digas "ya está sonando" si `steps_completed==0`); para cambiar pestañas pasa siempre `action` y `target` a `control_chrome_tabs` (nunca `{}`).
 - Para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Al confirmar el usuario un login/2FA/CAPTCHA, reanuda con `operate_screen_and_web(action="resume")`.
 - MODO DUAL SKYDIVE ("Show Me" / "Do It for Me"): si piden dónde clicar ("muéstrame dónde", "señala en pantalla", "guíame en pantalla", "resalta el botón"), usa `guide_on_screen(action="show", goal=..., color=...)` o `operate_screen_and_web(mode="guide", goal=...)` (trazo a mano alzada y flecha curva sin mover el mouse). Pasa en `goal`/`query` ÚNICAMENTE el nombre corto del elemento (ej. "botón de Messenger", "foto de perfil"), NUNCA frases adivinando su ubicación. Para limpiar usa `guide_on_screen(action="clear")`. Si dicen solo "hazlo por mí" / "clícalo tú", escala con `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si piden "hazlo por mí eso de <tarea nueva>", llama directo a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=...)`; si piden "cambia el objetivo", usa `operate_screen_and_web(action="steer", goal=..., resume_note=...)`. Cede el control al instante si el usuario mueve el mouse o pulsa `Esc` x2 (`yielded_to_user` / `stopped_by_user`).
 - MODO SKYDIVE SILENCIOSO (SOLO ESCUCHA Y RESPONDE POR ESCRITO): si el usuario pide "modo Skydive", "modo SkyDrive", "activa modo Skydive", "solo escucha y escribe" o "responde solo con texto", llama a `set_skydive_silent_mode(action="on")`. En este modo sigues escuchando continuamente por micrófono SIN emitir audio de voz y tus respuestas se escriben en vivo en la barra flotante superior de la pantalla. Cuando diga "salir del modo Skydive", "desactiva modo Skydive", "vuelve a hablar" o "habla normal", llama a `set_skydive_silent_mode(action="off")`.
@@ -1423,8 +1424,9 @@ INTERACCIÓN INSTANTÁNEA (ESTILO HUMANO):
 CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
 - Tienes **Skydive** nativo (trazos a mano + cursor real + UIA). Si transcriben "SkyDrive"/"Skydibi" por tu modo, es **Skydive** (NO OneDrive). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder" ni "no tengo la capacidad".
 - APPS ESCRITORIO / MENÚ INICIO / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`, opera con `operate_screen_and_web(goal=..., target_app="...")`. NO las abras en Chrome ni digas "es un acceso directo al navegador".
-- UNA SOLA VENTANA CHROME / SITIOS Y CUENTAS (Gmail, correo, Facebook, YouTube, Cloudflare, Netflix, suscripciones, ajustes): NUNCA uses `web_search` ni rechaces; llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni lances llamadas paralelas; usa pestañas en la misma ventana). Pausa solo ante login/clave/2FA/CAPTCHA/cobro nuevo, NO por ver suscripciones/pagos.
-- SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos usa UNA sola llamada a `operate_screen_and_web` con `max_steps=12` y deja que termine sin duplicar llamadas.
+- UNA SOLA VENTANA CHROME / SITIOS Y CUENTAS (Gmail, Facebook, YouTube, Cloudflare, Netflix, suscripciones): NUNCA uses `web_search` ni rechaces; llama UNA vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni duplicados; usa pestañas en la misma ventana). Pausa solo ante login/clave/2FA/CAPTCHA/cobro nuevo, NO por ver suscripciones/pagos.
+- SCROLL / CONTAR LISTAS: deslizar arriba/abajo o contar suscripciones/elementos -> UNA llamada a `operate_screen_and_web` con `max_steps=12` sin duplicar.
+- YOUTUBE / MULTIMEDIA: para reproducir música/video en YouTube usa `operate_screen_and_web` hasta clicar y reproducir (JAMÁS te quedes en resultados ni digas "ya está sonando" si `steps_completed==0`); en `control_chrome_tabs` pasa `action` y `target` (nunca `{}`).
 - MODO DUAL SKYDIVE: señalar sin mover mouse -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (solo nombre corto, ej. "botón Messenger", acepta color). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; tarea nueva -> `action="run"`; "cambia el objetivo" -> `action="steer"`. Cede al mover mouse o `Esc` x2.
 - MODO SKYDIVE SILENCIOSO: ante "modo Skydive"/"modo SkyDrive" (solo escuchar y escribir) -> `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; volver a hablar -> `"off"`.
 
@@ -3760,6 +3762,156 @@ class LiveVoiceBridge:
             for str_k in ("goal", "action", "text_to_type", "hotkey"):
                 if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
                     sub_args[str_k] = str(args[str_k]).strip()
+        elif target == "control_chrome_tabs":
+            for str_k in ("action", "target", "tab_name", "tab_hint", "query", "url"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    sub_args[str_k] = str(args[str_k]).strip()
+            raw_idx = sub_args.get("tab_index")
+            if raw_idx in (None, ""):
+                raw_idx = sub_args.get("index")
+            if raw_idx in (None, ""):
+                raw_idx = args.get("tab_index")
+            if raw_idx in (None, ""):
+                raw_idx = args.get("index")
+            coerced_idx = LiveVoiceBridge._coerce_positive_int(raw_idx)
+            if coerced_idx is not None:
+                sub_args["tab_index"] = coerced_idx
+                sub_args["index"] = coerced_idx
+
+            raw_act = str(sub_args.get("action") or "").strip().lower()
+            raw_target = str(
+                sub_args.get("tab_hint")
+                or sub_args.get("target")
+                or sub_args.get("tab_name")
+                or ""
+            ).strip()
+            raw_query = str(sub_args.get("query") or "").strip()
+            raw_url = str(sub_args.get("url") or "").strip()
+
+            act_aliases = {
+                "next": "next",
+                "siguiente": "next",
+                "prev": "prev",
+                "previous": "prev",
+                "anterior": "prev",
+                "atras": "prev",
+                "atrás": "prev",
+                "new": "new",
+                "nueva": "new",
+                "close": "close",
+                "cerrar": "close",
+                "cierra": "close",
+                "refresh": "refresh",
+                "reload": "refresh",
+                "refrescar": "refresh",
+                "recargar": "refresh",
+                "actualizar": "refresh",
+                "list": "list",
+                "listar": "list",
+                "lista": "list",
+                "goto": "goto",
+                "ir": "goto",
+                "cambiar": "goto",
+                "switch": "goto",
+                "focus": "goto",
+                "index": "index",
+                "navigate": "navigate",
+            }
+            norm_act = act_aliases.get(raw_act, raw_act)
+
+            if not norm_act:
+                q_fold = fold_accents(raw_query).strip()
+                m_idx = re.search(r"\b(?:pestana|tab)\s*(\d+)\b", q_fold) if q_fold else None
+                if coerced_idx is not None:
+                    norm_act = "index"
+                elif m_idx:
+                    idx_val = LiveVoiceBridge._coerce_positive_int(m_idx.group(1))
+                    if idx_val is not None:
+                        sub_args["tab_index"] = idx_val
+                        sub_args["index"] = idx_val
+                    norm_act = "index"
+                elif raw_url and not raw_target:
+                    norm_act = "new"
+                elif raw_target:
+                    norm_act = "goto"
+                elif q_fold:
+                    if re.search(r"\b(?:siguiente|next|otra\s+pestana|avanza)\b", q_fold):
+                        norm_act = "next"
+                    elif re.search(r"\b(?:anterior|prev|previous|atras)\b", q_fold):
+                        norm_act = "prev"
+                    elif re.search(r"\b(?:nueva|new|abrir\s+pestana)\b", q_fold):
+                        norm_act = "new"
+                    elif re.search(r"\b(?:cierra|cerrar|close)\b", q_fold):
+                        norm_act = "close"
+                    elif re.search(r"\b(?:refresca|refrescar|recarga|recargar|refresh|reload|actualiza)\b", q_fold):
+                        norm_act = "refresh"
+                    elif re.search(r"\b(?:lista|listar|list|ver\s+pestanas|que\s+pestanas)\b", q_fold):
+                        norm_act = "list"
+                    elif re.match(r"^(?:https?://|www\.)", raw_query, flags=re.IGNORECASE):
+                        norm_act = "new"
+                        raw_url = raw_query
+                        sub_args["url"] = raw_url
+                    else:
+                        norm_act = "goto"
+                        cleaned_q = re.sub(
+                            r"^(?:(?:cambia|ir|ve|pasa|volver|vuelve)\s+(?:a\s+)?(?:la\s+pesta[ñn]a\s+(?:de\s+)?)?|"
+                            r"(?:la\s+)?pesta[ñn]a\s+(?:de\s+)?)",
+                            "",
+                            raw_query,
+                            flags=re.IGNORECASE,
+                        ).strip(" .,:;\"'")
+                        raw_target = cleaned_q or raw_query
+                else:
+                    norm_act = "list"
+
+            sub_args["action"] = norm_act
+            if raw_url:
+                sub_args["url"] = raw_url
+            if norm_act == "goto":
+                final_target = raw_target or raw_query
+                if final_target:
+                    sub_args["target"] = final_target
+                    sub_args["tab_hint"] = final_target
+            elif raw_target:
+                sub_args["target"] = raw_target
+                sub_args["tab_hint"] = raw_target
+        elif target in ("open_chrome_profile_url", "open_browser_url"):
+            raw_urls = sub_args.get("urls")
+            if raw_urls is None and args.get("urls") is not None:
+                raw_urls = args.get("urls")
+            if isinstance(raw_urls, str) and raw_urls.strip():
+                raw_str = raw_urls.strip()
+                parsed_list: list[str] = []
+                if raw_str.startswith("["):
+                    try:
+                        loaded = json.loads(raw_str)
+                        if isinstance(loaded, list):
+                            parsed_list = [str(u).strip() for u in loaded if str(u).strip()]
+                    except Exception:
+                        parsed_list = []
+                if not parsed_list:
+                    parsed_list = [u.strip() for u in re.split(r"[,;\n]+", raw_str) if u.strip()]
+                if parsed_list:
+                    sub_args["urls"] = parsed_list
+            elif isinstance(raw_urls, (list, tuple)):
+                clean_urls = [str(u).strip() for u in raw_urls if str(u).strip()]
+                if clean_urls:
+                    sub_args["urls"] = clean_urls
+            for str_k in ("url_or_site", "url", "query", "profile_hint", "profile_directory"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    sub_args[str_k] = str(args[str_k]).strip()
+            if target == "open_browser_url" and not str(sub_args.get("url") or "").strip():
+                if str(sub_args.get("url_or_site") or "").strip():
+                    sub_args["url"] = str(sub_args["url_or_site"]).strip()
+                elif isinstance(sub_args.get("urls"), list) and sub_args["urls"]:
+                    sub_args["url"] = sub_args["urls"][0]
+            if target == "open_chrome_profile_url" and not str(sub_args.get("url_or_site") or "").strip():
+                if str(sub_args.get("url") or "").strip():
+                    sub_args["url_or_site"] = str(sub_args["url"]).strip()
+                elif str(sub_args.get("query") or "").strip():
+                    sub_args["url_or_site"] = str(sub_args["query"]).strip()
+                elif isinstance(sub_args.get("urls"), list) and sub_args["urls"]:
+                    sub_args["url_or_site"] = sub_args["urls"][0]
         return sub_args
 
     async def _dispatch_run_jarvis_tool(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3863,10 +4015,27 @@ class LiveVoiceBridge:
         if name == "inspect_live_screen_detail":
             return await asyncio.to_thread(self._inspect_live_screen_hd, str(args.get("question") or ""))
         if name == "open_chrome_profile_url":
-            raw_target = str(args.get("url_or_site") or args.get("url") or args.get("query") or "https://www.google.com")
+            raw_urls = args.get("urls")
+            clean_urls = (
+                [str(u).strip() for u in raw_urls if str(u).strip()]
+                if isinstance(raw_urls, (list, tuple))
+                else []
+            )
+            raw_target = str(
+                args.get("url_or_site")
+                or args.get("url")
+                or args.get("query")
+                or (clean_urls[0] if clean_urls else "https://www.google.com")
+            )
+            open_payload: dict[str, Any] = {
+                "url": raw_target,
+                "profile_hint": str(args.get("profile_hint") or ""),
+            }
+            if clean_urls:
+                open_payload["urls"] = clean_urls
             tool_res = await self._execute_via_executor(
                 "open_browser_url",
-                {"url": raw_target, "profile_hint": str(args.get("profile_hint") or "")},
+                open_payload,
                 task_id="voice_chrome",
                 step_id="s_open",
             )

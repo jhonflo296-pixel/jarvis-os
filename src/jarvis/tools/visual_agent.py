@@ -908,6 +908,9 @@ _BLANK_TAB_TITLE_MARKERS: tuple[str, ...] = (
     "about:blank",
     "chrome://newtab",
 )
+_OP_BLANK_TAB_REUSE_LOCK = threading.Lock()
+_LAST_OP_BLANK_TAB_REUSE_TS: float = 0.0
+_OP_BLANK_TAB_COOLDOWN_S: float = 4.0
 _HOST_TITLE_ALIASES: dict[str, tuple[str, ...]] = {
     "mail.google.com": ("gmail", "mail.google.com"),
     "web.whatsapp.com": ("whatsapp",),
@@ -982,7 +985,17 @@ def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 
                     "focused": True,
                     "window_title": fg_title,
                 }
-            is_blank_tab = any(m in fg_low for m in _BLANK_TAB_TITLE_MARKERS)
+            is_blank_tab = False
+            if any(m in fg_low for m in _BLANK_TAB_TITLE_MARKERS):
+                global _LAST_OP_BLANK_TAB_REUSE_TS
+                now_mono = time.monotonic()
+                with _OP_BLANK_TAB_REUSE_LOCK:
+                    if (
+                        _LAST_OP_BLANK_TAB_REUSE_TS <= 0.0
+                        or (now_mono - _LAST_OP_BLANK_TAB_REUSE_TS) >= _OP_BLANK_TAB_COOLDOWN_S
+                    ):
+                        is_blank_tab = True
+                        _LAST_OP_BLANK_TAB_REUSE_TS = now_mono
             if is_blank_tab:
                 send_vk_combo("ctrl+l")
                 time.sleep(0.08)
@@ -1137,6 +1150,150 @@ _SENSITIVE_FIELD_RE = re.compile(
     r"card\s+number|secret\s*key|api[\s_\-]*token)\b",
     flags=re.IGNORECASE,
 )
+_ACTION_MUTATION_GOAL_RE = re.compile(
+    r"\b(?:"
+    r"busca\s+y\s+reproduc(?:e|ir)|"
+    r"reproduc(?:e|ir)|pon(?:me|er)?|paus(?:a|ar)|det[eé]n(?:er)?|reanud(?:a|ar)|"
+    r"haz\s+clic|clic(?:a|kea|k)?|puls(?:a|ar)|presion(?:a|ar)|seleccion(?:a|ar)|"
+    r"abr(?:e|ir)|cambi(?:a|ar)|env[ií](?:a|ar)|escrib(?:e|ir)|"
+    r"desliz(?:a|ar)|desplaz(?:a|ar)|scroll|arrastr(?:a|ar)|"
+    r"cierr(?:a|ar)|cerrar|activ(?:a|ar)|desactiv(?:a|ar)|"
+    r"play|pause|stop|resume|press|type|send|open|close|select|drag"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_READ_ONLY_GOAL_RE = re.compile(
+    r"^\s*(?:solo\s+lee\b|cu[aá]nt[oa]s?\s+|qu[eé]\s+(?:dice|hay|ves|aparece|muestra)\b)",
+    flags=re.IGNORECASE,
+)
+_YOUTUBE_MENTION_RE = re.compile(r"\byou\s*tube\b", flags=re.IGNORECASE)
+_YOUTUBE_PLAY_VERB_RE = re.compile(
+    r"\b(?:busca(?:r)?\s+y\s+reproduc(?:e|ir)|pon(?:me|er)?|reproduc(?:e|ir)|play|escuch(?:a|ar)|coloca(?:r)?)\b",
+    flags=re.IGNORECASE,
+)
+_YOUTUBE_PAUSE_CONTROL_RE = re.compile(
+    r"\b(?:pon(?:er)?\s+(?:en\s+)?pausa|paus(?:a|ar)|det[eé]n(?:er)?|reanud(?:a|ar)|"
+    r"silenci(?:a|ar)|mut(?:e|ea|ear)|salta(?:r)?\s+(?:el\s+)?anuncio)\b",
+    flags=re.IGNORECASE,
+)
+_GENERIC_RANDOM_MUSIC_RE = re.compile(
+    r"^(?:"
+    r"(?:cualquier[a]?\s+)?(?:m[uú]sica|canci[oó]n|canciones|tema|rol[ao]|music|song)"
+    r"(?:\s+(?:o\s+)?(?:cualquiera|random|aleatori[ao]|al\s+azar|en\s+general))*|"
+    r"(?:cualquiera|random|aleatori[ao]|algo\s+random)"
+    r"(?:\s+(?:o\s+)?(?:random|cualquiera|de\s+m[uú]sica))?"
+    r")$",
+    flags=re.IGNORECASE,
+)
+_GENERIC_VIDEO_ONLY_RE = re.compile(
+    r"^(?:(?:este|ese|el|un)?\s*v[ií]deo(?:\s+actual)?)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _goal_requires_physical_action(goal: str) -> bool:
+    """Returns True when the user's goal explicitly requests a physical UI mutation rather than pure reading."""
+    clean = re.sub(r"\s+", " ", (goal or "").strip())
+    if not clean:
+        return False
+    if _READ_ONLY_GOAL_RE.search(clean) and not _ACTION_MUTATION_GOAL_RE.search(clean):
+        return False
+    return bool(_ACTION_MUTATION_GOAL_RE.search(clean))
+
+
+def _should_reject_premature_done(
+    goal: str,
+    steps_log: list[dict[str, Any]],
+    *,
+    has_override: bool,
+    retries: int,
+) -> bool:
+    """Rejects premature status='completed'/action='done' when 0 physical steps ran on an action goal."""
+    if has_override or len(steps_log) > 0 or int(retries) >= 2:
+        return False
+    return _goal_requires_physical_action(goal)
+
+
+def build_direct_media_search_url(goal: str) -> str | None:
+    """Builds a direct YouTube search results URL for YouTube play/music goals, or returns None."""
+    clean = re.sub(r"\s+", " ", (goal or "").strip())
+    if not clean or not _YOUTUBE_MENTION_RE.search(clean):
+        return None
+    if _YOUTUBE_PAUSE_CONTROL_RE.search(clean) and not re.search(
+        r"\b(?:busca(?:r)?\s+y\s+reproduc(?:e|ir)|pon(?:me|er)?\s+(?:una?\s+)?m[uú]sica)\b",
+        clean,
+        flags=re.IGNORECASE,
+    ):
+        return None
+    if not _YOUTUBE_PLAY_VERB_RE.search(clean):
+        return None
+
+    q = clean
+    q = re.sub(
+        r"^(?:(?:por\s+favor|oye\s+nova|nova|puedes|quiero\s+que|necesito\s+que)\s+)+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"\b(?:en|on|de|por|usando|desde|dentro\s+de)\s+you\s*tube\b",
+        " ",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"\byou\s*tube\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(
+        r"\b(?:en\s+(?:google\s+)?chrome|en\s+el\s+navegador|y\s+haz\s+clic\b.*$|haciendo\s+clic\b.*$)",
+        " ",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"\s+", " ", q).strip(" .,:;!?\"'¿¡")
+    q = re.sub(
+        r"^(?:(?:abre|abrir|ve\s+a|entra\s+a)\s+(?:y\s+)?)?"
+        r"(?:busca(?:r)?\s+y\s+)?"
+        r"(?:pon(?:me|er)?|reproduc(?:e|ir)|play|escuch(?:a|ar)|coloca(?:r)?)\b\s*",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"^(?:(?:un|una|unos|unas|el|la|los|las|algo\s+de|some|a|an|the)\s+)+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"\s+", " ", q).strip(" .,:;!?\"'¿¡")
+
+    if not q or _GENERIC_VIDEO_ONLY_RE.fullmatch(q):
+        return None
+    if _GENERIC_RANDOM_MUSIC_RE.fullmatch(q):
+        q = "música relajante mix"
+
+    return f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(q)}"
+
+
+def _is_bare_youtube_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    if raw.lower() in ("youtube", "youtube.com", "www.youtube.com", "m.youtube.com"):
+        return True
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.netloc or "").lower().split(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host in ("youtube.com", "m.youtube.com") and parsed.path in ("", "/") and not parsed.query
+
+
+def _needs_media_video_click(goal: str, steps_log: list[dict[str, Any]]) -> bool:
+    """Returns True when a YouTube play goal has only opened search results and has not clicked a video yet."""
+    if not steps_log or build_direct_media_search_url(goal) is None:
+        return False
+    nav_only = all(str(st.get("action") or "") in ("open_url", "navigate_tab", "wait") for st in steps_log)
+    if not nav_only:
+        return False
+    return any("youtube.com/results" in str(st.get("url") or "").lower() for st in steps_log)
 
 
 def parse_visual_operator_step(raw_text: str | dict[str, Any], width: int, height: int) -> dict[str, Any]:
@@ -1324,7 +1481,8 @@ def decide_next_visual_step(
         "4. ESTÁS AUTORIZADO a navegar, hacer clic, desplazarte, abrir menús y leer datos dentro de CUALQUIER sitio web, portal, configuración, perfil, historial, panel o aplicación de escritorio donde el usuario ya tenga sesión abierta (sin restricción de sitio: redes sociales, correo, streaming, nube, SaaS, paneles, bancos/pagos en modo lectura). NO te detengas ni pidas permiso solo porque un menú se llame 'Pagos', 'Facturación', 'Suscripciones' o 'Cuenta' si el objetivo es VER, REVISAR o CONSULTAR esa información: entra, léela y devuélvela detallada en `thought` con `status='completed'` y `action='done'`.\n"
         "5. PAUSA con `status='awaiting_user_input'` ÚNICAMENTE si aparece un muro real de inicio de sesión (`login_required`), campo de contraseña/clave/tarjeta/CVV (`credentials_required`), código 2FA/OTP (`2fa_required`), CAPTCHA/Turnstile (`captcha_required`), o un botón final de COMPRA/COBRO/PAGO NUEVO que mueva dinero (`payment_required`). NUNCA adivines ni evadas esos bloqueos.\n"
         "6. UNA SOLA VENTANA: Si el sitio pedido no está visible todavía, prefiere `action='navigate_tab'` o `action='open_url'` (pestañas dentro de la misma ventana de Chrome, nunca ventanas extra). Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa `action='open_app'` con `app_name`.\n"
-        "7. Cuando el objetivo ya esté cumplido o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
+        "7. REGLAS DE VIDEO / YOUTUBE / MULTIMEDIA: Cuando el objetivo sea REPRODUCIR o PONER música o un video en YouTube/Facebook, NUNCA devuelvas `status='completed'` ni `action='done'` estando en la portada o en la lista de resultados de búsqueda (`youtube.com/results`): DEBES hacer clic en la miniatura o título del primer video reproducible para que se abra el reproductor y comience a reproducirse (y si aparece un botón 'Saltar anuncio' / 'Skip' o el reproductor está pausado, haz clic en él). Cuando el objetivo sea PAUSAR o REANUDAR un video en YouTube/Facebook, usa `action='click'` en el centro del reproductor de video O `action='hotkey'` con `hotkey='k'` (YouTube) / `hotkey='space'` — NUNCA devuelvas `done` con 0 pasos ejecutados.\n"
+        "8. Cuando el objetivo ya esté cumplido o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
         '{"status": "continue|completed|awaiting_user_input|failed", '
         '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required", '
@@ -2565,6 +2723,15 @@ def register_visual_agent_tools(
 
         session_id = f"vis_{int(time.time() * 1000)}"
         steps_log: list[dict[str, Any]] = list(prior_steps)
+        has_desktop_target_pre = bool(target_app) and not _is_browser_target_app(target_app)
+        if (
+            action not in ("resume", "steer", "escalate_last_guide")
+            and not has_desktop_target_pre
+            and _is_bare_youtube_url(start_url)
+        ):
+            direct_media_url = build_direct_media_search_url(goal)
+            if direct_media_url:
+                start_url = direct_media_url
         if start_url and action not in ("resume", "steer", "escalate_last_guide"):
             _emit_cursor("thinking", label=f"Abriendo {start_url[:28]}")
             try:
@@ -2681,6 +2848,8 @@ def register_visual_agent_tools(
             )
 
         last_uia_win_title: str | None = None
+        premature_done_retries = 0
+        retry_hint = ""
         if not dry_run:
             esc_monitor.start()
         try:
@@ -2722,6 +2891,8 @@ def register_visual_agent_tools(
                     uia_controls = None
                 _emit_cursor("thinking", label=f"Paso {idx}/{max_steps}: evaluando")
 
+                effective_resume_note = retry_hint if retry_hint else (resume_note if idx == 1 else "")
+                retry_hint = ""
                 decision = decide_next_visual_step(
                     cap.get("jpeg_bytes") or b"",
                     w,
@@ -2733,7 +2904,7 @@ def register_visual_agent_tools(
                     step_index=idx,
                     max_steps=max_steps,
                     history=steps_log,
-                    resume_note=resume_note if idx == 1 else "",
+                    resume_note=effective_resume_note,
                     uia_controls=uia_controls,
                     override_result=step_ov,
                 )
@@ -2802,6 +2973,31 @@ def register_visual_agent_tools(
                     return paused_state
 
                 if st == "completed" or decision.get("action") == "done":
+                    if _should_reject_premature_done(
+                        goal,
+                        steps_log,
+                        has_override=(step_ov is not None),
+                        retries=premature_done_retries,
+                    ):
+                        premature_done_retries += 1
+                        retry_hint = (
+                            "AÚN NO HAS EJECUTADO NINGÚN PASO FÍSICO (steps_completed=0). "
+                            "NO devuelvas 'done' todavía: ejecuta ahora el clic, tecla ('k'/'space') "
+                            "o acción real solicitada por el usuario."
+                        )
+                        continue
+                    if (
+                        step_ov is None
+                        and premature_done_retries < 2
+                        and _needs_media_video_click(goal, steps_log)
+                    ):
+                        premature_done_retries += 1
+                        retry_hint = (
+                            "AÚN ESTÁS EN LA LISTA DE RESULTADOS DE YOUTUBE (no se ha abierto ningún video). "
+                            "NO devuelvas 'done' todavía: haz clic ahora en la miniatura o título del primer "
+                            "video reproducible para que comience a sonar."
+                        )
+                        continue
                     done_msg = str(decision.get("thought") or f"Tarea visual completada en {len(steps_log)} pasos.")
                     done_state = _attach_meta(
                         {
@@ -3177,13 +3373,52 @@ def register_visual_agent_tools(
         )
 
     def control_chrome_tabs(args: dict[str, Any]) -> dict[str, Any]:
-        action = str(args.get("action") or "next").strip().lower()
-        tab_hint = str(args.get("tab_hint") or "").strip()
+        raw_action = str(args.get("action") or "").strip().lower()
+        tab_hint = str(
+            args.get("tab_hint")
+            or args.get("target")
+            or args.get("tab_name")
+            or args.get("query")
+            or args.get("title")
+            or ""
+        ).strip()
         url = str(args.get("url") or "").strip()
+        tab_index = args.get("tab_index") if args.get("tab_index") is not None else args.get("index")
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
 
+        if not raw_action:
+            if tab_hint:
+                action = "goto"
+            elif url:
+                action = "new"
+            elif tab_index is not None:
+                action = "index"
+            else:
+                action = "list"
+        else:
+            action_aliases = {
+                "switch": "goto",
+                "focus": "goto",
+                "tabs": "list",
+                "open": "new" if url else ("goto" if tab_hint else "new"),
+            }
+            action = action_aliases.get(raw_action, raw_action)
+
         _emit_cursor("thinking", label=f"Pestaña Chrome: {tab_hint or action}")
+
+        if action == "list":
+            tabs = [] if dry_run else list_chrome_tab_strip()
+            open_browsers = [] if dry_run else list_open_browser_windows()
+            _emit_cursor("idle", label="")
+            return {
+                "ok": True,
+                "action": "list",
+                "tabs": tabs,
+                "open_browser_windows": open_browsers,
+                "count": len(tabs),
+                "dry_run": dry_run,
+            }
 
         combo_map = {
             "next": "ctrl+tab",
@@ -3193,21 +3428,36 @@ def register_visual_agent_tools(
             "refresh": "f5",
         }
         if action in combo_map:
+            resolved_new_url = ""
+            if action == "new" and url:
+                try:
+                    resolved_new_url = _validate_http_url(url, context="nueva pestaña")
+                except Exception:
+                    _emit_cursor("idle", label="")
+                    raise
             if not dry_run:
                 focus_chrome_foreground()
                 time.sleep(0.12)
                 send_vk_combo(combo_map[action])
-                if action == "new" and url:
+                if action == "new" and resolved_new_url:
                     time.sleep(0.2)
-                    send_unicode_text(url)
+                    send_unicode_text(resolved_new_url)
                     send_vk_combo("enter")
                 time.sleep(0.25)
             _emit_cursor("idle", label="")
             cap = capture_service.capture_screen(with_local_ocr=False) if not dry_run else {}
-            return {"ok": True, "action": action, "dry_run": dry_run, "window_title": cap.get("window_title", "")}
+            out_combo: dict[str, Any] = {
+                "ok": True,
+                "action": action,
+                "dry_run": dry_run,
+                "window_title": cap.get("window_title", ""),
+            }
+            if resolved_new_url:
+                out_combo["url"] = resolved_new_url
+            return out_combo
 
         if action == "index":
-            idx = max(1, min(9, int(args.get("tab_index") or 1)))
+            idx = max(1, min(9, int(tab_index or 1)))
             if not dry_run:
                 focus_chrome_foreground()
                 time.sleep(0.12)
