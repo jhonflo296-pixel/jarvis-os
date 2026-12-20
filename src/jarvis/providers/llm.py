@@ -556,6 +556,27 @@ _SKYDIVE_STEER_RE = re.compile(
     r"nuevo\s+objetivo\s+en\s+pantalla)\b",
     flags=re.IGNORECASE,
 )
+_SKYDIVE_SILENT_ON_RE = re.compile(
+    r"\b(?:activa(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"entra(?:r)?\s+(?:en|al)\s+modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"(?:en\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)(?:\s+silencioso)?|"
+    r"sky\s*(?:dive|drive)\s+silencioso|"
+    r"solo\s+escucha\s+y\s+escribe|"
+    r"responde\s+solo\s+(?:escribiendo|con\s+texto))\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_SILENT_OFF_RE = re.compile(
+    r"\b(?:sal(?:ir)?\s+del?\s+modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"desactiva(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"apaga(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"modo\s+voz\s+normal|vuelve\s+a\s+hablar|habla\s+normal|activa(?:r)?\s+(?:tu\s+)?voz)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_GUIDANCE_TASK_CUE_RE = re.compile(
+    r"\b(?:para\s+ubicar|para\s+se[ñn]alar|para\s+mostrar|mu[eé]strame\s+d[oó]nde|"
+    r"d[oó]nde\s+est[aá]|d[oó]nde\s+hago\s+clic|se[ñn]ala\s+en\s+pantalla|resalta\s+el\s+bot[oó]n)\b",
+    flags=re.IGNORECASE,
+)
 _SKYDIVE_GUIDE_RE = re.compile(
     r"\b(?:mu[eé]strame\s+d[oó]nde|ens[eé][ñn]ame\s+d[oó]nde|ind[ií]came\s+d[oó]nde|"
     r"d[oó]nde\s+(?:hago\s+clic|dar\s+clic|presiono|pulso|tengo\s+que\s+clicar|debo\s+clicar|est[aá]\s+el\s+bot[oó]n)|"
@@ -2050,6 +2071,26 @@ class LocalHeuristicPlannerProvider:
 
         if _VISUAL_EXCLUDE_RE.search(f_unq):
             return None
+
+        if _SKYDIVE_SILENT_OFF_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Desactivar modo Skydive silencioso y volver a voz normal",
+                "tool_name": "set_skydive_silent_mode",
+                "arguments": {"action": "off"},
+                "expected_outcome": "Salida de voz normal restaurada y barra flotante oculta",
+                "idempotent": True,
+            }]
+
+        if _SKYDIVE_SILENT_ON_RE.search(f_unq) and not _SKYDIVE_GUIDANCE_TASK_CUE_RE.search(f_unq):
+            return [{
+                "step_id": f"{p}1",
+                "title": "Activar modo Skydive silencioso (escucha continua y texto en pantalla)",
+                "tool_name": "set_skydive_silent_mode",
+                "arguments": {"action": "on"},
+                "expected_outcome": "Audio de voz silenciado y barra flotante superior de texto activa",
+                "idempotent": True,
+            }]
 
         if _SKYDIVE_GUIDE_RE.search(f_unq):
             return [{

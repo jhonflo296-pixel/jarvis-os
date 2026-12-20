@@ -475,6 +475,7 @@ def is_jarvis_own_window(title: str) -> bool:
             "nova — indicador",
             "nova — cursor",
             "nova — guía visual",
+            "nova — skydive",
             "jarvis v",
             "jarvis — orbe",
             "jarvis — indicador",
@@ -1782,6 +1783,7 @@ def register_visual_agent_tools(
     secrets: SecretStore,
     event_bus: Any = None,
     data_dir: Path | None = None,
+    voice: Any = None,
 ) -> None:
     voice_notes_dir = (Path(data_dir) / "voice_notes") if data_dir is not None else (Path("data") / "voice_notes")
     visual_session_path = (
@@ -2228,6 +2230,8 @@ def register_visual_agent_tools(
                     "summary_es": summary_es,
                 },
             )
+            if voice is not None and bool(getattr(voice, "skydive_silent_mode", False)) and summary_es:
+                event_bus.publish("agent.skydive_bar", {"action": "text", "text": summary_es, "streaming": False})
 
         existing = _load_visual_session() or {}
         existing["last_guided_target"] = {
@@ -2644,6 +2648,8 @@ def register_visual_agent_tools(
                     )
                     _save_session_preserving_guide(done_state, clear_guide=escalated_from_guide)
                     _emit_cursor("idle", label="")
+                    if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)) and done_msg:
+                        event_bus.publish("agent.skydive_bar", {"action": "text", "text": done_msg, "streaming": False})
                     return done_state
 
                 act_name = str(decision.get("action") or "click")
@@ -3629,6 +3635,66 @@ def register_visual_agent_tools(
             },
         )
 
+    def set_skydive_silent_mode(args: dict[str, Any]) -> dict[str, Any]:
+        """Toggles listen-only Skydive mode (zero voice output, live written text on floating top bar)."""
+        raw_action = str(args.get("action") or "").strip().lower()
+        cur = bool(getattr(voice, "skydive_silent_mode", False)) if voice is not None else False
+        if raw_action == "status":
+            return {
+                "ok": True,
+                "skydive_silent_mode": cur,
+                "summary_es": (
+                    "Modo Skydive silencioso activo (solo texto en pantalla)."
+                    if cur
+                    else "Modo de voz normal activo."
+                ),
+            }
+        if raw_action == "toggle":
+            target = not cur
+        elif raw_action in ("on", "enable", "true", "1", "activar", "activa"):
+            target = True
+        elif raw_action in ("off", "disable", "false", "0", "desactivar", "desactiva", "salir"):
+            target = False
+        elif isinstance(args.get("enabled"), bool):
+            target = bool(args["enabled"])
+        else:
+            target = True
+
+        if voice is not None and hasattr(voice, "set_skydive_silent_mode"):
+            target = voice.set_skydive_silent_mode(target, event_bus=event_bus, source="tool")
+        elif event_bus is not None:
+            event_bus.publish("agent.skydive_mode", {"enabled": target, "source": "tool"})
+            event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "show", "status": "Escuchando… (solo texto)"} if target else {"action": "hide"},
+            )
+        summary = (
+            "Modo Skydive silencioso activado: solo te escucho y respondo por escrito arriba en pantalla."
+            if target
+            else "Modo Skydive silencioso desactivado: vuelvo a responderte con voz normal."
+        )
+        return {"ok": True, "skydive_silent_mode": target, "summary_es": summary}
+
+    def verify_skydive_silent_mode(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="skydive_silent_mode_toggle",
+            evidence={"skydive_silent_mode": (out or {}).get("skydive_silent_mode")},
+            message=str((out or {}).get("summary_es") or ""),
+        )
+
+    registry.register(
+        ToolSpec(
+            name="set_skydive_silent_mode",
+            description="Activa o desactiva el modo Skydive silencioso (escucha continua por micrófono sin hablar, respondiendo por escrito en la barra flotante superior).",
+            risk_level=RiskLevel.R0,
+            verification_strategy="skydive_silent_mode_toggle",
+            parameters_schema={"action": "string", "enabled": "boolean"},
+        ),
+        set_skydive_silent_mode,
+        verify_skydive_silent_mode,
+    )
     registry.register(
         ToolSpec(
             name="guide_on_screen",

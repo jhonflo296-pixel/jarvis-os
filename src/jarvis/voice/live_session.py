@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 import random
+import re
 import subprocess
 import threading
 import time
@@ -33,6 +34,40 @@ except Exception:
     sd = None
 
 CREATE_NO_WINDOW = 0x08000000
+
+_SKYDIVE_SILENT_ON_RE = re.compile(
+    r"\b(?:activa(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"entra(?:r)?\s+(?:en|al)\s+modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"(?:en\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)(?:\s+silencioso)?|"
+    r"sky\s*(?:dive|drive)\s+silencioso|"
+    r"solo\s+escucha\s+y\s+escribe|"
+    r"responde\s+solo\s+(?:escribiendo|con\s+texto))\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_SILENT_OFF_RE = re.compile(
+    r"\b(?:sal(?:ir)?\s+del?\s+modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"desactiva(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"apaga(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
+    r"modo\s+voz\s+normal|vuelve\s+a\s+hablar|habla\s+normal|activa(?:r)?\s+(?:tu\s+)?voz)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_GUIDANCE_TASK_CUE_RE = re.compile(
+    r"\b(?:para\s+ubicar|para\s+se[ñn]alar|para\s+mostrar|mu[eé]strame\s+d[oó]nde|"
+    r"d[oó]nde\s+est[aá]|d[oó]nde\s+hago\s+clic|se[ñn]ala\s+en\s+pantalla|resalta\s+el\s+bot[oó]n)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def detect_skydive_silent_voice_toggle(text: str) -> bool | None:
+    """Detects voice triggers to enter/exit listen-only written-response Skydive mode."""
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    if _SKYDIVE_SILENT_OFF_RE.search(clean):
+        return False
+    if _SKYDIVE_SILENT_ON_RE.search(clean) and not _SKYDIVE_GUIDANCE_TASK_CUE_RE.search(clean):
+        return True
+    return None
 
 _MORNING_STYLES = (
     ("Buenos días", "con tono cálido y natural, preguntando en qué arrancan hoy"),
@@ -233,6 +268,7 @@ MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - ACCESO UNIVERSAL A CUALQUIER SITIO WEB O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=..., start_url=...)`, navega con clics reales, lee la pantalla e informa el dato exacto encontrado. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA o botón final de compra/cobro nuevo (NUNCA solo por entrar en modo lectura a "Pagos" o "Suscripciones").
 - Para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Al confirmar el usuario un login/2FA/CAPTCHA, reanuda con `operate_screen_and_web(action="resume")`.
 - MODO DUAL SKYDIVE ("Show Me" / "Do It for Me"): si piden dónde clicar ("muéstrame dónde", "señala en pantalla", "guíame en pantalla", "resalta el botón"), usa `guide_on_screen(action="show", goal=..., color=...)` o `operate_screen_and_web(mode="guide", goal=...)` (trazo a mano alzada y flecha curva sin mover el mouse). Pasa en `goal`/`query` ÚNICAMENTE el nombre corto del elemento (ej. "botón de Messenger", "foto de perfil"), NUNCA frases adivinando su ubicación. Para limpiar usa `guide_on_screen(action="clear")`. Si dicen solo "hazlo por mí" / "clícalo tú", escala con `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si piden "hazlo por mí eso de <tarea nueva>", llama directo a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=...)`; si piden "cambia el objetivo", usa `operate_screen_and_web(action="steer", goal=..., resume_note=...)`. Cede el control al instante si el usuario mueve el mouse o pulsa `Esc` x2 (`yielded_to_user` / `stopped_by_user`).
+- MODO SKYDIVE SILENCIOSO (SOLO ESCUCHA Y RESPONDE POR ESCRITO): si el usuario pide "modo Skydive", "modo SkyDrive", "activa modo Skydive", "solo escucha y escribe" o "responde solo con texto", llama a `set_skydive_silent_mode(action="on")`. En este modo sigues escuchando continuamente por micrófono SIN emitir audio de voz y tus respuestas se escriben en vivo en la barra flotante superior de la pantalla. Cuando diga "salir del modo Skydive", "desactiva modo Skydive", "vuelve a hablar" o "habla normal", llama a `set_skydive_silent_mode(action="off")`.
 - Para un clic puntual usa `interact_with_screen`, y para gráficos de trading o pestañas usa `switch_trading_chart` o `control_chrome_tabs`.
 - Para abrir sitios o perfiles usa `open_chrome_profile_url` (`"chanchito"` = `Profile 1`, `jhonflo296@gmail.com`).
 
@@ -478,6 +514,19 @@ VOICE_TOOLS = [
                 "goal": {"type": "STRING", "description": "Elemento o paso a señalar en pantalla."},
                 "action": {"type": "STRING", "enum": ["show", "clear"]},
                 "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar antes de señalar."},
+                "color": {"type": "STRING", "description": "Color opcional del trazo ('cian', 'rojo', 'verde', 'amarillo')."},
+            },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="set_skydive_silent_mode",
+        description="Activa o desactiva el modo Skydive silencioso (escucha continua por voz SIN salida de audio, respondiendo por escrito en la barra flotante superior).",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": ["on", "off", "toggle", "status"]},
+                "enabled": {"type": "BOOLEAN"},
             },
         },
     ),
@@ -1374,6 +1423,7 @@ CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
 - APPS DE ESCRITORIO / MENÚ INICIO / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): abre con `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`, opera con `operate_screen_and_web(goal=..., target_app="...")`. PROHIBIDO abrirlas en Chrome o decir "es un acceso directo al navegador".
 - CUALQUIER SITIO WEB O CUENTA ABIERTA (Facebook, YouTube, Gmail, Cloudflare, Netflix, suscripciones, ajustes, paneles): NUNCA uses `web_search` ni rechaces; usa `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=..., start_url=...)` o `control_chrome_tabs`, lee la pantalla e informa (pausa solo ante login, clave, 2FA, CAPTCHA o cobro nuevo, NO por ver suscripciones/pagos).
 - MODO DUAL SKYDIVE: señalar sin mover mouse -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (pasa SOLO el nombre corto, ej. "botón Messenger", jamás dónde crees que está; acepta color). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si añade tarea nueva -> `action="run"`; "cambia el objetivo" -> `action="steer"`. Cede al mover el mouse o `Esc` x2.
+- MODO SKYDIVE SILENCIOSO: si piden "modo Skydive"/"modo SkyDrive" (solo escuchar y escribir en pantalla sin hablar) usa `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; para volver a hablar usa `"off"`.
 
 PC WINDOWS 11 Y HERRAMIENTAS:
 - Control total vía `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
@@ -1490,7 +1540,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Tool por nombre: `web_search`, `guide_on_screen`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`.",
+        description="Tool por nombre: `web_search`, `guide_on_screen`, `set_skydive_silent_mode`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1906,8 +1956,54 @@ class LiveVoiceBridge:
                     pass
                 self._http_client = None
 
+    def _is_skydive_silent(self) -> bool:
+        voice = getattr(self.runtime, "voice", None)
+        return bool(getattr(voice, "skydive_silent_mode", False))
+
+    def _publish_skydive_bar_text(self, text: str, *, streaming: bool = False) -> None:
+        clean = (text or "").strip()[:420]
+        if not clean:
+            return
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                bus.publish(
+                    "agent.skydive_bar",
+                    {
+                        "action": "text",
+                        "text": clean,
+                        "streaming": bool(streaming),
+                        "speaker": "NOVA",
+                    },
+                )
+            except Exception:
+                pass
+
+    def set_skydive_silent_mode(self, enabled: bool, *, source: str = "voice") -> dict[str, Any]:
+        target = bool(enabled)
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_silent_mode"):
+            target = voice.set_skydive_silent_mode(target, event_bus=bus, source=source)
+        elif bus is not None and hasattr(bus, "publish"):
+            bus.publish("agent.skydive_mode", {"enabled": target, "source": source})
+            bus.publish(
+                "agent.skydive_bar",
+                {"action": "show", "status": "Escuchando… (solo texto)"} if target else {"action": "hide"},
+            )
+        if target:
+            self.interrupt_audio(suppress_old_turn_s=0.6)
+            self._active_visual_boost_until = time.monotonic() + self.SCREEN_BOOST_WINDOW_S
+            summary = "Modo Skydive silencioso activado: solo te escucho y respondo por escrito arriba en pantalla."
+        else:
+            self._suppress_playback_until = 0.0
+            summary = "Modo Skydive silencioso desactivado: vuelvo a responderte con voz normal."
+        return {"ok": True, "skydive_silent_mode": target, "summary_es": summary}
+
     def enqueue_pcm(self, data: bytes) -> None:
         if not data or self.runtime.voice.gate.muted:
+            return
+        if self._is_skydive_silent():
             return
         if self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until:
             return
@@ -1960,7 +2056,7 @@ class LiveVoiceBridge:
     def pull_playback_frame(self, num_bytes: int) -> bytes:
         if num_bytes <= 0:
             return b""
-        if self.runtime.voice.gate.muted:
+        if self.runtime.voice.gate.muted or self._is_skydive_silent():
             with self._buf_lock:
                 self._audio_buf.clear()
                 self._prebuffering = True
@@ -2043,6 +2139,23 @@ class LiveVoiceBridge:
     def speak_local_fallback(self, text: str) -> None:
         raw_clean = (text or "").strip()[:320]
         if not raw_clean or self.runtime.voice.gate.muted:
+            return
+        if self._is_skydive_silent():
+            self._publish_skydive_bar_text(raw_clean, streaming=False)
+            bus = getattr(self.runtime, "event_bus", None)
+            if bus is not None:
+                try:
+                    bus.publish(
+                        "voice.transcript",
+                        {
+                            "speaker": "NOVA",
+                            "text": raw_clean,
+                            "voice_source": "skydive_text",
+                            "voice_label": "Skydive · Solo texto",
+                        },
+                    )
+                except Exception:
+                    pass
             return
         voice = self.runtime.voice
         coord = getattr(voice, "output_coordinator", None)
@@ -2150,6 +2263,24 @@ class LiveVoiceBridge:
     def say_text(self, text: str) -> None:
         clean_txt = str(text or "")
         if not clean_txt.strip() or self.runtime.voice.gate.muted:
+            return
+        if self._is_skydive_silent():
+            shown = clean_txt.strip()[:420]
+            self._publish_skydive_bar_text(shown, streaming=False)
+            bus = getattr(self.runtime, "event_bus", None)
+            if bus is not None:
+                try:
+                    bus.publish(
+                        "voice.transcript",
+                        {
+                            "speaker": "NOVA",
+                            "text": shown,
+                            "voice_source": "skydive_text",
+                            "voice_label": "Skydive · Solo texto",
+                        },
+                    )
+                except Exception:
+                    pass
             return
         if self._session is not None and self._loop is not None and self._loop.is_running() and not self._loop.is_closed():
             sess_ref = self._session
@@ -3274,6 +3405,7 @@ class LiveVoiceBridge:
         "google_flow_project_control",
         "operate_screen_and_web",
         "guide_on_screen",
+        "set_skydive_silent_mode",
         "web_search",
         "supervised_self_improve",
     }
@@ -3326,6 +3458,7 @@ class LiveVoiceBridge:
         {
             "operate_screen_and_web",
             "guide_on_screen",
+            "set_skydive_silent_mode",
             "interact_with_screen",
             "switch_trading_chart",
             "control_chrome_tabs",
@@ -3592,6 +3725,21 @@ class LiveVoiceBridge:
                 clean_gtapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
                 if clean_gtapp:
                     sub_args["target_app"] = clean_gtapp
+        elif target == "set_skydive_silent_mode":
+            raw_act = str(sub_args.get("action") or args.get("action") or sub_args.get("query") or "").strip().lower()
+            sub_args.pop("query", None)
+            if raw_act in ("on", "true", "1", "activar", "activa", "enable", "si", "sí"):
+                sub_args["action"] = "on"
+            elif raw_act in ("off", "false", "0", "desactivar", "desactiva", "disable", "salir", "no"):
+                sub_args["action"] = "off"
+            elif raw_act in ("toggle", "status"):
+                sub_args["action"] = raw_act
+            elif isinstance(sub_args.get("enabled"), bool):
+                sub_args["action"] = "on" if sub_args["enabled"] else "off"
+            elif isinstance(args.get("enabled"), bool):
+                sub_args["action"] = "on" if args["enabled"] else "off"
+            else:
+                sub_args["action"] = "on"
         elif target == "interact_with_screen":
             if not str(sub_args.get("target_description") or "").strip():
                 fallback_td = str(sub_args.get("query") or sub_args.get("goal") or sub_args.get("instruction") or "").strip()
@@ -4255,15 +4403,18 @@ class LiveVoiceBridge:
                 if not (offload_loop and self._submit_io("store.append_conversation_turn", _write_turn, "user", "Tú", u_txt) is not None):
                     _write_turn("user", "Tú", u_txt)
         if j_txt:
+            silent_now = self._is_skydive_silent()
+            if silent_now:
+                self._publish_skydive_bar_text(j_txt, streaming=False)
             if bus is not None:
                 bus.publish(
                     "voice.transcript",
                     {
                         "speaker": "NOVA",
                         "text": j_txt,
-                        "voice_source": "live",
+                        "voice_source": "skydive_text" if silent_now else "live",
                         "voice_name": cur_voice,
-                        "voice_label": f"Voz en vivo · {cur_voice}",
+                        "voice_label": "Skydive · Solo texto" if silent_now else f"Voz en vivo · {cur_voice}",
                     },
                 )
             if store is not None:
@@ -4274,6 +4425,7 @@ class LiveVoiceBridge:
         in_buf: list[str] = []
         out_buf: list[str] = []
         is_ext_thinking = "extended-thinking" in self.model
+        turn_toggled_silent: bool | None = None
 
         try:
             while self.running:
@@ -4325,6 +4477,7 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
+                            turn_toggled_silent = None
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
@@ -4343,6 +4496,11 @@ class LiveVoiceBridge:
                                     self._greeting_spoken = True
                                     self._greeting_pending_since = None
                                     self.enqueue_pcm(part.inline_data.data)
+                                elif getattr(part, "text", None) and self._is_skydive_silent():
+                                    self._greeting_spoken = True
+                                    self._greeting_pending_since = None
+                                    out_buf.append(str(part.text))
+                                    self._publish_skydive_bar_text("".join(out_buf), streaming=True)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             chunk_txt = str(sc.input_transcription.text)
@@ -4352,6 +4510,17 @@ class LiveVoiceBridge:
                                 self._suppress_playback_until = 0.0
                             listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
                             acc_low = "".join(in_buf).lower()
+                            toggle = detect_skydive_silent_voice_toggle(acc_low)
+                            if toggle is not None and toggle != turn_toggled_silent and toggle != self._is_skydive_silent():
+                                turn_toggled_silent = toggle
+                                self.set_skydive_silent_mode(toggle, source="voice_instant")
+                            if self._is_skydive_silent() and acc_low.strip():
+                                bus_in = getattr(self.runtime, "event_bus", None)
+                                if bus_in is not None:
+                                    try:
+                                        bus_in.publish("agent.skydive_bar", {"action": "user", "text": "".join(in_buf).strip()[-90:]})
+                                    except Exception:
+                                        pass
                             wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
                             if (
                                 self._has_meaningful_speech_text(chunk_txt)
@@ -4372,6 +4541,8 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             self._first_unanswered_speech_ts = None
                             out_buf.append(sc.output_transcription.text)
+                            if self._is_skydive_silent():
+                                self._publish_skydive_bar_text("".join(out_buf), streaming=True)
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             dedup = getattr(self.runtime.voice, "deduplicator", None)
                             if coord is not None and dedup is not None and coord.is_live_repeating_fallback("".join(out_buf), deduplicator=dedup):
@@ -4385,6 +4556,7 @@ class LiveVoiceBridge:
                             self._pending_user_speech_since = None
                             self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
+                            turn_toggled_silent = None
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             if coord is not None:

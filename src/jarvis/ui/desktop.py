@@ -62,6 +62,7 @@ from jarvis.ui.minimal_orb import (
     _draw_orb_vector,
     build_minimal_orb_icon,
 )
+from jarvis.ui.skydive_bar import SkydiveFloatingBarWidget
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES
 
 
@@ -404,6 +405,17 @@ class JarvisMainWindow(QMainWindow):
         self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
+
+        self.btn_skydive_silent = QPushButton(
+            "⚡ SKYDIVE: SOLO TEXTO"
+            if bool(getattr(runtime.voice, "skydive_silent_mode", False))
+            else "⚡ SKYDIVE: VOZ"
+        )
+        self.btn_skydive_silent.setToolTip(
+            "Activa o desactiva Modo Skydive silencioso: NOVA escucha continuamente sin hablar y responde con texto flotante arriba en pantalla."
+        )
+        self.btn_skydive_silent.clicked.connect(self._toggle_skydive_silent_mode)
+        top_bar.addWidget(self.btn_skydive_silent)
 
         cur_call_mode = str(getattr(runtime.voice, "call_audio_mode", "auto") or "auto").lower()
         self.btn_call_audio = QPushButton(self._call_audio_label(cur_call_mode))
@@ -960,6 +972,10 @@ class JarvisMainWindow(QMainWindow):
         )
         self.agent_cursor = JarvisAgentCursorWidget(runtime)
         self.guidance_overlay = ScreenGuidanceOverlayWidget(runtime)
+        self.skydive_bar = SkydiveFloatingBarWidget(
+            runtime,
+            on_exit_silent=lambda: self._set_skydive_silent_mode(False),
+        )
         self._esc_stop_detector = DoubleEscapeStopDetector()
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
@@ -998,6 +1014,10 @@ class JarvisMainWindow(QMainWindow):
         self._flow_sub_id: str | None = runtime.event_bus.subscribe(
             "google_flow.progress",
             lambda t, p: self._voice_q.put({"kind": "flow_event", "topic": t, **(p if isinstance(p, dict) else {})}),
+        )
+        self._skydive_mode_sub_id: str | None = runtime.event_bus.subscribe(
+            "agent.skydive_mode",
+            lambda _t, p: self._voice_q.put({"kind": "skydive_mode", **(p if isinstance(p, dict) else {})}),
         )
 
         self._voice_timer = QTimer(self)
@@ -1209,6 +1229,10 @@ class JarvisMainWindow(QMainWindow):
                 if kind == "flow_event":
                     flow_updated = True
                     continue
+                if kind == "skydive_mode":
+                    silent_on = bool(ev.get("enabled"))
+                    self._sync_skydive_silent_ui(silent_on)
+                    continue
                 spk = str(ev.get("speaker") or "NOVA")
                 txt = str(ev.get("text") or "").strip()
                 if txt:
@@ -1255,7 +1279,7 @@ class JarvisMainWindow(QMainWindow):
 
         bus = getattr(self.runtime, "event_bus", None)
         if bus is not None and hasattr(bus, "unsubscribe"):
-            for sub_attr in ("_voice_sub_id", "_voice_out_sub_id", "_si_sub_id", "_flow_sub_id"):
+            for sub_attr in ("_voice_sub_id", "_voice_out_sub_id", "_si_sub_id", "_flow_sub_id", "_skydive_mode_sub_id"):
                 sub_id = getattr(self, sub_attr, None)
                 if sub_id is not None:
                     try:
@@ -1266,6 +1290,7 @@ class JarvisMainWindow(QMainWindow):
 
         if self.indicator is not None:
             self.indicator.close()
+        self.skydive_bar.close()
         self.guidance_overlay.close()
         self.agent_cursor.close()
         self.compact_orb.close()
@@ -1361,6 +1386,35 @@ class JarvisMainWindow(QMainWindow):
         new_state = not self.runtime.voice.gate.muted
         self.runtime.voice.set_muted(new_state)
         self.btn_mute.setText("🔇 SILENCIADO" if new_state else "🎙 VOZ ACTIVA")
+
+    def _sync_skydive_silent_ui(self, enabled: bool) -> None:
+        if enabled:
+            self.btn_skydive_silent.setText("⚡ SKYDIVE: SOLO TEXTO")
+            self.btn_skydive_silent.setStyleSheet(
+                "background: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe; font-weight: bold;"
+            )
+            self.lbl_active_voice.setText("Voz activa: Skydive · Solo texto")
+        else:
+            self.btn_skydive_silent.setText("⚡ SKYDIVE: VOZ")
+            self.btn_skydive_silent.setStyleSheet("")
+            cur_v = str(getattr(self.runtime.voice, "voice_name", "Kore") or "Kore")
+            self.lbl_active_voice.setText(f"Voz activa: {cur_v} (en vivo)")
+
+    def _set_skydive_silent_mode(self, enabled: bool) -> None:
+        lv = getattr(self.runtime, "live_voice", None)
+        if lv is not None and hasattr(lv, "set_skydive_silent_mode"):
+            lv.set_skydive_silent_mode(enabled, source="ui")
+        elif hasattr(self.runtime.voice, "set_skydive_silent_mode"):
+            self.runtime.voice.set_skydive_silent_mode(
+                enabled,
+                event_bus=getattr(self.runtime, "event_bus", None),
+                source="ui",
+            )
+        self._sync_skydive_silent_ui(bool(enabled))
+
+    def _toggle_skydive_silent_mode(self) -> None:
+        cur = bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
+        self._set_skydive_silent_mode(not cur)
 
     def _toggle_screen(self) -> None:
         self.runtime.capture.screen_enabled = not self.runtime.capture.screen_enabled

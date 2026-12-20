@@ -99,6 +99,9 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "borra las guias", "limpia las guias", "limpia la pantalla",
     "cambia el objetivo", "suelta el mouse", "modo skydive",
     "skydive", "skydrive", "suscripcion", "suscripciones",
+    "salir del modo skydive", "desactiva modo skydive", "modo skydive silencioso",
+    "modo skydrive", "vuelve a hablar", "habla normal", "modo voz normal",
+    "solo escucha y escribe",
     "mira si tengo", "revisa mi ", "revisa mis ",
     "en mi cuenta", "en mi facebook", "en mi perfil",
 )

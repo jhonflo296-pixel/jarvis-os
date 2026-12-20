@@ -253,6 +253,7 @@ class VoiceSubsystem:
         self.listen_mode = listen_mode  # continuous | wakeword | push_to_talk
         self.push_to_talk_active = False
         self.call_audio_mode = self._normalize_call_audio_mode(call_audio_mode)  # auto | on | off
+        self.skydive_silent_mode: bool = False
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -423,6 +424,37 @@ class VoiceSubsystem:
     def set_mood(self, mood: str) -> str:
         self.mood = self._normalize_mood(mood)
         return self.mood
+
+    def set_skydive_silent_mode(
+        self,
+        enabled: bool,
+        *,
+        event_bus: Any = None,
+        source: str = "manual",
+    ) -> bool:
+        """Toggles listen-only Skydive mode (zero voice output, live written text on screen)."""
+        target = bool(enabled)
+        self.skydive_silent_mode = target
+        if target:
+            self.gate.is_speaking = False
+            self.cognitive_state.update(speaking=False)
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_mode",
+                {"enabled": target, "source": str(source or "manual")},
+            )
+            if target:
+                event_bus.publish(
+                    "agent.skydive_bar",
+                    {
+                        "action": "show",
+                        "status": "Escuchando… (solo texto)",
+                        "text": "Modo Skydive activo. Háblame y te responderé por escrito aquí.",
+                    },
+                )
+            else:
+                event_bus.publish("agent.skydive_bar", {"action": "hide"})
+        return self.skydive_silent_mode
 
     def set_muted(self, muted: bool) -> None:
         self.gate.muted = bool(muted)

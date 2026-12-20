@@ -151,6 +151,7 @@ class JarvisRuntime:
             secrets=self.secrets,
             event_bus=self.event_bus,
             data_dir=self.data_dir,
+            voice=self.voice,
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
         self.meet_participant = MeetParticipantBridge(
