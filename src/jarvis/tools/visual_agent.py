@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.parse
 from ctypes import wintypes
 from pathlib import Path
@@ -238,12 +239,61 @@ class _GlobalEscapeMonitor:
             self._stop_evt.wait(self._poll_s)
 
 
+_UIA_CACHE_LOCK = threading.Lock()
+_UIA_CACHE_TTL_S = 1.5
+_UIA_SNAPSHOT_CACHE: dict[tuple[int, int, int, int], tuple[float, list[dict[str, Any]]]] = {}
+_UIA_LABEL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "el",
+        "la",
+        "los",
+        "las",
+        "de",
+        "del",
+        "en",
+        "para",
+        "por",
+        "un",
+        "una",
+        "the",
+        "of",
+        "to",
+        "in",
+        "boton",
+        "button",
+        "icono",
+        "icon",
+        "pestana",
+        "tab",
+        "enlace",
+        "link",
+        "campo",
+        "field",
+        "menu",
+        "opcion",
+        "option",
+        "barra",
+        "bar",
+        "cuadro",
+        "box",
+        "banner",
+    }
+)
+
+
+def _clear_uia_snapshot_cache() -> None:
+    """Clears the short-TTL per-HWND foreground UIA snapshot cache."""
+    with _UIA_CACHE_LOCK:
+        _UIA_SNAPSHOT_CACHE.clear()
+
+
 def _snapshot_foreground_uia_controls(
     width: int,
     height: int,
     *,
     max_elements: int = 28,
     timeout_s: float = 0.45,
+    use_cache: bool = True,
 ) -> list[dict[str, Any]]:
     """Fast bounded Windows UI Automation snapshot (zero C# compilation) of visible interactive controls."""
     if os.name != "nt" or width <= 0 or height <= 0:
@@ -255,6 +305,15 @@ def _snapshot_foreground_uia_controls(
     if hwnd <= 0:
         return []
     limit = max(4, min(60, int(max_elements)))
+    cache_key = (hwnd, int(width), int(height), limit)
+    now_mono = time.monotonic()
+    if use_cache:
+        with _UIA_CACHE_LOCK:
+            cached = _UIA_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                age_s = now_mono - cached[0]
+                if 0.0 <= age_s <= _UIA_CACHE_TTL_S:
+                    return [dict(c) for c in cached[1]]
     ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
@@ -284,19 +343,21 @@ foreach ($el in $items) {{
     if ([string]::IsNullOrWhiteSpace($name)) {{ continue }}
     if ($el.Current.IsOffscreen) {{ continue }}
     $r = $el.Current.BoundingRectangle
-    if ($r.Width -lt 6 -or $r.Height -lt 6 -or [double]::IsInfinity($r.Left) -or [double]::IsNaN($r.Left)) {{ continue }}
+    if ($r.Width -lt 6 -or $r.Height -lt 6 -or [double]::IsInfinity($r.Left) -or [double]::IsNaN($r.Left) -or [double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width) -or [double]::IsInfinity($r.Height) -or [double]::IsNaN($r.Height)) {{ continue }}
     $cx = [int][Math]::Round((($r.Left + $r.Width / 2.0) / $w) * 1000.0)
     $cy = [int][Math]::Round((($r.Top + $r.Height / 2.0) / $h) * 1000.0)
     if ($cx -lt 0 -or $cx -gt 1000 -or $cy -lt 0 -or $cy -gt 1000) {{ continue }}
+    $wn = [int][Math]::Max(8, [Math]::Min(500, [int][Math]::Round(($r.Width / $w) * 1000.0)))
+    $hn = [int][Math]::Max(8, [Math]::Min(500, [int][Math]::Round(($r.Height / $h) * 1000.0)))
     $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.', '')
     if ($name.Length -gt 64) {{ $name = $name.Substring(0, 64) }}
-    $out.Add(@{{ name = $name; role = $role; x_norm = $cx; y_norm = $cy }})
+    $out.Add(@{{ name = $name; role = $role; x_norm = $cx; y_norm = $cy; w_norm = $wn; h_norm = $hn }})
 }}
 $out | ConvertTo-Json -Compress
 """
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
+            ["powershell", "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", ps_script],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -324,7 +385,34 @@ $out | ConvertTo-Json -Compress
                 yn = max(0, min(1000, int(item.get("y_norm"))))
             except (TypeError, ValueError):
                 continue
-            controls.append({"name": nm, "role": str(item.get("role") or "Control").strip(), "x_norm": xn, "y_norm": yn})
+            entry: dict[str, Any] = {
+                "name": nm,
+                "role": str(item.get("role") or "Control").strip(),
+                "x_norm": xn,
+                "y_norm": yn,
+            }
+            raw_wn = item.get("w_norm")
+            raw_hn = item.get("h_norm")
+            if raw_wn is not None and raw_hn is not None:
+                try:
+                    wf = float(raw_wn)
+                    hf = float(raw_hn)
+                    if math.isfinite(wf) and math.isfinite(hf) and wf > 0 and hf > 0:
+                        entry["w_norm"] = max(8, min(500, int(round(wf))))
+                        entry["h_norm"] = max(8, min(500, int(round(hf))))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            controls.append(entry)
+        if use_cache and controls:
+            stored_ts = time.monotonic()
+            with _UIA_CACHE_LOCK:
+                if len(_UIA_SNAPSHOT_CACHE) >= 24:
+                    cutoff = stored_ts - _UIA_CACHE_TTL_S
+                    for old_k in [k for k, (ts, _v) in _UIA_SNAPSHOT_CACHE.items() if ts < cutoff]:
+                        _UIA_SNAPSHOT_CACHE.pop(old_k, None)
+                    if len(_UIA_SNAPSHOT_CACHE) >= 24:
+                        _UIA_SNAPSHOT_CACHE.clear()
+                _UIA_SNAPSHOT_CACHE[cache_key] = (stored_ts, [dict(c) for c in controls])
         return controls
     except Exception:
         return []
@@ -342,12 +430,143 @@ def _format_uia_controls_hint(controls: list[dict[str, Any]] | None, *, max_char
         if not nm:
             continue
         role = str(item.get("role") or "Control").strip()
-        line = f"- [{role}] '{nm}' @({item.get('x_norm')}, {item.get('y_norm')})"
+        size_part = ""
+        raw_wn = item.get("w_norm")
+        raw_hn = item.get("h_norm")
+        if raw_wn is not None and raw_hn is not None:
+            try:
+                wf = float(raw_wn)
+                hf = float(raw_hn)
+                if math.isfinite(wf) and math.isfinite(hf) and wf > 0 and hf > 0:
+                    wi = max(8, min(500, int(round(wf))))
+                    hi = max(8, min(500, int(round(hf))))
+                    size_part = f" size={wi}x{hi}"
+            except (TypeError, ValueError, OverflowError):
+                size_part = ""
+        line = f"- [{role}] '{nm}' @({item.get('x_norm')}, {item.get('y_norm')}){size_part}"
         if used + len(line) + 1 > max_chars:
             break
         lines.append(line)
         used += len(line) + 1
     return "\n".join(lines)
+
+
+def _normalize_uia_text(text: str) -> tuple[str, set[str]]:
+    raw = unicodedata.normalize("NFKD", str(text or ""))
+    ascii_folded = "".join(ch for ch in raw if not unicodedata.combining(ch)).lower()
+    cleaned = re.sub(r"[^a-z0-9]+", " ", ascii_folded).strip()
+    tokens = [tok for tok in cleaned.split() if len(tok) >= 2]
+    if not tokens:
+        tokens = [tok for tok in cleaned.split() if tok]
+    meaningful = {tok for tok in tokens if tok not in _UIA_LABEL_STOPWORDS}
+    return cleaned, (meaningful if meaningful else set(tokens))
+
+
+def _uia_label_similarity(label: str, ctrl_name: str) -> float:
+    lbl_norm, lbl_toks = _normalize_uia_text(label)
+    ctl_norm, ctl_toks = _normalize_uia_text(ctrl_name)
+    if not lbl_norm or not ctl_norm:
+        return 0.0
+    if lbl_norm == ctl_norm:
+        return 1.0
+    lbl_core = " ".join(tok for tok in lbl_norm.split() if tok not in _UIA_LABEL_STOPWORDS) or lbl_norm
+    ctl_core = " ".join(tok for tok in ctl_norm.split() if tok not in _UIA_LABEL_STOPWORDS) or ctl_norm
+    if lbl_core == ctl_core:
+        return 0.98
+    shorter, longer = (lbl_core, ctl_core) if len(lbl_core) <= len(ctl_core) else (ctl_core, lbl_core)
+    if len(shorter) >= 3 and re.search(rf"(?:^|\s){re.escape(shorter)}(?:$|\s)", longer):
+        return 0.90
+    if len(shorter) >= 4 and shorter in longer:
+        return 0.85
+    if lbl_toks and ctl_toks:
+        overlap = len(lbl_toks & ctl_toks) / float(min(len(lbl_toks), len(ctl_toks)))
+        if overlap >= 0.6:
+            return min(0.84, overlap)
+    return 0.0
+
+
+def _refine_coords_with_uia(
+    x_norm: int | float,
+    y_norm: int | float,
+    label: str,
+    uia_controls: list[dict[str, Any]] | None,
+    *,
+    max_snap_dist: float = 55.0,
+) -> dict[str, Any]:
+    """Snaps imprecise Vision (x_norm, y_norm) to a matching nearby UIA control center and tight bounds."""
+    base_x = max(0, min(1000, int(round(float(x_norm)))))
+    base_y = max(0, min(1000, int(round(float(y_norm)))))
+    no_snap: dict[str, Any] = {
+        "x_norm": base_x,
+        "y_norm": base_y,
+        "w_norm": None,
+        "h_norm": None,
+        "snapped": False,
+        "matched_name": "",
+        "matched_role": "",
+        "distance": None,
+    }
+    if not uia_controls:
+        return no_snap
+
+    snap_limit = max(0.0, float(max_snap_dist))
+    direct_limit = min(22.0, snap_limit)
+    best_text_match: tuple[float, float, dict[str, Any]] | None = None
+    best_direct_match: tuple[float, dict[str, Any]] | None = None
+
+    for ctrl in uia_controls:
+        if not isinstance(ctrl, dict):
+            continue
+        try:
+            cx = max(0, min(1000, int(round(float(ctrl.get("x_norm"))))))
+            cy = max(0, min(1000, int(round(float(ctrl.get("y_norm"))))))
+        except (TypeError, ValueError):
+            continue
+        dist = math.hypot(cx - base_x, cy - base_y)
+        if dist > snap_limit:
+            continue
+        nm = str(ctrl.get("name") or "").strip()
+        sim = _uia_label_similarity(label, nm) if (label and nm) else 0.0
+        if sim >= 0.6:
+            cand = (sim, -dist, {**ctrl, "x_norm": cx, "y_norm": cy, "_dist": dist})
+            if best_text_match is None or (cand[0], cand[1]) > (best_text_match[0], best_text_match[1]):
+                best_text_match = cand
+        if dist <= direct_limit:
+            if best_direct_match is None or dist < best_direct_match[0]:
+                best_direct_match = (dist, {**ctrl, "x_norm": cx, "y_norm": cy, "_dist": dist})
+
+    chosen = (
+        best_text_match[2]
+        if best_text_match is not None
+        else (best_direct_match[1] if best_direct_match is not None else None)
+    )
+    if chosen is None:
+        return no_snap
+
+    out_w: int | None = None
+    out_h: int | None = None
+    raw_wn = chosen.get("w_norm")
+    raw_hn = chosen.get("h_norm")
+    if raw_wn is not None and raw_hn is not None:
+        try:
+            wf = float(raw_wn)
+            hf = float(raw_hn)
+            if math.isfinite(wf) and math.isfinite(hf) and wf > 0 and hf > 0:
+                out_w = max(8, min(500, int(round(wf))))
+                out_h = max(8, min(500, int(round(hf))))
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    return {
+        "x_norm": int(chosen["x_norm"]),
+        "y_norm": int(chosen["y_norm"]),
+        "w_norm": out_w,
+        "h_norm": out_h,
+        "snapped": True,
+        "matched_name": str(chosen.get("name") or "").strip(),
+        "matched_role": str(chosen.get("role") or "Control").strip(),
+        "distance": round(float(chosen["_dist"]), 2),
+    }
 
 
 def trigger_visual_safety_stop(event_bus: Any = None) -> None:
@@ -1154,13 +1373,32 @@ _ACTION_MUTATION_GOAL_RE = re.compile(
     r"\b(?:"
     r"busca\s+y\s+reproduc(?:e|ir)|"
     r"reproduc(?:e|ir)|pon(?:me|er)?|paus(?:a|ar)|det[eé]n(?:er)?|reanud(?:a|ar)|"
-    r"haz\s+clic|clic(?:a|kea|k)?|puls(?:a|ar)|presion(?:a|ar)|seleccion(?:a|ar)|"
-    r"abr(?:e|ir)|cambi(?:a|ar)|env[ií](?:a|ar)|escrib(?:e|ir)|"
+    r"haz\s+clic|clic(?:a|kea|k)?|puls(?:a|ar)|presion(?:a|ar)|seleccion(?:a|ar)|toc(?:a|ar)|"
+    r"abr(?:e|ir)|entr(?:a|ar)|naveg(?:a|ar)|acced(?:e|er)|ve\s+a|ir\s+a|"
+    r"cambi(?:a|ar)|env[ií](?:a|ar)|escrib(?:e|ir)|"
     r"desliz(?:a|ar)|desplaz(?:a|ar)|scroll|arrastr(?:a|ar)|"
     r"cierr(?:a|ar)|cerrar|activ(?:a|ar)|desactiv(?:a|ar)|"
-    r"play|pause|stop|resume|press|type|send|open|close|select|drag"
+    r"play|pause|stop|resume|press|type|send|open|close|select|drag|click|navigate"
     r")\b",
     flags=re.IGNORECASE,
+)
+_UNCHANGED_GUARD_ACTIONS: frozenset[str] = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "type_text",
+        "paste_text",
+        "hotkey",
+        "drag_drop",
+        "switch_tab",
+        "scroll_down",
+        "scroll_up",
+        "scroll_left",
+        "scroll_right",
+        "page_down",
+        "page_up",
+    }
 )
 _READ_ONLY_GOAL_RE = re.compile(
     r"^\s*(?:solo\s+lee\b|cu[aá]nt[oa]s?\s+|qu[eé]\s+(?:dice|hay|ves|aparece|muestra)\b)",
@@ -1212,6 +1450,33 @@ def _should_reject_premature_done(
     if has_override or len(steps_log) > 0 or int(retries) >= 2:
         return False
     return _goal_requires_physical_action(goal)
+
+
+def _should_reject_unchanged_action_done(
+    goal: str,
+    steps_log: list[dict[str, Any]],
+    *,
+    has_override: bool,
+    dry_run: bool,
+    unchanged_retries: int,
+    total_retries: int = 0,
+) -> bool:
+    """Rejects hallucinated 'done' once when every executed action left screen_changed=False on an action goal."""
+    if (
+        has_override
+        or dry_run
+        or int(unchanged_retries) >= 1
+        or int(total_retries) >= 2
+        or not steps_log
+    ):
+        return False
+    if not _goal_requires_physical_action(goal):
+        return False
+    return all(
+        str(st.get("action") or "") in _UNCHANGED_GUARD_ACTIONS
+        and st.get("screen_changed") is False
+        for st in steps_log
+    )
 
 
 def build_direct_media_search_url(goal: str) -> str | None:
@@ -1456,8 +1721,9 @@ def decide_next_visual_step(
     for item in (history or [])[-8:]:
         th = str(item.get("thought") or "").strip()[:120]
         th_part = f" | nota='{th}'" if th else ""
+        xy_part = f" @{item['target_xy']}" if item.get("target_xy") else ""
         recent_lines.append(
-            f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or item.get('app_name') or ''} "
+            f"- Paso {item.get('step')}: {item.get('action')} -> {item.get('element_label') or item.get('url') or item.get('app_name') or ''}{xy_part} "
             f"(cambio_pantalla={item.get('screen_changed')}){th_part}"
         )
     history_block = "\n".join(recent_lines) if recent_lines else "(ningún paso previo todavía)"
@@ -1482,7 +1748,8 @@ def decide_next_visual_step(
         "5. PAUSA con `status='awaiting_user_input'` ÚNICAMENTE si aparece un muro real de inicio de sesión (`login_required`), campo de contraseña/clave/tarjeta/CVV (`credentials_required`), código 2FA/OTP (`2fa_required`), CAPTCHA/Turnstile (`captcha_required`), o un botón final de COMPRA/COBRO/PAGO NUEVO que mueva dinero (`payment_required`). NUNCA adivines ni evadas esos bloqueos.\n"
         "6. UNA SOLA VENTANA: Si el sitio pedido no está visible todavía, prefiere `action='navigate_tab'` o `action='open_url'` (pestañas dentro de la misma ventana de Chrome, nunca ventanas extra). Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa `action='open_app'` con `app_name`.\n"
         "7. REGLAS DE VIDEO / YOUTUBE / MULTIMEDIA: Cuando el objetivo sea REPRODUCIR o PONER música o un video en YouTube/Facebook, NUNCA devuelvas `status='completed'` ni `action='done'` estando en la portada o en la lista de resultados de búsqueda (`youtube.com/results`): DEBES hacer clic en la miniatura o título del primer video reproducible para que se abra el reproductor y comience a reproducirse (y si aparece un botón 'Saltar anuncio' / 'Skip' o el reproductor está pausado, haz clic en él). Cuando el objetivo sea PAUSAR o REANUDAR un video en YouTube/Facebook, usa `action='click'` en el centro del reproductor de video O `action='hotkey'` con `hotkey='k'` (YouTube) / `hotkey='space'` — NUNCA devuelvas `done` con 0 pasos ejecutados.\n"
-        "8. Cuando el objetivo ya esté cumplido o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
+        "8. VERIFICACIÓN HONESTA POST-CLIC: Si el paso anterior tuvo `cambio_pantalla=False` y `window_title` NO cambió a la vista objetivo, NO alucines ni devuelvas `status='completed'`/`action='done'`: refina las coordenadas exactas apoyándote en los controles UIA, prueba un atajo de teclado o haz scroll para revelar el objetivo real.\n"
+        "9. Cuando el objetivo ya esté cumplido en los píxeles visibles o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
         '{"status": "continue|completed|awaiting_user_input|failed", '
         '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required", '
@@ -1526,8 +1793,37 @@ def decide_next_visual_step(
                 for c in step.get("content") or []:
                     if c.get("type") == "text":
                         txt += c.get("text", "")
+        step_parsed = parse_visual_operator_step(txt, width, height)
+        if (
+            step_parsed.get("ok")
+            and step_parsed.get("has_coords")
+            and uia_controls
+            and step_parsed.get("action")
+            in ("click", "double_click", "right_click", "hover", "type_text", "paste_text", "switch_tab")
+        ):
+            ref = _refine_coords_with_uia(
+                step_parsed["x_norm"],
+                step_parsed["y_norm"],
+                str(step_parsed.get("element_label") or ""),
+                uia_controls,
+            )
+            if ref["snapped"]:
+                scaled = _scale_norm_coords(ref["x_norm"], ref["y_norm"], width, height)
+                if scaled is not None:
+                    xn, yn, px, py = scaled
+                    step_parsed = {
+                        **step_parsed,
+                        "x_norm": xn,
+                        "y_norm": yn,
+                        "px": px,
+                        "py": py,
+                        "uia_snapped": True,
+                    }
+                    if ref["w_norm"] is not None and ref["h_norm"] is not None:
+                        step_parsed["uia_w_norm"] = ref["w_norm"]
+                        step_parsed["uia_h_norm"] = ref["h_norm"]
         return _enforce_credential_and_captcha_guard(
-            parse_visual_operator_step(txt, width, height),
+            step_parsed,
             window_title=window_title,
         )
     except Exception as exc:
@@ -1579,6 +1875,8 @@ def _parse_guidance_annotations(raw_text: str | dict[str, Any], width: int, heig
 
     w = max(10, int(width))
     h = max(10, int(height))
+    max_tight_w = max(24, int(w * 0.36))
+    max_tight_h = max(24, int(h * 0.18))
     validated: list[dict[str, Any]] = []
     for item in raw_items:
         if len(validated) >= 4:
@@ -1594,6 +1892,9 @@ def _parse_guidance_annotations(raw_text: str | dict[str, Any], width: int, heig
         def_w, def_h = _GUIDANCE_DEFAULT_SIZES[kind]
         ann_w = _scale_guidance_size(item.get("w_norm", item.get("width_norm")), item.get("width"), w, def_w)
         ann_h = _scale_guidance_size(item.get("h_norm", item.get("height_norm")), item.get("height"), h, def_h)
+        if kind in ("circle", "box"):
+            ann_w = min(ann_w, max_tight_w)
+            ann_h = min(ann_h, max_tight_h)
         raw_color = str(item.get("color") or "").strip()
         color = _resolve_guidance_color(raw_color)
         try:
@@ -1674,11 +1975,12 @@ def locate_guidance_targets(
         "- Si el usuario pide ubicar o señalar UN botón, icono, enlace o campo concreto, devuelve EXACTAMENTE 1 anotación con kind='circle' centrada en el elemento real visible (NO dibujes cuadros adicionales ni pasos innecesarios). Usa 2..4 anotaciones SOLO si pide un tutorial multipaso.\n"
         "- IGNORA cualquier posición o ubicación supuesta escrita dentro del objetivo del usuario si contradice los píxeles visibles; usa ÚNICAMENTE la imagen real y los controles UIA detectados.\n"
         "- Usa coordenadas normalizadas (x_norm, y_norm) entre 0 y 1000 en el centro exacto del elemento.\n"
+        "- TAMAÑO CEÑIDO (`w_norm`, `h_norm`): ajusta estrictamente `w_norm` y `h_norm` SOLO al icono, botón, pestaña o frase exacta solicitada (iconos: w_norm=25..45, h_norm=35..55; botones/pestañas: w_norm=60..140, h_norm=28..48; aprovecha `size=WxH` de UIA cuando coincida). NUNCA dibujes círculos ni cajas gigantes sobre banners o contenedores enteros.\n"
         "- `label` debe tener 2 a 4 palabras claras (ej. 'Botón Messenger'); deja `note` vacío o muy breve (máx. 55 caracteres).\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
         '{"summary_es": "resumen breve en español", '
         '"annotations": [{"kind": "circle|box|arrow|note", "x_norm": 0..1000, "y_norm": 0..1000, '
-        '"w_norm": 80, "h_norm": 60, "label": "etiqueta breve", "note": "", '
+        '"w_norm": 60, "h_norm": 40, "label": "etiqueta breve", "note": "", '
         '"step_number": 1, "color": "#38bdf8"}]}'
     )
     b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes, max_w=1280, max_h=720, quality=72)).decode("ascii")
@@ -1713,7 +2015,36 @@ def locate_guidance_targets(
                 for c in step.get("content") or []:
                     if c.get("type") == "text":
                         txt += c.get("text", "")
-        return _parse_guidance_annotations(txt, width, height)
+        parsed = _parse_guidance_annotations(txt, width, height)
+        if parsed.get("ok") and uia_controls:
+            w_px = max(10, int(width))
+            h_px = max(10, int(height))
+            max_tight_w = max(24, int(w_px * 0.36))
+            max_tight_h = max(24, int(h_px * 0.18))
+            refined_anns: list[dict[str, Any]] = []
+            for ann in parsed.get("annotations") or []:
+                ref = _refine_coords_with_uia(
+                    ann["x_norm"],
+                    ann["y_norm"],
+                    str(ann.get("label") or goal),
+                    uia_controls,
+                )
+                if ref["snapped"]:
+                    scaled = _scale_norm_coords(ref["x_norm"], ref["y_norm"], w_px, h_px)
+                    if scaled is not None:
+                        xn, yn, px, py = scaled
+                        ann = {**ann, "x_norm": xn, "y_norm": yn, "px": px, "py": py, "x": px, "y": py}
+                    if (
+                        ann.get("kind") in ("circle", "box")
+                        and ref["w_norm"] is not None
+                        and ref["h_norm"] is not None
+                    ):
+                        tight_w = min(max_tight_w, _scale_guidance_size(ref["w_norm"], None, w_px, int(ann["width"])))
+                        tight_h = min(max_tight_h, _scale_guidance_size(ref["h_norm"], None, h_px, int(ann["height"])))
+                        ann = {**ann, "width": tight_w, "height": tight_h}
+                refined_anns.append(ann)
+            parsed["annotations"] = refined_anns
+        return parsed
     except Exception as exc:
         return {
             "ok": False,
@@ -2487,7 +2818,7 @@ def register_visual_agent_tools(
             )
         )
         uia_controls = (
-            _snapshot_foreground_uia_controls(w, h)
+            _snapshot_foreground_uia_controls(w, h, timeout_s=0.65)
             if (not dry_run and override_guidance is None)
             else None
         )
@@ -2856,6 +3187,7 @@ def register_visual_agent_tools(
 
         last_uia_win_title: str | None = None
         premature_done_retries = 0
+        unchanged_done_retries = 0
         retry_hint = ""
         if not dry_run:
             esc_monitor.start()
@@ -2892,7 +3224,7 @@ def register_visual_agent_tools(
                     and (idx == 1 or win_title != last_uia_win_title)
                 )
                 if should_query_uia:
-                    uia_controls = _snapshot_foreground_uia_controls(w, h)
+                    uia_controls = _snapshot_foreground_uia_controls(w, h, timeout_s=0.65)
                     last_uia_win_title = win_title
                 else:
                     uia_controls = None
@@ -3007,6 +3339,29 @@ def register_visual_agent_tools(
                             "video reproducible para que comience a sonar."
                         )
                         continue
+                    if _should_reject_unchanged_action_done(
+                        goal,
+                        steps_log,
+                        has_override=(step_ov is not None),
+                        dry_run=dry_run,
+                        unchanged_retries=unchanged_done_retries,
+                        total_retries=premature_done_retries,
+                    ):
+                        premature_done_retries += 1
+                        unchanged_done_retries += 1
+                        last_uia_win_title = None
+                        last_st = steps_log[-1]
+                        last_lbl = str(last_st.get("element_label") or last_st.get("action") or "elemento")
+                        last_xy = last_st.get("target_xy")
+                        xy_note = f" en {last_xy}" if last_xy else ""
+                        retry_hint = (
+                            f"ATENCIÓN: Tu paso anterior ('{last_lbl}'{xy_note}) NO cambió la pantalla "
+                            f"(cambio_pantalla=False; ventana actual='{win_title or 'desconocida'}'). "
+                            "NO devuelvas 'done' todavía ni asumas que el destino ya abrió: "
+                            "revisa los píxeles visibles, corrige las coordenadas usando los controles UIA "
+                            "reales (o usa scroll/atajo) y ejecuta la acción correcta."
+                        )
+                        continue
                     done_msg = str(decision.get("thought") or f"Tarea visual completada en {len(steps_log)} pasos.")
                     done_state = _attach_meta(
                         {
@@ -3075,6 +3430,11 @@ def register_visual_agent_tools(
                     and decision.get("px") is not None
                     and decision.get("py") is not None
                 ):
+                    ov_w = 64
+                    ov_h = 64
+                    if decision.get("uia_w_norm") is not None and decision.get("uia_h_norm") is not None:
+                        ov_w = max(36, min(240, _scale_guidance_size(decision.get("uia_w_norm"), None, w, 64)))
+                        ov_h = max(32, min(110, _scale_guidance_size(decision.get("uia_h_norm"), None, h, 64)))
                     event_bus.publish(
                         "agent.guidance",
                         {
@@ -3088,8 +3448,8 @@ def register_visual_agent_tools(
                                     "py": int(decision["py"]),
                                     "x": int(decision["px"]),
                                     "y": int(decision["py"]),
-                                    "width": 64,
-                                    "height": 64,
+                                    "width": ov_w,
+                                    "height": ov_h,
                                     "label": str(decision.get("element_label") or act_name)[:40],
                                     "note": "",
                                     "step_number": 1,

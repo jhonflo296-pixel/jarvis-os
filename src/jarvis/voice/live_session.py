@@ -1636,6 +1636,7 @@ class LiveVoiceBridge:
         self._last_tool_finished_ts: float = 0.0
         self._stall_timeout_s = 10.0
         self._hard_stall_timeout_s = 12.0
+        self._hard_stall_speech_grace_s = 4.0
         self._stall_detected = False
         self._first_unanswered_speech_ts: float | None = None
         self._session_connected_at: float = 0.0
@@ -2632,6 +2633,9 @@ class LiveVoiceBridge:
                 "nunca digas 'como te dije en voz alta' ni anuncies que no puedes hablar.\n"
                 f"- Modo visual predeterminado: `{def_mode}` (`act`=ejecuta con cursor real, `guide`=solo señala con trazos sin mover el mouse) | velocidad: `{def_speed}`.\n"
                 "- Ves la pantalla en flujo continuo en vivo; actúa de inmediato sin pedir confirmaciones innecesarias salvo login, clave, 2FA, CAPTCHA o pago nuevo.\n"
+                "- Para señalar o modo pizarra ('modo pizarra', 'señala', 'muéstrame dónde', 'encierra'), llama a `guide_on_screen` pasando ÚNICAMENTE el nombre exacto del ícono, botón o frase (precisión ajustada, nunca áreas enormes).\n"
+                "- Para 'abre una nueva pestaña', llama directamente a `control_chrome_tabs(action=\"new\")` en vez de dar instrucciones verbales.\n"
+                "- Ignora artefactos diminutos de ruido de fondo ('¿Qué?', 'Mhm.') sin lanzar herramientas no solicitadas.\n"
                 "- Si el usuario te interrumpe por voz o texto (o pulsa Esc x2), detente o redirige al instante."
             )
         return (
@@ -3316,10 +3320,19 @@ class LiveVoiceBridge:
             first_unans = self._first_unanswered_speech_ts
             just_finished_tool = self._last_tool_finished_ts > 0.0 and (now - self._last_tool_finished_ts) < 1.0
             if not just_finished_tool:
+                speech_quiet_grace_s = min(
+                    max(0.0, float(self._hard_stall_speech_grace_s)),
+                    max(0.0, float(self._hard_stall_timeout_s)),
+                )
+                user_speech_quiet = (
+                    self._last_user_audio_ts <= 0.0
+                    or (now - self._last_user_audio_ts) >= speech_quiet_grace_s
+                )
                 if (
                     first_unans is not None
                     and not self._model_turn_active
                     and (now - first_unans) >= self._hard_stall_timeout_s
+                    and user_speech_quiet
                 ):
                     logger = getattr(self.runtime, "logger", None)
                     if logger is not None:
@@ -4936,6 +4949,7 @@ class LiveVoiceBridge:
                             now_in = time.monotonic()
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
+                            self._last_user_audio_ts = now_in
                             listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
                             acc_low = "".join(in_buf).lower()
                             toggle = detect_skydive_silent_voice_toggle(acc_low)

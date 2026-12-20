@@ -112,9 +112,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
     TICK_MS = 60
     DRAW_DURATION_S = 0.36
     MAX_ANNOTATIONS = 12
-    DEFAULT_CIRCLE_RADIUS = 30.0
-    DEFAULT_BOX_W = 148.0
-    DEFAULT_BOX_H = 48.0
+    DEFAULT_CIRCLE_RADIUS = 24.0
+    DEFAULT_BOX_W = 140.0
+    DEFAULT_BOX_H = 44.0
     DEFAULT_TTL_SECONDS = DEFAULT_TTL_SECONDS
 
     _wake_signal = Signal()
@@ -487,13 +487,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
             multi_step=multi_step,
         )
 
-        # Draw organic hand-drawn ink highlight around target
+        # Draw organic hand-drawn ink highlight tightly around target
         if kind == "circle":
             self._draw_hand_drawn_loop(
                 p,
                 target_rect.center(),
                 target_rect.width() / 2.0,
                 color,
+                ry=target_rect.height() / 2.0,
                 pulse=pulse,
                 progress=progress,
                 seed=seed,
@@ -510,9 +511,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
         elif kind == "arrow":
             self._draw_hand_drawn_loop(
                 p,
-                QPointF(lx, ly),
-                22.0 + pulse * 1.5,
+                target_rect.center(),
+                target_rect.width() / 2.0,
                 color,
+                ry=target_rect.height() / 2.0,
                 pulse=pulse,
                 progress=progress,
                 seed=seed,
@@ -570,15 +572,31 @@ class ScreenGuidanceOverlayWidget(QWidget):
         pulse: float,
     ) -> QRectF:
         if kind == "box":
-            bw = lw if lw >= 24.0 else self.DEFAULT_BOX_W
-            bh = lh if lh >= 20.0 else self.DEFAULT_BOX_H
+            bw = _clamp(lw, 28.0, 420.0) if lw >= 16.0 else self.DEFAULT_BOX_W
+            bh = _clamp(lh, 20.0, 220.0) if lh >= 16.0 else self.DEFAULT_BOX_H
             return QRectF(lx - bw / 2.0, ly - bh / 2.0, bw, bh)
         if kind == "circle":
-            base_r = max(lw, lh) / 2.0 if max(lw, lh) >= 24.0 else self.DEFAULT_CIRCLE_RADIUS
-            r = base_r + pulse * 1.8
+            if lw > 0.0 and lh > 0.0 and lw > lh * 1.6:
+                rx = _clamp(lw * 0.52, 22.0, 220.0) + pulse * 1.2
+                ry = _clamp(lh * 0.56, 14.0, 44.0) + pulse * 0.8
+                return QRectF(lx - rx, ly - ry, rx * 2.0, ry * 2.0)
+            if lw > 0.0 and lh > 0.0 and lh > lw * 1.6:
+                rx = _clamp(lw * 0.56, 14.0, 44.0) + pulse * 0.8
+                ry = _clamp(lh * 0.52, 22.0, 140.0) + pulse * 1.2
+                return QRectF(lx - rx, ly - ry, rx * 2.0, ry * 2.0)
+            max_dim = max(lw, lh)
+            if 0.0 < max_dim <= 80.0:
+                r = _clamp(max_dim * 0.52, 16.0, 40.0) + pulse * 1.1
+                return QRectF(lx - r, ly - r, r * 2.0, r * 2.0)
+            if max_dim > 80.0:
+                rx = _clamp((lw if lw > 0.0 else lh) * 0.52, 22.0, 110.0) + pulse * 1.1
+                ry = _clamp((lh if lh > 0.0 else lw) * 0.52, 22.0, 90.0) + pulse * 1.0
+                return QRectF(lx - rx, ly - ry, rx * 2.0, ry * 2.0)
+            r = self.DEFAULT_CIRCLE_RADIUS + pulse * 1.1
             return QRectF(lx - r, ly - r, r * 2.0, r * 2.0)
         if kind == "arrow":
-            r = 22.0 + pulse * 1.5
+            max_dim = max(lw, lh)
+            r = (_clamp(max_dim * 0.50, 16.0, 32.0) if max_dim > 0.0 else 19.0) + pulse * 1.1
             return QRectF(lx - r, ly - r, r * 2.0, r * 2.0)
         return QRectF(lx - 8.0, ly - 8.0, 16.0, 16.0)
 
@@ -597,17 +615,17 @@ class ScreenGuidanceOverlayWidget(QWidget):
         if not label and not note:
             return None
 
-        max_pill_w = min(256.0, max(120.0, view_w - 36.0))
-        dot_reserve = 24.0 if multi_step else 0.0
-        pad_x = 14.0
-        pad_y = 8.0
-        inner_w = max(72.0, max_pill_w - pad_x * 2.0 - dot_reserve)
+        max_pill_w = min(210.0, max(110.0, view_w - 36.0))
+        dot_reserve = 22.0 if multi_step else 13.0
+        pad_x = 12.0
+        pad_y = 7.0
+        inner_w = max(64.0, max_pill_w - pad_x * 2.0 - dot_reserve)
 
-        title_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         note_font = QFont("Segoe UI", 8, QFont.Weight.Normal)
 
         title_rect = QFontMetricsF(title_font).boundingRect(
-            QRectF(0.0, 0.0, inner_w, 90.0),
+            QRectF(0.0, 0.0, inner_w, 84.0),
             int(Qt.TextFlag.TextWordWrap),
             label,
         )
@@ -615,7 +633,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         note_w = 0.0
         if note:
             n_rect = QFontMetricsF(note_font).boundingRect(
-                QRectF(0.0, 0.0, inner_w, 90.0),
+                QRectF(0.0, 0.0, inner_w, 84.0),
                 int(Qt.TextFlag.TextWordWrap),
                 note,
             )
@@ -623,20 +641,20 @@ class ScreenGuidanceOverlayWidget(QWidget):
             note_w = n_rect.width()
 
         content_w = max(title_rect.width(), note_w)
-        pill_w = _clamp(content_w + pad_x * 2.0 + dot_reserve + 6.0, 88.0, max_pill_w)
-        pill_h = max(32.0, pad_y * 2.0 + title_rect.height() + note_h)
+        pill_w = _clamp(content_w + pad_x * 2.0 + dot_reserve + 6.0, 80.0, max_pill_w)
+        pill_h = max(30.0, pad_y * 2.0 + title_rect.height() + note_h)
 
-        gap = 42.0
-        margin = 16.0
+        gap = 24.0
+        margin = 14.0
         cx_right = target_rect.right() + gap
         cx_left = target_rect.left() - gap - pill_w
 
         if cx_right + pill_w + margin <= view_w:
             cx = cx_right
-            cy = target_rect.center().y() - pill_h * 0.55
+            cy = target_rect.center().y() - pill_h * 0.52
         elif cx_left >= margin:
             cx = cx_left
-            cy = target_rect.center().y() - pill_h * 0.55
+            cy = target_rect.center().y() - pill_h * 0.52
         else:
             cx = target_rect.center().x() - pill_w / 2.0
             if target_rect.bottom() + gap + pill_h + margin <= view_h:
@@ -659,13 +677,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
         tc = anchor if kind == "note" else target_rect.center()
         cc = pill_rect.center()
         if pill_rect.left() >= target_rect.right() - 4.0:
-            start = QPointF(pill_rect.left() - 2.0, _clamp(tc.y(), pill_rect.top() + 12.0, pill_rect.bottom() - 12.0))
+            start = QPointF(pill_rect.left() - 2.0, _clamp(tc.y(), pill_rect.top() + 10.0, pill_rect.bottom() - 10.0))
         elif pill_rect.right() <= target_rect.left() + 4.0:
-            start = QPointF(pill_rect.right() + 2.0, _clamp(tc.y(), pill_rect.top() + 12.0, pill_rect.bottom() - 12.0))
+            start = QPointF(pill_rect.right() + 2.0, _clamp(tc.y(), pill_rect.top() + 10.0, pill_rect.bottom() - 10.0))
         elif pill_rect.top() >= target_rect.bottom() - 4.0:
-            start = QPointF(_clamp(tc.x(), pill_rect.left() + 18.0, pill_rect.right() - 18.0), pill_rect.top() - 2.0)
+            start = QPointF(_clamp(tc.x(), pill_rect.left() + 16.0, pill_rect.right() - 16.0), pill_rect.top() - 2.0)
         else:
-            start = QPointF(_clamp(tc.x(), pill_rect.left() + 18.0, pill_rect.right() - 18.0), pill_rect.bottom() + 2.0)
+            start = QPointF(_clamp(tc.x(), pill_rect.left() + 16.0, pill_rect.right() - 16.0), pill_rect.bottom() + 2.0)
 
         dx = tc.x() - start.x()
         dy = tc.y() - start.y()
@@ -679,14 +697,19 @@ class ScreenGuidanceOverlayWidget(QWidget):
             half_h = max(12.0, target_rect.height() / 2.0)
             tx = half_w / abs(ux) if abs(ux) > 1e-4 else float("inf")
             ty = half_h / abs(uy) if abs(uy) > 1e-4 else float("inf")
-            inset = min(tx, ty) + 8.0
+            inset = min(tx, ty) + 4.5
         elif kind == "note":
             inset = 10.0
         else:
-            inset = max(16.0, target_rect.width() / 2.0) * 1.12 + 7.0
+            rx = max(12.0, target_rect.width() / 2.0)
+            ry = max(12.0, target_rect.height() / 2.0)
+            denom = math.hypot(ux / rx, uy / ry)
+            edge_dist = (1.0 / denom) if denom > 1e-5 else rx
+            inset = edge_dist + min(6.0, edge_dist * 0.025) + 4.0
 
+        inset = min(inset, max(0.0, dist - 10.0))
         end = QPointF(tc.x() - ux * inset, tc.y() - uy * inset)
-        if math.hypot(end.x() - start.x(), end.y() - start.y()) < 8.0:
+        if math.hypot(end.x() - start.x(), end.y() - start.y()) < 6.0:
             return start, tc
         return start, end
 
@@ -714,31 +737,41 @@ class ScreenGuidanceOverlayWidget(QWidget):
         center: QPointF,
         base_r: float,
         *,
+        ry: float | None = None,
         progress: float = 1.0,
         seed: int = 1,
     ) -> QPainterPath:
-        """Builds an organic hand-sketched marker loop with subtle wobble and natural tail overlap."""
-        n_total = 44
+        """Builds an organic hand-sketched marker loop (circular or elliptical) with subtle wobble."""
+        n_total = 48
         count = max(4, int(round(n_total * _clamp(progress, 0.08, 1.0))))
         start_angle = -0.45 + (seed % 7) * 0.11
         phi = (seed % 19) * 0.37
-        total_sweep = math.tau * 1.09  # ~392 degrees for human overlap
-        rx_base = max(18.0, base_r * 1.12)
-        ry_base = max(16.0, base_r * 0.96)
+        total_sweep = math.tau * 1.08  # ~389 degrees for human pen overlap
+        if ry is None:
+            rx_base = max(14.0, base_r * 1.04)
+            ry_base = max(14.0, base_r * 0.96)
+        else:
+            rx_base = max(14.0, float(base_r) * 1.03)
+            ry_base = max(12.0, float(ry) * 1.03)
         pts: list[QPointF] = []
         for i in range(count):
             frac = i / float(n_total - 1)
             ang = start_angle + total_sweep * frac
             wobble = (
                 1.0
-                + 0.048 * math.sin(2.0 * ang + phi)
-                + 0.030 * math.cos(3.0 * ang - 1.3 * phi)
-                + 0.016 * math.sin(5.0 * ang + 0.7 * phi)
+                + 0.036 * math.sin(2.0 * ang + phi)
+                + 0.022 * math.cos(3.0 * ang - 1.3 * phi)
+                + 0.012 * math.sin(5.0 * ang + 0.7 * phi)
             )
             # Slight outward spiral lift on the final 10% pen tail
-            tail_lift = 1.0 + 0.075 * max(0.0, (frac - 0.88) / 0.12)
+            tail_lift = 1.0 + 0.055 * max(0.0, (frac - 0.88) / 0.12)
             r_mult = wobble * tail_lift
-            pts.append(QPointF(center.x() + math.cos(ang) * rx_base * r_mult, center.y() + math.sin(ang) * ry_base * r_mult))
+            pts.append(
+                QPointF(
+                    center.x() + math.cos(ang) * rx_base * r_mult,
+                    center.y() + math.sin(ang) * ry_base * r_mult,
+                )
+            )
         return cls._smooth_polyline_path(pts)
 
     @classmethod
@@ -749,31 +782,38 @@ class ScreenGuidanceOverlayWidget(QWidget):
         radius: float,
         color: QColor,
         *,
+        ry: float | None = None,
         pulse: float,
         progress: float,
         seed: int,
     ) -> None:
-        path = cls._build_hand_drawn_loop_path(center, radius, progress=progress, seed=seed)
+        path = cls._build_hand_drawn_loop_path(
+            center,
+            radius,
+            ry=ry,
+            progress=progress,
+            seed=seed,
+        )
         cap = Qt.PenCapStyle.RoundCap
         join = Qt.PenJoinStyle.RoundJoin
         p.setBrush(Qt.BrushStyle.NoBrush)
 
-        # Pass 1: soft luminous marker halo
-        halo = QColor(color.red(), color.green(), color.blue(), int(72 + pulse * 42))
-        p.setPen(QPen(halo, 9.8 + pulse * 1.4, Qt.PenStyle.SolidLine, cap, join))
+        # Pass 1: slim luminous marker halo (no bulky blobbing)
+        halo = QColor(color.red(), color.green(), color.blue(), int(118 + pulse * 34))
+        p.setPen(QPen(halo, 5.4 + pulse * 0.7, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
-        # Pass 2: subtle contrast shadow so marker ink reads cleanly on bright white pages
-        p.setPen(QPen(QColor(10, 15, 28, 108), 5.0, Qt.PenStyle.SolidLine, cap, join))
+        # Pass 2: subtle contrast hairline so ink reads crisply on bright white pages
+        p.setPen(QPen(QColor(15, 23, 42, 92), 4.2, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
-        # Pass 3: vibrant hand-drawn ink stroke + delicate inner highlight sheen
-        core = QColor(color.red(), color.green(), color.blue(), 250)
-        p.setPen(QPen(core, 4.0, Qt.PenStyle.SolidLine, cap, join))
+        # Pass 3: crisp slim hand-drawn ink core + fine inner sheen
+        core = QColor(color.red(), color.green(), color.blue(), 252)
+        p.setPen(QPen(core, 3.0, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
-        sheen = QColor(240, 249, 255, 165)
-        p.setPen(QPen(sheen, 1.3, Qt.PenStyle.SolidLine, cap, join))
+        sheen = QColor(255, 255, 255, 135)
+        p.setPen(QPen(sheen, 0.95, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
     @classmethod
@@ -835,24 +875,24 @@ class ScreenGuidanceOverlayWidget(QWidget):
         seed: int,
     ) -> None:
         if progress > 0.6:
-            fill_alpha = int(22 * _clamp((progress - 0.6) / 0.4, 0.0, 1.0))
+            fill_alpha = int(10 * _clamp((progress - 0.6) / 0.4, 0.0, 1.0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(color.red(), color.green(), color.blue(), fill_alpha))
-            p.drawRoundedRect(rect, 10.0, 10.0)
+            p.drawRoundedRect(rect, 9.0, 9.0)
 
         path = cls._build_hand_drawn_box_path(rect, progress=progress, seed=seed)
         cap = Qt.PenCapStyle.RoundCap
         join = Qt.PenJoinStyle.RoundJoin
         p.setBrush(Qt.BrushStyle.NoBrush)
 
-        outer = QColor(color.red(), color.green(), color.blue(), int(68 + pulse * 40))
-        p.setPen(QPen(outer, 8.8 + pulse * 1.2, Qt.PenStyle.SolidLine, cap, join))
+        outer = QColor(color.red(), color.green(), color.blue(), int(86 + pulse * 28))
+        p.setPen(QPen(outer, 5.4 + pulse * 0.7, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
-        p.setPen(QPen(QColor(10, 15, 28, 108), 4.8, Qt.PenStyle.SolidLine, cap, join))
+        p.setPen(QPen(QColor(15, 23, 42, 84), 3.8, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 248), 3.8, Qt.PenStyle.SolidLine, cap, join))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 3.0, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(path)
 
     @staticmethod
@@ -898,7 +938,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             nx, ny = -nx, -ny
         elif abs(ny) <= 0.25 and seed % 2 == 1:
             nx, ny = -nx, -ny
-        bend = _clamp(dist * 0.24, 14.0, 44.0)
+        bend = _clamp(dist * 0.20, 3.0, 32.0)
         ctrl = QPointF(mid.x() + nx * bend, mid.y() + ny * bend)
 
         t_max = _clamp(progress, 0.12, 1.0)
@@ -910,11 +950,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
         join = Qt.PenJoinStyle.RoundJoin
         p.setBrush(Qt.BrushStyle.NoBrush)
 
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 86), 7.2 if bold else 6.2, Qt.PenStyle.SolidLine, cap, join))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 82), 5.2 if bold else 4.6, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(shaft)
-        p.setPen(QPen(QColor(10, 15, 28, 112), 4.2 if bold else 3.8, Qt.PenStyle.SolidLine, cap, join))
+        p.setPen(QPen(QColor(15, 23, 42, 84), 3.4 if bold else 3.0, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(shaft)
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 250), 3.2 if bold else 2.8, Qt.PenStyle.SolidLine, cap, join))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 2.8 if bold else 2.4, Qt.PenStyle.SolidLine, cap, join))
         p.drawPath(shaft)
 
         # Open hand-drawn chevron arrowhead aligned with true Bezier end tangent
@@ -927,7 +967,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 tx, ty = tx / tlen, ty / tlen
             else:
                 tx, ty = dx / dist, dy / dist
-            head_len = 13.0 if bold else 11.0
+            head_len = min(10.0 if bold else 8.5, max(5.5, dist * 0.42))
             wing_angle = math.radians(28.0)
             chev = QPainterPath()
             for sign in (1.0, -1.0):
@@ -939,9 +979,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 wing_mid = QPointF(tip.x() + wx * 0.5 + (-wy * 0.08 * sign), tip.y() + wy * 0.5 + (wx * 0.08 * sign))
                 chev.moveTo(tip)
                 chev.quadTo(wing_mid, wing_end)
-            p.setPen(QPen(QColor(10, 15, 28, 112), 4.2 if bold else 3.8, Qt.PenStyle.SolidLine, cap, join))
+            p.setPen(QPen(QColor(15, 23, 42, 84), 3.4 if bold else 3.0, Qt.PenStyle.SolidLine, cap, join))
             p.drawPath(chev)
-            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 3.2 if bold else 2.8, Qt.PenStyle.SolidLine, cap, join))
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 2.8 if bold else 2.4, Qt.PenStyle.SolidLine, cap, join))
             p.drawPath(chev)
 
     @classmethod
@@ -985,47 +1025,53 @@ class ScreenGuidanceOverlayWidget(QWidget):
         color: QColor,
         multi_step: bool,
     ) -> None:
-        rad = min(18.0, rect.height() * 0.5)
+        rad = min(16.0, rect.height() * 0.5)
         # Soft floating drop shadow
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(2, 6, 23, 88))
-        p.drawRoundedRect(rect.adjusted(-1.0, 2.0, 1.0, 4.0), rad, rad)
+        p.setBrush(QColor(15, 23, 42, 26))
+        p.drawRoundedRect(rect.adjusted(-1.0, 1.5, 1.0, 3.0), rad, rad)
 
-        # Compact translucent dark slate pill with thin luminous accent rim
-        p.setBrush(QColor(15, 23, 42, 218))
-        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 210), 1.5))
+        # Compact frosted white callout pill with slim colored accent rim
+        p.setBrush(QColor(255, 255, 255, 236))
+        p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 196), 1.35))
         p.drawRoundedRect(rect, rad, rad)
 
-        text_x = rect.left() + 14.0
         if multi_step:
-            dot_r = 9.0
-            dot_c = QPointF(rect.left() + 18.0, rect.center().y())
+            dot_r = 8.0
+            dot_c = QPointF(rect.left() + 16.0, rect.center().y())
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(color.red(), color.green(), color.blue(), 245))
             p.drawEllipse(dot_c, dot_r, dot_r)
             p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            p.setPen(QColor("#04111f"))
+            lum = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+            p.setPen(QColor("#0f172a") if lum > 155.0 else QColor("#ffffff"))
             p.drawText(
                 QRectF(dot_c.x() - dot_r, dot_c.y() - dot_r, dot_r * 2.0, dot_r * 2.0),
                 int(Qt.AlignmentFlag.AlignCenter),
                 str(ann["step_number"]),
             )
-            text_x = rect.left() + 34.0
+            text_x = rect.left() + 30.0
+        else:
+            dot_c = QPointF(rect.left() + 12.5, rect.center().y())
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), 245))
+            p.drawEllipse(dot_c, 3.6, 3.6)
+            text_x = rect.left() + 21.0
 
-        text_w = max(56.0, rect.right() - text_x - 14.0)
+        text_w = max(52.0, rect.right() - text_x - 11.0)
         label = (ann["label"] or self._goal or "Aquí").strip()
         raw_note = (ann["note"] or "").strip()
         note = raw_note[:90] if (raw_note and raw_note.lower() != label.lower()) else ""
 
-        title_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         t_rect = QFontMetricsF(title_font).boundingRect(
-            QRectF(text_x, rect.top() + 8.0, text_w, 90.0),
+            QRectF(text_x, rect.top() + 7.0, text_w, 84.0),
             int(Qt.TextFlag.TextWordWrap),
             label,
         )
         if not note:
             p.setFont(title_font)
-            p.setPen(QColor("#f8fafc"))
+            p.setPen(QColor("#0f172a"))
             p.drawText(
                 QRectF(text_x, rect.top(), text_w, rect.height()),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
@@ -1033,9 +1079,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
             )
             return
 
-        y = rect.top() + 8.0
+        y = rect.top() + 7.0
         p.setFont(title_font)
-        p.setPen(QColor("#f8fafc"))
+        p.setPen(QColor("#0f172a"))
         p.drawText(
             QRectF(text_x, y, text_w, t_rect.height() + 2.0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
@@ -1044,9 +1090,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         y += t_rect.height() + 2.0
         note_font = QFont("Segoe UI", 8, QFont.Weight.Normal)
         p.setFont(note_font)
-        p.setPen(QColor("#cbd5e1"))
+        p.setPen(QColor("#475569"))
         p.drawText(
-            QRectF(text_x, y, text_w, max(14.0, rect.bottom() - y - 6.0)),
+            QRectF(text_x, y, text_w, max(14.0, rect.bottom() - y - 5.0)),
             int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
             note,
         )

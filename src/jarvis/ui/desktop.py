@@ -406,6 +406,14 @@ class JarvisMainWindow(QMainWindow):
         self.btn_mute.clicked.connect(self._toggle_mute)
         top_bar.addWidget(self.btn_mute)
 
+        ns_enabled = bool(getattr(getattr(runtime.voice, "gate", None), "noise_suppression_enabled", True))
+        self.btn_noise_suppress = QPushButton(self._noise_suppress_label(ns_enabled))
+        self.btn_noise_suppress.setToolTip(
+            "Activa o desactiva el supresor espectral de ruido de fondo en tiempo real (ventilador, TV, teclado, tráfico)."
+        )
+        self.btn_noise_suppress.clicked.connect(self._toggle_noise_suppression)
+        top_bar.addWidget(self.btn_noise_suppress)
+
         self.btn_skydive_silent = QPushButton(
             "⚡ SKYDIVE: SOLO TEXTO"
             if bool(getattr(runtime.voice, "skydive_silent_mode", False))
@@ -1089,6 +1097,7 @@ class JarvisMainWindow(QMainWindow):
         act_cfg = menu.addAction("Configurar Permisos y Visión")
         act_orb = menu.addAction("Modo Orbe Ligero")
         act_mute = menu.addAction("Silenciar / Activar Voz")
+        act_noise = menu.addAction("🎧 Alternar Supresor de Ruido")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
         act_cur = menu.addAction("Mostrar/Ocultar Cursor de NOVA")
         act_stop = menu.addAction("STOP de Emergencia")
@@ -1099,6 +1108,7 @@ class JarvisMainWindow(QMainWindow):
         act_cfg.triggered.connect(self._open_permissions_tab)
         act_orb.triggered.connect(self.switch_to_compact)
         act_mute.triggered.connect(self._toggle_mute)
+        act_noise.triggered.connect(self._toggle_noise_suppression)
         act_ind.triggered.connect(self._toggle_indicator)
         act_cur.triggered.connect(self._toggle_agent_cursor)
         act_stop.triggered.connect(self._trigger_stop)
@@ -1121,13 +1131,15 @@ class JarvisMainWindow(QMainWindow):
         if hasattr(self, "_tab_perm"):
             self.tabs.setCurrentWidget(self._tab_perm)
 
-    def switch_to_compact(self) -> None:
+    def switch_to_compact(self, _checked: bool = False, *, force_skydive: bool = False) -> None:
         self.hide()
         if (
             bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
-            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and (force_skydive or os.environ.get("QT_QPA_PLATFORM") != "offscreen")
         ):
             self.compact_orb.hide()
+            if getattr(self, "indicator", None) is not None:
+                self.indicator.hide()
             self.runtime.event_bus.publish("agent.skydive_bar", {"action": "show", "status": "Escuchando", "text": ""})
             self.skydive_bar.process_pending_events()
             return
@@ -1445,6 +1457,35 @@ class JarvisMainWindow(QMainWindow):
         self.runtime.voice.set_muted(new_state)
         self.btn_mute.setText("🔇 SILENCIADO" if new_state else "🎙 VOZ ACTIVA")
 
+    @staticmethod
+    def _noise_suppress_label(enabled: bool) -> str:
+        return "🎧 SUPRESOR RUIDO: ON" if enabled else "🎧 SUPRESOR RUIDO: OFF"
+
+    def _toggle_noise_suppression(self) -> None:
+        gate = getattr(self.runtime.voice, "gate", None)
+        cur = bool(getattr(gate, "noise_suppression_enabled", True))
+        new_state = not cur
+        setter = getattr(gate, "set_noise_suppression", None)
+        if callable(setter):
+            try:
+                res = setter(new_state)
+                if isinstance(res, bool):
+                    new_state = res
+                else:
+                    new_state = bool(getattr(gate, "noise_suppression_enabled", new_state))
+            except Exception:
+                new_state = bool(getattr(gate, "noise_suppression_enabled", new_state))
+        elif gate is not None:
+            try:
+                gate.noise_suppression_enabled = new_state
+            except Exception:
+                pass
+        self.btn_noise_suppress.setText(self._noise_suppress_label(new_state))
+        if hasattr(self, "chat_log"):
+            self.chat_log.append(
+                f"<i>[Voz] Supresor de ruido de fondo: {'ACTIVO' if new_state else 'DESACTIVADO'}</i>"
+            )
+
     def _sync_skydive_silent_ui(self, enabled: bool) -> None:
         if enabled:
             self.btn_skydive_silent.setText("⚡ SKYDIVE: SOLO TEXTO")
@@ -1454,6 +1495,8 @@ class JarvisMainWindow(QMainWindow):
             self.lbl_active_voice.setText("Voz activa: Skydive · Solo texto")
             if getattr(self, "indicator", None) is not None and self.indicator.isVisible():
                 self.indicator.hide()
+            if getattr(self, "compact_orb", None) is not None and self.compact_orb.isVisible():
+                self.compact_orb.hide()
         else:
             self.btn_skydive_silent.setText("⚡ SKYDIVE: VOZ")
             self.btn_skydive_silent.setStyleSheet("")
@@ -2626,11 +2669,13 @@ def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
         runtime.perception.start_background()
         runtime.start_live_voice()
     win = JarvisMainWindow(runtime)
-    if compact:
-        win.switch_to_compact()
+    silent_skydive = bool(getattr(getattr(runtime, "voice", None), "skydive_silent_mode", False))
+    if compact or silent_skydive:
+        win.switch_to_compact(force_skydive=silent_skydive)
     else:
         win.show()
     try:
         return int(app.exec())
     finally:
+        win._release_ui_resources()
         runtime.shutdown()

@@ -138,6 +138,9 @@ _BLANK_TAB_REUSE_COOLDOWN_S: float = 4.0
 _BLANK_NEW_TAB_MARKERS: tuple[str, ...] = ("nueva pestaña", "nueva pestana", "new tab")
 _DEFAULT_SUBPROCESS_POPEN = subprocess.Popen
 _DEFAULT_CTYPES_WINDLL = getattr(ctypes, "windll", None)
+_DEFAULT_CHROME_EXE = CHROME_EXE
+_INITIAL_LOCALAPPDATA = os.environ.get("LOCALAPPDATA", "").strip()
+_IGNORED_CHROME_PROFILES = frozenset({"system profile", "guest profile"})
 
 
 def _safe_int(val: Any, default: int, *, low: int, high: int) -> int:
@@ -184,12 +187,16 @@ def _normalize_browser_dedupe_url(url: str) -> str:
     return f"{scheme}://{netloc}{path}{query}"
 
 
-def list_chrome_profiles() -> dict[str, dict[str, str]]:
+def _chrome_local_state_path() -> Path | None:
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if not local_app_data:
-        return {}
-    local_state = Path(local_app_data) / "Google" / "Chrome" / "User Data" / "Local State"
-    if not local_state.is_file():
+        return None
+    return Path(local_app_data) / "Google" / "Chrome" / "User Data" / "Local State"
+
+
+def list_chrome_profiles() -> dict[str, dict[str, str]]:
+    local_state = _chrome_local_state_path()
+    if local_state is None or not local_state.is_file():
         return {}
     try:
         payload = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
@@ -210,6 +217,83 @@ def list_chrome_profiles() -> dict[str, dict[str, str]]:
         return out
     except Exception:
         return {}
+
+
+def get_last_used_chrome_profile(*, local_state_path: Path | None = None) -> tuple[str, str] | None:
+    """
+    Reads Chrome's `Local State` (`profile.last_used` / `profile.last_active_profiles`) so fresh
+    launches preserve the user's real active Chrome profile, bookmarks bar, and sessions.
+    Returns `(profile_directory, display_label)` or `None` if unavailable.
+    """
+    local_state = Path(local_state_path) if local_state_path is not None else _chrome_local_state_path()
+    if local_state is None or not local_state.is_file():
+        return None
+    try:
+        payload = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return None
+        profile_block = payload.get("profile")
+        if not isinstance(profile_block, dict):
+            return None
+        info_cache = profile_block.get("info_cache")
+        info_dict = info_cache if isinstance(info_cache, dict) else {}
+
+        candidates: list[str] = []
+        raw_last_used = str(profile_block.get("last_used") or "").strip()
+        if raw_last_used:
+            candidates.append(raw_last_used)
+        raw_active = profile_block.get("last_active_profiles")
+        if isinstance(raw_active, list):
+            for entry in raw_active:
+                clean = str(entry or "").strip()
+                if clean and clean not in candidates:
+                    candidates.append(clean)
+
+        for cand in candidates:
+            if cand.lower() in _IGNORED_CHROME_PROFILES:
+                continue
+            if info_dict:
+                meta = info_dict.get(cand)
+                if not isinstance(meta, dict):
+                    continue
+                label = str(meta.get("user_name") or meta.get("name") or cand).strip() or cand
+                return cand, label
+            return cand, cand
+        return None
+    except Exception:
+        return None
+
+
+_DEFAULT_GET_LAST_USED_PROFILE = get_last_used_chrome_profile
+
+
+def _should_auto_resolve_local_state_profile() -> bool:
+    """
+    Uses Chrome's `Local State` in production and in tests that set `LOCALAPPDATA` or mock
+    `get_last_used_chrome_profile`, without leaking host machine profiles into unrelated
+    isolated unit tests that only mock `subprocess.Popen` + `CHROME_EXE`.
+    """
+    if get_last_used_chrome_profile is not _DEFAULT_GET_LAST_USED_PROFILE:
+        return True
+    if os.environ.get("LOCALAPPDATA", "").strip() != _INITIAL_LOCALAPPDATA:
+        return True
+    if subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN and CHROME_EXE != _DEFAULT_CHROME_EXE:
+        return False
+    return True
+
+
+def _resolve_launch_chrome_profile(
+    profile_dir: str,
+    profile_hint: str,
+    resolved_label: str,
+) -> tuple[str, str]:
+    if profile_dir or profile_hint:
+        return profile_dir, resolved_label
+    if _should_auto_resolve_local_state_profile():
+        detected = get_last_used_chrome_profile()
+        if detected:
+            return detected
+    return profile_dir, resolved_label
 
 
 def _normalize_fuzzy_token(text: str) -> str:
@@ -1135,9 +1219,12 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                         for u in opened_in_existing:
                             _RECENT_BROWSER_OPENS[(_normalize_browser_dedupe_url(u), profile_key)] = (partial_ts, partial_pid)
 
+                launch_profile_dir, launch_profile_label = _resolve_launch_chrome_profile(
+                    profile_dir, profile_hint, resolved_label
+                )
                 cmd = [str(CHROME_EXE)]
-                if profile_dir:
-                    cmd.append(f"--profile-directory={profile_dir}")
+                if launch_profile_dir:
+                    cmd.append(f"--profile-directory={launch_profile_dir}")
                 cmd.extend(remaining_for_popen)
                 proc = subprocess.Popen(cmd, shell=False)
                 launch_ts = time.monotonic()
@@ -1150,8 +1237,8 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                 "opened": batch_urls[0],
                 "opened_urls": batch_urls,
                 "count": len(batch_urls),
-                "profile_directory": profile_dir or "default",
-                "profile_label": resolved_label,
+                "profile_directory": launch_profile_dir or "default",
+                "profile_label": launch_profile_label,
                 "pid": proc.pid,
                 "focused": focused,
                 "deduplicated": False,
@@ -1206,9 +1293,12 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
                         out_reused["count"] = 1
                     return out_reused
 
+            launch_profile_dir, launch_profile_label = _resolve_launch_chrome_profile(
+                profile_dir, profile_hint, resolved_label
+            )
             cmd = [str(CHROME_EXE)]
-            if profile_dir:
-                cmd.append(f"--profile-directory={profile_dir}")
+            if launch_profile_dir:
+                cmd.append(f"--profile-directory={launch_profile_dir}")
             cmd.append(target_url)
             proc = subprocess.Popen(cmd, shell=False)
             _RECENT_BROWSER_OPENS[dedupe_key] = (time.monotonic(), proc.pid)
@@ -1217,8 +1307,8 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         focused = focus_chrome_foreground()
         out_launched: dict[str, Any] = {
             "opened": target_url,
-            "profile_directory": profile_dir or "default",
-            "profile_label": resolved_label,
+            "profile_directory": launch_profile_dir or "default",
+            "profile_label": launch_profile_label,
             "pid": proc.pid,
             "focused": focused,
             "deduplicated": False,

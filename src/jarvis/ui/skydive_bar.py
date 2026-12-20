@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
 )
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QWidget
@@ -32,12 +33,12 @@ _STATE_WAVE_COLORS: dict[str, str] = {
 }
 
 _STATE_DOT_COLORS: dict[str, str] = {
-    "listening": "#e2e8f0",
-    "thinking": "#a5b4fc",
-    "acting": "#a5b4fc",
-    "writing": "#34d399",
-    "reply": "#34d399",
-    "stopped": "#f87171",
+    "listening": "#10b981",
+    "thinking": "#6366f1",
+    "acting": "#6366f1",
+    "writing": "#10b981",
+    "reply": "#10b981",
+    "stopped": "#ef4444",
 }
 
 _WAVE_ENVELOPE: tuple[float, ...] = (0.42, 0.70, 0.92, 1.00, 0.92, 0.70, 0.42)
@@ -116,20 +117,25 @@ class SkydiveQuickComposerWidget(QWidget):
         lay.setContentsMargins(16, 6, 14, 6)
         self.input = QLineEdit(self)
         self.input.setPlaceholderText("Escribe a Skydive… (Enter para enviar · Esc para cerrar)")
+        pal = self.input.palette()
+        pal.setColor(QPalette.ColorRole.Text, QColor("#0f172a"))
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#64748b"))
+        self.input.setPalette(pal)
         self.input.setStyleSheet(
             "QLineEdit {"
             " background: transparent;"
             " border: none;"
-            " color: #f8fafc;"
+            " color: #0f172a;"
             " font-family: 'Segoe UI';"
             " font-size: 13px;"
-            " selection-background-color: #38bdf8;"
+            " selection-background-color: #bae6fd;"
+            " selection-color: #0f172a;"
             "}"
         )
         self.input.returnPressed.connect(self._handle_submit)
         lay.addWidget(self.input)
 
-    def open_below(self, anchor_x: int, anchor_y: int, anchor_w: int, anchor_h: int) -> None:
+    def reposition_below(self, anchor_x: int, anchor_y: int, anchor_w: int, anchor_h: int) -> None:
         screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
@@ -139,6 +145,9 @@ class SkydiveQuickComposerWidget(QWidget):
         x = max(left + 8, min(left + width - self.WIDTH - 8, anchor_x + (anchor_w - self.WIDTH) // 2))
         y = max(top + 8, min(top + height - self.HEIGHT - 8, anchor_y + anchor_h + 8))
         self.setGeometry(x, y, self.WIDTH, self.HEIGHT)
+
+    def open_below(self, anchor_x: int, anchor_y: int, anchor_w: int, anchor_h: int) -> None:
+        self.reposition_below(anchor_x, anchor_y, anchor_w, anchor_h)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -165,19 +174,24 @@ class SkydiveQuickComposerWidget(QWidget):
         rect = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
         rad = rect.height() * 0.5
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 78))
+        p.setBrush(QColor(15, 23, 42, 24))
         p.drawRoundedRect(rect.adjusted(-1.0, 1.0, 1.0, 2.0), rad, rad)
         grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
-        grad.setColorAt(0.0, QColor(24, 27, 37, 240))
-        grad.setColorAt(1.0, QColor(15, 18, 26, 236))
+        grad.setColorAt(0.0, QColor(255, 255, 255, 246))
+        grad.setColorAt(1.0, QColor(246, 248, 252, 242))
         p.setBrush(grad)
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.setPen(QPen(QColor(15, 23, 42, 30), 1.0))
         p.drawRoundedRect(rect, rad, rad)
+        p.setPen(QPen(QColor(255, 255, 255, 220), 0.9))
+        p.drawLine(
+            QPointF(rect.left() + rad, rect.top() + 1.0),
+            QPointF(rect.right() - rad, rect.top() + 1.0),
+        )
         p.end()
 
 
 class SkydiveFloatingBarWidget(QWidget):
-    """Authentic OpenAI Skydive floating HUD: compact top capsule + detached response card."""
+    """Authentic OpenAI Skydive floating HUD: frosted white capsule + detached white response card."""
 
     TICK_MS = 60
     RESPONSE_TTL_S = 18.0
@@ -185,13 +199,13 @@ class SkydiveFloatingBarWidget(QWidget):
     CAPSULE_HEIGHT = 42
     CAPSULE_TOP = 1
     CARD_GAP = 8
-    CARD_MIN_WIDTH = 368
-    CARD_MAX_WIDTH = 560
+    CARD_MIN_WIDTH = 340
+    CARD_MAX_WIDTH = 468
     COMPACT_WIDTH = 400
     COMPACT_HEIGHT = 44
-    MAX_WIDTH = 576
-    MIN_EXPANDED_HEIGHT = 116
-    MAX_EXPANDED_HEIGHT = 264
+    MAX_WIDTH = 480
+    MIN_EXPANDED_HEIGHT = 110
+    MAX_EXPANDED_HEIGHT = 188
     TOP_MARGIN = 14
 
     _wake_signal = Signal()
@@ -221,12 +235,15 @@ class SkydiveFloatingBarWidget(QWidget):
         self._smoothed_level = 0.0
         self._pill_rect = QRectF()
         self._card_rect = QRectF()
+        self._card_header_rect = QRectF()
+        self._card_dismiss_rect = QRectF()
         self._wave_rect = QRectF()
         self._mode_btn_rect = QRectF()
         self._type_btn_rect = QRectF()
         self._stop_btn_rect = QRectF()
         self._exit_btn_rect = QRectF()
         self._close_btn_rect = QRectF()
+        self._div_x = 0.0
         self._hover_btn: str | None = None
         self._dragging = False
         self._drag_offset = QPoint()
@@ -248,6 +265,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
         self.resize(self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
+        self._layout_rects(float(self.COMPACT_WIDTH), float(self.COMPACT_HEIGHT))
 
         self._timer = QTimer(self)
         self._timer.setInterval(self.TICK_MS)
@@ -329,6 +347,7 @@ class SkydiveFloatingBarWidget(QWidget):
                 voice.skydive_action_mode = nxt
             chosen = nxt
         self._status = "Guía" if chosen == "guide" else "Escuchando"
+        self._layout_rects(float(self.width()), float(self.height()))
         self.update()
         return chosen
 
@@ -448,6 +467,86 @@ class SkydiveFloatingBarWidget(QWidget):
         total_h = card_top + card_h + 6.0
         return w, int(max(self.MIN_EXPANDED_HEIGHT, min(self.MAX_EXPANDED_HEIGHT, round(total_h))))
 
+    def _layout_rects(self, view_w: float, view_h: float) -> None:
+        """Deterministically computes pill, button, card, header, and dismiss hitboxes."""
+        if view_w <= 20.0 or view_h <= 20.0:
+            self._pill_rect = QRectF()
+            self._card_rect = QRectF()
+            self._card_header_rect = QRectF()
+            self._card_dismiss_rect = QRectF()
+            self._wave_rect = QRectF()
+            self._mode_btn_rect = QRectF()
+            self._type_btn_rect = QRectF()
+            self._stop_btn_rect = QRectF()
+            self._exit_btn_rect = QRectF()
+            self._close_btn_rect = QRectF()
+            self._div_x = 0.0
+            return
+
+        pill_h = min(float(self.CAPSULE_HEIGHT), max(28.0, view_h - 2.0))
+        pill_w = min(max(180.0, view_w - 4.0), float(self.CAPSULE_WIDTH))
+        pill_x = (view_w - pill_w) * 0.5
+        pill_y = float(self.CAPSULE_TOP)
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+        self._pill_rect = pill_rect
+        cy = pill_rect.center().y()
+
+        # Left dark obsidian waveform lozenge (54x24px)
+        loz_w = 54.0
+        loz_h = 24.0
+        self._wave_rect = QRectF(pill_rect.left() + 10.0, cy - loz_h * 0.5, loz_w, loz_h)
+
+        # Right light-theme circular controls (⌨ Type, ■ Stop, 🔊 Voice, ✕ Close)
+        btn_d = 24.0
+        btn_gap = 4.0
+        right_pad = 9.0
+        close_x = pill_rect.right() - right_pad - btn_d
+        exit_x = close_x - btn_gap - btn_d
+        stop_x = exit_x - btn_gap - btn_d
+        type_x = stop_x - btn_gap - btn_d
+        btn_y = cy - btn_d * 0.5
+
+        self._type_btn_rect = QRectF(type_x, btn_y, btn_d, btn_d)
+        self._stop_btn_rect = QRectF(stop_x, btn_y, btn_d, btn_d)
+        self._exit_btn_rect = QRectF(exit_x, btn_y, btn_d, btn_d)
+        self._close_btn_rect = QRectF(close_x, btn_y, btn_d, btn_d)
+        self._div_x = type_x - 6.0
+
+        # Mode badge (Act / Guía) right before hairline divider
+        mode_lbl = "Guía" if self.action_mode == "guide" else "Act"
+        mode_font = QFont("Segoe UI")
+        mode_font.setPointSizeF(7.6)
+        mode_font.setWeight(QFont.Weight.DemiBold)
+        mode_w = max(32.0, QFontMetricsF(mode_font).horizontalAdvance(mode_lbl) + 12.0)
+        mode_h = 20.0
+        self._mode_btn_rect = QRectF(self._div_x - 6.0 - mode_w, cy - mode_h * 0.5, mode_w, mode_h)
+
+        # Detached white response card + draggable eyebrow header + dismiss × button
+        card_top = pill_rect.bottom() + float(self.CARD_GAP)
+        if self._reply_text and (view_h - card_top) >= 36.0:
+            card_w = min(view_w - 8.0, float(self.CARD_MAX_WIDTH))
+            card_x = (view_w - card_w) * 0.5
+            card_h = max(34.0, view_h - card_top - 5.0)
+            self._card_rect = QRectF(card_x, card_top, card_w, card_h)
+            dismiss_d = 18.0
+            eye_cy = card_top + 16.0
+            self._card_dismiss_rect = QRectF(
+                self._card_rect.right() - 10.0 - dismiss_d,
+                eye_cy - dismiss_d * 0.5,
+                dismiss_d,
+                dismiss_d,
+            )
+            hdr_w = max(0.0, self._card_dismiss_rect.left() - card_x - 4.0)
+            self._card_header_rect = QRectF(card_x, card_top, hdr_w, min(28.0, card_h))
+        else:
+            self._card_rect = QRectF()
+            self._card_header_rect = QRectF()
+            self._card_dismiss_rect = QRectF()
+
+    def _ensure_layout_rects(self) -> None:
+        if self._pill_rect.isEmpty():
+            self._layout_rects(float(self.width()), float(self.height()))
+
     def _sync_geometry_and_visibility(self, *, should_show: bool) -> None:
         w, h = self._compute_layout()
         avail_left, avail_top, avail_w, avail_h = self._screen_rect()
@@ -461,10 +560,13 @@ class SkydiveFloatingBarWidget(QWidget):
             x = center_x - (w // 2)
             y = avail_top + self.TOP_MARGIN
         self.setGeometry(x, y, w, h)
+        self._layout_rects(float(w), float(h))
         if should_show and not self._closed:
             if not self.isVisible():
                 self.show()
             self.raise_()
+            if self.composer.isVisible():
+                self.composer.reposition_below(x, y, w, h)
             if not self._timer.isActive():
                 self._timer.start(self.TICK_MS)
             self.update()
@@ -641,7 +743,22 @@ class SkydiveFloatingBarWidget(QWidget):
         if voice is not None and hasattr(voice, "set_skydive_silent_mode"):
             voice.set_skydive_silent_mode(False, event_bus=bus, source="bar_click")
 
+    def _dismiss_reply_card(self) -> None:
+        """Dismisses the floating response card while keeping the top Skydive pill active."""
+        self._reply_text = ""
+        self._user_text = ""
+        self._streaming = False
+        self._reply_expires_at = 0.0
+        self._hovering_card = False
+        if self._hover_btn == "card_dismiss":
+            self._hover_btn = None
+        if self._active:
+            self._state = "listening"
+            self._status = "Escuchando"
+            self._sync_geometry_and_visibility(should_show=True)
+
     def _hit_test_button(self, pos: QPointF) -> str | None:
+        self._ensure_layout_rects()
         if self._wave_rect.contains(pos):
             return "mic"
         if self._mode_btn_rect.contains(pos):
@@ -654,9 +771,25 @@ class SkydiveFloatingBarWidget(QWidget):
             return "exit"
         if self._close_btn_rect.contains(pos):
             return "close"
+        if (not self._card_dismiss_rect.isEmpty()) and self._card_dismiss_rect.contains(pos):
+            return "card_dismiss"
         return None
 
+    def _is_drag_zone(self, pos: QPointF) -> bool:
+        self._ensure_layout_rects()
+        if self._hit_test_button(pos) is not None:
+            return False
+        if self._pill_rect.contains(pos):
+            return True
+        if (not self._card_header_rect.isEmpty()) and self._card_header_rect.contains(pos):
+            return True
+        return False
+
     # ------------------------------------------------------------------ Qt lifecycle
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._layout_rects(float(self.width()), float(self.height()))
+        super().resizeEvent(event)
+
     def _tick(self) -> None:
         self._phase = (self._phase + 0.22) % (math.tau * 100.0)
         live = self._read_mic_level()
@@ -673,6 +806,7 @@ class SkydiveFloatingBarWidget(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.button() == Qt.MouseButton.LeftButton:
+            self._ensure_layout_rects()
             pos = event.position()
             if self._wave_rect.contains(pos):
                 self._toggle_mic_mute()
@@ -698,7 +832,11 @@ class SkydiveFloatingBarWidget(QWidget):
                 self._deactivate()
                 event.accept()
                 return
-            if self._pill_rect.isEmpty() or self._pill_rect.contains(pos):
+            if (not self._card_dismiss_rect.isEmpty()) and self._card_dismiss_rect.contains(pos):
+                self._dismiss_reply_card()
+                event.accept()
+                return
+            if self._is_drag_zone(pos):
                 self._dragging = True
                 self._drag_offset = event.globalPosition().toPoint() - self.pos()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -707,6 +845,7 @@ class SkydiveFloatingBarWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._ensure_layout_rects()
         if self._dragging and bool(event.buttons() & Qt.MouseButton.LeftButton):
             target = event.globalPosition().toPoint() - self._drag_offset
             avail_left, avail_top, avail_w, avail_h = self._screen_rect()
@@ -715,31 +854,36 @@ class SkydiveFloatingBarWidget(QWidget):
             self.move(clamped_x, clamped_y)
             self._custom_pos = (clamped_x, clamped_y)
             self._custom_anchor = (clamped_x + (self.width() // 2), clamped_y)
+            if self.composer.isVisible():
+                self.composer.reposition_below(clamped_x, clamped_y, self.width(), self.height())
             event.accept()
             return
 
-        self._hovering_card = (not self._card_rect.isEmpty()) and self._card_rect.contains(event.position())
-        hit = self._hit_test_button(event.position())
+        pos = event.position()
+        self._hovering_card = (not self._card_rect.isEmpty()) and self._card_rect.contains(pos)
+        hit = self._hit_test_button(pos)
+        if hit is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif self._is_drag_zone(pos):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         if hit != self._hover_btn:
             self._hover_btn = hit
-            if hit is not None:
-                self.setCursor(Qt.CursorShape.PointingHandCursor)
-            elif self._pill_rect.contains(event.position()):
-                self.setCursor(Qt.CursorShape.OpenHandCursor)
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
-            hit = self._hit_test_button(event.position())
-            self.setCursor(
-                Qt.CursorShape.PointingHandCursor
-                if hit is not None
-                else Qt.CursorShape.OpenHandCursor
-            )
+            pos = event.position()
+            hit = self._hit_test_button(pos)
+            if hit is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif self._is_drag_zone(pos):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -773,14 +917,14 @@ class SkydiveFloatingBarWidget(QWidget):
     def _draw_stop_icon(self, p: QPainter, rect: QRectF, *, hovered: bool) -> None:
         is_stopped = self._state == "stopped"
         bg_col = (
-            QColor(248, 113, 113, 56)
+            QColor(239, 68, 68, 34)
             if (hovered or is_stopped)
-            else QColor(255, 255, 255, 14)
+            else QColor(239, 68, 68, 16)
         )
         rim_col = (
-            QColor(248, 113, 113, 120)
+            QColor(239, 68, 68, 115)
             if (hovered or is_stopped)
-            else QColor(255, 255, 255, 24)
+            else QColor(239, 68, 68, 50)
         )
         p.setBrush(bg_col)
         p.setPen(QPen(rim_col, 0.9))
@@ -789,16 +933,16 @@ class SkydiveFloatingBarWidget(QWidget):
         sq = 7.4
         c = rect.center()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#f87171") if (hovered or is_stopped) else QColor("#fca5a5"))
+        p.setBrush(QColor("#dc2626") if (hovered or is_stopped) else QColor("#ef4444"))
         p.drawRoundedRect(QRectF(c.x() - sq * 0.5, c.y() - sq * 0.5, sq, sq), 1.8, 1.8)
 
     def _draw_speaker_icon(self, p: QPainter, rect: QRectF, *, hovered: bool) -> None:
-        p.setBrush(QColor(255, 255, 255, 34) if hovered else QColor(255, 255, 255, 14))
-        p.setPen(QPen(QColor(255, 255, 255, 52) if hovered else QColor(255, 255, 255, 24), 0.9))
+        p.setBrush(QColor(15, 23, 42, 18) if hovered else QColor(15, 23, 42, 8))
+        p.setPen(QPen(QColor(15, 23, 42, 36) if hovered else QColor(15, 23, 42, 22), 0.9))
         p.drawEllipse(rect)
 
         c = rect.center()
-        fg = QColor("#f8fafc") if hovered else QColor("#cbd5e1")
+        fg = QColor("#0f172a") if hovered else QColor("#334155")
         # Speaker cone polygon
         cone = QPainterPath()
         cone.moveTo(c.x() - 5.2, c.y() - 2.0)
@@ -821,14 +965,14 @@ class SkydiveFloatingBarWidget(QWidget):
 
     def _draw_type_icon(self, p: QPainter, rect: QRectF, *, hovered: bool) -> None:
         is_open = self.composer.isVisible()
-        bg = QColor(56, 189, 248, 52) if (hovered or is_open) else QColor(255, 255, 255, 14)
-        rim = QColor(56, 189, 248, 128) if (hovered or is_open) else QColor(255, 255, 255, 24)
+        bg = QColor(14, 165, 233, 28) if (hovered or is_open) else QColor(15, 23, 42, 8)
+        rim = QColor(14, 165, 233, 96) if (hovered or is_open) else QColor(15, 23, 42, 22)
         p.setBrush(bg)
         p.setPen(QPen(rim, 0.9))
         p.drawEllipse(rect)
 
         c = rect.center()
-        fg = QColor("#e0f2fe") if (hovered or is_open) else QColor("#cbd5e1")
+        fg = QColor("#0284c7") if (hovered or is_open) else QColor("#334155")
         p.setPen(QPen(fg, 1.15))
         p.setBrush(Qt.BrushStyle.NoBrush)
         kb_rect = QRectF(c.x() - 5.6, c.y() - 3.6, 11.2, 7.2)
@@ -839,17 +983,32 @@ class SkydiveFloatingBarWidget(QWidget):
             p.drawRect(QRectF(c.x() + dx - 0.55, c.y() - 1.5, 1.1, 1.1))
         p.drawRoundedRect(QRectF(c.x() - 3.2, c.y() + 0.9, 6.4, 1.15), 0.55, 0.55)
 
-    def _draw_close_icon(self, p: QPainter, rect: QRectF, *, hovered: bool) -> None:
-        p.setBrush(QColor(255, 255, 255, 34) if hovered else QColor(255, 255, 255, 14))
-        p.setPen(QPen(QColor(255, 255, 255, 52) if hovered else QColor(255, 255, 255, 24), 0.9))
-        p.drawEllipse(rect)
+    def _draw_close_icon(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        *,
+        hovered: bool,
+        subtle: bool = False,
+    ) -> None:
+        if subtle:
+            bg = QColor(15, 23, 42, 18) if hovered else QColor(15, 23, 42, 0)
+            rim = QColor(15, 23, 42, 28) if hovered else QColor(15, 23, 42, 0)
+            p.setBrush(bg)
+            p.setPen(QPen(rim, 0.8) if hovered else Qt.PenStyle.NoPen)
+            p.drawEllipse(rect)
+            d = 3.1
+        else:
+            p.setBrush(QColor(15, 23, 42, 18) if hovered else QColor(15, 23, 42, 8))
+            p.setPen(QPen(QColor(15, 23, 42, 36) if hovered else QColor(15, 23, 42, 22), 0.9))
+            p.drawEllipse(rect)
+            d = 3.6
 
         c = rect.center()
-        d = 3.6
         p.setPen(
             QPen(
-                QColor("#f8fafc") if hovered else QColor("#94a3b8"),
-                1.45,
+                QColor("#0f172a") if hovered else QColor("#64748b"),
+                1.4,
                 Qt.PenStyle.SolidLine,
                 Qt.PenCapStyle.RoundCap,
             )
@@ -874,23 +1033,22 @@ class SkydiveFloatingBarWidget(QWidget):
         cur_phase: float,
     ) -> None:
         rad = pill_rect.height() * 0.5
-        self._pill_rect = pill_rect
 
-        # Tight ambient elevation shadow (never bleeds into the 8px transparent gap below)
+        # Soft ambient elevation shadow (kept tight so 8px gap below stays 100% transparent)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 70))
-        p.drawRoundedRect(pill_rect.adjusted(-1.0, 0.5, 1.0, 1.2), rad + 0.5, rad + 0.5)
+        p.setBrush(QColor(15, 23, 42, 24))
+        p.drawRoundedRect(pill_rect.adjusted(-1.0, 0.5, 1.0, 1.3), rad + 0.5, rad + 0.5)
 
-        # Frosted charcoal glass capsule surface
+        # Authentic OpenAI Skydive frosted porcelain-white glass capsule
         grad = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
-        grad.setColorAt(0.0, QColor(24, 27, 37, 236))
-        grad.setColorAt(1.0, QColor(16, 18, 26, 232))
+        grad.setColorAt(0.0, QColor(252, 253, 255, 244))
+        grad.setColorAt(1.0, QColor(244, 246, 250, 240))
         p.setBrush(grad)
-        p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+        p.setPen(QPen(QColor(15, 23, 42, 30), 1.0))
         p.drawRoundedRect(pill_rect, rad, rad)
 
-        # Whisper-thin top specular highlight
-        p.setPen(QPen(QColor(255, 255, 255, 20), 0.9))
+        # Crisp top white specular highlight
+        p.setPen(QPen(QColor(255, 255, 255, 220), 0.9))
         p.drawLine(
             QPointF(pill_rect.left() + rad, pill_rect.top() + 1.0),
             QPointF(pill_rect.right() - rad, pill_rect.top() + 1.0),
@@ -898,79 +1056,70 @@ class SkydiveFloatingBarWidget(QWidget):
 
         cy = pill_rect.center().y()
 
-        # Left: live 7-bar animated audio waveform (clickable to mute/unmute mic)
+        # Left: dark obsidian waveform lozenge (54x24px) housing live 7-bar animated waveform
         mic_muted = self._is_mic_muted()
+        loz_rect = self._wave_rect
+        loz_rad = loz_rect.height() * 0.5
+        loz_bg = (
+            QColor("#334155")
+            if mic_muted
+            else (QColor("#1e293b") if self._hover_btn == "mic" else QColor("#111827"))
+        )
+        p.setBrush(loz_bg)
+        p.setPen(QPen(QColor(15, 23, 42, 48), 0.8))
+        p.drawRoundedRect(loz_rect, loz_rad, loz_rad)
+
         bar_heights = [3.2] * 7 if mic_muted else self.waveform_bar_heights(phase=cur_phase)
-        wave_col = QColor("#64748b") if mic_muted else self._waveform_color()
+        wave_col = QColor("#94a3b8") if mic_muted else self._waveform_color()
         bar_w = 2.4
         bar_gap = 3.0
-        wave_x = pill_rect.left() + 14.0
+        total_wave_w = len(bar_heights) * bar_w + (len(bar_heights) - 1) * bar_gap
+        wave_x = loz_rect.center().x() - total_wave_w * 0.5
         p.setPen(Qt.PenStyle.NoPen)
         for idx, bh in enumerate(bar_heights):
+            draw_h = min(17.5, max(3.0, bh * 0.82))
             bx = wave_x + idx * (bar_w + bar_gap)
-            alpha = int(160 + 80 * _WAVE_ENVELOPE[idx]) if mic_muted else int(175 + 80 * _WAVE_ENVELOPE[idx])
+            alpha = int(170 + 75 * _WAVE_ENVELOPE[idx]) if mic_muted else int(190 + 65 * _WAVE_ENVELOPE[idx])
             col = QColor(wave_col.red(), wave_col.green(), wave_col.blue(), alpha)
             p.setBrush(col)
-            p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+            p.drawRoundedRect(QRectF(bx, cy - draw_h * 0.5, bar_w, draw_h), bar_w * 0.5, bar_w * 0.5)
 
-        wave_right = wave_x + len(bar_heights) * bar_w + (len(bar_heights) - 1) * bar_gap
-        self._wave_rect = QRectF(wave_x - 6.0, pill_rect.top(), (wave_right - wave_x) + 10.0, pill_rect.height())
-
-        # Right: subtle circular controls (⌨ Type, ■ Stop, 🔊 Voice/Exit, ✕ Close)
-        btn_d = 23.0
-        btn_gap = 4.0
-        right_pad = 9.0
-        close_x = pill_rect.right() - right_pad - btn_d
-        exit_x = close_x - btn_gap - btn_d
-        stop_x = exit_x - btn_gap - btn_d
-        type_x = stop_x - btn_gap - btn_d
-        btn_y = cy - btn_d * 0.5
-
-        self._type_btn_rect = QRectF(type_x, btn_y, btn_d, btn_d)
-        self._stop_btn_rect = QRectF(stop_x, btn_y, btn_d, btn_d)
-        self._exit_btn_rect = QRectF(exit_x, btn_y, btn_d, btn_d)
-        self._close_btn_rect = QRectF(close_x, btn_y, btn_d, btn_d)
-
-        # Hairline divider between mode badge and controls
-        div_x = type_x - 7.0
-        p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
-        p.drawLine(QPointF(div_x, cy - 8.5), QPointF(div_x, cy + 8.5))
+        # Hairline divider between mode badge and right controls
+        p.setPen(QPen(QColor(15, 23, 42, 24), 1.0))
+        p.drawLine(QPointF(self._div_x, cy - 8.5), QPointF(self._div_x, cy + 8.5))
 
         self._draw_type_icon(p, self._type_btn_rect, hovered=(self._hover_btn == "type"))
         self._draw_stop_icon(p, self._stop_btn_rect, hovered=(self._hover_btn == "stop"))
         self._draw_speaker_icon(p, self._exit_btn_rect, hovered=(self._hover_btn == "exit"))
         self._draw_close_icon(p, self._close_btn_rect, hovered=(self._hover_btn == "close"))
 
-        # Interactive Act/Guide pill right before divider
+        # Interactive Act/Guía light frosted chip right before divider
+        mode_rect = self._mode_btn_rect
         mode_lbl = "Guía" if self.action_mode == "guide" else "Act"
         mode_font = QFont("Segoe UI")
         mode_font.setPointSizeF(7.6)
         mode_font.setWeight(QFont.Weight.DemiBold)
-        mode_w = max(32.0, QFontMetricsF(mode_font).horizontalAdvance(mode_lbl) + 12.0)
-        mode_h = 19.0
-        mode_rect = QRectF(div_x - 6.0 - mode_w, cy - mode_h * 0.5, mode_w, mode_h)
-        self._mode_btn_rect = mode_rect
         is_guide = self.action_mode == "guide"
         m_bg = (
-            QColor(168, 85, 247, 72 if self._hover_btn == "mode" else 48)
+            QColor(124, 58, 237, 28 if self._hover_btn == "mode" else 16)
             if is_guide
-            else QColor(56, 189, 248, 60 if self._hover_btn == "mode" else 34)
+            else QColor(15, 23, 42, 20 if self._hover_btn == "mode" else 10)
         )
-        m_rim = QColor(192, 132, 252, 135) if is_guide else QColor(125, 211, 252, 115)
+        m_rim = QColor(124, 58, 237, 72) if is_guide else QColor(15, 23, 42, 34)
         p.setBrush(m_bg)
         p.setPen(QPen(m_rim, 0.9))
-        p.drawRoundedRect(mode_rect, mode_h * 0.5, mode_h * 0.5)
+        p.drawRoundedRect(mode_rect, mode_rect.height() * 0.5, mode_rect.height() * 0.5)
         p.setFont(mode_font)
-        p.setPen(QColor("#f5f3ff") if is_guide else QColor("#e0f2fe"))
+        p.setPen(QColor("#5b21b6") if is_guide else QColor("#0f172a"))
         p.drawText(mode_rect, int(Qt.AlignmentFlag.AlignCenter), mode_lbl)
 
-        # Center: minimal "Skydive" + muted status dot + short status
+        # Center draggable label region: crisp dark slate "Skydive" + status dot + muted status
         title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         title_txt = "Skydive"
         title_w = QFontMetricsF(title_font).horizontalAdvance(title_txt)
-        tx = wave_right + 10.0
+        tx = loz_rect.right() + 9.0
         p.setFont(title_font)
-        p.setPen(QColor("#f8fafc"))
+        p.setPen(QColor("#0f172a"))
         p.drawText(
             QRectF(tx, cy - 10.0, title_w + 3.0, 20.0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -978,10 +1127,10 @@ class SkydiveFloatingBarWidget(QWidget):
         )
 
         dot_x = tx + title_w + 7.5
-        dot_col = QColor("#64748b") if mic_muted else QColor(_STATE_DOT_COLORS.get(self._state, "#e2e8f0"))
+        dot_col = QColor("#94a3b8") if mic_muted else QColor(_STATE_DOT_COLORS.get(self._state, "#10b981"))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(dot_col)
-        p.drawEllipse(QPointF(dot_x, cy), 2.3, 2.3)
+        p.drawEllipse(QPointF(dot_x, cy), 2.4, 2.4)
 
         st_x = dot_x + 6.0
         st_w = max(8.0, mode_rect.left() - st_x - 6.0)
@@ -990,7 +1139,7 @@ class SkydiveFloatingBarWidget(QWidget):
             st_font.setPointSizeF(8.5)
             st_font.setWeight(QFont.Weight.Normal)
             p.setFont(st_font)
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(QColor("#475569"))
             elided = QFontMetricsF(st_font).elidedText(
                 self._status,
                 Qt.TextElideMode.ElideRight,
@@ -1008,64 +1157,72 @@ class SkydiveFloatingBarWidget(QWidget):
         card_rect: QRectF,
         cur_phase: float,
     ) -> None:
-        self._card_rect = card_rect
-        rad = 16.0
+        rad = 15.0
         pulse = 0.5 + 0.5 * math.sin(cur_phase)
 
-        # Soft downward-only drop shadow (preserves clean transparent gap above card)
+        # Soft downward-only drop shadow (preserves strictly transparent 8px gap above card)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 78))
+        p.setBrush(QColor(15, 23, 42, 24))
         p.drawRoundedRect(card_rect.adjusted(-1.0, 2.0, 1.0, 4.0), rad, rad)
 
-        # Frosted dark popover card
+        # Frosted white popover response card
         grad = QLinearGradient(card_rect.left(), card_rect.top(), card_rect.left(), card_rect.bottom())
-        grad.setColorAt(0.0, QColor(20, 22, 32, 232))
-        grad.setColorAt(1.0, QColor(14, 16, 24, 228))
+        grad.setColorAt(0.0, QColor(255, 255, 255, 244))
+        grad.setColorAt(1.0, QColor(248, 250, 252, 238))
         p.setBrush(grad)
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+        p.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
         p.drawRoundedRect(card_rect, rad, rad)
 
-        # Subtle top inner highlight
-        p.setPen(QPen(QColor(255, 255, 255, 16), 0.9))
+        # Subtle top pure-white inner highlight
+        p.setPen(QPen(QColor(255, 255, 255, 230), 0.9))
         p.drawLine(
             QPointF(card_rect.left() + rad, card_rect.top() + 1.0),
             QPointF(card_rect.right() - rad, card_rect.top() + 1.0),
         )
 
-        inner_x = card_rect.left() + 16.0
-        inner_w = max(100.0, card_rect.width() - 32.0)
+        inner_x = card_rect.left() + 14.0
+        inner_w = max(100.0, card_rect.width() - 28.0)
 
-        # Subtle top-left eyebrow: breathing dot + muted "NOVA"
-        eye_cy = card_rect.top() + 16.5
-        dot_col = QColor(_STATE_DOT_COLORS.get(self._state, "#34d399"))
+        # Draggable top eyebrow: breathing status dot + muted "NOVA" + top-right dismiss ×
+        eye_cy = card_rect.top() + 16.0
+        dot_col = QColor(_STATE_DOT_COLORS.get(self._state, "#10b981"))
         if self._state == "listening":
-            dot_col = QColor("#34d399")
+            dot_col = QColor("#10b981")
         p.setPen(Qt.PenStyle.NoPen)
-        halo_alpha = int(42 + pulse * 48)
+        halo_alpha = int(34 + pulse * 40)
         p.setBrush(QColor(dot_col.red(), dot_col.green(), dot_col.blue(), halo_alpha))
-        p.drawEllipse(QPointF(inner_x + 3.5, eye_cy), 5.2, 5.2)
+        p.drawEllipse(QPointF(inner_x + 3.5, eye_cy), 5.0, 5.0)
         p.setBrush(dot_col)
-        p.drawEllipse(QPointF(inner_x + 3.5, eye_cy), 2.7, 2.7)
+        p.drawEllipse(QPointF(inner_x + 3.5, eye_cy), 2.6, 2.6)
 
         eye_font = QFont("Segoe UI")
         eye_font.setPointSizeF(7.5)
         eye_font.setWeight(QFont.Weight.DemiBold)
         eye_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108.0)
         p.setFont(eye_font)
-        p.setPen(QColor("#94a3b8"))
+        p.setPen(QColor("#64748b"))
         eye_txt = "NOVA · escribiendo" if self._streaming else "NOVA"
+        eye_w = max(40.0, self._card_dismiss_rect.left() - (inner_x + 12.0) - 6.0)
         p.drawText(
-            QRectF(inner_x + 12.0, eye_cy - 8.0, inner_w - 12.0, 16.0),
+            QRectF(inner_x + 12.0, eye_cy - 8.0, eye_w, 16.0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
             eye_txt,
         )
 
-        # Crisp wrapped NOVA response text (NEVER renders "Tú: ..." inside the card)
+        if not self._card_dismiss_rect.isEmpty():
+            self._draw_close_icon(
+                p,
+                self._card_dismiss_rect,
+                hovered=(self._hover_btn == "card_dismiss"),
+                subtle=True,
+            )
+
+        # Crisp dark readable NOVA response text (NEVER renders "Tú: ..." inside the card)
         body_y = card_rect.top() + 28.0
         body_h = max(18.0, card_rect.bottom() - body_y - 10.0)
         r_font = QFont("Segoe UI", 10, QFont.Weight.Normal)
         p.setFont(r_font)
-        p.setPen(QColor("#f8fafc"))
+        p.setPen(QColor("#0f172a"))
         cursor_mark = " ▍" if (self._streaming and pulse > 0.35) else ""
         p.drawText(
             QRectF(inner_x, body_y, inner_w, body_h),
@@ -1081,32 +1238,21 @@ class SkydiveFloatingBarWidget(QWidget):
         *,
         phase: float | None = None,
     ) -> None:
-        """Draws the top Skydive capsule and optional detached response card."""
+        """Draws the top frosted-white Skydive capsule and optional detached white response card."""
         if view_w <= 20.0 or view_h <= 20.0:
             return
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
+        self._layout_rects(view_w, view_h)
         cur_phase = self._phase if phase is None else float(phase)
 
-        # 1. Top minimalist capsule pill, horizontally centered
-        pill_h = min(float(self.CAPSULE_HEIGHT), max(28.0, view_h - 2.0))
-        pill_w = min(max(180.0, view_w - 4.0), float(self.CAPSULE_WIDTH))
-        pill_x = (view_w - pill_w) * 0.5
-        pill_y = float(self.CAPSULE_TOP)
-        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
-        self._render_capsule(p, pill_rect, cur_phase)
+        # 1. Top minimalist frosted-white capsule pill, horizontally centered
+        self._render_capsule(p, self._pill_rect, cur_phase)
 
-        # 2. Detached floating response card (8px transparent gap below capsule, reply_text only)
-        card_top = pill_rect.bottom() + float(self.CARD_GAP)
-        if self._reply_text and (view_h - card_top) >= 36.0:
-            card_w = min(view_w - 8.0, float(self.CARD_MAX_WIDTH))
-            card_x = (view_w - card_w) * 0.5
-            card_h = max(34.0, view_h - card_top - 5.0)
-            card_rect = QRectF(card_x, card_top, card_w, card_h)
-            self._render_response_card(p, card_rect, cur_phase)
-        else:
-            self._card_rect = QRectF()
+        # 2. Detached floating white response card (8px transparent gap below capsule, reply_text only)
+        if not self._card_rect.isEmpty():
+            self._render_response_card(p, self._card_rect, cur_phase)
 
         p.restore()
