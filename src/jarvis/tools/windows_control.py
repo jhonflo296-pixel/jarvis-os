@@ -1672,6 +1672,40 @@ def register_advanced_windows_tools(
                     "executable": f"shell:AppsFolder\\{path}",
                     "dry_run": dry_run,
                 }
+            is_chrome_target = (
+                (kind == "exe" and Path(path).name.lower() == "chrome.exe")
+                or (kind == "lnk" and "google chrome" in Path(path).stem.lower())
+            )
+            if is_chrome_target:
+                from jarvis.tools.browser import CHROME_EXE, get_last_used_chrome_profile
+
+                chrome_exec = path if kind == "exe" else (str(CHROME_EXE) if CHROME_EXE.exists() else "")
+                try:
+                    prof = get_last_used_chrome_profile()
+                except Exception:
+                    prof = None
+                if chrome_exec and prof and prof[0]:
+                    prof_dir, prof_label = prof
+                    if not dry_run and os.name == "nt":
+                        try:
+                            subprocess.Popen([chrome_exec, f"--profile-directory={prof_dir}"], shell=False)
+                        except OSError as exc:
+                            return {
+                                "ok": False,
+                                "found": True,
+                                "app": app_name,
+                                "error": f"No se pudo iniciar '{app_name}': {type(exc).__name__}",
+                            }
+                    return {
+                        "ok": True,
+                        "mode": "launched_application",
+                        "app": app_name,
+                        "target_kind": kind,
+                        "executable": chrome_exec,
+                        "profile_directory": prof_dir,
+                        "profile_label": prof_label,
+                        "dry_run": dry_run,
+                    }
             if not dry_run and os.name == "nt":
                 try:
                     if kind == "lnk":

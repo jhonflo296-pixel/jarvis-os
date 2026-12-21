@@ -1723,6 +1723,8 @@ class LiveVoiceBridge:
         self._visual_op_last_opened_ts: float = 0.0
         self._visual_op_lock: threading.Lock = threading.Lock()
         self._visual_op_run_id: int = 0
+        self._user_turn_seq: int = 0
+        self._visual_op_user_turn_seq: int = 0
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2129,6 +2131,7 @@ class LiveVoiceBridge:
             bus.publish("agent.thinking", {"active": True})
 
         with self._visual_op_lock:
+            self._user_turn_seq += 1
             op_busy = bool(self._visual_op_inflight)
         if op_busy:
             try:
@@ -4393,6 +4396,69 @@ class LiveVoiceBridge:
         min_len = min(len(toks_a), len(toks_b))
         return min_len >= 3 and (overlap / min_len) >= 0.80
 
+    _VISUAL_MEDIA_PLATFORMS: frozenset[str] = frozenset(
+        {"youtube", "spotify", "soundcloud", "twitch", "netflix", "tiktok"}
+    )
+    _VISUAL_MEDIA_INTENT_RE = re.compile(
+        r"\b(?:"
+        r"play|music|musica|song|songs|cancion|canciones|video|videos|search|busca(?:r)?|"
+        r"reproduc(?:e|ir)|pon(?:me|er)?|click|clic|watch|stream|listen|escuch(?:a|ar)|track|mix|results|resultados"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _extract_visual_platform(goal: str, norm_url: str = "") -> str:
+        if norm_url:
+            candidate = norm_url if "://" in norm_url else f"https://{norm_url}"
+            host = (urllib.parse.urlparse(candidate).hostname or "").lower().strip(".")
+            if host.startswith("www."):
+                host = host[4:]
+            if host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"):
+                return "youtube"
+            if "spotify.com" in host:
+                return "spotify"
+            if "soundcloud.com" in host:
+                return "soundcloud"
+            if "twitch.tv" in host:
+                return "twitch"
+            if "netflix.com" in host:
+                return "netflix"
+            if "tiktok.com" in host:
+                return "tiktok"
+            if "facebook.com" in host:
+                return "facebook"
+            if "instagram.com" in host:
+                return "instagram"
+            if host == "mail.google.com":
+                return "gmail"
+            if host in ("x.com", "twitter.com"):
+                return "x"
+        g_low = fold_accents(str(goal or ""))
+        if re.search(r"\byou\s*tube\b", g_low):
+            return "youtube"
+        for plat in ("spotify", "soundcloud", "twitch", "netflix", "tiktok", "facebook", "instagram", "gmail"):
+            if re.search(rf"\b{plat}\b", g_low):
+                return plat
+        return ""
+
+    @classmethod
+    def _is_same_platform_media_goal(
+        cls,
+        goal_a: str,
+        url_a: str,
+        goal_b: str,
+        url_b: str,
+    ) -> bool:
+        plat_a = cls._extract_visual_platform(goal_a, url_a)
+        plat_b = cls._extract_visual_platform(goal_b, url_b)
+        if not plat_a or plat_a != plat_b or plat_a not in cls._VISUAL_MEDIA_PLATFORMS:
+            return False
+        return bool(
+            cls._VISUAL_MEDIA_INTENT_RE.search(fold_accents(str(goal_a or "")))
+            and cls._VISUAL_MEDIA_INTENT_RE.search(fold_accents(str(goal_b or "")))
+        )
+
     @staticmethod
     def _normalize_visual_start_url(url: str) -> str:
         raw = str(url or "").strip()
@@ -4490,9 +4556,31 @@ class LiveVoiceBridge:
             if self._visual_op_inflight:
                 elapsed = now - self._visual_op_started_ts
                 same_url_inflight = bool(norm_url and norm_url == self._visual_op_last_url)
-                if elapsed <= self._VISUAL_DEDUP_WINDOW_S and (
-                    self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
-                    or same_url_inflight
+                same_live_user_turn = (
+                    op_action == "run"
+                    and self._user_turn_seq > 0
+                    and self._visual_op_user_turn_seq == self._user_turn_seq
+                )
+                same_media_inflight = (
+                    op_action == "run"
+                    and elapsed <= self._VISUAL_DEDUP_WINDOW_S
+                    and self._is_same_platform_media_goal(
+                        raw_goal,
+                        norm_url,
+                        self._visual_op_last_goal,
+                        self._visual_op_last_url,
+                    )
+                )
+                if (
+                    same_live_user_turn
+                    or same_media_inflight
+                    or (
+                        elapsed <= self._VISUAL_DEDUP_WINDOW_S
+                        and (
+                            self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
+                            or same_url_inflight
+                        )
+                    )
                 ):
                     return {
                         "ok": True,
@@ -4508,8 +4596,8 @@ class LiveVoiceBridge:
                     and isinstance(last_res, dict)
                     and str(last_res.get("status") or "").strip().lower() == "completed"
                     and self._visual_op_finished_ts > 0.0
-                    and (now - self._visual_op_finished_ts) <= self._VISUAL_POST_DONE_DEDUP_WINDOW_S
                 ):
+                    since_done = now - self._visual_op_finished_ts
                     same_url_done = bool(norm_url and norm_url == self._visual_op_last_url)
                     try:
                         steps_done = int(last_res.get("steps_completed") or 0)
@@ -4519,7 +4607,22 @@ class LiveVoiceBridge:
                         steps_done > 0
                         and self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
                     )
-                    if same_url_done or same_goal_with_steps:
+                    same_media_done = self._is_same_platform_media_goal(
+                        raw_goal,
+                        norm_url,
+                        self._visual_op_last_goal,
+                        self._visual_op_last_url,
+                    )
+                    same_turn_post_done = (
+                        self._user_turn_seq > 0
+                        and self._visual_op_user_turn_seq == self._user_turn_seq
+                        and since_done <= 8.0
+                        and (same_url_done or same_goal_with_steps or same_media_done)
+                    )
+                    if (
+                        since_done <= self._VISUAL_POST_DONE_DEDUP_WINDOW_S
+                        and (same_url_done or same_goal_with_steps)
+                    ) or same_turn_post_done:
                         return {
                             **last_res,
                             "deduplicated": True,
@@ -4542,6 +4645,7 @@ class LiveVoiceBridge:
                 self._visual_op_last_goal = norm_goal
                 self._visual_op_last_url = norm_url
                 self._visual_op_started_ts = now
+                self._visual_op_user_turn_seq = self._user_turn_seq
 
         if should_preempt:
             try:
@@ -4573,6 +4677,7 @@ class LiveVoiceBridge:
                 self._visual_op_last_goal = norm_goal
                 self._visual_op_last_url = norm_url
                 self._visual_op_started_ts = now_post
+                self._visual_op_user_turn_seq = self._user_turn_seq
 
         dispatch_args = dict(args)
         stripped_start_url = False
@@ -5097,6 +5202,8 @@ class LiveVoiceBridge:
         out_buf: list[str] = []
         is_ext_thinking = "extended-thinking" in self.model
         turn_toggled_silent: bool | None = None
+        user_turn_bumped = False
+        prev_in_ts = 0.0
 
         try:
             while self.running:
@@ -5149,6 +5256,7 @@ class LiveVoiceBridge:
                             self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
                             turn_toggled_silent = None
+                            user_turn_bumped = False
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
@@ -5177,6 +5285,14 @@ class LiveVoiceBridge:
                             chunk_txt = str(sc.input_transcription.text)
                             in_buf.append(chunk_txt)
                             now_in = time.monotonic()
+                            gap_s = (now_in - prev_in_ts) if prev_in_ts > 0.0 else 999.0
+                            prev_in_ts = now_in
+                            if gap_s >= 1.8:
+                                user_turn_bumped = False
+                            if not user_turn_bumped and self._has_meaningful_speech_text(chunk_txt):
+                                with self._visual_op_lock:
+                                    self._user_turn_seq += 1
+                                user_turn_bumped = True
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
                             self._last_user_audio_ts = now_in
@@ -5238,6 +5354,7 @@ class LiveVoiceBridge:
                             self._first_unanswered_speech_ts = None
                             self._suppress_playback_until = 0.0
                             turn_toggled_silent = None
+                            user_turn_bumped = False
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             if coord is not None:

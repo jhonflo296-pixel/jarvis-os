@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1455,6 +1456,9 @@ def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 
         "focused": focused,
     }
 
+
+_DEFAULT_OPEN_URL_FOR_OPERATOR = _open_url_for_operator
+
 CHART_SYMBOL_ALIASES: dict[str, str] = {
     "tesla": "TSLA",
     "apple": "AAPL",
@@ -1636,6 +1640,63 @@ _GENERIC_VIDEO_ONLY_RE = re.compile(
     r"^(?:(?:este|ese|el|un)?\s*v[ií]deo(?:\s+actual)?)$",
     flags=re.IGNORECASE,
 )
+_YOUTUBE_CLICK_VIDEO_GOAL_RE = re.compile(
+    r"\b(?:"
+    r"click(?:\s+on)?\s+(?:(?:the|a|an|any|first)\s+)*(?:video|song|music|track|result)|"
+    r"select\s+(?:(?:the|a|an|any|first)\s+)*(?:video|song|music|track)|"
+    r"open\s+(?:(?:the|a|an|any|first)\s+)*(?:video|song|music|track)|"
+    r"haz\s+clic\s+(?:en\s+)?(?:(?:el|la|un|una|primer[oa]?|cualquier[a]?)\s+)*(?:v[ií]deo|canci[oó]n|m[uú]sica|resultado)|"
+    r"selecciona\s+(?:(?:el|la|un|una|primer[oa]?|cualquier[a]?)\s+)*(?:v[ií]deo|canci[oó]n|m[uú]sica)|"
+    r"abre\s+(?:(?:el|la|un|una|primer[oa]?|cualquier[a]?)\s+)*(?:v[ií]deo|canci[oó]n|m[uú]sica)|"
+    r"any\s+music|random\s+(?:music|song|video)|m[uú]sica\s+aleatori[ao]|cualquier\s+m[uú]sica"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_NON_YOUTUBE_MEDIA_PLATFORM_RE = re.compile(
+    r"\b(?:spotify|soundcloud|twitch|netflix|tik\s*tok|facebook|apple\s+music|deezer|amazon\s+music)\b",
+    flags=re.IGNORECASE,
+)
+_YOUTUBE_EXTRA_POST_PLAY_ACTION_RE = re.compile(
+    r"\b(?:"
+    r"coment(?:a|ar|ario)|suscr[ií]b(?:e|ir|ete)|dale\s+like|me\s+gusta|compart(?:e|ir)|"
+    r"copia\s+(?:el\s+)?enlace|descarg(?:a|ar)|playlist|lista\s+de\s+reproducci[oó]n|"
+    r"pantalla\s+completa|fullscreen|subt[ií]tulos|calidad|velocidad|"
+    r"subscribe|comment|share|download|captions|subtitles"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_GENERIC_EN_ES_MUSIC_QUERY_RE = re.compile(
+    r"^(?:"
+    r"(?:any|random|some|a|the|first|un|una|el|la|primer[oa]?|cualquier[a]?|algo\s+de)\s+"
+    r")*(?:music|musica|música|song|songs|cancion|canción|canciones|tema|rol[ao]|video|vídeo|track|audio|resultado|result)"
+    r"(?:\s+(?:aleatori[ao]|random|cualquiera|al\s+azar|en\s+general))*"
+    r"(?:\s+(?:en|on)\s+you\s*tube)?$",
+    flags=re.IGNORECASE,
+)
+_RANDOM_YT_MUSIC_QUERIES: tuple[str, ...] = (
+    "música variada éxitos mix",
+    "música relajante lofi chill mix",
+    "música pop rock éxitos mix",
+    "música electrónica chill mix",
+)
+_YT_AD_CONTAINER_KEYS: frozenset[str] = frozenset(
+    {
+        "adSlotRenderer",
+        "promotedSparklesWebRenderer",
+        "displayAdRenderer",
+        "promotedVideoRenderer",
+        "inFeedAdLayoutRenderer",
+        "searchPyvRenderer",
+    }
+)
+_YT_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_LAST_RESOLVED_YT_VIDEO_ID: str = ""
+_YT_RANDOM_QUERY_IDX: int = 0
+_YT_CONSENT_OR_LOGIN_TITLE_RE = re.compile(
+    r"\b(?:iniciar\s+sesi[oó]n|sign\s+in|before\s+you\s+continue|antes\s+de\s+ir\s+a\s+youtube|"
+    r"consent|captcha|robot|verificaci[oó]n)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _goal_requires_physical_action(goal: str) -> bool:
@@ -1708,6 +1769,15 @@ def build_direct_media_search_url(goal: str) -> str | None:
         q,
         flags=re.IGNORECASE,
     )
+    m_lead_clause = re.search(
+        r"^(?:.*?\b(?:google\s+chrome|chrome|perfil|navegador|you\s*tube)\b.*?)\b"
+        r"(?:y\s+)?(?:busca(?:r)?\s+y\s+)?"
+        r"(?:pon(?:me|er)?|reproduc(?:e|ir)|play|escuch(?:a|ar)|coloca(?:r)?)\s+(.+)$",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if m_lead_clause:
+        q = m_lead_clause.group(1)
     q = re.sub(
         r"\b(?:en|on|de|por|usando|desde|dentro\s+de)\s+you\s*tube\b",
         " ",
@@ -1716,7 +1786,8 @@ def build_direct_media_search_url(goal: str) -> str | None:
     )
     q = re.sub(r"\byou\s*tube\b", " ", q, flags=re.IGNORECASE)
     q = re.sub(
-        r"\b(?:en\s+(?:google\s+)?chrome|en\s+el\s+navegador|y\s+haz\s+clic\b.*$|haciendo\s+clic\b.*$)",
+        r"\b(?:en\s+(?:google\s+)?chrome|en\s+el\s+navegador|en\s+cualquier\s+perfil|"
+        r"de\s+una|y\s+haz\s+clic\b.*$|haciendo\s+clic\b.*$)",
         " ",
         q,
         flags=re.IGNORECASE,
@@ -1759,12 +1830,344 @@ def _is_bare_youtube_url(url: str) -> bool:
     return host in ("youtube.com", "m.youtube.com") and parsed.path in ("", "/") and not parsed.query
 
 
-def _is_youtube_results_window_title(window_title: str, start_url: str = "") -> bool:
+def _is_youtube_results_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urllib.parse.urlparse(candidate)
+    host = (parsed.hostname or "").lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host in ("youtube.com", "m.youtube.com") and parsed.path.rstrip("/") == "/results"
+
+
+def _is_youtube_watch_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urllib.parse.urlparse(candidate)
+    host = (parsed.hostname or "").lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if host == "youtu.be":
+        vid = parsed.path.strip("/").split("/", 1)[0]
+        return bool(_YT_VIDEO_ID_RE.fullmatch(vid))
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com") and parsed.path.rstrip("/") == "/watch":
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        vid = (qs.get("v") or [""])[0]
+        return bool(_YT_VIDEO_ID_RE.fullmatch(vid))
+    return False
+
+
+def _next_random_yt_music_query() -> str:
+    global _YT_RANDOM_QUERY_IDX
+    q = _RANDOM_YT_MUSIC_QUERIES[_YT_RANDOM_QUERY_IDX % len(_RANDOM_YT_MUSIC_QUERIES)]
+    _YT_RANDOM_QUERY_IDX += 1
+    return q
+
+
+def _parse_yt_duration_seconds(text: str) -> int:
+    clean = str(text or "").strip()
+    if not clean:
+        return 0
+    parts = clean.split(":")
+    if not (2 <= len(parts) <= 3) or not all(p.isdigit() for p in parts):
+        return 0
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _extract_yt_text(node: Any) -> str:
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, dict):
+        if isinstance(node.get("simpleText"), str):
+            return node["simpleText"].strip()
+        runs = node.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
+def _extract_youtube_play_query(goal: str, start_url: str = "") -> tuple[str, bool] | None:
+    """Extracts (query, randomize) for ES/EN YouTube play/click-video goals or results URLs."""
+    if _is_youtube_watch_url(start_url):
+        return None
+    clean = re.sub(r"\s+", " ", (goal or "").strip())
+    if _YOUTUBE_PAUSE_CONTROL_RE.search(clean) and not re.search(
+        r"\b(?:busca(?:r)?\s+y\s+reproduc(?:e|ir)|pon(?:me|er)?\s+(?:una?\s+)?m[uú]sica)\b",
+        clean,
+        flags=re.IGNORECASE,
+    ):
+        return None
+    if _NON_YOUTUBE_MEDIA_PLATFORM_RE.search(clean) and not _YOUTUBE_MENTION_RE.search(clean):
+        return None
+
+    is_random = bool(
+        re.search(
+            r"\b(?:cualquier[a]?|aleatori[ao]|random|al\s+azar|variad[ao]|any\s+(?:music|song|video))\b",
+            clean,
+            flags=re.IGNORECASE,
+        )
+    )
+
+    if _is_youtube_results_url(start_url):
+        parsed = urllib.parse.urlparse(start_url if "://" in start_url else f"https://{start_url}")
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        raw_q = (qs.get("search_query") or qs.get("q") or [""])[0].strip()
+        if raw_q and (
+            not clean
+            or _YOUTUBE_PLAY_VERB_RE.search(clean)
+            or _YOUTUBE_CLICK_VIDEO_GOAL_RE.search(clean)
+            or _YOUTUBE_MENTION_RE.search(clean)
+        ):
+            return raw_q, is_random
+
+    direct_url = build_direct_media_search_url(clean)
+    if direct_url:
+        parsed = urllib.parse.urlparse(direct_url)
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        raw_q = (qs.get("search_query") or [""])[0].strip()
+        if raw_q:
+            if is_random and raw_q.lower() == "música relajante mix":
+                raw_q = _next_random_yt_music_query()
+            return raw_q, is_random
+
+    mentions_yt = bool(_YOUTUBE_MENTION_RE.search(clean)) or _is_youtube_results_url(start_url)
+    has_play_or_click = bool(_YOUTUBE_PLAY_VERB_RE.search(clean) or _YOUTUBE_CLICK_VIDEO_GOAL_RE.search(clean))
+    is_generic_music_no_platform = (
+        (not start_url or _is_bare_youtube_url(start_url))
+        and not _NON_YOUTUBE_MEDIA_PLATFORM_RE.search(clean)
+        and bool(_YOUTUBE_PLAY_VERB_RE.search(clean))
+        and bool(_MEDIA_CONTENT_NOUN_RE.search(clean))
+    )
+    if not ((mentions_yt and has_play_or_click) or is_generic_music_no_platform):
+        return None
+
+    m_quoted = re.search(r"['\"]([^'\"]{2,120})['\"]", clean)
+    if m_quoted:
+        q_quoted = m_quoted.group(1).strip()
+        if q_quoted and not _GENERIC_EN_ES_MUSIC_QUERY_RE.fullmatch(q_quoted):
+            return q_quoted, is_random
+
+    q = clean
+    q = re.sub(
+        r"^.*?\b(?:you\s*tube\s+search\s+results\s+for|search\s+results\s+for|search\s+for|busca(?:r)?)\s+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"^.*?\b(?:go\s+to\s+you\s*tube(?:\s+and)?|open\s+you\s*tube(?:\s+and)?|"
+        r"abre\s+(?:google\s+)?chrome[^.]*?(?:you\s*tube)?|"
+        r"entra\s+(?:a|en)\s+(?:cualquier\s+perfil|you\s*tube)[^,.;]*|"
+        r"ve\s+a\s+you\s*tube(?:\s+y)?|entra\s+a\s+you\s*tube(?:\s+y)?)\s*",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"\b(?:en|on|in|de|por|desde|inside)\s+(?:the\s+)?you\s*tube(?:\s+search\s+results)?\b",
+        " ",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"\byou\s*tube\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(
+        r"\b(?:and\s+(?:play|click|open|select).*$|y\s+(?:haz\s+clic|reproduc(?:e|ir)|pon|abre).*$)\s*",
+        lambda m: (
+            re.sub(
+                r"^(?:and\s+(?:play|click(?:\s+on)?|open|select)|y\s+(?:haz\s+clic(?:\s+en)?|reproduc(?:e|ir)|pon(?:me|er)?|abre))\s+",
+                " ",
+                m.group(0),
+                flags=re.IGNORECASE,
+            )
+            if not re.search(r"\b(?:first\s+video|primer\s+v[ií]deo)\b", m.group(0), flags=re.IGNORECASE)
+            else " "
+        ),
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"^(?:(?:y|and|por\s+favor|please|click(?:\s+on)?|select|play|open|pon(?:me|er)?|reproduc(?:e|ir)|"
+        r"abre|escuch(?:a|ar)|haz\s+clic(?:\s+en)?|selecciona|the|first|primer[oa]?|a|an|un|una|el|la|some|any)\s+)+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"\b(?:in\s+google\s+chrome|en\s+(?:google\s+)?chrome|en\s+el\s+navegador|de\s+una)\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(r"\s+", " ", q).strip(" .,:;!?\"'¿¡")
+    if (
+        not q
+        or _GENERIC_RANDOM_MUSIC_RE.fullmatch(q)
+        or _GENERIC_EN_ES_MUSIC_QUERY_RE.fullmatch(q)
+        or _GENERIC_VIDEO_ONLY_RE.fullmatch(q)
+    ):
+        return _next_random_yt_music_query(), True
+    return q, is_random
+
+
+def _collect_youtube_video_candidates(node: Any, out: list[dict[str, Any]], seen_ids: set[str], limit: int = 8) -> None:
+    if len(out) >= limit:
+        return
+    if isinstance(node, dict):
+        if "videoRenderer" in node and isinstance(node["videoRenderer"], dict):
+            vr = node["videoRenderer"]
+            vid = str(vr.get("videoId") or "").strip()
+            if _YT_VIDEO_ID_RE.fullmatch(vid) and vid not in seen_ids:
+                nav_url = str(
+                    ((vr.get("navigationEndpoint") or {}).get("commandMetadata") or {})
+                    .get("webCommandMetadata", {})
+                    .get("url")
+                    or ""
+                )
+                dur_txt = _extract_yt_text(vr.get("lengthText"))
+                if "/shorts/" not in nav_url.lower() and dur_txt:
+                    title = _extract_yt_text(vr.get("title")) or f"Video {vid}"
+                    seen_ids.add(vid)
+                    out.append(
+                        {
+                            "video_id": vid,
+                            "title": title,
+                            "duration": dur_txt,
+                            "duration_s": _parse_yt_duration_seconds(dur_txt),
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                        }
+                    )
+                    if len(out) >= limit:
+                        return
+        for k, v in node.items():
+            if k in _YT_AD_CONTAINER_KEYS:
+                continue
+            _collect_youtube_video_candidates(v, out, seen_ids, limit=limit)
+            if len(out) >= limit:
+                return
+    elif isinstance(node, list):
+        for item in node:
+            _collect_youtube_video_candidates(item, out, seen_ids, limit=limit)
+            if len(out) >= limit:
+                return
+
+
+def _extract_yt_initial_data(html_text: str) -> dict[str, Any] | None:
+    if not html_text:
+        return None
+    decoder = json.JSONDecoder()
+    for marker in ('var ytInitialData =', 'window["ytInitialData"] =', "ytInitialData ="):
+        idx = html_text.find(marker)
+        if idx < 0:
+            continue
+        brace_idx = html_text.find("{", idx + len(marker))
+        if brace_idx < 0:
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(html_text, brace_idx)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def resolve_direct_youtube_watch_url(
+    query: str,
+    *,
+    randomize: bool = False,
+    timeout_s: float = 3.5,
+    http_client: Any = None,
+) -> dict[str, str] | None:
+    """Resolves a real playable non-Short, non-ad YouTube /watch?v=<id> URL from ytInitialData."""
+    global _LAST_RESOLVED_YT_VIDEO_ID
+    clean_q = re.sub(r"\s+", " ", str(query or "").strip())
+    if not clean_q:
+        return None
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean_q)}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Cookie": "CONSENT=YES+cb",
+    }
+    client = http_client if http_client is not None else _VISION_HTTP
+    try:
+        resp = client.get(search_url, headers=headers, timeout=timeout_s, follow_redirects=True)
+        if int(getattr(resp, "status_code", 0) or 0) != 200:
+            return None
+        html_text = str(getattr(resp, "text", "") or "")
+    except Exception:
+        return None
+
+    data = _extract_yt_initial_data(html_text)
+    if data is None:
+        return None
+    candidates: list[dict[str, Any]] = []
+    _collect_youtube_video_candidates(data, candidates, set(), limit=8)
+    if not candidates:
+        return None
+
+    long_pool = [c for c in candidates if int(c.get("duration_s") or 0) >= 60]
+    pool = long_pool if long_pool else candidates
+    if randomize and len(pool) > 1:
+        top_pool = pool[: min(6, len(pool))]
+        filtered = [c for c in top_pool if c["video_id"] != _LAST_RESOLVED_YT_VIDEO_ID]
+        chosen = random.choice(filtered or top_pool)
+    else:
+        chosen = pool[0]
+
+    _LAST_RESOLVED_YT_VIDEO_ID = str(chosen["video_id"])
+    return {
+        "video_id": str(chosen["video_id"]),
+        "title": str(chosen["title"]),
+        "duration": str(chosen["duration"]),
+        "url": str(chosen["url"]),
+        "query": clean_q,
+    }
+
+
+def _is_youtube_watch_ready_title(
+    window_title: str,
+    *,
+    expected_title: str = "",
+    prev_title: str = "",
+) -> bool:
+    tl = str(window_title or "").strip().lower()
+    if not tl or "youtube" not in tl:
+        return False
+    if prev_title and tl == str(prev_title).strip().lower():
+        return False
+    if _YT_CONSENT_OR_LOGIN_TITLE_RE.search(tl):
+        return False
+    if _is_youtube_results_window_title(window_title, ""):
+        return False
+    win_folded = _fold_ascii_lower(window_title)
+    if expected_title:
+        stop_words = {
+            "youtube", "video", "official", "oficial", "audio", "music", "musica",
+            "para", "from", "with", "that", "this", "live", "full", "horas", "hours",
+        }
+        toks = [
+            t for t in re.findall(r"[a-z0-9]{4,}", _fold_ascii_lower(expected_title))
+            if t not in stop_words
+        ]
+        if toks:
+            return any(tok in win_folded for tok in toks[:6])
+    return True
+
+
+def _is_youtube_results_window_title(window_title: str, start_url: str = "", *, query_hint: str = "") -> bool:
     """Detects when Chrome is still on YouTube's homepage or search results page rather than an opened video."""
     core = _strip_browser_suffix_and_badge(window_title)
     if not core:
         return False
     core_folded = re.sub(r"\s+", " ", _fold_ascii_lower(core)).strip()
+    if "youtube.com/results" in core_folded or "youtu.be/results" in core_folded:
+        return True
     if core_folded in ("youtube", "inicio - youtube", "home - youtube", "youtube music"):
         return True
     m_yt = re.match(r"^(.+?)\s*[-–—|]\s*youtube(?:\s+music)?$", core_folded)
@@ -1773,6 +2176,10 @@ def _is_youtube_results_window_title(window_title: str, start_url: str = "") -> 
     prefix = m_yt.group(1).strip()
     if not prefix or prefix in ("inicio", "home", "resultados", "results", "buscar", "search"):
         return True
+    if query_hint:
+        qh_folded = re.sub(r"\s+", " ", _fold_ascii_lower(query_hint)).strip()
+        if qh_folded and prefix == qh_folded:
+            return True
     if start_url:
         parsed = urllib.parse.urlparse(start_url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
@@ -1796,6 +2203,8 @@ def _is_media_play_goal(goal: str) -> bool:
         flags=re.IGNORECASE,
     ):
         return False
+    if _YOUTUBE_MENTION_RE.search(clean) and _YOUTUBE_CLICK_VIDEO_GOAL_RE.search(clean):
+        return True
     if not _YOUTUBE_PLAY_VERB_RE.search(clean):
         return False
     if _MEDIA_PLATFORM_MENTION_RE.search(clean):
@@ -1816,8 +2225,18 @@ def _needs_media_video_click(
     """Returns True when a media play goal has not actually started playback (still on results/homepage or clicks missed)."""
     if not _is_media_play_goal(goal):
         return False
+    last_open_url = next(
+        (str(st.get("url") or "") for st in reversed(steps_log) if str(st.get("action") or "") == "open_url"),
+        "",
+    )
     direct_yt_url = build_direct_media_search_url(goal)
     is_yt_play = direct_yt_url is not None or bool(_YOUTUBE_MENTION_RE.search(goal or ""))
+    if (
+        is_yt_play
+        and (_is_youtube_watch_url(start_url) or _is_youtube_watch_url(last_open_url))
+        and not _is_youtube_results_window_title(window_title, "")
+    ):
+        return False
     nav_only = bool(steps_log) and all(
         str(st.get("action") or "") in ("open_url", "navigate_tab", "wait") for st in steps_log
     )
@@ -1836,9 +2255,11 @@ def _needs_media_video_click(
             )
             or (direct_yt_url or "")
         )
+        yt_q_info = _extract_youtube_play_query(goal, eff_start_url)
+        q_hint = yt_q_info[0] if yt_q_info is not None else ""
         if nav_only:
             return True
-        if window_title and _is_youtube_results_window_title(window_title, eff_start_url):
+        if window_title and _is_youtube_results_window_title(window_title, eff_start_url, query_hint=q_hint):
             return True
         if all_clicks_unchanged:
             return True
@@ -2034,7 +2455,7 @@ def decide_next_visual_step(
         "4. ESTÁS AUTORIZADO a navegar, hacer clic, desplazarte, abrir menús y leer datos dentro de CUALQUIER sitio web, portal, configuración, perfil, historial, panel o aplicación de escritorio donde el usuario ya tenga sesión abierta (sin restricción de sitio: redes sociales, correo, streaming, nube, SaaS, paneles, bancos/pagos en modo lectura). NO te detengas ni pidas permiso solo porque un menú se llame 'Pagos', 'Facturación', 'Suscripciones' o 'Cuenta' si el objetivo es VER, REVISAR o CONSULTAR esa información: entra, léela y devuélvela detallada en `thought` con `status='completed'` y `action='done'`.\n"
         "5. PAUSA con `status='awaiting_user_input'` ÚNICAMENTE si aparece un muro real de inicio de sesión (`login_required`), campo de contraseña/clave/tarjeta/CVV (`credentials_required`), código 2FA/OTP (`2fa_required`), CAPTCHA/Turnstile (`captcha_required`), o un botón final de COMPRA/COBRO/PAGO NUEVO que mueva dinero (`payment_required`). NUNCA adivines ni evadas esos bloqueos.\n"
         "6. UNA SOLA VENTANA: Trabaja SIEMPRE dentro de la ventana actual de Chrome en CUALQUIER sitio web o plataforma (YouTube, Spotify, Facebook, Instagram, Netflix, Twitch, TikTok, X, Gmail, Cloudflare, etc.): para cambiar de vista o buscar dentro del mismo sitio usa clics directos o `action='navigate_tab'` en la misma pestaña (NUNCA abras pestañas duplicadas ni ventanas extra); usa `action='open_url'` solo para un sitio distinto aún no abierto. Si necesitas abrir o enfocar una aplicación independiente de escritorio (ej. ChatGPT, Codex, Word, Excel), usa `action='open_app'` con `app_name`.\n"
-        "7. REGLAS DE VIDEO / YOUTUBE / MULTIMEDIA: Cuando el objetivo sea REPRODUCIR o PONER música, video, película o stream en YouTube, Spotify, YouTube Music, SoundCloud, Twitch, Netflix, TikTok o Facebook, NUNCA devuelvas `status='completed'` ni `action='done'` estando en la portada o en la lista de resultados de búsqueda (`youtube.com/results`, `/search`): DEBES hacer clic directamente sobre el TÍTULO de texto del primer video/pista reproducible o su botón Play (EVITA bordes de miniatura con vista previa hover y EVITA tarjetas etiquetadas como 'Anuncio'/'Patrocinado') hasta confirmar que cambió el título o el reproductor está reproduciendo; si aparece 'Saltar anuncio'/'Skip' haz clic en él, y si el reproductor quedó pausado o silenciado usa `action='hotkey'` con `hotkey='k'`/`hotkey='space'` (play/pausa) o `hotkey='m'` (quitar silencio). Cuando el objetivo sea PAUSAR o REANUDAR un video/audio, usa `action='click'` en el centro del reproductor O `action='hotkey'` con `hotkey='k'` (YouTube) / `hotkey='space'` — NUNCA devuelvas `done` con 0 pasos ejecutados.\n"
+        "7. REGLAS DE VIDEO / YOUTUBE / MULTIMEDIA: Cuando el objetivo sea REPRODUCIR o PONER música, video, película o stream en YouTube, Spotify, YouTube Music, SoundCloud, Twitch, Netflix, TikTok o Facebook, NUNCA devuelvas `status='completed'` ni `action='done'` estando en la portada o en la lista de resultados de búsqueda (`youtube.com/results`, `/search`): NUNCA consideres un Short ni una vista previa silenciosa en `youtube.com/results` como reproducción cumplida (abre siempre un video real `/watch?v=...`). DEBES hacer clic directamente sobre el TÍTULO de texto del primer video/pista reproducible o su botón Play (EVITA bordes de miniatura con vista previa hover y EVITA tarjetas etiquetadas como 'Anuncio'/'Patrocinado') hasta confirmar que cambió el título o el reproductor está reproduciendo; si aparece 'Saltar anuncio'/'Skip' haz clic en él, y si el reproductor quedó pausado o silenciado usa `action='hotkey'` con `hotkey='k'`/`hotkey='space'` (play/pausa) o `hotkey='m'` (quitar silencio). Cuando el objetivo sea PAUSAR o REANUDAR un video/audio, usa `action='click'` en el centro del reproductor O `action='hotkey'` con `hotkey='k'` (YouTube) / `hotkey='space'` — NUNCA devuelvas `done` con 0 pasos ejecutados.\n"
         "8. VERIFICACIÓN HONESTA POST-CLIC: Si el paso anterior tuvo `cambio_pantalla=False` y `window_title` NO cambió a la vista objetivo, NO alucines ni devuelvas `status='completed'`/`action='done'`: refina las coordenadas exactas apoyándote en los controles UIA, prueba un atajo de teclado o haz scroll para revelar el objetivo real.\n"
         "9. Cuando el objetivo ya esté cumplido en los píxeles visibles o ya leas el dato pedido en pantalla, devuelve `status='completed'`, `action='done'` y redacta en `thought` la respuesta exacta y completa en español con los datos concretos que ves.\n\n"
         "Responde ÚNICAMENTE con un objeto JSON válido:\n"
@@ -2121,6 +2542,9 @@ def decide_next_visual_step(
             "action": "wait",
             "error": f"Error operador visual: {type(exc).__name__}",
         }
+
+
+_DEFAULT_DECIDE_NEXT_VISUAL_STEP = decide_next_visual_step
 
 
 def _scale_guidance_size(norm_val: Any, px_val: Any, dim: int, default_px: int) -> int:
@@ -3347,26 +3771,54 @@ def register_visual_agent_tools(
         session_id = f"vis_{int(time.time() * 1000)}"
         steps_log: list[dict[str, Any]] = list(prior_steps)
         has_desktop_target_pre = bool(target_app) and not _is_browser_target_app(target_app)
+        direct_watch_info: dict[str, str] | None = None
         if (
             action not in ("resume", "steer", "escalate_last_guide")
             and not has_desktop_target_pre
-            and _is_bare_youtube_url(start_url)
+            and (_is_bare_youtube_url(start_url) or _is_youtube_results_url(start_url))
         ):
-            direct_media_url = build_direct_media_search_url(goal)
-            if direct_media_url:
-                start_url = direct_media_url
+            allow_direct_yt = bool(args.get("resolve_direct_video")) or (
+                not dry_run
+                and not override_steps
+                and decide_next_visual_step is _DEFAULT_DECIDE_NEXT_VISUAL_STEP
+                and _open_url_for_operator is _DEFAULT_OPEN_URL_FOR_OPERATOR
+            )
+            if allow_direct_yt:
+                yt_q_info = _extract_youtube_play_query(goal, start_url)
+                if yt_q_info is not None:
+                    yt_query, yt_random = yt_q_info
+                    direct_watch_info = resolve_direct_youtube_watch_url(yt_query, randomize=yt_random)
+                    if direct_watch_info:
+                        start_url = direct_watch_info["url"]
+            if direct_watch_info is None and _is_bare_youtube_url(start_url):
+                direct_media_url = build_direct_media_search_url(goal)
+                if direct_media_url:
+                    start_url = direct_media_url
+        pre_open_title = ""
+        if direct_watch_info is not None and not dry_run:
+            try:
+                pre_open_title = str(get_foreground_window_title() or "")
+            except Exception:
+                pre_open_title = ""
         if start_url and action not in ("resume", "steer", "escalate_last_guide"):
             _emit_cursor("thinking", label="")
             try:
-                open_info = _open_url_for_operator(start_url, profile_hint, wait_s=1.2, dry_run=dry_run)
+                open_wait = 1.8 if direct_watch_info is not None else 1.2
+                open_info = _open_url_for_operator(start_url, profile_hint, wait_s=open_wait, dry_run=dry_run)
                 steps_log.append(
                     {
                         "step": len(steps_log) + 1,
                         "action": "open_url",
                         "url": open_info["opened"],
-                        "element_label": open_info["opened"],
+                        "element_label": (
+                            direct_watch_info["title"] if direct_watch_info is not None else open_info["opened"]
+                        ),
                         "screen_changed": True,
-                        "thought": "Sitio web abierto en Chrome para operar.",
+                        "thought": (
+                            f"Abriendo video directo de YouTube: {direct_watch_info['title']}"
+                            if direct_watch_info is not None
+                            else "Sitio web abierto en Chrome para operar."
+                        ),
                     }
                 )
             except Exception as exc:
@@ -3396,6 +3848,81 @@ def register_visual_agent_tools(
                 browser_title_hint=browser_title_hint,
                 dry_run=dry_run,
             )
+
+        if direct_watch_info is not None and not _YOUTUBE_EXTRA_POST_PLAY_ACTION_RE.search(goal):
+            ready_title = ""
+            poll_deadline = time.monotonic() + (0.0 if dry_run else 4.5)
+            while True:
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return {
+                        "ok": True,
+                        "session_id": session_id,
+                        "goal": goal,
+                        "status": "superseded",
+                        "blocker_type": "none",
+                        "can_resume": False,
+                        "do_not_retry": True,
+                        "steps_completed": len(steps_log),
+                        "steps_log": steps_log,
+                        "summary_es": "Ya hay una operación visual más reciente en curso; no relances esta llamada.",
+                    }
+                if is_visual_safety_stop_set():
+                    _emit_cursor("idle", label="")
+                    return {
+                        "ok": True,
+                        "session_id": session_id,
+                        "goal": goal,
+                        "status": "stopped_by_user",
+                        "blocker_type": "none",
+                        "can_resume": True,
+                        "steps_completed": len(steps_log),
+                        "steps_log": steps_log,
+                        "summary_es": "Detuve el control visual al instante por tu señal de seguridad.",
+                    }
+                try:
+                    ready_title = str(get_foreground_window_title() or "")
+                except Exception:
+                    ready_title = ""
+                if _is_youtube_watch_ready_title(
+                    ready_title,
+                    expected_title=direct_watch_info["title"],
+                    prev_title=pre_open_title,
+                ):
+                    break
+                if dry_run or time.monotonic() >= poll_deadline:
+                    break
+                time.sleep(0.25)
+            if _is_youtube_watch_ready_title(
+                ready_title,
+                expected_title=direct_watch_info["title"],
+                prev_title=pre_open_title,
+            ):
+                done_msg = f"Reproduciendo '{direct_watch_info['title']}' en YouTube."
+                direct_done_state: dict[str, Any] = {
+                    "ok": True,
+                    "session_id": session_id,
+                    "goal": goal,
+                    "start_url": start_url,
+                    "profile_hint": profile_hint,
+                    "status": "completed",
+                    "blocker_type": "none",
+                    "can_resume": False,
+                    "direct_watch_resolved": True,
+                    "video_url": direct_watch_info["url"],
+                    "video_title": direct_watch_info["title"],
+                    "window_title": ready_title,
+                    "steps_completed": len(steps_log),
+                    "steps_log": steps_log,
+                    "speed": speed,
+                    "summary_es": done_msg,
+                }
+                if target_app:
+                    direct_done_state["target_app"] = target_app
+                _save_session_preserving_guide(direct_done_state, clear_guide=escalated_from_guide)
+                _emit_cursor("idle", label="")
+                if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
+                    event_bus.publish("agent.skydive_bar", {"action": "text", "text": done_msg, "streaming": False})
+                return direct_done_state
 
         last_fp: tuple[str, int, int, str, str, str] | None = None
         repeat_count = 0
@@ -3466,9 +3993,10 @@ def register_visual_agent_tools(
                     "status": "superseded",
                     "blocker_type": "none",
                     "can_resume": False,
+                    "do_not_retry": True,
                     "steps_completed": len(steps_log),
                     "steps_log": steps_log,
-                    "summary_es": "Esta operación visual fue reemplazada por una orden más reciente.",
+                    "summary_es": "Ya hay una operación visual más reciente en curso; no relances esta llamada.",
                 }
             )
 
