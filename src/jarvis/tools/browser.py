@@ -59,7 +59,14 @@ PLATFORM_SHORTCUTS: dict[str, str] = {
     "github": "https://github.com",
     "netflix": "https://www.netflix.com",
     "spotify": "https://open.spotify.com",
+    "youtube music": "https://music.youtube.com",
+    "soundcloud": "https://soundcloud.com",
+    "vimeo": "https://vimeo.com",
     "twitch": "https://www.twitch.tv",
+    "kick": "https://kick.com",
+    "prime video": "https://www.primevideo.com",
+    "disney+": "https://www.disneyplus.com",
+    "disney plus": "https://www.disneyplus.com",
     "amazon": "https://www.amazon.com",
     "canva": "https://www.canva.com",
     "notion": "https://www.notion.so",
@@ -271,13 +278,13 @@ def _should_auto_resolve_local_state_profile() -> bool:
     """
     Uses Chrome's `Local State` in production and in tests that set `LOCALAPPDATA` or mock
     `get_last_used_chrome_profile`, without leaking host machine profiles into unrelated
-    isolated unit tests that only mock `subprocess.Popen` + `CHROME_EXE`.
+    isolated unit tests that only mock `subprocess.Popen`.
     """
     if get_last_used_chrome_profile is not _DEFAULT_GET_LAST_USED_PROFILE:
         return True
     if os.environ.get("LOCALAPPDATA", "").strip() != _INITIAL_LOCALAPPDATA:
         return True
-    if subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN and CHROME_EXE != _DEFAULT_CHROME_EXE:
+    if subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN:
         return False
     return True
 
@@ -362,6 +369,130 @@ def resolve_chrome_profile(
     return None
 
 
+def _bring_hwnd_to_foreground(user32: Any, hwnd: int) -> bool:
+    """
+    Focuses a Win32 HWND cleanly without triggering Chrome's Alt-menu trap (`VK_MENU`):
+    1) Restore if minimized (`SW_RESTORE`).
+    2) Direct `SetForegroundWindow(hwnd)` (+ `BringWindowToTop` if available), checking `GetForegroundWindow()`.
+    3) If still not foreground, briefly `AttachThreadInput` around `SetForegroundWindow` (always detaching in `finally`).
+    4) ONLY if focus STILL failed, fall back to a brief `VK_MENU` unlock pulse around `SetForegroundWindow`.
+    """
+    target_hwnd = int(hwnd)
+    if target_hwnd <= 0:
+        return False
+
+    is_iconic_fn = getattr(user32, "IsIconic", None)
+    show_win_fn = getattr(user32, "ShowWindow", None)
+    if callable(is_iconic_fn) and callable(show_win_fn):
+        try:
+            if is_iconic_fn(target_hwnd):
+                show_win_fn(target_hwnd, SW_RESTORE)
+        except Exception:
+            pass
+
+    bring_top_fn = getattr(user32, "BringWindowToTop", None)
+    get_fg_fn = getattr(user32, "GetForegroundWindow", None)
+
+    def _try_direct_focus() -> bool:
+        ok_set = bool(user32.SetForegroundWindow(target_hwnd))
+        if callable(bring_top_fn):
+            try:
+                bring_top_fn(target_hwnd)
+            except Exception:
+                pass
+        if callable(get_fg_fn):
+            try:
+                return int(get_fg_fn() or 0) == target_hwnd
+            except Exception:
+                return ok_set
+        return ok_set
+
+    if _try_direct_focus():
+        return True
+
+    attach_fn = getattr(user32, "AttachThreadInput", None)
+    get_tid_fn = getattr(user32, "GetWindowThreadProcessId", None)
+    if callable(attach_fn) and callable(get_tid_fn):
+        cur_tid = 0
+        try:
+            k32 = getattr(ctypes.windll, "kernel32", None)
+            get_cur_tid = getattr(k32, "GetCurrentThreadId", None) if k32 is not None else None
+            if callable(get_cur_tid):
+                cur_tid = int(get_cur_tid() or 0)
+        except Exception:
+            cur_tid = 0
+        if cur_tid <= 0:
+            try:
+                cur_tid = int(threading.get_native_id())
+            except Exception:
+                cur_tid = 1
+
+        fg_hwnd = 0
+        if callable(get_fg_fn):
+            try:
+                fg_hwnd = int(get_fg_fn() or 0)
+            except Exception:
+                fg_hwnd = 0
+
+        fg_tid = 0
+        target_tid = 0
+        try:
+            if fg_hwnd > 0:
+                fg_pid = ctypes.c_ulong(0)
+                fg_tid = int(get_tid_fn(fg_hwnd, ctypes.byref(fg_pid)) or 0)
+        except Exception:
+            fg_tid = 0
+        try:
+            tgt_pid = ctypes.c_ulong(0)
+            target_tid = int(get_tid_fn(target_hwnd, ctypes.byref(tgt_pid)) or 0)
+        except Exception:
+            target_tid = 0
+
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid > 0 and fg_tid != cur_tid:
+                try:
+                    attached_fg = bool(attach_fn(cur_tid, fg_tid, True))
+                except Exception:
+                    attached_fg = False
+            if target_tid > 0 and target_tid != cur_tid and target_tid != fg_tid:
+                try:
+                    attached_target = bool(attach_fn(cur_tid, target_tid, True))
+                except Exception:
+                    attached_target = False
+
+            if (attached_fg or attached_target) and _try_direct_focus():
+                return True
+        finally:
+            if attached_target:
+                try:
+                    attach_fn(cur_tid, target_tid, False)
+                except Exception:
+                    pass
+            if attached_fg:
+                try:
+                    attach_fn(cur_tid, fg_tid, False)
+                except Exception:
+                    pass
+
+    keybd_fn = getattr(user32, "keybd_event", None)
+    if callable(keybd_fn):
+        keybd_fn(VK_MENU, 0, 0, 0)
+        try:
+            if _try_direct_focus():
+                return True
+        finally:
+            keybd_fn(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        if callable(get_fg_fn):
+            try:
+                if int(get_fg_fn() or 0) == target_hwnd:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def focus_chrome_foreground(title_hint: str = "") -> bool:
     if os.name != "nt":
         return False
@@ -392,12 +523,7 @@ def focus_chrome_foreground(title_hint: str = "") -> bool:
         user32.EnumWindows(_cb, 0)
         hwnd = found["matched_hwnd"] or found["fallback_hwnd"]
         if hwnd:
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.keybd_event(VK_MENU, 0, 0, 0)
-            user32.SetForegroundWindow(hwnd)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-            return True
+            return _bring_hwnd_to_foreground(user32, int(hwnd))
     except Exception:
         pass
     return False
@@ -505,6 +631,191 @@ def _is_blank_new_tab_title(title: str) -> bool:
     return any(marker in low for marker in _BLANK_NEW_TAB_MARKERS)
 
 
+_BROWSER_WINDOW_SUFFIXES: tuple[str, ...] = (
+    " - google chrome",
+    " — google chrome",
+    " - chromium",
+    " — chromium",
+    " - microsoft edge",
+    " — microsoft edge",
+    " - mozilla firefox",
+    " — mozilla firefox",
+    " - brave",
+    " — brave",
+    " - opera",
+    " — opera",
+)
+
+_URL_HOST_TITLE_ALIASES: dict[str, tuple[str, ...]] = {
+    "youtube.com": ("youtube",),
+    "youtu.be": ("youtube",),
+    "music.youtube.com": ("youtube music", "music.youtube.com"),
+    "open.spotify.com": ("spotify",),
+    "spotify.com": ("spotify",),
+    "soundcloud.com": ("soundcloud",),
+    "vimeo.com": ("vimeo",),
+    "kick.com": ("kick",),
+    "primevideo.com": ("prime video", "primevideo"),
+    "disneyplus.com": ("disney+", "disney plus", "disneyplus"),
+    "facebook.com": ("facebook",),
+    "fb.com": ("facebook",),
+    "messenger.com": ("messenger",),
+    "instagram.com": ("instagram",),
+    "mail.google.com": ("gmail", "mail.google.com"),
+    "web.whatsapp.com": ("whatsapp",),
+    "whatsapp.com": ("whatsapp",),
+    "web.telegram.org": ("telegram",),
+    "telegram.org": ("telegram",),
+    "netflix.com": ("netflix",),
+    "twitch.tv": ("twitch",),
+    "tiktok.com": ("tiktok",),
+    "dash.cloudflare.com": ("cloudflare",),
+    "cloudflare.com": ("cloudflare",),
+    "chatgpt.com": ("chatgpt",),
+    "chat.openai.com": ("chatgpt",),
+    "claude.ai": ("claude",),
+    "github.com": ("github",),
+    "discord.com": ("discord",),
+    "reddit.com": ("reddit",),
+    "linkedin.com": ("linkedin",),
+    "threads.net": ("threads",),
+    "drive.google.com": ("google drive", "drive.google.com"),
+    "docs.google.com": ("google docs", "documentos de google", "docs.google.com"),
+    "maps.google.com": ("google maps", "maps.google.com"),
+    "meet.google.com": ("google meet", "meet.google.com"),
+    "aistudio.google.com": ("google ai studio", "ai studio", "aistudio.google.com"),
+    "console.firebase.google.com": ("firebase",),
+    "tradingview.com": ("tradingview",),
+    "binance.com": ("binance",),
+    "amazon.com": ("amazon",),
+    "canva.com": ("canva",),
+    "notion.so": ("notion",),
+    "perplexity.ai": ("perplexity",),
+    "chat.deepseek.com": ("deepseek",),
+    "wikipedia.org": ("wikipedia",),
+    "google.com": ("google",),
+}
+
+_X_TITLE_RE = re.compile(r"(?:^|/\s*|[-—|]\s+)x(?:\s+[-—|]\s+.*|\s*$)")
+_GENERIC_HOST_LABELS = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "io",
+        "ai",
+        "co",
+        "app",
+        "dev",
+        "tv",
+        "so",
+        "gg",
+        "me",
+        "pe",
+        "es",
+        "www",
+        "web",
+        "mail",
+        "m",
+        "open",
+        "dash",
+        "console",
+        "chat",
+        "music",
+    }
+)
+
+
+def _strip_browser_window_suffix(window_title: str) -> str:
+    tl = re.sub(r"\s+", " ", (window_title or "").strip().lower())
+    for sfx in _BROWSER_WINDOW_SUFFIXES:
+        if tl.endswith(sfx):
+            return tl[: -len(sfx)].strip()
+    if tl in ("google chrome", "microsoft edge", "mozilla firefox", "brave", "chromium"):
+        return ""
+    return tl
+
+
+def _token_in_page_title(token: str, page_title: str) -> bool:
+    tok = (token or "").strip().lower()
+    if not tok or not page_title:
+        return False
+    if tok == "disney+":
+        return "disney+" in page_title
+    if len(tok) <= 4 and tok.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", page_title))
+    return tok in page_title
+
+
+def title_matches_url_host(window_title: str, target_url: str) -> bool:
+    """Returns True when a browser window title matches the website host/service of target_url."""
+    page_title = _strip_browser_window_suffix(window_title)
+    if not page_title or _is_blank_new_tab_title(page_title):
+        return False
+
+    raw_target = (target_url or "").strip()
+    if not raw_target:
+        return False
+    low_target = raw_target.lower()
+    if low_target in PLATFORM_SHORTCUTS:
+        raw_target = PLATFORM_SHORTCUTS[low_target]
+    elif "://" not in raw_target and "." in raw_target and " " not in raw_target:
+        raw_target = "https://" + raw_target
+
+    parsed = urllib.parse.urlparse(raw_target)
+    host = (parsed.netloc or "").lower().split(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+
+    if host in ("x.com", "twitter.com"):
+        if "twitter" in page_title or "x.com" in page_title:
+            return True
+        return bool(_X_TITLE_RE.search(page_title))
+
+    if host == "music.youtube.com":
+        return any(_token_in_page_title(tok, page_title) for tok in _URL_HOST_TITLE_ALIASES[host])
+
+    if host in ("youtube.com", "youtu.be"):
+        if "youtube music" in page_title:
+            return False
+        return "youtube" in page_title
+
+    if host == "google.com":
+        if any(
+            sub in page_title
+            for sub in ("gmail", "google drive", "google docs", "google maps", "google meet", "ai studio")
+        ):
+            return False
+        return _token_in_page_title("google", page_title)
+
+    if host in page_title:
+        return True
+
+    if host in _URL_HOST_TITLE_ALIASES:
+        return any(_token_in_page_title(tok, page_title) for tok in _URL_HOST_TITLE_ALIASES[host])
+
+    host_parts = [p for p in host.split(".") if p]
+    if len(host_parts) >= 3:
+        parent = ".".join(host_parts[-2:])
+        if parent in ("x.com", "twitter.com"):
+            return "twitter" in page_title or "x.com" in page_title or bool(_X_TITLE_RE.search(page_title))
+        if parent == "youtube.com":
+            if "youtube music" in page_title:
+                return False
+            return "youtube" in page_title
+        if parent in _URL_HOST_TITLE_ALIASES and parent != "google.com":
+            return any(_token_in_page_title(tok, page_title) for tok in _URL_HOST_TITLE_ALIASES[parent])
+
+    meaningful = [p for p in host_parts if p not in _GENERIC_HOST_LABELS]
+    if meaningful:
+        root_tok = max(meaningful, key=len)
+        if len(root_tok) >= 4 and _token_in_page_title(root_tok, page_title):
+            return True
+    return False
+
+
 def _send_browser_hotkey(combo: str) -> bool:
     """Dispatches a Win32 keyboard shortcut to the active Chrome window."""
     if os.name != "nt":
@@ -538,6 +849,7 @@ def _open_url_in_existing_chrome_window(
     target_url: str,
     *,
     allow_blank_reuse: bool = True,
+    allow_same_site_inplace: bool = False,
     focus_window: bool = True,
 ) -> dict[str, Any]:
     """
@@ -545,6 +857,8 @@ def _open_url_in_existing_chrome_window(
     - Blank New Tab ('Nueva pestaña' / 'New Tab'): navigates in place (Ctrl+L -> paste URL -> Enter)
       ONLY when `allow_blank_reuse` is True and `_BLANK_TAB_REUSE_COOLDOWN_S` has elapsed since the
       previous blank-tab reuse (prevents overwriting a still-loading tab during rapid/batch opens).
+    - Same-site active tab: when `allow_same_site_inplace` is True and `title_matches_url_host` matches,
+      navigates in place via Ctrl+L (`tab_mode="reused_same_site_tab"`) without opening duplicate tabs.
     - Otherwise: opens ONE fresh tab inside the same Chrome window (Ctrl+T -> paste URL -> Enter).
     """
     global _LAST_BLANK_TAB_REUSE_TS
@@ -566,12 +880,18 @@ def _open_url_in_existing_chrome_window(
                 _LAST_BLANK_TAB_REUSE_TS <= 0.0
                 or (now_mono - _LAST_BLANK_TAB_REUSE_TS) >= _BLANK_TAB_REUSE_COOLDOWN_S
             )
-            in_place = bool(allow_blank_reuse and _is_blank_new_tab_title(title) and cooldown_elapsed)
+            blank_inplace = bool(allow_blank_reuse and _is_blank_new_tab_title(title) and cooldown_elapsed)
+            same_site_inplace = bool(
+                not blank_inplace
+                and allow_same_site_inplace
+                and title_matches_url_host(title, target_url)
+            )
+            in_place = blank_inplace or same_site_inplace
             nav_combo = "ctrl+l" if in_place else "ctrl+t"
 
             if not _send_browser_hotkey(nav_combo):
                 return {"reused_window": False, "focused": focused, "pid": 0}
-            if in_place:
+            if blank_inplace:
                 _LAST_BLANK_TAB_REUSE_TS = time.monotonic()
 
         time.sleep(0.06 if in_place else 0.12)
@@ -584,12 +904,19 @@ def _open_url_in_existing_chrome_window(
             return {"reused_window": False, "focused": focused, "pid": 0}
         time.sleep(0.1)
 
+        if blank_inplace:
+            tab_mode = "reused_blank_tab"
+        elif same_site_inplace:
+            tab_mode = "reused_same_site_tab"
+        else:
+            tab_mode = "new_tab_same_window"
+
         pid = _get_active_chrome_pid()
         return {
             "reused_window": True,
             "focused": True,
             "pid": pid,
-            "tab_mode": "reused_blank_tab" if in_place else "new_tab_same_window",
+            "tab_mode": tab_mode,
             "previous_title": title,
         }
     except Exception:

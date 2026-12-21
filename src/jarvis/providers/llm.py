@@ -465,12 +465,28 @@ _VISUAL_SCROLL_RE = re.compile(
     r"baja\s+(?:la\s+lista|la\s+pagina|mas\s+abajo|hacia\s+abajo)|"
     r"sube\s+(?:la\s+lista|la\s+pagina|mas\s+arriba|hacia\s+arriba))\b"
 )
+_MEDIA_PLAY_PLATFORMS_PATTERN = (
+    r"youtube\s+music|youtube|spotify|soundcloud|twitch|tiktok|netflix|facebook"
+)
 _VISUAL_MEDIA_PLAY_RE = re.compile(
     r"\b(?:"
-    r"pon(?:me|er)?\s+(?:una?\s+)?(?:m[uú]sica|canci[oó]n|video|v[ií]deo|pista|audio|playlist|mix)\b"
-    r"|pon(?:me|er)?\s+[^.,;!?]{2,60}\s+en\s+youtube\b"
+    r"pon(?:me|er)?\s+(?:(?:un|una|unos|unas|algo\s+de)\s+)?(?:m[uú]sica|canci[oó]n|canciones|video|v[ií]deo|videos|v[ií]deos|pista|audio|playlist|mix|pel[ií]cula|serie|stream|directo|[aá]lbum|podcast|lo-?fi|jazz|rock|pop)\b"
+    r"|pon(?:me|er)?\s+(?!un\s+mensaje\b|un\s+comentario\b|el\s+mensaje\b|la\s+publicaci[oó]n\b)[^.,;!?]{2,60}\s+en\s+(?:"
+    + _MEDIA_PLAY_PLATFORMS_PATTERN
+    + r")\b"
     r"|reproduc(?:e|ir)\b"
+    r"|escuch(?:a|ar)\s+(?:(?:(?:un|una|algo\s+de)\s+)?(?:m[uú]sica|canci[oó]n|playlist|mix|podcast|lo-?fi|jazz)|[^.,;!?]{2,40}\s+en\s+(?:"
+    + _MEDIA_PLAY_PLATFORMS_PATTERN
+    + r"))\b"
     r")",
+    flags=re.IGNORECASE,
+)
+_MEDIA_FOLLOWUP_PLAY_CLAUSE_RE = re.compile(
+    r"^\s*(?:pon(?:me|er)?|reproduc(?:e|ir)|escuch(?:a|ar))\s+\S+",
+    flags=re.IGNORECASE,
+)
+_SOCIAL_EXPLICIT_MSG_RE = re.compile(
+    r"\b(?:escribe\w*|escribir|manda\w*|envia\w*|dile\w*|ponle|mensaje|comentario|publicacion)\b",
     flags=re.IGNORECASE,
 )
 _VISUAL_MEDIA_PAUSE_RE = re.compile(
@@ -484,12 +500,27 @@ _VISUAL_MEDIA_PAUSE_RE = re.compile(
 )
 _YT_SEARCH_LEAD_RE = re.compile(
     r"^(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?"
-    r"(?:(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a)\s+youtube\s+(?:y\s+(?:luego\s+)?)?)?"
+    r"(?:(?:abre|abrir|[aá]breme)\s+(?:google\s+)?chrome\s*(?:[,;]\s*|y\s+(?:luego\s+|despu[eé]s\s+)?)?)?"
+    r"(?:(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a)\s+youtube\s+(?:(?:y\s+(?:luego\s+|despu[eé]s\s+)?)|(?:[;,]\s*(?:luego\s+|despu[eé]s\s+)?))?)?"
     r"(?:busca\s+y\s+reproduce|pon(?:me|er)?|reproduc(?:e|ir))\s+",
     flags=re.IGNORECASE,
 )
 _YT_SEARCH_TRAIL_RE = re.compile(
     r"\s+(?:en|de|por|desde)\s+(?:mi\s+)?(?:youtube|el\s+navegador|google\s+chrome|chrome)\b.*$",
+    flags=re.IGNORECASE,
+)
+_MEDIA_SEARCH_LEAD_RE = re.compile(
+    r"^(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?"
+    r"(?:(?:abre|abrir|[aá]breme)\s+(?:google\s+)?chrome\s*(?:[,;]\s*|y\s+(?:luego\s+|despu[eé]s\s+)?)?)?"
+    r"(?:(?:abre|abrir|[aá]breme|entra(?:\s+directamente)?\s+(?:a|en)|ve\s+a)\s+"
+    r"(?:youtube\s+music|youtube|spotify|soundcloud|twitch|tiktok|netflix|facebook)\s+"
+    r"(?:(?:y\s+(?:luego\s+|despu[eé]s\s+)?)|(?:[;,]\s*(?:luego\s+|despu[eé]s\s+)?))?)?"
+    r"(?:busca\s+y\s+reproduc(?:e|ir)|pon(?:me|er)?|reproduc(?:e|ir)|escuch(?:a|ar))\s+",
+    flags=re.IGNORECASE,
+)
+_MEDIA_SEARCH_TRAIL_RE = re.compile(
+    r"\s+(?:en|de|por|desde)\s+(?:mi\s+)?"
+    r"(?:youtube\s+music|youtube|spotify|soundcloud|twitch|tiktok|netflix|facebook|el\s+navegador|google\s+chrome|chrome)\b.*$",
     flags=re.IGNORECASE,
 )
 _YT_GENERIC_MUSIC_RE = re.compile(
@@ -517,6 +548,46 @@ def _build_youtube_search_url(goal_text: str) -> str:
     if not cleaned or _YT_GENERIC_MUSIC_RE.match(cleaned):
         cleaned = "música relajante mix"
     return "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(cleaned)
+
+
+def _extract_platform_media_query(goal_text: str, *, default_music: str = "música relajante mix") -> str:
+    cleaned = _MEDIA_SEARCH_LEAD_RE.sub("", (goal_text or "").strip()).strip()
+    cleaned = _MEDIA_SEARCH_TRAIL_RE.sub("", cleaned).strip(" .,:;\"'¿?¡!")
+    cleaned = re.sub(r"^(?:una?|unos|unas|el|la|los|las|algo\s+de)\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,:;\"'")
+    if not cleaned or _YT_GENERIC_MUSIC_RE.match(cleaned):
+        return default_music
+    return cleaned
+
+
+def _build_platform_media_url(goal_text: str) -> str | None:
+    """Builds a direct search URL for spoken media play commands across YouTube, Spotify, SoundCloud, Twitch, Netflix, TikTok, and Facebook."""
+    folded = fold_accents((goal_text or "").lower())
+    if not folded:
+        return None
+    if re.search(r"\byoutube\s+music\b", folded):
+        q = _extract_platform_media_query(goal_text)
+        return "https://music.youtube.com/search?q=" + urllib.parse.quote_plus(q)
+    if re.search(r"\byoutube\b", folded):
+        return _build_youtube_search_url(goal_text)
+    if re.search(r"\bspotify\b", folded):
+        q = _extract_platform_media_query(goal_text)
+        return "https://open.spotify.com/search/" + urllib.parse.quote(q, safe="")
+    if re.search(r"\bsoundcloud\b", folded):
+        q = _extract_platform_media_query(goal_text)
+        return "https://soundcloud.com/search?q=" + urllib.parse.quote_plus(q)
+    if re.search(r"\btwitch\b", folded):
+        q = _extract_platform_media_query(goal_text, default_music="")
+        return ("https://www.twitch.tv/search?term=" + urllib.parse.quote_plus(q)) if q else "https://www.twitch.tv"
+    if re.search(r"\bnetflix\b", folded):
+        q = _extract_platform_media_query(goal_text, default_music="")
+        return ("https://www.netflix.com/search?q=" + urllib.parse.quote_plus(q)) if q else "https://www.netflix.com"
+    if re.search(r"\btik\s*tok\b", folded):
+        q = _extract_platform_media_query(goal_text, default_music="")
+        return ("https://www.tiktok.com/search?q=" + urllib.parse.quote_plus(q)) if q else "https://www.tiktok.com"
+    if re.search(r"\bfacebook\b", folded):
+        q = _extract_platform_media_query(goal_text, default_music="")
+        return ("https://www.facebook.com/search/videos/?q=" + urllib.parse.quote_plus(q)) if q else "https://www.facebook.com/watch"
+    return None
 _VISUAL_WEB_AUTO_RE = re.compile(
     r"\b(?:enlaza\w*|vincula\w*|registrate|registrarte|registrarse|crea\s+una\s+cuenta|crear\s+cuenta|"
     r"(?:llena|rellena|completa)\s+el\s+formulario|configura\s+(?:el\s+)?dns|"
@@ -538,7 +609,7 @@ _PORTAL_INSPECT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _PORTAL_TITLE_HINT_RE = re.compile(
-    r"\b(facebook|youtube|instagram|messenger|whatsapp|gmail|correo|netflix|amazon|cloudflare|yunamo|spotify|discord|mercadolibre|vercel|github|paypal|stripe)\b",
+    r"\b(facebook|youtube\s+music|youtube|instagram|messenger|whatsapp|gmail|correo|netflix|amazon|cloudflare|yunamo|spotify|soundcloud|twitch|tiktok|discord|mercadolibre|vercel|github|paypal|stripe)\b",
     flags=re.IGNORECASE,
 )
 _EXPLICIT_OPEN_SITE_VERB_RE = re.compile(r"\b(?:abre|abrir|ve\s+a|navega\s+a)\b", flags=re.IGNORECASE)
@@ -699,6 +770,7 @@ class LocalHeuristicPlannerProvider:
         ("tradingview", "https://www.tradingview.com/chart/"),
         ("binance", "https://www.binance.com"),
         ("facebook", "https://www.facebook.com"),
+        ("youtube music", "https://music.youtube.com"),
         ("youtube", "https://www.youtube.com"),
         ("instagram", "https://www.instagram.com/direct/inbox/"),
         ("whatsapp", "https://web.whatsapp.com"),
@@ -718,6 +790,7 @@ class LocalHeuristicPlannerProvider:
         ("reddit", "https://www.reddit.com/chat"),
         ("netflix", "https://www.netflix.com"),
         ("spotify", "https://open.spotify.com"),
+        ("soundcloud", "https://soundcloud.com"),
         ("twitch", "https://www.twitch.tv"),
         ("amazon", "https://www.amazon.com"),
         ("canva", "https://www.canva.com"),
@@ -1067,40 +1140,63 @@ class LocalHeuristicPlannerProvider:
                 nxt_args = dict(nxt.get("arguments") or {})
                 nxt_action = str(nxt_args.get("action") or "run").strip().lower()
                 nxt_target_app = str(nxt_args.get("target_app") or "").strip()
-                if nxt_action == "run" and not nxt_target_app:
+                open_args = st.get("arguments") or {}
+                open_urls_batch = open_args.get("urls") or []
+                is_single_url_open = not isinstance(open_urls_batch, list) or len(open_urls_batch) <= 1
+                is_web_operate = nxt_action == "run" and nxt_target_app.lower() in ("", "chrome", "google chrome")
+                if is_web_operate and is_single_url_open:
                     open_id = str(st.get("step_id") or "")
-                    open_args = st.get("arguments") or {}
                     open_url = str(open_args.get("url") or "").strip()
                     open_prof = str(open_args.get("profile_hint") or "").strip()
+                    nxt_start_url = str(nxt_args.get("start_url") or "").strip()
                     is_bare_google = open_url.lower() in (
                         "",
                         "https://www.google.com",
                         "https://www.google.com/",
                     )
-                    nxt_args["action"] = "run"
-                    nxt_args["mode"] = "act"
-                    nxt_args["speed"] = "turbo"
-                    nxt_args["max_steps"] = max(12, int(nxt_args.get("max_steps") or 12))
-                    if full_goal.strip():
-                        nxt_args["goal"] = full_goal.strip()
-                    if not is_bare_google and not str(nxt_args.get("start_url") or "").strip():
-                        nxt_args["start_url"] = open_url
-                        nxt_args.pop("focus_browser", None)
-                        nxt_args.pop("browser_title_hint", None)
-                    elif is_bare_google and not str(nxt_args.get("start_url") or "").strip():
-                        nxt_args["focus_browser"] = True
-                    if open_prof and not str(nxt_args.get("profile_hint") or "").strip():
-                        nxt_args["profile_hint"] = open_prof
+                    open_host, open_path = LocalHeuristicPlannerProvider._url_dedupe_key(open_url)
+                    nxt_host, nxt_path = LocalHeuristicPlannerProvider._url_dedupe_key(nxt_start_url)
+                    can_collapse = is_bare_google or (not nxt_start_url) or (open_host == nxt_host)
+                    if can_collapse:
+                        orig_nxt_goal = str(nxt_args.get("goal") or "").strip()
+                        nxt_args["action"] = "run"
+                        nxt_args["mode"] = "act"
+                        nxt_args["speed"] = "turbo"
+                        nxt_args["max_steps"] = max(12, int(nxt_args.get("max_steps") or 12))
+                        if full_goal.strip():
+                            nxt_args["goal"] = full_goal.strip()
+                        if not nxt_start_url:
+                            if not is_bare_google:
+                                upgraded_url = open_url
+                                folded_full = fold_accents(full_goal.lower())
+                                if full_goal.strip() and (
+                                    _VISUAL_MEDIA_PLAY_RE.search(folded_full)
+                                    or _MEDIA_FOLLOWUP_PLAY_CLAUSE_RE.search(fold_accents(orig_nxt_goal.lower()))
+                                ):
+                                    plat_url = _build_platform_media_url(full_goal)
+                                    if plat_url:
+                                        plat_host, _ = LocalHeuristicPlannerProvider._url_dedupe_key(plat_url)
+                                        if plat_host == open_host or not open_path:
+                                            upgraded_url = plat_url
+                                nxt_args["start_url"] = upgraded_url
+                                nxt_args.pop("focus_browser", None)
+                                nxt_args.pop("browser_title_hint", None)
+                            else:
+                                nxt_args["focus_browser"] = True
+                        elif not is_bare_google and open_host == nxt_host and len(open_path) > len(nxt_path):
+                            nxt_args["start_url"] = open_url
+                        if open_prof and not str(nxt_args.get("profile_hint") or "").strip():
+                            nxt_args["profile_hint"] = open_prof
 
-                    combined = dict(nxt)
-                    combined["arguments"] = nxt_args
-                    open_deps = [str(d) for d in (st.get("depends_on") or []) if str(d) != open_id]
-                    nxt_deps = [str(d) for d in (nxt.get("depends_on") or []) if str(d) != open_id]
-                    combined["depends_on"] = list(dict.fromkeys([*open_deps, *nxt_deps]))
-                    dropped_ids.add(open_id)
-                    merged_out.append(combined)
-                    idx += 2
-                    continue
+                        combined = dict(nxt)
+                        combined["arguments"] = nxt_args
+                        open_deps = [str(d) for d in (st.get("depends_on") or []) if str(d) != open_id]
+                        nxt_deps = [str(d) for d in (nxt.get("depends_on") or []) if str(d) != open_id]
+                        combined["depends_on"] = list(dict.fromkeys([*open_deps, *nxt_deps]))
+                        dropped_ids.add(open_id)
+                        merged_out.append(combined)
+                        idx += 2
+                        continue
             merged_out.append(dict(st))
             idx += 1
 
@@ -1120,6 +1216,27 @@ class LocalHeuristicPlannerProvider:
         complete = True
         for idx, (clause, is_seq) in enumerate(clauses, start=1):
             c_steps = self._plan_single_clause(clause, step_prefix="s")
+            if (
+                not c_steps
+                and all_steps
+                and all_steps[-1].get("tool_name") == "open_browser_url"
+                and _MEDIA_FOLLOWUP_PLAY_CLAUSE_RE.search(fold_accents(clause.lower()))
+                and _build_platform_media_url(goal_text) is not None
+            ):
+                c_steps = [{
+                    "step_id": "s1",
+                    "title": "Reproducir contenido multimedia con cursor visual",
+                    "tool_name": "operate_screen_and_web",
+                    "arguments": {
+                        "action": "run",
+                        "mode": "act",
+                        "speed": "turbo",
+                        "max_steps": 12,
+                        "goal": clause,
+                    },
+                    "expected_outcome": "Contenido multimedia localizado y reproduciéndose en la plataforma",
+                    "idempotent": False,
+                }]
             if not c_steps:
                 complete = False
                 continue
@@ -1243,6 +1360,7 @@ class LocalHeuristicPlannerProvider:
         if (
             any(k in f_unq for k in (*_SOCIAL_PLATFORMS, "red social", "redes sociales"))
             and bool(_SOCIAL_VERB_RE.search(f_unq))
+            and not (bool(_VISUAL_MEDIA_PLAY_RE.search(f_unq)) and not bool(_SOCIAL_EXPLICIT_MSG_RE.search(f_unq)))
         ):
             plat = next((cand for cand in _SOCIAL_PLATFORMS if cand in f_unq), "active")
             m_txt = _QUOTED_CAPTURE_RE.search(goal_text)
@@ -2316,13 +2434,10 @@ class LocalHeuristicPlannerProvider:
         )
         prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
         first_url = web_targets[0] if web_targets else ""
-        if (
-            is_media_play
-            and not target_app
-            and "youtube" in f_unq_no_neg
-            and not ("watch?v=" in first_url.lower() or "youtu.be/" in first_url.lower())
-        ):
-            first_url = _build_youtube_search_url(goal_text)
+        if is_media_play and not target_app and not has_explicit_url:
+            plat_url = _build_platform_media_url(goal_text)
+            if plat_url:
+                first_url = plat_url
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}

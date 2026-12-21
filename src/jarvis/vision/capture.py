@@ -79,6 +79,7 @@ class ScreenCaptureService:
         self.screen_enabled = screen_enabled
         self.camera_enabled = camera_enabled
         self._last_thumb: np.ndarray | None = None
+        self._last_grid: np.ndarray | None = None
         self.last_capture_ok: bool = False
         self.last_window_title: str = ""
 
@@ -106,14 +107,32 @@ class ScreenCaptureService:
         return any(ex in low for ex in self.excluded_titles)
 
     def _compute_change_ratio(self, img: Any) -> tuple[bool, float]:
-        gray = img.convert("L").resize((32, 18))
-        arr = np.asarray(gray, dtype=np.float32)
-        if self._last_thumb is None or self._last_thumb.shape != arr.shape:
-            self._last_thumb = arr
+        gray_full = img.convert("L")
+        arr_global = np.asarray(gray_full.resize((32, 18)), dtype=np.float32)
+        arr_grid = np.asarray(gray_full.resize((64, 36)), dtype=np.float32)
+        if (
+            self._last_thumb is None
+            or self._last_thumb.shape != arr_global.shape
+            or self._last_grid is None
+            or self._last_grid.shape != arr_grid.shape
+        ):
+            self._last_thumb = arr_global
+            self._last_grid = arr_grid
             return True, 1.0
-        diff = float(np.mean(np.abs(arr - self._last_thumb)) / 255.0)
-        self._last_thumb = arr
-        return diff > 0.015, round(diff, 4)
+
+        mean_diff = float(np.mean(np.abs(arr_global - self._last_thumb)) / 255.0)
+        grid_diff = np.abs(arr_grid - self._last_grid) / 255.0
+        local_changed_frac = float(np.mean(grid_diff >= 0.06))
+        patch_means = grid_diff.reshape(18, 2, 32, 2).mean(axis=(1, 3))
+        max_patch_diff = float(np.max(patch_means))
+
+        self._last_thumb = arr_global
+        self._last_grid = arr_grid
+
+        local_changed = local_changed_frac >= 0.018 and max_patch_diff >= 0.08
+        changed = (mean_diff > 0.012) or local_changed
+        score = max(mean_diff, local_changed_frac) if local_changed else mean_diff
+        return changed, round(score, 4)
 
     def capture_screen(
         self,

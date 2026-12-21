@@ -32,10 +32,46 @@ INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+
+_DEFAULT_CTYPES_WINDLL = getattr(ctypes, "windll", None)
+_DPI_AWARENESS_APPLIED = False
+
+
+def _ensure_dpi_awareness() -> bool:
+    """Idempotently enables Per-Monitor DPI awareness when running on real Win32 ctypes.windll."""
+    global _DPI_AWARENESS_APPLIED
+    if os.name != "nt":
+        return False
+    cur_windll = getattr(ctypes, "windll", None)
+    if cur_windll is None or cur_windll is not _DEFAULT_CTYPES_WINDLL:
+        return False
+    if _DPI_AWARENESS_APPLIED:
+        return True
+    applied = False
+    try:
+        set_ctx = getattr(cur_windll.user32, "SetProcessDpiAwarenessContext", None)
+        if callable(set_ctx):
+            applied = bool(set_ctx(ctypes.c_void_p(-4)))
+    except Exception:
+        applied = False
+    if not applied:
+        try:
+            cur_windll.shcore.SetProcessDpiAwareness(2)
+            applied = True
+        except Exception:
+            try:
+                cur_windll.user32.SetProcessDPIAware()
+                applied = True
+            except Exception:
+                pass
+    _DPI_AWARENESS_APPLIED = True
+    return applied
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -152,8 +188,10 @@ def smooth_move_cursor(
     duration_s: float = 0.085,
 ) -> tuple[int, int]:
     """Moves cursor with an ease-out cubic trajectory while broadcasting JARVIS visual pointer."""
+    tx_i, ty_i = int(tx), int(ty)
     if os.name != "nt":
-        return tx, ty
+        return tx_i, ty_i
+    _ensure_dpi_awareness()
     user32 = ctypes.windll.user32
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
@@ -161,17 +199,60 @@ def smooth_move_cursor(
     steps_n = max(1, int(steps))
     delay = max(0.004, float(duration_s) / steps_n)
     for i in range(1, steps_n + 1):
-        t = i / steps_n
-        ease = 1.0 - ((1.0 - t) ** 3)
-        cx = int(round(sx + (tx - sx) * ease))
-        cy = int(round(sy + (ty - sy) * ease))
+        if i == steps_n:
+            cx, cy = tx_i, ty_i
+        else:
+            t = i / steps_n
+            ease = 1.0 - ((1.0 - t) ** 3)
+            cx = int(round(sx + (tx_i - sx) * ease))
+            cy = int(round(sy + (ty_i - sy) * ease))
         user32.SetCursorPos(cx, cy)
         if event_bus is not None and (i == 1 or i % 2 == 0 or i == steps_n):
             event_bus.publish("agent.cursor", {"state": "move", "x": cx, "y": cy, "label": label})
         time.sleep(delay)
     after_pt = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(after_pt))
+    ok_after = user32.GetCursorPos(ctypes.byref(after_pt))
+    if ok_after == 0 and ok_after is not None:
+        return tx_i, ty_i
     return int(after_pt.x), int(after_pt.y)
+
+
+def _send_mouse_click_pulse(
+    user32: Any,
+    down_flag: int,
+    up_flag: int,
+    *,
+    hold_s: float = 0.018,
+) -> bool:
+    """Dispatches a single mouse click pulse via Win32 SendInput with crisp hold, falling back to mouse_event."""
+    send_input_fn = getattr(user32, "SendInput", None)
+    if callable(send_input_fn):
+        down_inp = _INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, down_flag, 0, 0)),
+        )
+        up_inp = _INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_flag, 0, 0)),
+        )
+        sent_down = int(send_input_fn(1, ctypes.byref(down_inp), ctypes.sizeof(_INPUT)) or 0)
+        try:
+            if hold_s > 0.0:
+                time.sleep(hold_s)
+        finally:
+            sent_up = int(send_input_fn(1, ctypes.byref(up_inp), ctypes.sizeof(_INPUT)) or 0)
+        return sent_down > 0 and sent_up > 0
+
+    mouse_event_fn = getattr(user32, "mouse_event", None)
+    if callable(mouse_event_fn):
+        mouse_event_fn(down_flag, 0, 0, 0, 0)
+        try:
+            if hold_s > 0.0:
+                time.sleep(hold_s)
+        finally:
+            mouse_event_fn(up_flag, 0, 0, 0, 0)
+        return True
+    return False
 
 
 def perform_click_at(
@@ -182,7 +263,8 @@ def perform_click_at(
     event_bus: Any = None,
     label: str = "",
 ) -> tuple[int, int]:
-    """Smoothly moves JARVIS cursor + OS pointer and executes a verified Win32 mouse action."""
+    """Smoothly moves JARVIS cursor + OS pointer and executes a verified Win32 SendInput mouse action."""
+    _ensure_dpi_awareness()
     ax, ay = smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
     if os.name != "nt":
         return ax, ay
@@ -190,16 +272,14 @@ def perform_click_at(
     if event_bus is not None:
         event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
     if action == "click":
-        user32.mouse_event(0x0002, 0, 0, 0, 0)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)
+        _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
     elif action == "double_click":
-        for _ in range(2):
-            user32.mouse_event(0x0002, 0, 0, 0, 0)
-            user32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(0.035)
+        for idx in range(2):
+            _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
+            if idx == 0:
+                time.sleep(0.035)
     elif action == "right_click":
-        user32.mouse_event(0x0008, 0, 0, 0, 0)
-        user32.mouse_event(0x0010, 0, 0, 0, 0)
+        _send_mouse_click_pulse(user32, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, hold_s=0.018)
     return ax, ay
 
 
@@ -1150,16 +1230,128 @@ def is_installed_desktop_app(
 
 
 def _focus_hwnd_win32(hwnd: int) -> bool:
-    if os.name != "nt" or hwnd <= 0:
+    """
+    Focuses a Win32 HWND cleanly without triggering the Alt-menu trap (`VK_MENU`):
+    1) Restore if minimized (`SW_RESTORE`).
+    2) Direct `SetForegroundWindow(hwnd)` (+ `BringWindowToTop` if available), checking `GetForegroundWindow()`.
+    3) If still not foreground, briefly `AttachThreadInput` around `SetForegroundWindow` (always detaching in `finally`).
+    4) ONLY if focus STILL failed, fall back to a brief `VK_MENU` unlock pulse around `SetForegroundWindow`.
+    """
+    target_hwnd = int(hwnd)
+    if os.name != "nt" or target_hwnd <= 0:
         return False
     try:
         user32 = ctypes.windll.user32
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.keybd_event(VK_MENU, 0, 0, 0)
-        user32.SetForegroundWindow(hwnd)
-        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-        return True
+        is_iconic_fn = getattr(user32, "IsIconic", None)
+        show_win_fn = getattr(user32, "ShowWindow", None)
+        if callable(is_iconic_fn) and callable(show_win_fn):
+            try:
+                if is_iconic_fn(target_hwnd):
+                    show_win_fn(target_hwnd, SW_RESTORE)
+            except Exception:
+                pass
+
+        bring_top_fn = getattr(user32, "BringWindowToTop", None)
+        get_fg_fn = getattr(user32, "GetForegroundWindow", None)
+
+        def _try_direct_focus() -> bool:
+            ok_set = bool(user32.SetForegroundWindow(target_hwnd))
+            if callable(bring_top_fn):
+                try:
+                    bring_top_fn(target_hwnd)
+                except Exception:
+                    pass
+            if callable(get_fg_fn):
+                try:
+                    return int(get_fg_fn() or 0) == target_hwnd
+                except Exception:
+                    return ok_set
+            return ok_set
+
+        if _try_direct_focus():
+            return True
+
+        attach_fn = getattr(user32, "AttachThreadInput", None)
+        get_tid_fn = getattr(user32, "GetWindowThreadProcessId", None)
+        if callable(attach_fn) and callable(get_tid_fn):
+            cur_tid = 0
+            try:
+                k32 = getattr(ctypes.windll, "kernel32", None)
+                get_cur_tid = getattr(k32, "GetCurrentThreadId", None) if k32 is not None else None
+                if callable(get_cur_tid):
+                    cur_tid = int(get_cur_tid() or 0)
+            except Exception:
+                cur_tid = 0
+            if cur_tid <= 0:
+                try:
+                    cur_tid = int(threading.get_native_id())
+                except Exception:
+                    cur_tid = 1
+
+            fg_hwnd = 0
+            if callable(get_fg_fn):
+                try:
+                    fg_hwnd = int(get_fg_fn() or 0)
+                except Exception:
+                    fg_hwnd = 0
+
+            fg_tid = 0
+            target_tid = 0
+            try:
+                if fg_hwnd > 0:
+                    fg_pid = ctypes.c_ulong(0)
+                    fg_tid = int(get_tid_fn(fg_hwnd, ctypes.byref(fg_pid)) or 0)
+            except Exception:
+                fg_tid = 0
+            try:
+                tgt_pid = ctypes.c_ulong(0)
+                target_tid = int(get_tid_fn(target_hwnd, ctypes.byref(tgt_pid)) or 0)
+            except Exception:
+                target_tid = 0
+
+            attached_fg = False
+            attached_target = False
+            try:
+                if fg_tid > 0 and fg_tid != cur_tid:
+                    try:
+                        attached_fg = bool(attach_fn(cur_tid, fg_tid, True))
+                    except Exception:
+                        attached_fg = False
+                if target_tid > 0 and target_tid != cur_tid and target_tid != fg_tid:
+                    try:
+                        attached_target = bool(attach_fn(cur_tid, target_tid, True))
+                    except Exception:
+                        attached_target = False
+
+                if (attached_fg or attached_target) and _try_direct_focus():
+                    return True
+            finally:
+                if attached_target:
+                    try:
+                        attach_fn(cur_tid, target_tid, False)
+                    except Exception:
+                        pass
+                if attached_fg:
+                    try:
+                        attach_fn(cur_tid, fg_tid, False)
+                    except Exception:
+                        pass
+
+        keybd_fn = getattr(user32, "keybd_event", None)
+        if callable(keybd_fn):
+            keybd_fn(VK_MENU, 0, 0, 0)
+            try:
+                if _try_direct_focus():
+                    return True
+            finally:
+                keybd_fn(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            if callable(get_fg_fn):
+                try:
+                    if int(get_fg_fn() or 0) == target_hwnd:
+                        return True
+                except Exception:
+                    pass
+        return False
     except Exception:
         return False
 

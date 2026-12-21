@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1595,7 +1596,52 @@ class LiveVoiceBridge:
         {"run", "resume", "steer", "escalate_last_guide"}
     )
     _VISUAL_DEDUP_WINDOW_S: float = 5.0
+    _VISUAL_POST_DONE_DEDUP_WINDOW_S: float = 3.5
+    _VISUAL_SAME_URL_STRIP_WINDOW_S: float = 25.0
     _VISUAL_PREEMPT_WAIT_S: float = 0.15
+    _VISUAL_HOST_TITLE_ALIASES: dict[str, tuple[str, ...]] = {
+        "youtube.com": ("youtube",),
+        "youtu.be": ("youtube",),
+        "music.youtube.com": ("youtube music", "youtube"),
+        "open.spotify.com": ("spotify",),
+        "spotify.com": ("spotify",),
+        "soundcloud.com": ("soundcloud",),
+        "facebook.com": ("facebook", "messenger"),
+        "m.facebook.com": ("facebook", "messenger"),
+        "messenger.com": ("messenger", "facebook"),
+        "instagram.com": ("instagram",),
+        "mail.google.com": ("gmail", "correo", "inbox", "recibidos"),
+        "gmail.com": ("gmail", "correo", "inbox", "recibidos"),
+        "docs.google.com": ("google docs", "documentos de google"),
+        "drive.google.com": ("google drive", "mi unidad"),
+        "calendar.google.com": ("google calendar", "calendario de google"),
+        "meet.google.com": ("google meet", "meet"),
+        "google.com": ("google",),
+        "netflix.com": ("netflix",),
+        "twitch.tv": ("twitch",),
+        "tiktok.com": ("tiktok",),
+        "dash.cloudflare.com": ("cloudflare",),
+        "cloudflare.com": ("cloudflare",),
+        "web.whatsapp.com": ("whatsapp",),
+        "whatsapp.com": ("whatsapp",),
+        "web.telegram.org": ("telegram",),
+        "telegram.org": ("telegram",),
+        "vimeo.com": ("vimeo",),
+        "kick.com": ("kick",),
+        "primevideo.com": ("prime video", "amazon"),
+        "disneyplus.com": ("disney+", "disney plus"),
+        "chatgpt.com": ("chatgpt",),
+        "chat.openai.com": ("chatgpt",),
+        "claude.ai": ("claude",),
+        "github.com": ("github",),
+        "tradingview.com": ("tradingview",),
+        "binance.com": ("binance",),
+        "vercel.com": ("vercel",),
+        "discord.com": ("discord",),
+        "linkedin.com": ("linkedin",),
+        "reddit.com": ("reddit",),
+        "amazon.com": ("amazon",),
+    }
 
     def __init__(
         self,
@@ -1669,7 +1715,12 @@ class LiveVoiceBridge:
         self._active_visual_boost_until: float = 0.0
         self._visual_op_inflight: bool = False
         self._visual_op_last_goal: str = ""
+        self._visual_op_last_url: str = ""
         self._visual_op_started_ts: float = 0.0
+        self._visual_op_finished_ts: float = 0.0
+        self._visual_op_last_result: dict[str, Any] | None = None
+        self._visual_op_last_opened_url: str = ""
+        self._visual_op_last_opened_ts: float = 0.0
         self._visual_op_lock: threading.Lock = threading.Lock()
         self._visual_op_run_id: int = 0
         self._meet_gate = AdaptiveVoiceGate(
@@ -2635,6 +2686,8 @@ class LiveVoiceBridge:
                 "- Ves la pantalla en flujo continuo en vivo; actúa de inmediato sin pedir confirmaciones innecesarias salvo login, clave, 2FA, CAPTCHA o pago nuevo.\n"
                 "- Para señalar o modo pizarra ('modo pizarra', 'señala', 'muéstrame dónde', 'encierra'), llama a `guide_on_screen` pasando ÚNICAMENTE el nombre exacto del ícono, botón o frase (precisión ajustada, nunca áreas enormes).\n"
                 "- Para 'abre una nueva pestaña', llama directamente a `control_chrome_tabs(action=\"new\")` en vez de dar instrucciones verbales.\n"
+                "- NUNCA vuelvas a pasar `start_url` ni abras otra ventana o pestaña cuando el sitio objetivo (YouTube, Spotify, Facebook, etc.) ya esté abierto en Chrome: opera directamente en la pestaña activa sin duplicar.\n"
+                "- Para reproducir música o video, verifica que el video/audio realmente se abrió y está reproduciéndose antes de responder \"Listo\".\n"
                 "- Ignora artefactos diminutos de ruido de fondo ('¿Qué?', 'Mhm.') sin lanzar herramientas no solicitadas.\n"
                 "- Si el usuario te interrumpe por voz o texto (o pulsa Esc x2), detente o redirige al instante."
             )
@@ -4340,20 +4393,106 @@ class LiveVoiceBridge:
         min_len = min(len(toks_a), len(toks_b))
         return min_len >= 3 and (overlap / min_len) >= 0.80
 
+    @staticmethod
+    def _normalize_visual_start_url(url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        candidate = raw
+        if "://" not in candidate:
+            if "." in candidate and not any(ch.isspace() for ch in candidate):
+                candidate = f"https://{candidate}"
+            else:
+                return candidate.lower().rstrip("/")
+        parsed = urllib.parse.urlparse(candidate)
+        scheme = (parsed.scheme or "https").lower()
+        host = (parsed.hostname or "").lower().strip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if not host:
+            return raw.lower().rstrip("/")
+        port_part = ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            port_part = f":{port}"
+        raw_path = urllib.parse.unquote(parsed.path or "")
+        clean_path = re.sub(r"/+", "/", raw_path).rstrip("/")
+        norm_path = urllib.parse.quote(clean_path, safe="/:@!$&'()*+,;=-._~") if clean_path else ""
+        norm_query = ""
+        if parsed.query:
+            q_pairs = sorted(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+            norm_query = urllib.parse.urlencode(q_pairs, doseq=True)
+        out = f"{scheme}://{host}{port_part}{norm_path}"
+        if norm_query:
+            out = f"{out}?{norm_query}"
+        return out
+
+    @staticmethod
+    def _window_title_matches_url_host(title: str, url: str) -> bool:
+        tl = str(title or "").strip().lower()
+        if not tl or "chrome" not in tl:
+            return False
+        page_tl = re.sub(r"\s*[-–—]\s*google\s+chrome\s*$", "", tl).strip()
+        if not page_tl:
+            return False
+        raw = str(url or "").strip()
+        if not raw:
+            return False
+        candidate = raw if "://" in raw else f"https://{raw}"
+        parsed = urllib.parse.urlparse(candidate)
+        host = (parsed.hostname or "").lower().strip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if not host:
+            return False
+        if host in page_tl:
+            return True
+        if host in ("x.com", "twitter.com"):
+            return bool(
+                "twitter" in page_tl
+                or re.search(r"(?:^|[\s/|–—-])x(?:\s*[-–—/]|$)", page_tl)
+            )
+        aliases = LiveVoiceBridge._VISUAL_HOST_TITLE_ALIASES
+        if host in aliases:
+            return any(tok in page_tl for tok in aliases[host])
+        parts = [p for p in host.split(".") if p]
+        if len(parts) >= 2:
+            base_domain = ".".join(parts[-2:])
+            if base_domain != "google.com" and base_domain in aliases:
+                return any(tok in page_tl for tok in aliases[base_domain])
+        generic_tlds = {
+            "com", "org", "net", "io", "ai", "co", "app", "dev", "www", "web",
+            "mail", "m", "tv", "mx", "es", "ar", "pe", "cl", "uk", "br", "de", "fr",
+        }
+        meaningful = [p for p in parts if p not in generic_tlds]
+        if meaningful:
+            root_tok = max(meaningful, key=len)
+            if len(root_tok) >= 4 and root_tok in page_tl:
+                return True
+        return False
+
     async def _run_visual_operator_serialized(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         op_action = str(args.get("action") or "run").strip().lower()
         raw_goal = str(args.get("goal") or args.get("resume_note") or "").strip()
         norm_goal = self._normalize_visual_goal(raw_goal) or f"__action:{op_action}"
+        raw_url = str(args.get("start_url") or args.get("url") or "").strip()
+        norm_url = self._normalize_visual_start_url(raw_url)
+        profile_hint = str(args.get("profile_hint") or "").strip()
         should_preempt = False
+        should_check_strip_url = False
         my_run_id = 0
 
         with self._visual_op_lock:
             now = time.monotonic()
             if self._visual_op_inflight:
                 elapsed = now - self._visual_op_started_ts
-                if elapsed <= self._VISUAL_DEDUP_WINDOW_S and self._is_similar_visual_goal(
-                    norm_goal,
-                    self._visual_op_last_goal,
+                same_url_inflight = bool(norm_url and norm_url == self._visual_op_last_url)
+                if elapsed <= self._VISUAL_DEDUP_WINDOW_S and (
+                    self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
+                    or same_url_inflight
                 ):
                     return {
                         "ok": True,
@@ -4363,10 +4502,45 @@ class LiveVoiceBridge:
                     }
                 should_preempt = True
             else:
+                last_res = self._visual_op_last_result
+                if (
+                    op_action == "run"
+                    and isinstance(last_res, dict)
+                    and str(last_res.get("status") or "").strip().lower() == "completed"
+                    and self._visual_op_finished_ts > 0.0
+                    and (now - self._visual_op_finished_ts) <= self._VISUAL_POST_DONE_DEDUP_WINDOW_S
+                ):
+                    same_url_done = bool(norm_url and norm_url == self._visual_op_last_url)
+                    try:
+                        steps_done = int(last_res.get("steps_completed") or 0)
+                    except (TypeError, ValueError):
+                        steps_done = 0
+                    same_goal_with_steps = (
+                        steps_done > 0
+                        and self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
+                    )
+                    if same_url_done or same_goal_with_steps:
+                        return {
+                            **last_res,
+                            "deduplicated": True,
+                            "already_done_do_not_repeat": True,
+                        }
+
+                if (
+                    op_action == "run"
+                    and norm_url
+                    and not profile_hint
+                    and norm_url == self._visual_op_last_opened_url
+                    and self._visual_op_last_opened_ts > 0.0
+                    and (now - self._visual_op_last_opened_ts) <= self._VISUAL_SAME_URL_STRIP_WINDOW_S
+                ):
+                    should_check_strip_url = True
+
                 self._visual_op_run_id += 1
                 my_run_id = self._visual_op_run_id
                 self._visual_op_inflight = True
                 self._visual_op_last_goal = norm_goal
+                self._visual_op_last_url = norm_url
                 self._visual_op_started_ts = now
 
         if should_preempt:
@@ -4383,18 +4557,74 @@ class LiveVoiceBridge:
                         break
                 await asyncio.sleep(0.015)
             with self._visual_op_lock:
+                now_post = time.monotonic()
+                if (
+                    op_action == "run"
+                    and norm_url
+                    and not profile_hint
+                    and norm_url == self._visual_op_last_opened_url
+                    and self._visual_op_last_opened_ts > 0.0
+                    and (now_post - self._visual_op_last_opened_ts) <= self._VISUAL_SAME_URL_STRIP_WINDOW_S
+                ):
+                    should_check_strip_url = True
                 self._visual_op_run_id += 1
                 my_run_id = self._visual_op_run_id
                 self._visual_op_inflight = True
                 self._visual_op_last_goal = norm_goal
-                self._visual_op_started_ts = time.monotonic()
+                self._visual_op_last_url = norm_url
+                self._visual_op_started_ts = now_post
 
+        dispatch_args = dict(args)
+        stripped_start_url = False
+        if should_check_strip_url:
+            try:
+                fg_title = str(get_foreground_window_title() or "")
+            except Exception:
+                fg_title = ""
+            if self._window_title_matches_url_host(fg_title, norm_url):
+                dispatch_args.pop("start_url", None)
+                dispatch_args.pop("url", None)
+                dispatch_args["focus_browser"] = True
+                stripped_start_url = True
+
+        res: dict[str, Any] | None = None
         try:
-            return await self._dispatch_delegated_tool(name, args)
+            res = await self._dispatch_delegated_tool(name, dispatch_args)
+            return res
         finally:
+            finished_now = time.monotonic()
+            opened_norm_url = ""
+            if isinstance(res, dict):
+                res_status = str(res.get("status") or "").strip().lower()
+                if norm_url and not stripped_start_url and (
+                    res.get("ok")
+                    or res_status
+                    in ("completed", "yielded_to_user", "unverified", "in_progress", "awaiting_user_input", "stopped_by_user")
+                ):
+                    opened_norm_url = norm_url
+                steps_log = res.get("steps_log")
+                if isinstance(steps_log, list):
+                    for st in reversed(steps_log):
+                        if isinstance(st, dict) and str(st.get("action") or "").strip().lower() == "open_url":
+                            st_url = self._normalize_visual_start_url(
+                                str(st.get("url") or st.get("opened") or "")
+                            )
+                            if st_url:
+                                opened_norm_url = st_url
+                                break
+                if res.get("ok"):
+                    self._suppress_screen_until = max(
+                        self._suppress_screen_until,
+                        finished_now + 1.8,
+                    )
             with self._visual_op_lock:
+                if opened_norm_url:
+                    self._visual_op_last_opened_url = opened_norm_url
+                    self._visual_op_last_opened_ts = finished_now
                 if self._visual_op_run_id == my_run_id:
                     self._visual_op_inflight = False
+                    self._visual_op_finished_ts = finished_now
+                    self._visual_op_last_result = dict(res) if isinstance(res, dict) else None
 
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         adapter = getattr(self.runtime, "realtime_adapter", None)

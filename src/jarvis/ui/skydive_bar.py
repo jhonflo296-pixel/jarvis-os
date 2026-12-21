@@ -685,10 +685,9 @@ class SkydiveFloatingBarWidget(QWidget):
                         self.update()
                 elif topic == "agent.cursor":
                     st_name = str(ev.get("state") or "idle").strip().lower()
-                    lbl = str(ev.get("label") or "").strip()[:48]
-                    if st_name != "idle":
+                    if st_name not in ("idle", "hide"):
                         self._state = "acting"
-                        self._status = lbl or "Actuando"
+                        self._status = "Actuando"
                         self.update()
                     elif self._state == "acting":
                         self._state = "listening"
