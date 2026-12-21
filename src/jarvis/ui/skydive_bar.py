@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
 )
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu, QWidget
 
 _STATE_WAVE_COLORS: dict[str, str] = {
     "listening": "#f8fafc",
@@ -45,9 +45,10 @@ _WAVE_ENVELOPE: tuple[float, ...] = (0.42, 0.70, 0.92, 1.00, 0.92, 0.70, 0.42)
 
 
 class GlobalSkydiveHotkeyListener(QWidget):
-    """Lightweight Windows global Ctrl+Space listener to summon Skydive from any app."""
+    """Lightweight Windows global Ctrl+Space (summon) and Ctrl+Shift+X (emergency stop) listener."""
 
     triggered = Signal()
+    stop_triggered = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -72,18 +73,28 @@ class GlobalSkydiveHotkeyListener(QWidget):
 
     def _poll_loop(self) -> None:
         user32 = ctypes.windll.user32
-        prev_combo = False
+        prev_summon = False
+        prev_stop = False
         while not self._stop_evt.is_set():
             try:
                 ctrl_down = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                shift_down = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
                 space_down = bool(user32.GetAsyncKeyState(0x20) & 0x8000)
-                combo = ctrl_down and space_down
-                if combo and not prev_combo:
+                x_down = bool(user32.GetAsyncKeyState(0x58) & 0x8000)
+                summon_combo = ctrl_down and space_down and not shift_down
+                stop_combo = ctrl_down and shift_down and x_down
+                if summon_combo and not prev_summon:
                     try:
                         self.triggered.emit()
                     except RuntimeError:
                         return
-                prev_combo = combo
+                if stop_combo and not prev_stop:
+                    try:
+                        self.stop_triggered.emit()
+                    except RuntimeError:
+                        return
+                prev_summon = summon_combo
+                prev_stop = stop_combo
             except Exception:
                 return
             self._stop_evt.wait(0.04)
@@ -195,6 +206,9 @@ class SkydiveFloatingBarWidget(QWidget):
 
     TICK_MS = 60
     RESPONSE_TTL_S = 18.0
+    MINIMAL_ICON_WIDTH = 72
+    MINIMAL_ICON_HEIGHT = 40
+    AUTO_COLLAPSE_DELAY_S = 1.1
     CAPSULE_WIDTH = 392
     CAPSULE_HEIGHT = 42
     CAPSULE_TOP = 1
@@ -214,14 +228,21 @@ class SkydiveFloatingBarWidget(QWidget):
         self,
         runtime: Any,
         *,
+        minimal_dock: bool = False,
         on_exit_silent: Callable[[], None] | None = None,
         on_submit_text: Callable[[str], None] | None = None,
+        on_open_panel: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.runtime = runtime
+        self._minimal_dock = bool(minimal_dock)
+        self._expanded = not self._minimal_dock
+        self._hover_collapse_deadline: float = 0.0
+        self._pinned_open: bool = False
         self._on_exit_silent = on_exit_silent
         self._on_submit_text = on_submit_text
+        self._on_open_panel = on_open_panel
         self._q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._active = False
         self._state = "listening"
@@ -231,6 +252,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._streaming = False
         self._reply_expires_at = 0.0
         self._hovering_card = False
+        self._hovering_widget = False
         self._phase = 0.0
         self._smoothed_level = 0.0
         self._pill_rect = QRectF()
@@ -246,9 +268,13 @@ class SkydiveFloatingBarWidget(QWidget):
         self._div_x = 0.0
         self._hover_btn: str | None = None
         self._dragging = False
+        self._pressed_on_collapsed = False
+        self._drag_moved = False
+        self._drag_start_global = QPoint()
         self._drag_offset = QPoint()
         self._custom_anchor: tuple[int, int] | None = None
         self._custom_pos: tuple[int, int] | None = None
+        self._last_menu: QMenu | None = None
         self._closed = False
         self.composer = SkydiveQuickComposerWidget(on_submit=self._handle_composer_submit)
 
@@ -264,8 +290,13 @@ class SkydiveFloatingBarWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
-        self.resize(self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
-        self._layout_rects(float(self.COMPACT_WIDTH), float(self.COMPACT_HEIGHT))
+        init_w, init_h = (
+            (self.MINIMAL_ICON_WIDTH, self.MINIMAL_ICON_HEIGHT)
+            if self._minimal_dock
+            else (self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
+        )
+        self.resize(init_w, init_h)
+        self._layout_rects(float(init_w), float(init_h))
 
         self._timer = QTimer(self)
         self._timer.setInterval(self.TICK_MS)
@@ -306,17 +337,77 @@ class SkydiveFloatingBarWidget(QWidget):
         return self._custom_pos
 
     @property
+    def minimal_dock(self) -> bool:
+        return self._minimal_dock
+
+    @property
+    def is_collapsed(self) -> bool:
+        return (
+            self._minimal_dock
+            and not self._expanded
+            and not self._reply_text
+            and not self.composer.isVisible()
+        )
+
+    @property
     def action_mode(self) -> str:
         voice = getattr(self.runtime, "voice", None)
         raw = str(getattr(voice, "skydive_action_mode", "act") or "act").strip().lower()
         return "guide" if raw == "guide" else "act"
+
+    @property
+    def skydive_speed(self) -> str:
+        voice = getattr(self.runtime, "voice", None)
+        raw = str(getattr(voice, "skydive_speed", "turbo") or "turbo").strip().lower()
+        if raw in ("normal", "fast", "turbo"):
+            return raw
+        return "turbo"
 
     def _is_mic_muted(self) -> bool:
         voice = getattr(self.runtime, "voice", None)
         gate = getattr(voice, "gate", None) if voice is not None else None
         return bool(getattr(gate, "muted", False)) if gate is not None else False
 
+    def expand_bar(self, *, now: float | None = None) -> None:
+        """Expands the minimal Skydive icon into the full capsule, preserving anchor."""
+        self._expanded = True
+        self._hover_collapse_deadline = 0.0
+        if not self._active:
+            self._activate(status=self._status, now=now)
+            return
+        self._sync_geometry_and_visibility(should_show=True)
+
+    def set_minimal_dock(self, enabled: bool) -> bool:
+        target = bool(enabled)
+        self._minimal_dock = target
+        self._hover_collapse_deadline = 0.0
+        if not target:
+            self._expanded = True
+        elif not self._reply_text and not self.composer.isVisible() and not self._pinned_open:
+            self._expanded = False
+        self._sync_geometry_and_visibility(should_show=self._active)
+        return self._minimal_dock
+
+    def _set_minimal_dock_pref(self, enabled: bool) -> bool:
+        target = bool(enabled)
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_minimal_icon"):
+            chosen = bool(voice.set_skydive_minimal_icon(target, event_bus=bus))
+        else:
+            if voice is not None:
+                voice.skydive_minimal_icon = target
+            chosen = target
+        return self.set_minimal_dock(chosen)
+
     def _handle_composer_submit(self, text: str) -> None:
+        if (
+            self._minimal_dock
+            and not self._hovering_widget
+            and not self._reply_text
+            and not self._pinned_open
+        ):
+            self._hover_collapse_deadline = time.monotonic() + self.AUTO_COLLAPSE_DELAY_S
         if self._on_submit_text is not None:
             self._on_submit_text(text)
             return
@@ -328,26 +419,55 @@ class SkydiveFloatingBarWidget(QWidget):
         """Toggles the detached quick-type input capsule below the Skydive pill."""
         if self._closed:
             return False
+        self._expanded = True
+        self._hover_collapse_deadline = 0.0
         if not self._active:
             self._activate(status="Escuchando")
+        else:
+            self._sync_geometry_and_visibility(should_show=True)
         if self.composer.isVisible():
             self.composer.hide()
+            if (
+                self._minimal_dock
+                and not self._hovering_widget
+                and not self._reply_text
+                and not self._pinned_open
+            ):
+                self._hover_collapse_deadline = time.monotonic() + self.AUTO_COLLAPSE_DELAY_S
             return False
         self.composer.open_below(self.x(), self.y(), self.width(), self.height())
         return True
 
-    def _toggle_action_mode(self) -> str:
-        nxt = "guide" if self.action_mode == "act" else "act"
+    def _set_action_mode(self, mode: str) -> str:
+        target = "guide" if str(mode or "").strip().lower() == "guide" else "act"
         voice = getattr(self.runtime, "voice", None)
         bus = getattr(self.runtime, "event_bus", None)
         if voice is not None and hasattr(voice, "set_skydive_action_mode"):
-            chosen = voice.set_skydive_action_mode(nxt, event_bus=bus)
+            chosen = voice.set_skydive_action_mode(target, event_bus=bus)
         else:
             if voice is not None:
-                voice.skydive_action_mode = nxt
-            chosen = nxt
+                voice.skydive_action_mode = target
+            chosen = target
         self._status = "Guía" if chosen == "guide" else "Escuchando"
         self._layout_rects(float(self.width()), float(self.height()))
+        self.update()
+        return chosen
+
+    def _toggle_action_mode(self) -> str:
+        return self._set_action_mode("guide" if self.action_mode == "act" else "act")
+
+    def _set_skydive_speed(self, speed: str) -> str:
+        target = str(speed or "turbo").strip().lower()
+        if target not in ("normal", "fast", "turbo"):
+            target = "turbo"
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_speed"):
+            chosen = voice.set_skydive_speed(target, event_bus=bus)
+        else:
+            if voice is not None:
+                voice.skydive_speed = target
+            chosen = target
         self.update()
         return chosen
 
@@ -445,6 +565,8 @@ class SkydiveFloatingBarWidget(QWidget):
         return width, left + (width // 2), top
 
     def _compute_layout(self) -> tuple[int, int]:
+        if self.is_collapsed:
+            return self.MINIMAL_ICON_WIDTH, self.MINIMAL_ICON_HEIGHT
         avail_w, _center_x, _top_y = self._screen_avail()
         max_allowed = max(240, min(self.MAX_WIDTH, avail_w - 48))
         if not self._reply_text:
@@ -471,6 +593,24 @@ class SkydiveFloatingBarWidget(QWidget):
         """Deterministically computes pill, button, card, header, and dismiss hitboxes."""
         if view_w <= 20.0 or view_h <= 20.0:
             self._pill_rect = QRectF()
+            self._card_rect = QRectF()
+            self._card_header_rect = QRectF()
+            self._card_dismiss_rect = QRectF()
+            self._wave_rect = QRectF()
+            self._mode_btn_rect = QRectF()
+            self._type_btn_rect = QRectF()
+            self._stop_btn_rect = QRectF()
+            self._exit_btn_rect = QRectF()
+            self._close_btn_rect = QRectF()
+            self._div_x = 0.0
+            return
+
+        if self.is_collapsed:
+            pill_w = min(max(44.0, view_w - 6.0), 66.0)
+            pill_h = min(max(24.0, view_h - 6.0), 34.0)
+            pill_x = (view_w - pill_w) * 0.5
+            pill_y = (view_h - pill_h) * 0.5
+            self._pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
@@ -584,6 +724,17 @@ class SkydiveFloatingBarWidget(QWidget):
             self._reply_text = text.strip()[:420]
             self._streaming = False
             self._reply_expires_at = ts + self.RESPONSE_TTL_S
+            self._expanded = True
+            self._hover_collapse_deadline = 0.0
+        elif (
+            self._minimal_dock
+            and not self._pinned_open
+            and not self._hovering_widget
+            and not self.composer.isVisible()
+            and not self._reply_text
+        ):
+            self._expanded = False
+            self._hover_collapse_deadline = 0.0
         self._sync_geometry_and_visibility(should_show=True)
 
     def _deactivate(self) -> None:
@@ -596,7 +747,13 @@ class SkydiveFloatingBarWidget(QWidget):
         self._reply_expires_at = 0.0
         self._hover_btn = None
         self._hovering_card = False
+        self._hovering_widget = False
         self._dragging = False
+        self._pressed_on_collapsed = False
+        self._drag_moved = False
+        self._pinned_open = False
+        self._hover_collapse_deadline = 0.0
+        self._expanded = not self._minimal_dock
         if self.composer.isVisible():
             self.composer.hide()
         self._sync_geometry_and_visibility(should_show=False)
@@ -629,6 +786,8 @@ class SkydiveFloatingBarWidget(QWidget):
                         txt = str(ev.get("text") or "").strip()[:420]
                         if txt:
                             self._active = True
+                            self._expanded = True
+                            self._hover_collapse_deadline = 0.0
                             self._reply_text = txt
                             self._streaming = bool(ev.get("streaming", False))
                             self._state = "writing" if self._streaming else "reply"
@@ -660,11 +819,25 @@ class SkydiveFloatingBarWidget(QWidget):
                     elif action == "speed":
                         if self._active:
                             self.update()
+                    elif action == "dock_mode":
+                        self.set_minimal_dock(bool(ev.get("minimal", True)))
+                    elif action == "theme":
+                        self.update()
+                    elif action == "guide_color":
+                        self.update()
                     elif action == "clear":
                         self._reply_text = ""
                         self._user_text = ""
                         self._streaming = False
                         self._reply_expires_at = 0.0
+                        if (
+                            self._minimal_dock
+                            and not self._hovering_widget
+                            and not self._pinned_open
+                            and not self.composer.isVisible()
+                        ):
+                            self._expanded = False
+                            self._hover_collapse_deadline = 0.0
                         if self._active:
                             self._state = "listening"
                             self._status = "Escuchando"
@@ -712,6 +885,38 @@ class SkydiveFloatingBarWidget(QWidget):
             self._reply_expires_at = 0.0
             self._state = "listening"
             self._status = "Escuchando"
+            if (
+                self._minimal_dock
+                and not self._hovering_widget
+                and not self._pinned_open
+                and not self.composer.isVisible()
+            ):
+                self._expanded = False
+                self._hover_collapse_deadline = 0.0
+            self._sync_geometry_and_visibility(should_show=True)
+            return True
+        return False
+
+    def expire_collapse_if_needed(self, *, now: float | None = None) -> bool:
+        if (
+            not self._active
+            or not self._minimal_dock
+            or not self._expanded
+            or self._hovering_widget
+            or self._hovering_card
+            or self._dragging
+            or bool(self._reply_text)
+            or self.composer.isVisible()
+            or self._pinned_open
+        ):
+            return False
+        if self._hover_collapse_deadline <= 0.0:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        if ts >= self._hover_collapse_deadline:
+            self._hover_collapse_deadline = 0.0
+            self._expanded = False
+            self._hover_btn = None
             self._sync_geometry_and_visibility(should_show=True)
             return True
         return False
@@ -742,6 +947,156 @@ class SkydiveFloatingBarWidget(QWidget):
         if voice is not None and hasattr(voice, "set_skydive_silent_mode"):
             voice.set_skydive_silent_mode(False, event_bus=bus, source="bar_click")
 
+    def _toggle_spoken_voice_mode(self) -> None:
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        silent_now = bool(getattr(voice, "skydive_silent_mode", False))
+        if silent_now:
+            self._trigger_exit_silent_action()
+        elif voice is not None and hasattr(voice, "set_skydive_silent_mode"):
+            voice.set_skydive_silent_mode(True, event_bus=bus, source="bar_menu")
+
+    def build_context_menu(self) -> QMenu:
+        """Builds the compact light Skydive context menu shared by icon and capsule."""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu {"
+            " background-color: rgba(252, 253, 255, 248);"
+            " border: 1px solid rgba(15, 23, 42, 32);"
+            " border-radius: 10px;"
+            " padding: 5px;"
+            " color: #0f172a;"
+            " font-family: 'Segoe UI';"
+            " font-size: 12px;"
+            "}"
+            "QMenu::item {"
+            " padding: 5px 18px 5px 10px;"
+            " border-radius: 6px;"
+            "}"
+            "QMenu::item:selected {"
+            " background-color: rgba(15, 23, 42, 16);"
+            " color: #0f172a;"
+            "}"
+            "QMenu::separator {"
+            " height: 1px;"
+            " background: rgba(15, 23, 42, 22);"
+            " margin: 4px 6px;"
+            "}"
+        )
+
+        # Modo: Actuar / Guía
+        mode_menu = menu.addMenu("Modo")
+        cur_mode = self.action_mode
+        for key, label in (("act", "Actuar"), ("guide", "Guía")):
+            act = mode_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_mode == key)
+            act.triggered.connect(lambda _checked=False, m=key: self._set_action_mode(m))
+
+        # Velocidad: Normal / Rápido / Turbo
+        speed_menu = menu.addMenu("Velocidad")
+        cur_speed = self.skydive_speed
+        for key, label in (("normal", "Normal"), ("fast", "Rápido"), ("turbo", "Turbo")):
+            act = speed_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_speed == key)
+            act.triggered.connect(lambda _checked=False, sp=key: self._set_skydive_speed(sp))
+
+        menu.addSeparator()
+
+        mic_label = "Activar micrófono" if self._is_mic_muted() else "Silenciar micrófono"
+        act_mic = menu.addAction(mic_label)
+        act_mic.triggered.connect(lambda _checked=False: self._toggle_mic_mute())
+
+        dock_label = "Barra siempre visible" if self._minimal_dock else "Icono mínimo"
+        act_dock = menu.addAction(dock_label)
+        act_dock.triggered.connect(lambda _checked=False: self._set_minimal_dock_pref(not self._minimal_dock))
+
+        voice = getattr(self.runtime, "voice", None)
+        # Color de guía personalizable (capa de dibujos y anotaciones)
+        color_menu = menu.addMenu("Color de guía")
+        cur_color = str(getattr(voice, "skydive_guide_color", "#38bdf8") or "#38bdf8").lower()
+        for hex_col, lbl_col in (
+            ("#38bdf8", "Cian"),
+            ("#22c55e", "Verde"),
+            ("#a855f7", "Violeta"),
+            ("#facc15", "Amarillo"),
+            ("#f43f5e", "Rojo"),
+            ("#f8fafc", "Blanco"),
+        ):
+            act_c = color_menu.addAction(lbl_col)
+            act_c.setCheckable(True)
+            act_c.setChecked(cur_color == hex_col)
+            act_c.triggered.connect(lambda _checked=False, c=hex_col: self._set_guide_color(c))
+
+        # Tema visual de la barra (contraste y legibilidad estilo Skydive)
+        theme_menu = menu.addMenu("Tema barra")
+        cur_theme = self._bar_theme()
+        for t_key, t_lbl in (("light", "Claro esmerilado"), ("dark", "Oscuro alto contraste")):
+            act_t = theme_menu.addAction(t_lbl)
+            act_t.setCheckable(True)
+            act_t.setChecked(cur_theme == t_key)
+            act_t.triggered.connect(lambda _checked=False, tk=t_key: self._set_bar_theme(tk))
+
+        # Consentimiento de visión de pantalla
+        cap = getattr(self.runtime, "capture", None)
+        if cap is not None and hasattr(cap, "screen_enabled"):
+            scr_on = bool(getattr(cap, "screen_enabled", False))
+            act_scr = menu.addAction("Pausar visión de pantalla" if scr_on else "Permitir ver pantalla")
+            act_scr.triggered.connect(lambda _checked=False: self._toggle_screen_consent())
+
+        silent_now = bool(getattr(voice, "skydive_silent_mode", False))
+        voice_label = "Activar voz hablada" if silent_now else "Desactivar voz hablada"
+        act_voice = menu.addAction(voice_label)
+        act_voice.triggered.connect(lambda _checked=False: self._toggle_spoken_voice_mode())
+
+        menu.addSeparator()
+
+        act_panel = menu.addAction("Abrir panel completo NOVA")
+        if self._on_open_panel is not None:
+            act_panel.triggered.connect(lambda _checked=False: self._on_open_panel())
+        else:
+            act_panel.setEnabled(False)
+
+        act_stop = menu.addAction("Detener acción (Esc×2 · Ctrl+Shift+X)")
+        act_stop.triggered.connect(lambda _checked=False: self._trigger_stop_action())
+        return menu
+
+    def _bar_theme(self) -> str:
+        voice = getattr(self.runtime, "voice", None)
+        return "dark" if str(getattr(voice, "skydive_bar_theme", "light") or "light").lower() == "dark" else "light"
+
+    def _set_guide_color(self, hex_color: str) -> None:
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_guide_color"):
+            voice.set_skydive_guide_color(hex_color, event_bus=bus)
+        elif voice is not None:
+            voice.skydive_guide_color = hex_color
+        self.update()
+
+    def _set_bar_theme(self, theme: str) -> None:
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_bar_theme"):
+            voice.set_skydive_bar_theme(theme, event_bus=bus)
+        elif voice is not None:
+            voice.skydive_bar_theme = theme
+        self.update()
+
+    def _toggle_screen_consent(self) -> bool:
+        cap = getattr(self.runtime, "capture", None)
+        if cap is None:
+            return False
+        nxt = not bool(getattr(cap, "screen_enabled", False))
+        if hasattr(cap, "set_screen_enabled"):
+            cap.set_screen_enabled(nxt)
+        else:
+            cap.screen_enabled = nxt
+        self._status = "Escuchando" if nxt else "Pantalla pausada"
+        self.update()
+        return nxt
+
     def _dismiss_reply_card(self) -> None:
         """Dismisses the floating response card while keeping the top Skydive pill active."""
         self._reply_text = ""
@@ -751,6 +1106,14 @@ class SkydiveFloatingBarWidget(QWidget):
         self._hovering_card = False
         if self._hover_btn == "card_dismiss":
             self._hover_btn = None
+        if (
+            self._minimal_dock
+            and not self._hovering_widget
+            and not self._pinned_open
+            and not self.composer.isVisible()
+        ):
+            self._expanded = False
+            self._hover_collapse_deadline = 0.0
         if self._active:
             self._state = "listening"
             self._status = "Escuchando"
@@ -800,13 +1163,48 @@ class SkydiveFloatingBarWidget(QWidget):
             self._timer.stop()
             return
         self.expire_reply_if_needed()
+        self.expire_collapse_if_needed()
         if self.isVisible():
             self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._hovering_widget = True
+        self._hover_collapse_deadline = 0.0
+        if self.is_collapsed and not self._dragging:
+            self.expand_bar()
+        super().enterEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt API
+        menu = self.build_context_menu()
+        self._last_menu = menu
+        self._hover_collapse_deadline = 0.0
+        menu.exec(event.globalPos())
+        if (
+            self._minimal_dock
+            and self._expanded
+            and not self._hovering_widget
+            and not self._reply_text
+            and not self.composer.isVisible()
+            and not self._pinned_open
+        ):
+            self._hover_collapse_deadline = time.monotonic() + self.AUTO_COLLAPSE_DELAY_S
+        event.accept()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.button() == Qt.MouseButton.LeftButton:
             self._ensure_layout_rects()
             pos = event.position()
+            if self.is_collapsed:
+                bounds = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+                if self._pill_rect.contains(pos) or bounds.contains(pos):
+                    self._dragging = True
+                    self._pressed_on_collapsed = True
+                    self._drag_moved = False
+                    self._drag_start_global = event.globalPosition().toPoint()
+                    self._drag_offset = self._drag_start_global - self.pos()
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return
             if self._wave_rect.contains(pos):
                 self._toggle_mic_mute()
                 event.accept()
@@ -837,7 +1235,10 @@ class SkydiveFloatingBarWidget(QWidget):
                 return
             if self._is_drag_zone(pos):
                 self._dragging = True
-                self._drag_offset = event.globalPosition().toPoint() - self.pos()
+                self._pressed_on_collapsed = False
+                self._drag_moved = False
+                self._drag_start_global = event.globalPosition().toPoint()
+                self._drag_offset = self._drag_start_global - self.pos()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept()
                 return
@@ -846,7 +1247,13 @@ class SkydiveFloatingBarWidget(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._ensure_layout_rects()
         if self._dragging and bool(event.buttons() & Qt.MouseButton.LeftButton):
-            target = event.globalPosition().toPoint() - self._drag_offset
+            g_pt = event.globalPosition().toPoint()
+            if (g_pt - self._drag_start_global).manhattanLength() >= 4:
+                self._drag_moved = True
+            if self._pressed_on_collapsed and not self._drag_moved:
+                event.accept()
+                return
+            target = g_pt - self._drag_offset
             avail_left, avail_top, avail_w, avail_h = self._screen_rect()
             clamped_x = max(avail_left + 8, min(avail_left + avail_w - self.width() - 8, target.x()))
             clamped_y = max(avail_top + 4, min(avail_top + avail_h - self.height() - 8, target.y()))
@@ -855,6 +1262,14 @@ class SkydiveFloatingBarWidget(QWidget):
             self._custom_anchor = (clamped_x + (self.width() // 2), clamped_y)
             if self.composer.isVisible():
                 self.composer.reposition_below(clamped_x, clamped_y, self.width(), self.height())
+            event.accept()
+            return
+
+        self._hovering_widget = True
+        self._hover_collapse_deadline = 0.0
+        if self.is_collapsed:
+            self.expand_bar()
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             event.accept()
             return
 
@@ -874,7 +1289,15 @@ class SkydiveFloatingBarWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            was_collapsed_click = self._pressed_on_collapsed and not self._drag_moved
             self._dragging = False
+            self._pressed_on_collapsed = False
+            self._drag_moved = False
+            if was_collapsed_click:
+                self.expand_bar()
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                event.accept()
+                return
             pos = event.position()
             hit = self._hit_test_button(pos)
             if hit is not None:
@@ -888,12 +1311,21 @@ class SkydiveFloatingBarWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._hovering_widget = False
         self._hovering_card = False
         if self._hover_btn is not None:
             self._hover_btn = None
             self.update()
         if not self._dragging:
             self.setCursor(Qt.CursorShape.ArrowCursor)
+        if (
+            self._minimal_dock
+            and self._expanded
+            and not self._reply_text
+            and not self.composer.isVisible()
+            and not self._pinned_open
+        ):
+            self._hover_collapse_deadline = time.monotonic() + self.AUTO_COLLAPSE_DELAY_S
         super().leaveEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -1025,6 +1457,79 @@ class SkydiveFloatingBarWidget(QWidget):
         finally:
             p.end()
 
+    def _render_minimal_icon(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        cur_phase: float,
+    ) -> None:
+        rad = rect.height() * 0.5
+        pulse = 0.5 + 0.5 * math.sin(cur_phase * 1.4)
+
+        # Soft tight elevation shadow inside 72x40 bounds
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(15, 23, 42, 24))
+        p.drawRoundedRect(rect.adjusted(-1.0, 1.0, 1.0, 2.0), rad + 0.5, rad + 0.5)
+
+        is_dark = self._bar_theme() == "dark"
+        # Frosted porcelain-white (default) or high-contrast obsidian (user-selectable readability theme)
+        grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+        if is_dark:
+            grad.setColorAt(0.0, QColor(15, 23, 42, 244))
+            grad.setColorAt(1.0, QColor(30, 41, 59, 240))
+            border_col = QColor(248, 250, 252, 52)
+            hi_col = QColor(255, 255, 255, 65)
+        else:
+            grad.setColorAt(0.0, QColor(252, 253, 255, 246))
+            grad.setColorAt(1.0, QColor(244, 246, 250, 242))
+            border_col = QColor(15, 23, 42, 30)
+            hi_col = QColor(255, 255, 255, 224)
+        p.setBrush(grad)
+        p.setPen(QPen(border_col, 1.0))
+        p.drawRoundedRect(rect, rad, rad)
+
+        # Crisp top specular highlight
+        p.setPen(QPen(hi_col, 0.9))
+        p.drawLine(
+            QPointF(rect.left() + rad, rect.top() + 1.0),
+            QPointF(rect.right() - rad, rect.top() + 1.0),
+        )
+
+        cy = rect.center().y()
+        mic_muted = self._is_mic_muted()
+
+        # Inner dark obsidian waveform lozenge (44x22px)
+        loz_h = min(22.0, max(16.0, rect.height() - 12.0))
+        loz_w = min(44.0, max(30.0, rect.width() - 22.0))
+        loz_rect = QRectF(rect.left() + 5.0, cy - loz_h * 0.5, loz_w, loz_h)
+        loz_rad = loz_rect.height() * 0.5
+        p.setBrush(QColor("#334155") if mic_muted else QColor("#111827"))
+        p.setPen(QPen(QColor(15, 23, 42, 48), 0.8))
+        p.drawRoundedRect(loz_rect, loz_rad, loz_rad)
+
+        bar_heights = [3.0] * 7 if mic_muted else self.waveform_bar_heights(phase=cur_phase)
+        wave_col = QColor("#94a3b8") if mic_muted else self._waveform_color()
+        bar_w = 2.2
+        bar_gap = 2.4
+        total_wave_w = len(bar_heights) * bar_w + (len(bar_heights) - 1) * bar_gap
+        wave_x = loz_rect.center().x() - total_wave_w * 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        for idx, bh in enumerate(bar_heights):
+            draw_h = min(15.0, max(2.8, bh * 0.72))
+            bx = wave_x + idx * (bar_w + bar_gap)
+            alpha = int(170 + 75 * _WAVE_ENVELOPE[idx]) if mic_muted else int(190 + 65 * _WAVE_ENVELOPE[idx])
+            p.setBrush(QColor(wave_col.red(), wave_col.green(), wave_col.blue(), alpha))
+            p.drawRoundedRect(QRectF(bx, cy - draw_h * 0.5, bar_w, draw_h), bar_w * 0.5, bar_w * 0.5)
+
+        # Breathing state dot beside the lozenge
+        dot_x = loz_rect.right() + (rect.right() - loz_rect.right()) * 0.5
+        dot_col = QColor("#94a3b8") if mic_muted else QColor(_STATE_DOT_COLORS.get(self._state, "#10b981"))
+        halo_alpha = int(28 + pulse * 44)
+        p.setBrush(QColor(dot_col.red(), dot_col.green(), dot_col.blue(), halo_alpha))
+        p.drawEllipse(QPointF(dot_x, cy), 4.8, 4.8)
+        p.setBrush(dot_col)
+        p.drawEllipse(QPointF(dot_x, cy), 2.6, 2.6)
+
     def _render_capsule(
         self,
         p: QPainter,
@@ -1038,16 +1543,25 @@ class SkydiveFloatingBarWidget(QWidget):
         p.setBrush(QColor(15, 23, 42, 24))
         p.drawRoundedRect(pill_rect.adjusted(-1.0, 0.5, 1.0, 1.3), rad + 0.5, rad + 0.5)
 
-        # Authentic OpenAI Skydive frosted porcelain-white glass capsule
+        is_dark = self._bar_theme() == "dark"
+        # Frosted porcelain-white (default) or high-contrast obsidian glass capsule
         grad = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
-        grad.setColorAt(0.0, QColor(252, 253, 255, 244))
-        grad.setColorAt(1.0, QColor(244, 246, 250, 240))
+        if is_dark:
+            grad.setColorAt(0.0, QColor(15, 23, 42, 246))
+            grad.setColorAt(1.0, QColor(30, 41, 59, 242))
+            border_col = QColor(248, 250, 252, 48)
+            hi_col = QColor(255, 255, 255, 60)
+        else:
+            grad.setColorAt(0.0, QColor(252, 253, 255, 244))
+            grad.setColorAt(1.0, QColor(244, 246, 250, 240))
+            border_col = QColor(15, 23, 42, 30)
+            hi_col = QColor(255, 255, 255, 220)
         p.setBrush(grad)
-        p.setPen(QPen(QColor(15, 23, 42, 30), 1.0))
+        p.setPen(QPen(border_col, 1.0))
         p.drawRoundedRect(pill_rect, rad, rad)
 
-        # Crisp top white specular highlight
-        p.setPen(QPen(QColor(255, 255, 255, 220), 0.9))
+        # Crisp top specular highlight
+        p.setPen(QPen(hi_col, 0.9))
         p.drawLine(
             QPointF(pill_rect.left() + rad, pill_rect.top() + 1.0),
             QPointF(pill_rect.right() - rad, pill_rect.top() + 1.0),
@@ -1118,7 +1632,7 @@ class SkydiveFloatingBarWidget(QWidget):
         title_w = QFontMetricsF(title_font).horizontalAdvance(title_txt)
         tx = loz_rect.right() + 9.0
         p.setFont(title_font)
-        p.setPen(QColor("#0f172a"))
+        p.setPen(QColor("#f8fafc") if is_dark else QColor("#0f172a"))
         p.drawText(
             QRectF(tx, cy - 10.0, title_w + 3.0, 20.0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -1138,7 +1652,7 @@ class SkydiveFloatingBarWidget(QWidget):
             st_font.setPointSizeF(8.5)
             st_font.setWeight(QFont.Weight.Normal)
             p.setFont(st_font)
-            p.setPen(QColor("#475569"))
+            p.setPen(QColor("#cbd5e1") if is_dark else QColor("#475569"))
             elided = QFontMetricsF(st_font).elidedText(
                 self._status,
                 Qt.TextElideMode.ElideRight,
@@ -1164,16 +1678,25 @@ class SkydiveFloatingBarWidget(QWidget):
         p.setBrush(QColor(15, 23, 42, 24))
         p.drawRoundedRect(card_rect.adjusted(-1.0, 2.0, 1.0, 4.0), rad, rad)
 
-        # Frosted white popover response card
+        is_dark = self._bar_theme() == "dark"
+        # Frosted white (default) or dark high-contrast popover response card
         grad = QLinearGradient(card_rect.left(), card_rect.top(), card_rect.left(), card_rect.bottom())
-        grad.setColorAt(0.0, QColor(255, 255, 255, 244))
-        grad.setColorAt(1.0, QColor(248, 250, 252, 238))
+        if is_dark:
+            grad.setColorAt(0.0, QColor(15, 23, 42, 246))
+            grad.setColorAt(1.0, QColor(30, 41, 59, 240))
+            card_border = QColor(248, 250, 252, 42)
+            card_hi = QColor(255, 255, 255, 55)
+        else:
+            grad.setColorAt(0.0, QColor(255, 255, 255, 244))
+            grad.setColorAt(1.0, QColor(248, 250, 252, 238))
+            card_border = QColor(15, 23, 42, 26)
+            card_hi = QColor(255, 255, 255, 230)
         p.setBrush(grad)
-        p.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
+        p.setPen(QPen(card_border, 1.0))
         p.drawRoundedRect(card_rect, rad, rad)
 
-        # Subtle top pure-white inner highlight
-        p.setPen(QPen(QColor(255, 255, 255, 230), 0.9))
+        # Subtle top inner highlight
+        p.setPen(QPen(card_hi, 0.9))
         p.drawLine(
             QPointF(card_rect.left() + rad, card_rect.top() + 1.0),
             QPointF(card_rect.right() - rad, card_rect.top() + 1.0),
@@ -1221,7 +1744,7 @@ class SkydiveFloatingBarWidget(QWidget):
         body_h = max(18.0, card_rect.bottom() - body_y - 10.0)
         r_font = QFont("Segoe UI", 10, QFont.Weight.Normal)
         p.setFont(r_font)
-        p.setPen(QColor("#0f172a"))
+        p.setPen(QColor("#f8fafc") if is_dark else QColor("#0f172a"))
         cursor_mark = " ▍" if (self._streaming and pulse > 0.35) else ""
         p.drawText(
             QRectF(inner_x, body_y, inner_w, body_h),
@@ -1247,11 +1770,14 @@ class SkydiveFloatingBarWidget(QWidget):
         self._layout_rects(view_w, view_h)
         cur_phase = self._phase if phase is None else float(phase)
 
-        # 1. Top minimalist frosted-white capsule pill, horizontally centered
-        self._render_capsule(p, self._pill_rect, cur_phase)
+        if self.is_collapsed:
+            self._render_minimal_icon(p, self._pill_rect, cur_phase)
+        else:
+            # 1. Top minimalist frosted-white capsule pill, horizontally centered
+            self._render_capsule(p, self._pill_rect, cur_phase)
 
-        # 2. Detached floating white response card (8px transparent gap below capsule, reply_text only)
-        if not self._card_rect.isEmpty():
-            self._render_response_card(p, self._card_rect, cur_phase)
+            # 2. Detached floating white response card (8px transparent gap below capsule, reply_text only)
+            if not self._card_rect.isEmpty():
+                self._render_response_card(p, self._card_rect, cur_phase)
 
         p.restore()

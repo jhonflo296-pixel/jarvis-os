@@ -1582,6 +1582,7 @@ class LiveVoiceBridge:
     BARGE_IN_SUPPRESS_SECONDS: float = 0.35
     SCREEN_IDLE_INTERVAL_S: float = 3.5
     SCREEN_BOOST_INTERVAL_S: float = 0.85
+    SKYDIVE_BOOST_INTERVAL_S: float = 0.65
     SCREEN_BOOST_WINDOW_S: float = 12.0
     _VISUAL_BOOST_TOOLS: frozenset[str] = frozenset(
         {
@@ -3449,6 +3450,7 @@ class LiveVoiceBridge:
             quality: int = 52,
             *,
             only_if_changed: bool = False,
+            max_heartbeat_s: float = 6.0,
         ) -> bool:
             nonlocal last_video_sent_ts
             capture_svc = getattr(self.runtime, "capture", None)
@@ -3465,7 +3467,11 @@ class LiveVoiceBridge:
             jpeg = cap.get("jpeg_bytes")
             now_inner = time.monotonic()
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
-                if (not only_if_changed) or cap.get("screen_changed") or (now_inner - last_video_sent_ts) >= 6.0:
+                if (
+                    (not only_if_changed)
+                    or cap.get("screen_changed")
+                    or (now_inner - last_video_sent_ts) >= max_heartbeat_s
+                ):
                     async with send_lock:
                         await session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
@@ -3531,24 +3537,59 @@ class LiveVoiceBridge:
                         pass
                 continue
 
-            in_visual_boost = self._is_skydive_silent() or (now < self._active_visual_boost_until)
-            if in_visual_boost and self._greeting_pending_since is not None and not self._greeting_spoken:
-                continue
-            if (
+            in_skydive = self._is_skydive_silent()
+            in_visual_boost = in_skydive or (now < self._active_visual_boost_until)
+            if in_visual_boost:
+                if self._greeting_pending_since is not None and not self._greeting_spoken:
+                    continue
+                if self._model_turn_active:
+                    continue
+            elif (
                 self._pending_user_speech_since is not None
                 or self._model_turn_active
                 or self._model_thinking
-                or (now - self._last_user_audio_ts) < (1.0 if in_visual_boost else 3.0)
+                or (now - self._last_user_audio_ts) < 3.0
             ):
                 continue
-            interval_s = self.SCREEN_BOOST_INTERVAL_S if in_visual_boost else self.SCREEN_IDLE_INTERVAL_S
+            interval_s = (
+                self.SKYDIVE_BOOST_INTERVAL_S
+                if in_skydive
+                else (self.SCREEN_BOOST_INTERVAL_S if in_visual_boost else self.SCREEN_IDLE_INTERVAL_S)
+            )
             if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < interval_s:
                 continue
             last_periodic_ts = now
-            if in_visual_boost:
-                await _capture_and_send_frame(800, 450, 55, only_if_changed=True)
+            if in_skydive:
+                await _capture_and_send_frame(960, 540, 60, only_if_changed=True, max_heartbeat_s=3.0)
+            elif in_visual_boost:
+                await _capture_and_send_frame(800, 450, 55, only_if_changed=True, max_heartbeat_s=3.0)
             else:
-                await _capture_and_send_frame(640, 360, 44, only_if_changed=True)
+                await _capture_and_send_frame(640, 360, 44, only_if_changed=True, max_heartbeat_s=6.0)
+
+    async def _push_fresh_screen_frame_now(self, session: Any, send_lock: asyncio.Lock) -> bool:
+        """Capture and immediately push a crisp post-action screen frame into the Live session."""
+        capture_svc = getattr(self.runtime, "capture", None)
+        if capture_svc is None or not getattr(capture_svc, "screen_enabled", False):
+            return False
+        cap_fn = getattr(capture_svc, "capture_stream_jpeg", None)
+        if not callable(cap_fn):
+            return False
+        try:
+            cap = await asyncio.to_thread(cap_fn, 960, 540, 62)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        if not isinstance(cap, dict):
+            return False
+        jpeg = cap.get("jpeg_bytes")
+        if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
+            async with send_lock:
+                await session.send_realtime_input(
+                    video=types.Blob(data=jpeg, mime_type="image/jpeg")
+                )
+            return True
+        return False
 
     def _inspect_live_screen_hd(self, question: str) -> dict[str, Any]:
         cap_fn = getattr(self.runtime.capture, "capture_stream_jpeg", None)
@@ -3565,6 +3606,26 @@ class LiveVoiceBridge:
             "window_title": cap.get("window_title", ""),
             "resolution": f"{cap.get('width')}x{cap.get('height')}",
         }
+        live_audio: dict[str, Any] | None = None
+        try:
+            from jarvis.tools.audio_control import probe_windows_audio_state
+
+            probed = probe_windows_audio_state()
+            if isinstance(probed, dict):
+                live_audio = probed
+                info["live_audio"] = probed
+        except Exception:
+            pass
+        audio_context = ""
+        if isinstance(live_audio, dict) and live_audio.get("ok"):
+            audio_context = (
+                f" Audio real del sistema (WASAPI): "
+                f"volumen_sistema={live_audio.get('master_volume_pct', '?')}%, "
+                f"silenciado={live_audio.get('master_muted', live_audio.get('media_muted', '?'))}, "
+                f"navegador_emitiendo_audio={live_audio.get('media_audible', '?')}, "
+                f"pico={live_audio.get('media_peak', live_audio.get('system_peak', 0.0))}. "
+                f"No afirmes que la música suena si silenciado=True o navegador_emitiendo_audio=False."
+            )
         if isinstance(jpeg, bytes) and api_key:
             try:
                 b64 = base64.b64encode(jpeg).decode("ascii")
@@ -3582,7 +3643,8 @@ class LiveVoiceBridge:
                                     {
                                         "type": "text",
                                         "text": (
-                                            f"Ventana activa: '{info['window_title']}' ({info['resolution']}). "
+                                            f"Ventana activa: '{info['window_title']}' ({info['resolution']})."
+                                            f"{audio_context} "
                                             f"Lee con exactitud los precios, velas, indicadores, gráficas o pestañas visibles. "
                                             f"Pregunta del usuario: {question}"
                                         ),
@@ -4402,7 +4464,9 @@ class LiveVoiceBridge:
     _VISUAL_MEDIA_INTENT_RE = re.compile(
         r"\b(?:"
         r"play|music|musica|song|songs|cancion|canciones|video|videos|search|busca(?:r)?|"
-        r"reproduc(?:e|ir)|pon(?:me|er)?|click|clic|watch|stream|listen|escuch(?:a|ar)|track|mix|results|resultados"
+        r"reproduc(?:e|ir)|pon(?:me|er)?|click|clic|watch|stream|listen|escuch(?:a|ar)|track|mix|results|resultados|"
+        r"unmute|mute|volume|volumen|silencia(?:r)?|silencio|sonido|audio|"
+        r"pausa(?:r)?|pause|resume|reanuda(?:r)?|activa(?:r)?|desactiva(?:r)?"
         r")\b",
         flags=re.IGNORECASE,
     )
@@ -4718,9 +4782,10 @@ class LiveVoiceBridge:
                                 opened_norm_url = st_url
                                 break
                 if res.get("ok"):
+                    suppress_s = 0.35 if self._is_skydive_silent() else 1.8
                     self._suppress_screen_until = max(
                         self._suppress_screen_until,
-                        finished_now + 1.8,
+                        finished_now + suppress_s,
                     )
             with self._visual_op_lock:
                 if opened_norm_url:
@@ -5036,6 +5101,27 @@ class LiveVoiceBridge:
 
             async with send_lock:
                 await session.send_tool_response(function_responses=all_responses)
+            if (
+                regular_calls
+                and self.running
+                and self._session is session
+                and any(
+                    str(getattr(fc, "name", ""))
+                    in (
+                        "operate_screen_and_web",
+                        "guide_on_screen",
+                        "open_or_focus_app",
+                        "control_chrome_tabs",
+                    )
+                    for fc in regular_calls
+                )
+            ):
+                try:
+                    await self._push_fresh_screen_frame_now(session, send_lock)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
             now_after_tool = time.monotonic()
             self._last_tool_finished_ts = now_after_tool
             self._first_unanswered_speech_ts = None

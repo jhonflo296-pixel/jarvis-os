@@ -250,6 +250,9 @@ class VoiceSubsystem:
         skydive_silent_mode: bool = False,
         skydive_action_mode: str = "act",
         skydive_speed: str = "turbo",
+        skydive_minimal_icon: bool = True,
+        skydive_guide_color: str = "#38bdf8",
+        skydive_bar_theme: str = "light",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
@@ -259,6 +262,9 @@ class VoiceSubsystem:
         self.skydive_silent_mode: bool = bool(skydive_silent_mode)
         self.skydive_action_mode: str = self._normalize_skydive_action_mode(skydive_action_mode)
         self.skydive_speed: str = self._normalize_skydive_speed(skydive_speed)
+        self.skydive_minimal_icon: bool = bool(skydive_minimal_icon)
+        self.skydive_guide_color: str = self._normalize_skydive_guide_color(skydive_guide_color)
+        self.skydive_bar_theme: str = self._normalize_skydive_bar_theme(skydive_bar_theme)
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -292,6 +298,16 @@ class VoiceSubsystem:
                         )
                     if saved.get("skydive_speed"):
                         self.skydive_speed = self._normalize_skydive_speed(str(saved["skydive_speed"]))
+                    if isinstance(saved.get("skydive_minimal_icon"), bool):
+                        self.skydive_minimal_icon = bool(saved["skydive_minimal_icon"])
+                    if saved.get("skydive_guide_color"):
+                        self.skydive_guide_color = self._normalize_skydive_guide_color(
+                            str(saved["skydive_guide_color"])
+                        )
+                    if saved.get("skydive_bar_theme"):
+                        self.skydive_bar_theme = self._normalize_skydive_bar_theme(
+                            str(saved["skydive_bar_theme"])
+                        )
             except Exception:
                 pass
         self.voice_name = initial_voice
@@ -343,6 +359,9 @@ class VoiceSubsystem:
                         "skydive_silent_mode": self.skydive_silent_mode,
                         "skydive_action_mode": self.skydive_action_mode,
                         "skydive_speed": self.skydive_speed,
+                        "skydive_minimal_icon": self.skydive_minimal_icon,
+                        "skydive_guide_color": self.skydive_guide_color,
+                        "skydive_bar_theme": self.skydive_bar_theme,
                     },
                 )
             except Exception:
@@ -496,6 +515,78 @@ class VoiceSubsystem:
             )
         return self.skydive_speed
 
+    def set_skydive_minimal_icon(
+        self,
+        enabled: bool,
+        *,
+        event_bus: Any = None,
+    ) -> bool:
+        """Persists Skydive collapsed minimal-icon dock preference and notifies the floating HUD."""
+        target = bool(enabled)
+        self.skydive_minimal_icon = target
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {
+                    "action": "dock_mode",
+                    "minimal": target,
+                },
+            )
+        return self.skydive_minimal_icon
+
+    @staticmethod
+    def _normalize_skydive_guide_color(raw: str) -> str:
+        text = str(raw or "").strip().lower()
+        palette = {
+            "cian": "#38bdf8",
+            "cyan": "#38bdf8",
+            "verde": "#22c55e",
+            "green": "#22c55e",
+            "violeta": "#a855f7",
+            "morado": "#a855f7",
+            "purple": "#a855f7",
+            "amarillo": "#facc15",
+            "yellow": "#facc15",
+            "rojo": "#f43f5e",
+            "red": "#f43f5e",
+            "blanco": "#f8fafc",
+            "white": "#f8fafc",
+            "naranja": "#fb923c",
+            "orange": "#fb923c",
+        }
+        if text in palette:
+            return palette[text]
+        if len(text) in (4, 7, 9) and text.startswith("#") and all(c in "0123456789abcdef" for c in text[1:]):
+            return text
+        return "#38bdf8"
+
+    @staticmethod
+    def _normalize_skydive_bar_theme(raw: str) -> str:
+        return "dark" if str(raw or "").strip().lower() in ("dark", "oscuro") else "light"
+
+    def set_skydive_guide_color(self, color: str, *, event_bus: Any = None) -> str:
+        """Persists Skydive overlay accent color and notifies active UI."""
+        self.skydive_guide_color = self._normalize_skydive_guide_color(color)
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "guide_color", "color": self.skydive_guide_color},
+            )
+        return self.skydive_guide_color
+
+    def set_skydive_bar_theme(self, theme: str, *, event_bus: Any = None) -> str:
+        """Persists Skydive HUD bar contrast theme ('light' or 'dark') and notifies active UI."""
+        self.skydive_bar_theme = self._normalize_skydive_bar_theme(theme)
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "theme", "theme": self.skydive_bar_theme},
+            )
+        return self.skydive_bar_theme
+
     def set_skydive_silent_mode(
         self,
         enabled: bool,
@@ -582,6 +673,9 @@ class VoiceSubsystem:
             "skydive_silent_mode": self.skydive_silent_mode,
             "skydive_action_mode": self.skydive_action_mode,
             "skydive_speed": self.skydive_speed,
+            "skydive_minimal_icon": self.skydive_minimal_icon,
+            "skydive_guide_color": self.skydive_guide_color,
+            "skydive_bar_theme": self.skydive_bar_theme,
             "mode": (
                 "skydive_silent"
                 if self.skydive_silent_mode

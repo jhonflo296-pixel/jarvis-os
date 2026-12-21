@@ -982,11 +982,14 @@ class JarvisMainWindow(QMainWindow):
         self.guidance_overlay = ScreenGuidanceOverlayWidget(runtime)
         self.skydive_bar = SkydiveFloatingBarWidget(
             runtime,
+            minimal_dock=bool(getattr(runtime.voice, "skydive_minimal_icon", True)),
             on_exit_silent=lambda: self._set_skydive_silent_mode(False),
             on_submit_text=self._submit_skydive_bar_text,
+            on_open_panel=self.restore_from_compact,
         )
         self._skydive_hotkey = GlobalSkydiveHotkeyListener(self)
         self._skydive_hotkey.triggered.connect(self._on_global_skydive_hotkey, Qt.ConnectionType.QueuedConnection)
+        self._skydive_hotkey.stop_triggered.connect(self._trigger_stop, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.start()
         self._esc_stop_detector = DoubleEscapeStopDetector()
         self.indicator: DesktopIndicatorWidget | None = (
