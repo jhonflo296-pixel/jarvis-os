@@ -35,10 +35,34 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+MONITOR_DEFAULTTONEAREST = 2
+MONITORINFOF_PRIMARY = 0x00000001
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
+_MODIFIER_RELEASE_VKS: tuple[int, ...] = (
+    0x10,
+    0x11,
+    0x12,
+    0xA0,
+    0xA1,
+    0xA2,
+    0xA3,
+    0xA4,
+    0xA5,
+    0x5B,
+    0x5C,
+)
 
 _DEFAULT_CTYPES_WINDLL = getattr(ctypes, "windll", None)
 _DPI_AWARENESS_APPLIED = False
@@ -102,6 +126,159 @@ class _INPUT_UNION(ctypes.Union):
 
 class _INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def release_all_held_inputs() -> dict[str, Any]:
+    """
+    Safely sends KEYUP for held modifier keys (Shift/Ctrl/Alt/Win) and MOUSEEVENTF_*UP for held
+    mouse buttons ONLY when `GetAsyncKeyState` reports them currently pressed.
+    """
+    if os.name != "nt":
+        return {"ok": True, "released_keys": [], "released_buttons": [], "sent_events": 0}
+    try:
+        windll = getattr(ctypes, "windll", None)
+        user32 = getattr(windll, "user32", None) if windll is not None else None
+        get_state = getattr(user32, "GetAsyncKeyState", None) if user32 is not None else None
+        if not callable(get_state):
+            return {"ok": True, "released_keys": [], "released_buttons": [], "sent_events": 0}
+
+        inputs: list[_INPUT] = []
+        released_keys: list[int] = []
+        released_buttons: list[str] = []
+
+        for vk in _MODIFIER_RELEASE_VKS:
+            if int(get_state(vk) or 0) & 0x8000:
+                inputs.append(
+                    _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0)))
+                )
+                released_keys.append(vk)
+
+        for vk, up_flag, label in (
+            (VK_LBUTTON, MOUSEEVENTF_LEFTUP, "left"),
+            (VK_RBUTTON, MOUSEEVENTF_RIGHTUP, "right"),
+            (VK_MBUTTON, MOUSEEVENTF_MIDDLEUP, "middle"),
+        ):
+            if int(get_state(vk) or 0) & 0x8000:
+                inputs.append(
+                    _INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_flag, 0, 0)))
+                )
+                released_buttons.append(label)
+
+        if not inputs:
+            return {"ok": True, "released_keys": [], "released_buttons": [], "sent_events": 0}
+
+        arr = (_INPUT * len(inputs))(*inputs)
+        sent = int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)) or 0)
+        return {
+            "ok": sent > 0,
+            "released_keys": released_keys,
+            "released_buttons": released_buttons,
+            "sent_events": sent,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "released_keys": [],
+            "released_buttons": [],
+            "sent_events": 0,
+            "error": type(exc).__name__,
+        }
+
+
+def get_virtual_screen_bounds() -> dict[str, int]:
+    """Returns multi-monitor virtual desktop bounds `{left, top, width, height}` with 1920x1080 fallback."""
+    fallback = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    if os.name != "nt":
+        return fallback
+    try:
+        _ensure_dpi_awareness()
+        user32 = ctypes.windll.user32
+        left = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        top = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if width <= 0 or height <= 0:
+            return fallback
+        return {"left": left, "top": top, "width": width, "height": height}
+    except Exception:
+        return fallback
+
+
+def get_foreground_hwnd() -> int:
+    """Returns the current foreground Win32 HWND (or 0 if unavailable)."""
+    if os.name != "nt":
+        return 0
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def verify_foreground_hwnd(expected_hwnd: int) -> bool:
+    """Returns True iff the active foreground window HWND matches `expected_hwnd` (> 0)."""
+    try:
+        target = int(expected_hwnd)
+    except (TypeError, ValueError):
+        return False
+    if target <= 0:
+        return False
+    return get_foreground_hwnd() == target
+
+
+def get_monitor_rect_for_hwnd(hwnd: int) -> dict[str, int] | None:
+    """Returns `{left, top, width, height, is_primary}` for the monitor containing `hwnd`."""
+    if os.name != "nt":
+        return None
+    try:
+        target = int(hwnd)
+    except (TypeError, ValueError):
+        return None
+    if target <= 0:
+        return None
+    try:
+        _ensure_dpi_awareness()
+        cur_windll = getattr(ctypes, "windll", None)
+        user32 = getattr(cur_windll, "user32", None) if cur_windll is not None else None
+        if user32 is None:
+            return None
+        mon_from_win = user32.MonitorFromWindow
+        get_mon_info = user32.GetMonitorInfoW
+        if cur_windll is _DEFAULT_CTYPES_WINDLL:
+            mon_from_win.argtypes = [wintypes.HWND, wintypes.DWORD]
+            mon_from_win.restype = wintypes.HMONITOR
+            get_mon_info.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+            get_mon_info.restype = wintypes.BOOL
+        hmon = mon_from_win(target, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not get_mon_info(hmon, ctypes.byref(info)):
+            return None
+        left = int(info.rcMonitor.left)
+        top = int(info.rcMonitor.top)
+        width = int(info.rcMonitor.right) - left
+        height = int(info.rcMonitor.bottom) - top
+        if width <= 0 or height <= 0:
+            return None
+        return {
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+            "is_primary": bool(int(info.dwFlags) & MONITORINFOF_PRIMARY),
+        }
+    except Exception:
+        return None
 
 
 def _send_unicode_text(text: str) -> int:

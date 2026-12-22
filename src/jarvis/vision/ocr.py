@@ -9,8 +9,73 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from jarvis.security.sandbox import PromptInjectionGuard
+
 CREATE_NO_WINDOW = 0x08000000
 _LANG_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
+
+_BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE)
+_API_TOKEN_RE = re.compile(
+    r"\b(?:AIza[0-9A-Za-z_\-]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})\b"
+)
+_EXPLICIT_SECRET_KV_RE = re.compile(
+    r"\b((?:password|passwd|pwd|contrase(?:ñ|n)a|clave(?:\s+de\s+acceso)?|api[_\-\s]?key|access[_\-\s]?token|auth[_\-\s]?token|secret[_\-\s]?key)\s*[:=]\s*)([^\s,;]{3,})",
+    re.IGNORECASE,
+)
+_CVV_RE = re.compile(
+    r"\b((?:cvv2?|cvc2?|cid|c(?:ó|o)digo\s+de\s+seguridad)\s*[:=#-]?\s*)(\d{3,4})\b",
+    re.IGNORECASE,
+)
+_OTP_AFTER_KW_RE = re.compile(
+    r"\b((?:otp|2fa|mfa|totp|c(?:ó|o)digo(?:\s+de\s+(?:verificaci(?:ó|o)n|seguridad|acceso|autenticaci(?:ó|o)n))?|verification\s+code|security\s+code|auth(?:entication)?\s+code|one[- ]time\s+(?:code|passcode|password)|passcode)(?:\s+(?:es|is|de|para|code|c(?:ó|o)digo))?\s*[:=#-]?\s*)(\d{3}[\s-]?\d{3}|\d{6})\b",
+    re.IGNORECASE,
+)
+_OTP_BEFORE_KW_RE = re.compile(
+    r"\b(\d{6})(\s+(?:es\s+tu\s+c(?:ó|o)digo|is\s+your\s+(?:otp|2fa|verification|security|one[- ]time)|\(?(?:otp|2fa|mfa)\)?))",
+    re.IGNORECASE,
+)
+_CARD_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_.$-])(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,4}(?:[ -]\d{1,3})?|\d{4}[ -]\d{6}[ -]\d{5}|\d{13,19})(?![A-Za-z0-9_.])"
+)
+
+
+def redact_sensitive_ocr_text(text: str) -> tuple[str, bool]:
+    """
+    Redacts payment card numbers (13-19 digits), CVV/CVC values, 6-digit OTP/2FA codes near auth
+    keywords, Bearer/API tokens, and explicit password/contraseña values to `[REDACTED]` while
+    leaving ordinary UI labels, headings, and prices untouched.
+    """
+    raw = "" if text is None else str(text)
+    if not raw:
+        return "", False
+
+    out = raw
+    redacted = False
+
+    def _sub_card(match: re.Match[str]) -> str:
+        nonlocal redacted
+        cand = match.group(0)
+        digits = sum(ch.isdigit() for ch in cand)
+        if 13 <= digits <= 19:
+            redacted = True
+            return "[REDACTED]"
+        return cand
+
+    for pat, repl in (
+        (_BEARER_TOKEN_RE, r"\1[REDACTED]"),
+        (_API_TOKEN_RE, "[REDACTED]"),
+        (_EXPLICIT_SECRET_KV_RE, r"\1[REDACTED]"),
+        (_CVV_RE, r"\1[REDACTED]"),
+        (_OTP_AFTER_KW_RE, r"\1[REDACTED]"),
+        (_OTP_BEFORE_KW_RE, r"[REDACTED]\2"),
+    ):
+        updated, count = pat.subn(repl, out)
+        if count > 0:
+            out = updated
+            redacted = True
+
+    out = _CARD_NUMBER_RE.sub(_sub_card, out)
+    return out, redacted
 
 
 def _sanitize_lang_tag(lang_tag: str) -> str:
@@ -24,7 +89,13 @@ def recognize_text_windows_ocr(image_bytes: bytes, lang_tag: str = "es-MX") -> d
     Returns explicit `{ok, text, language}` without fabricating results if unavailable.
     """
     if os.name != "nt" or not image_bytes:
-        return {"ok": False, "text": "", "reason": "OCR local solo disponible en Windows con imagen válida."}
+        return {
+            "ok": False,
+            "text": "",
+            "redacted": False,
+            "injection_detected": False,
+            "reason": "OCR local solo disponible en Windows con imagen válida.",
+        }
 
     safe_lang = _sanitize_lang_tag(lang_tag)
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_{uuid.uuid4().hex[:8]}.jpg"
@@ -74,12 +145,44 @@ try {{
         )
         txt = (p.stdout or "").strip()
         if p.returncode == 2:
-            return {"ok": False, "text": "", "language": safe_lang, "reason": "Sin paquete de idioma OCR instalado en Windows."}
-        return {"ok": p.returncode == 0, "text": txt, "language": safe_lang}
+            return {
+                "ok": False,
+                "text": "",
+                "language": safe_lang,
+                "redacted": False,
+                "injection_detected": False,
+                "reason": "Sin paquete de idioma OCR instalado en Windows.",
+            }
+        safe_txt, was_redacted = redact_sensitive_ocr_text(txt)
+        injection_detected = bool(
+            PromptInjectionGuard.detect(safe_txt) or PromptInjectionGuard.detect(txt)
+        )
+        return {
+            "ok": p.returncode == 0,
+            "text": safe_txt,
+            "language": safe_lang,
+            "redacted": was_redacted,
+            "injection_detected": injection_detected,
+        }
     except subprocess.TimeoutExpired:
-        return {"ok": False, "text": "", "language": safe_lang, "timeout": True, "reason": "TimeoutExpired"}
+        return {
+            "ok": False,
+            "text": "",
+            "language": safe_lang,
+            "redacted": False,
+            "injection_detected": False,
+            "timeout": True,
+            "reason": "TimeoutExpired",
+        }
     except Exception as exc:
-        return {"ok": False, "text": "", "language": safe_lang, "reason": type(exc).__name__}
+        return {
+            "ok": False,
+            "text": "",
+            "language": safe_lang,
+            "redacted": False,
+            "injection_detected": False,
+            "reason": type(exc).__name__,
+        }
     finally:
         try:
             tmp_img.unlink(missing_ok=True)
@@ -98,7 +201,16 @@ def recognize_ocr_boxes_windows(
     bounding boxes (`lines` and `words`) plus normalized `0..1000` coordinates.
     """
     if os.name != "nt" or not image_bytes:
-        return {"ok": False, "width": 0, "height": 0, "lines": [], "words": [], "reason": "OCR local no disponible."}
+        return {
+            "ok": False,
+            "width": 0,
+            "height": 0,
+            "lines": [],
+            "words": [],
+            "redacted": False,
+            "injection_detected": False,
+            "reason": "OCR local no disponible.",
+        }
 
     safe_lang = _sanitize_lang_tag(lang_tag)
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_box_{uuid.uuid4().hex[:8]}.jpg"
@@ -179,10 +291,28 @@ try {{
             creationflags=CREATE_NO_WINDOW,
         )
         if p.returncode == 2:
-            return {"ok": False, "width": 0, "height": 0, "lines": [], "words": [], "reason": "Sin idioma OCR."}
+            return {
+                "ok": False,
+                "width": 0,
+                "height": 0,
+                "lines": [],
+                "words": [],
+                "redacted": False,
+                "injection_detected": False,
+                "reason": "Sin idioma OCR.",
+            }
         raw = (p.stdout or "").strip()
         if p.returncode != 0 or not raw:
-            return {"ok": False, "width": 0, "height": 0, "lines": [], "words": [], "reason": "OCR vacío."}
+            return {
+                "ok": False,
+                "width": 0,
+                "height": 0,
+                "lines": [],
+                "words": [],
+                "redacted": False,
+                "injection_detected": False,
+                "reason": "OCR vacío.",
+            }
         payload = json.loads(raw)
         img_w = max(1, int(payload.get("width") or 1))
         img_h = max(1, int(payload.get("height") or 1))
@@ -222,18 +352,73 @@ try {{
                 )
             return out
 
+        lines = _norm_items(payload.get("lines"))
+        words = _norm_items(payload.get("words"))
+        any_redacted = False
+        raw_texts_for_guard: list[str] = []
+
+        redacted_line_boxes: list[tuple[int, int, int, int, str]] = []
+        for ln in lines:
+            orig_txt = str(ln.get("text") or "")
+            raw_texts_for_guard.append(orig_txt)
+            safe_txt, was_redacted = redact_sensitive_ocr_text(orig_txt)
+            if was_redacted:
+                ln["text"] = safe_txt
+                any_redacted = True
+                lx, ly = int(ln["x"]), int(ln["y"])
+                redacted_line_boxes.append((lx, ly, lx + int(ln["w"]), ly + int(ln["h"]), safe_txt))
+
+        for wd in words:
+            orig_w = str(wd.get("text") or "")
+            raw_texts_for_guard.append(orig_w)
+            safe_w, was_redacted = redact_sensitive_ocr_text(orig_w)
+            if was_redacted:
+                wd["text"] = safe_w
+                any_redacted = True
+                continue
+            wcx, wcy = int(wd["cx"]), int(wd["cy"])
+            for lx0, ly0, lx1, ly1, safe_line in redacted_line_boxes:
+                if lx0 <= wcx <= lx1 and ly0 <= wcy <= ly1 and orig_w not in safe_line:
+                    wd["text"] = "[REDACTED]"
+                    any_redacted = True
+                    break
+
+        combined_guard_text = "\n".join(raw_texts_for_guard)
+        injection_detected = bool(PromptInjectionGuard.detect(combined_guard_text))
+
         return {
             "ok": True,
             "width": img_w,
             "height": img_h,
             "language": safe_lang,
-            "lines": _norm_items(payload.get("lines")),
-            "words": _norm_items(payload.get("words")),
+            "lines": lines,
+            "words": words,
+            "redacted": any_redacted,
+            "injection_detected": injection_detected,
         }
     except subprocess.TimeoutExpired:
-        return {"ok": False, "width": 0, "height": 0, "lines": [], "words": [], "timeout": True, "reason": "TimeoutExpired"}
+        return {
+            "ok": False,
+            "width": 0,
+            "height": 0,
+            "lines": [],
+            "words": [],
+            "redacted": False,
+            "injection_detected": False,
+            "timeout": True,
+            "reason": "TimeoutExpired",
+        }
     except Exception as exc:
-        return {"ok": False, "width": 0, "height": 0, "lines": [], "words": [], "reason": type(exc).__name__}
+        return {
+            "ok": False,
+            "width": 0,
+            "height": 0,
+            "lines": [],
+            "words": [],
+            "redacted": False,
+            "injection_detected": False,
+            "reason": type(exc).__name__,
+        }
     finally:
         try:
             tmp_img.unlink(missing_ok=True)

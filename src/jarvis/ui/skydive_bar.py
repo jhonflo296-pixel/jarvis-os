@@ -8,10 +8,12 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlparse
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QFont,
     QFontMetricsF,
     QGuiApplication,
@@ -21,7 +23,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
 )
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QInputDialog, QLineEdit, QMenu, QWidget
 
 from jarvis.ui.minimal_orb import draw_red_skydive_badge
 
@@ -31,6 +33,7 @@ _STATE_WAVE_COLORS: dict[str, str] = {
     "acting": "#a5b4fc",
     "writing": "#34d399",
     "reply": "#34d399",
+    "paused": "#fbbf24",
     "stopped": "#f87171",
 }
 
@@ -40,6 +43,7 @@ _STATE_DOT_COLORS: dict[str, str] = {
     "acting": "#6366f1",
     "writing": "#10b981",
     "reply": "#10b981",
+    "paused": "#f59e0b",
     "stopped": "#ef4444",
 }
 
@@ -47,17 +51,50 @@ _WAVE_ENVELOPE: tuple[float, ...] = (0.42, 0.70, 0.92, 1.00, 0.92, 0.70, 0.42)
 
 
 class GlobalSkydiveHotkeyListener(QWidget):
-    """Lightweight Windows global Ctrl+Space (summon), Ctrl+D (voice<->text), Ctrl+Shift+C (clear overlay), Ctrl+Shift+X (stop)."""
+    """Lightweight Windows global summon hotkey (Ctrl+Space / Alt+Space / Ctrl+Shift+Space), Ctrl+Shift+D, Ctrl+Shift+C, Ctrl+Shift+X."""
+
+    VALID_SUMMON_HOTKEYS: tuple[str, ...] = ("ctrl+space", "alt+space", "ctrl+shift+space")
 
     triggered = Signal()
     stop_triggered = Signal()
     toggle_input_triggered = Signal()
     clear_guidance_triggered = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, summon_hotkey: str = "ctrl+space") -> None:
         super().__init__(parent)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._summon_hotkey = self._normalize_summon_hotkey(summon_hotkey)
+
+    @classmethod
+    def _normalize_summon_hotkey(cls, combo: str) -> str:
+        norm = str(combo or "ctrl+space").strip().lower().replace(" ", "")
+        return norm if norm in cls.VALID_SUMMON_HOTKEYS else "ctrl+space"
+
+    @property
+    def summon_hotkey(self) -> str:
+        return self._summon_hotkey
+
+    def set_summon_hotkey(self, combo: str) -> str:
+        self._summon_hotkey = self._normalize_summon_hotkey(combo)
+        return self._summon_hotkey
+
+    @staticmethod
+    def _matches_summon_hotkey(
+        preset: str,
+        *,
+        ctrl_down: bool,
+        shift_down: bool,
+        alt_down: bool,
+        space_down: bool,
+    ) -> bool:
+        if not space_down:
+            return False
+        if preset == "alt+space":
+            return alt_down and not ctrl_down and not shift_down
+        if preset == "ctrl+shift+space":
+            return ctrl_down and shift_down and not alt_down
+        return ctrl_down and not shift_down and not alt_down
 
     def start(self) -> None:
         if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
@@ -90,7 +127,13 @@ class GlobalSkydiveHotkeyListener(QWidget):
                 x_down = bool(user32.GetAsyncKeyState(0x58) & 0x8000)
                 d_down = bool(user32.GetAsyncKeyState(0x44) & 0x8000)
                 c_down = bool(user32.GetAsyncKeyState(0x43) & 0x8000)
-                summon_combo = ctrl_down and space_down and not shift_down and not alt_down
+                summon_combo = self._matches_summon_hotkey(
+                    self._summon_hotkey,
+                    ctrl_down=ctrl_down,
+                    shift_down=shift_down,
+                    alt_down=alt_down,
+                    space_down=space_down,
+                )
                 stop_combo = ctrl_down and shift_down and x_down
                 toggle_input_combo = ctrl_down and shift_down and d_down
                 clear_guide_combo = ctrl_down and shift_down and c_down
@@ -255,6 +298,9 @@ class SkydiveFloatingBarWidget(QWidget):
         on_exit_silent: Callable[[], None] | None = None,
         on_submit_text: Callable[[str], None] | None = None,
         on_open_panel: Callable[[], None] | None = None,
+        on_open_url: Callable[[str], None] | None = None,
+        on_hotkey_changed: Callable[[str], None] | None = None,
+        on_edit_instructions: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -266,12 +312,18 @@ class SkydiveFloatingBarWidget(QWidget):
         self._on_exit_silent = on_exit_silent
         self._on_submit_text = on_submit_text
         self._on_open_panel = on_open_panel
+        self._on_open_url = on_open_url
+        self._on_hotkey_changed = on_hotkey_changed
+        self._on_edit_instructions = on_edit_instructions
         self._q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._active = False
         self._state = "listening"
+        self._paused = False
         self._status = "Escuchando"
         self._user_text = ""
         self._reply_text = ""
+        self._sources: list[dict[str, str]] = []
+        self._source_rects: list[tuple[QRectF, str]] = []
         self._streaming = False
         self._reply_expires_at = 0.0
         self._hovering_card = False
@@ -336,6 +388,8 @@ class SkydiveFloatingBarWidget(QWidget):
                 "agent.thinking",
                 "agent.cursor",
                 "agent.safety_stop",
+                "agent.redirecting",
+                "agent.paused",
                 "agent.guidance_interaction",
             ):
                 self._sub_ids.append(bus.subscribe(topic, self._on_bus_event))
@@ -348,6 +402,70 @@ class SkydiveFloatingBarWidget(QWidget):
     @property
     def reply_text(self) -> str:
         return self._reply_text
+
+    @property
+    def sources(self) -> list[dict[str, str]]:
+        return [dict(item) for item in self._sources]
+
+    @property
+    def source_hit_rects(self) -> list[tuple[QRectF, str]]:
+        return list(self._source_rects)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def skydive_hotkey(self) -> str:
+        voice = getattr(self.runtime, "voice", None)
+        raw = str(getattr(voice, "skydive_hotkey", "ctrl+space") or "ctrl+space")
+        return GlobalSkydiveHotkeyListener._normalize_summon_hotkey(raw)
+
+    @property
+    def skydive_custom_instructions(self) -> str:
+        voice = getattr(self.runtime, "voice", None)
+        return str(getattr(voice, "skydive_custom_instructions", "") or "").strip()[:600]
+
+    @staticmethod
+    def _is_safe_source_url(url: str) -> bool:
+        raw = str(url or "").strip()
+        low = raw.lower()
+        if low.startswith("https://") and len(raw) > 10:
+            return True
+        if (low.startswith("http://127.0.0.1") or low.startswith("http://localhost")) and len(raw) > 16:
+            return True
+        return False
+
+    @classmethod
+    def _normalize_sources(cls, raw: Any) -> list[dict[str, str]]:
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not cls._is_safe_source_url(url) or url in seen:
+                continue
+            seen.add(url)
+            title = str(item.get("title") or "").strip()
+            if not title:
+                parsed = urlparse(url)
+                title = (parsed.netloc or url).replace("www.", "")
+            out.append({"title": title[:32], "url": url})
+            if len(out) >= 4:
+                break
+        return out
+
+    def _open_source_url(self, url: str) -> bool:
+        clean_url = str(url or "").strip()
+        if not self._is_safe_source_url(clean_url):
+            return False
+        if self._on_open_url is not None:
+            self._on_open_url(clean_url)
+            return True
+        return bool(QDesktopServices.openUrl(QUrl(clean_url)))
 
     @property
     def user_text(self) -> str:
@@ -539,6 +657,9 @@ class SkydiveFloatingBarWidget(QWidget):
             if self._state == "stopped":
                 heights.append(3.6)
                 continue
+            if self._state == "paused":
+                heights.append(4.0)
+                continue
             if self._state in ("thinking", "acting"):
                 ripple = 0.5 + 0.5 * math.sin(cur_phase * 1.8 - idx * 0.72)
                 heights.append(round(4.4 + env * (4.0 + ripple * 8.6), 2))
@@ -610,7 +731,8 @@ class SkydiveFloatingBarWidget(QWidget):
             display_txt,
         )
         card_top = float(self.CAPSULE_TOP + self.CAPSULE_HEIGHT + self.CARD_GAP)
-        card_h = max(62.0, 11.0 + 19.0 + br.height() + 14.0)
+        sources_extra = 28.0 if self._sources else 0.0
+        card_h = max(62.0, 11.0 + 19.0 + br.height() + 14.0 + sources_extra)
         total_h = card_top + card_h + 6.0
         return w, int(max(self.MIN_EXPANDED_HEIGHT, min(self.MAX_EXPANDED_HEIGHT, round(total_h))))
 
@@ -622,6 +744,7 @@ class SkydiveFloatingBarWidget(QWidget):
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
+            self._source_rects = []
             self._wave_rect = QRectF()
             self._mode_btn_rect = QRectF()
             self._type_btn_rect = QRectF()
@@ -653,6 +776,7 @@ class SkydiveFloatingBarWidget(QWidget):
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
+            self._source_rects = []
             self._wave_rect = QRectF()
             self._mode_btn_rect = QRectF()
             self._type_btn_rect = QRectF()
@@ -718,10 +842,32 @@ class SkydiveFloatingBarWidget(QWidget):
             )
             hdr_w = max(0.0, self._card_dismiss_rect.left() - card_x - 4.0)
             self._card_header_rect = QRectF(card_x, card_top, hdr_w, min(28.0, card_h))
+            self._source_rects = []
+            if self._sources and card_h >= 64.0:
+                chip_font = QFont("Segoe UI")
+                chip_font.setPointSizeF(7.6)
+                chip_font.setWeight(QFont.Weight.DemiBold)
+                chip_fm = QFontMetricsF(chip_font)
+                chip_h = 20.0
+                chip_y = self._card_rect.bottom() - 8.0 - chip_h
+                cur_x = self._card_rect.left() + 14.0
+                max_right = self._card_rect.right() - 14.0
+                for src in self._sources:
+                    lbl = src["title"]
+                    tw = chip_fm.horizontalAdvance(lbl) + 16.0
+                    cw = min(132.0, max(54.0, tw))
+                    if cur_x + cw > max_right:
+                        rem = max_right - cur_x
+                        if rem < 52.0:
+                            break
+                        cw = rem
+                    self._source_rects.append((QRectF(cur_x, chip_y, cw, chip_h), src["url"]))
+                    cur_x += cw + 6.0
         else:
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
+            self._source_rects = []
 
     def _ensure_layout_rects(self) -> None:
         if self._pill_rect.isEmpty():
@@ -780,9 +926,12 @@ class SkydiveFloatingBarWidget(QWidget):
     def _deactivate(self) -> None:
         self._active = False
         self._state = "listening"
+        self._paused = False
         self._status = "Escuchando"
         self._user_text = ""
         self._reply_text = ""
+        self._sources = []
+        self._source_rects = []
         self._streaming = False
         self._reply_expires_at = 0.0
         self._hover_btn = None
@@ -829,9 +978,31 @@ class SkydiveFloatingBarWidget(QWidget):
                             self._expanded = True
                             self._hover_collapse_deadline = 0.0
                             self._reply_text = txt
+                            self._sources = (
+                                self._normalize_sources(ev.get("sources"))
+                                if "sources" in ev
+                                else []
+                            )
                             self._streaming = bool(ev.get("streaming", False))
                             self._state = "writing" if self._streaming else "reply"
                             self._status = "Escribiendo" if self._streaming else "Listo"
+                            self._reply_expires_at = ts + self.RESPONSE_TTL_S
+                            self._sync_geometry_and_visibility(should_show=True)
+                    elif action == "sources":
+                        clean_sources = self._normalize_sources(ev.get("sources"))
+                        summary = str(ev.get("summary") or ev.get("text") or "").strip()[:420]
+                        if clean_sources or summary:
+                            self._active = True
+                            self._expanded = True
+                            self._hover_collapse_deadline = 0.0
+                            self._sources = clean_sources
+                            if summary:
+                                self._reply_text = summary
+                            elif not self._reply_text:
+                                self._reply_text = "Fuentes consultadas:"
+                            self._streaming = False
+                            self._state = "reply"
+                            self._status = "Listo" if summary else "Fuentes"
                             self._reply_expires_at = ts + self.RESPONSE_TTL_S
                             self._sync_geometry_and_visibility(should_show=True)
                     elif action == "user":
@@ -865,9 +1036,16 @@ class SkydiveFloatingBarWidget(QWidget):
                         self.update()
                     elif action == "guide_color":
                         self.update()
+                    elif action == "hotkey":
+                        hk = str(ev.get("hotkey") or "").strip()
+                        if hk and self._on_hotkey_changed is not None:
+                            self._on_hotkey_changed(hk)
+                        self.update()
                     elif action == "clear":
                         self._reply_text = ""
                         self._user_text = ""
+                        self._sources = []
+                        self._source_rects = []
                         self._streaming = False
                         self._reply_expires_at = 0.0
                         if (
@@ -908,8 +1086,28 @@ class SkydiveFloatingBarWidget(QWidget):
                         self.update()
                 elif topic == "agent.safety_stop":
                     self._state = "stopped"
+                    self._paused = False
                     self._streaming = False
                     self._status = "Detenido"
+                    self.update()
+                elif topic == "agent.redirecting":
+                    self._state = "acting"
+                    self._paused = False
+                    st_redir = str(ev.get("status") or "Redirigiendo…").strip()[:48]
+                    self._status = st_redir or "Redirigiendo…"
+                    self.update()
+                elif topic == "agent.paused":
+                    paused = bool(ev.get("paused", True))
+                    self._paused = paused
+                    if paused:
+                        self._state = "paused"
+                        self._streaming = False
+                        st_p = str(ev.get("status") or "Pausado").strip()[:48]
+                        self._status = st_p or "Pausado"
+                    else:
+                        self._state = "listening"
+                        st_r = str(ev.get("status") or "Escuchando").strip()[:48]
+                        self._status = st_r or "Escuchando"
                     self.update()
                 elif topic == "agent.guidance_interaction":
                     act_i = str(ev.get("action") or "").strip().lower()
@@ -928,6 +1126,8 @@ class SkydiveFloatingBarWidget(QWidget):
         if self._reply_expires_at > 0.0 and ts >= self._reply_expires_at:
             self._reply_text = ""
             self._user_text = ""
+            self._sources = []
+            self._source_rects = []
             self._reply_expires_at = 0.0
             self._state = "listening"
             self._status = "Escuchando"
@@ -970,6 +1170,7 @@ class SkydiveFloatingBarWidget(QWidget):
     # ------------------------------------------------------------------ control actions
     def _trigger_stop_action(self) -> None:
         self._state = "stopped"
+        self._paused = False
         self._streaming = False
         self._status = "Detenido"
         try:
@@ -978,11 +1179,106 @@ class SkydiveFloatingBarWidget(QWidget):
             trigger_visual_safety_stop(event_bus=None)
         except Exception:
             pass
+        try:
+            from jarvis.tools.windows_control import release_all_held_inputs
+
+            release_all_held_inputs()
+        except Exception:
+            pass
+        lv = getattr(self.runtime, "live_voice", None)
+        if lv is not None and hasattr(lv, "interrupt_audio"):
+            try:
+                lv.interrupt_audio()
+            except Exception:
+                pass
+        orch = getattr(self.runtime, "orchestrator", None)
+        if orch is not None and hasattr(orch, "stop_all"):
+            try:
+                orch.stop_all("Botón STOP presionado en barra Skydive")
+            except Exception:
+                pass
         bus = getattr(self.runtime, "event_bus", None)
         if bus is not None and hasattr(bus, "publish"):
             bus.publish("agent.safety_stop", {"source": "skydive_bar"})
             bus.publish("agent.guidance", {"action": "clear"})
         self.update()
+
+    def _toggle_pause_task_action(self) -> bool:
+        target_paused = not self._paused
+        self._paused = target_paused
+        bus = getattr(self.runtime, "event_bus", None)
+        voice = getattr(self.runtime, "voice", None)
+        cog = getattr(voice, "cognitive_state", None) if voice is not None else None
+        if cog is not None and hasattr(cog, "update"):
+            try:
+                cog.update(paused=target_paused)
+            except Exception:
+                pass
+        if target_paused:
+            self._state = "paused"
+            self._streaming = False
+            self._status = "Pausado"
+            try:
+                from jarvis.tools.windows_control import release_all_held_inputs
+
+                release_all_held_inputs()
+            except Exception:
+                pass
+            if bus is not None and hasattr(bus, "publish"):
+                bus.publish("agent.paused", {"paused": True, "source": "skydive_bar"})
+        else:
+            self._state = "listening"
+            self._status = "Escuchando"
+            if bus is not None and hasattr(bus, "publish"):
+                bus.publish("agent.paused", {"paused": False, "source": "skydive_bar"})
+        self.update()
+        return target_paused
+
+    def _set_skydive_hotkey(self, combo: str) -> str:
+        target = GlobalSkydiveHotkeyListener._normalize_summon_hotkey(combo)
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_hotkey"):
+            chosen = str(voice.set_skydive_hotkey(target, event_bus=bus) or target)
+        else:
+            if voice is not None:
+                voice.skydive_hotkey = target
+            chosen = target
+            if bus is not None and hasattr(bus, "publish"):
+                bus.publish("agent.skydive_bar", {"action": "hotkey", "hotkey": chosen})
+        if self._on_hotkey_changed is not None:
+            self._on_hotkey_changed(chosen)
+        self.update()
+        return chosen
+
+    def set_custom_instructions(self, text: str) -> str:
+        clean = str(text or "").strip()[:600]
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_custom_instructions"):
+            return str(voice.set_skydive_custom_instructions(clean, event_bus=bus) or "")
+        if voice is not None:
+            voice.skydive_custom_instructions = clean
+        return clean
+
+    def _open_custom_instructions_dialog(self, *, text_override: str | None = None) -> str:
+        if text_override is not None:
+            return self.set_custom_instructions(text_override)
+        if self._on_edit_instructions is not None:
+            self._on_edit_instructions()
+            return self.skydive_custom_instructions
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return self.skydive_custom_instructions
+        cur = self.skydive_custom_instructions
+        txt, ok = QInputDialog.getMultiLineText(
+            self,
+            "Instrucciones personalizadas de Skydive",
+            "Indicaciones permanentes para NOVA (máx. 600 caracteres):",
+            cur,
+        )
+        if ok:
+            return self.set_custom_instructions(txt)
+        return cur
 
     def _trigger_exit_silent_action(self) -> None:
         if self._on_exit_silent is not None:
@@ -1084,6 +1380,22 @@ class SkydiveFloatingBarWidget(QWidget):
             act_t.setChecked(cur_theme == t_key)
             act_t.triggered.connect(lambda _checked=False, tk=t_key: self._set_bar_theme(tk))
 
+        # Atajo global personalizable de invocación Skydive
+        hotkey_menu = menu.addMenu("Atajo Skydive")
+        cur_hk = self.skydive_hotkey
+        for hk_key, hk_lbl in (
+            ("ctrl+space", "Ctrl+Space"),
+            ("alt+space", "Alt+Space"),
+            ("ctrl+shift+space", "Ctrl+Shift+Space"),
+        ):
+            act_hk = hotkey_menu.addAction(hk_lbl)
+            act_hk.setCheckable(True)
+            act_hk.setChecked(cur_hk == hk_key)
+            act_hk.triggered.connect(lambda _checked=False, hk=hk_key: self._set_skydive_hotkey(hk))
+
+        act_instr = menu.addAction("Instrucciones personalizadas…")
+        act_instr.triggered.connect(lambda _checked=False: self._open_custom_instructions_dialog())
+
         # Consentimiento de visión de pantalla
         cap = getattr(self.runtime, "capture", None)
         if cap is not None and hasattr(cap, "screen_enabled"):
@@ -1103,6 +1415,9 @@ class SkydiveFloatingBarWidget(QWidget):
             act_panel.triggered.connect(lambda _checked=False: self._on_open_panel())
         else:
             act_panel.setEnabled(False)
+
+        act_pause = menu.addAction("Reanudar tarea" if self._paused else "Pausar tarea")
+        act_pause.triggered.connect(lambda _checked=False: self._toggle_pause_task_action())
 
         act_clear_guide = menu.addAction("Limpiar pizarra (Ctrl+Shift+C)")
         act_clear_guide.triggered.connect(lambda _checked=False: self._clear_guidance_action())
@@ -1156,6 +1471,8 @@ class SkydiveFloatingBarWidget(QWidget):
         """Dismisses the floating response card while keeping the top Skydive pill active."""
         self._reply_text = ""
         self._user_text = ""
+        self._sources = []
+        self._source_rects = []
         self._streaming = False
         self._reply_expires_at = 0.0
         self._hovering_card = False
@@ -1190,6 +1507,9 @@ class SkydiveFloatingBarWidget(QWidget):
             return "close"
         if (not self._card_dismiss_rect.isEmpty()) and self._card_dismiss_rect.contains(pos):
             return "card_dismiss"
+        for idx, (srect, _url) in enumerate(self._source_rects):
+            if srect.contains(pos):
+                return f"source:{idx}"
         return None
 
     def _is_drag_zone(self, pos: QPointF) -> bool:
@@ -1299,6 +1619,11 @@ class SkydiveFloatingBarWidget(QWidget):
                 self._dismiss_reply_card()
                 event.accept()
                 return
+            for srect, src_url in self._source_rects:
+                if srect.contains(pos):
+                    self._open_source_url(src_url)
+                    event.accept()
+                    return
             if self._is_drag_zone(pos):
                 self._dragging = True
                 self._pressed_on_collapsed = False
@@ -1535,7 +1860,12 @@ class SkydiveFloatingBarWidget(QWidget):
             return "Silenciado"
         if self._state == "stopped":
             return "Detenido"
+        if self._state == "paused":
+            return "Pausado"
         if self._state == "acting":
+            raw_act = str(self._status or "").strip()
+            if "redirig" in raw_act.lower():
+                return raw_act
             return "Actuando"
         if self._state == "thinking":
             return "Pensando"
@@ -1862,7 +2192,8 @@ class SkydiveFloatingBarWidget(QWidget):
 
         # Crisp dark readable NOVA response text (NEVER renders "Tú: ..." inside the card)
         body_y = card_rect.top() + 28.0
-        body_h = max(18.0, card_rect.bottom() - body_y - 10.0)
+        sources_reserve = 28.0 if self._source_rects else 0.0
+        body_h = max(18.0, card_rect.bottom() - body_y - 10.0 - sources_reserve)
         r_font = QFont("Segoe UI", 10, QFont.Weight.Normal)
         p.setFont(r_font)
         p.setPen(QColor("#f8fafc") if is_dark else QColor("#0f172a"))
@@ -1872,6 +2203,31 @@ class SkydiveFloatingBarWidget(QWidget):
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
             self._reply_text + cursor_mark,
         )
+
+        # Compact clickable source chips inside bottom of card when sources are attached
+        if self._source_rects:
+            chip_font = QFont("Segoe UI")
+            chip_font.setPointSizeF(7.6)
+            chip_font.setWeight(QFont.Weight.DemiBold)
+            chip_fm = QFontMetricsF(chip_font)
+            p.setFont(chip_font)
+            for idx, (srect, _url) in enumerate(self._source_rects):
+                hovered = self._hover_btn == f"source:{idx}"
+                if is_dark:
+                    bg = QColor(30, 58, 138, 165 if hovered else 115)
+                    rim = QColor(125, 211, 252, 165 if hovered else 95)
+                    fg = QColor("#e0f2fe")
+                else:
+                    bg = QColor(219, 234, 254, 240 if hovered else 205)
+                    rim = QColor(37, 99, 235, 130 if hovered else 70)
+                    fg = QColor("#1d4ed8")
+                p.setBrush(bg)
+                p.setPen(QPen(rim, 0.9))
+                p.drawRoundedRect(srect, srect.height() * 0.5, srect.height() * 0.5)
+                p.setPen(fg)
+                src_title = self._sources[idx]["title"] if idx < len(self._sources) else "Fuente"
+                elided = chip_fm.elidedText(src_title, Qt.TextElideMode.ElideRight, max(20.0, srect.width() - 12.0))
+                p.drawText(srect.adjusted(6.0, 0.0, -6.0, 0.0), int(Qt.AlignmentFlag.AlignCenter), elided)
 
     def render_bar(
         self,

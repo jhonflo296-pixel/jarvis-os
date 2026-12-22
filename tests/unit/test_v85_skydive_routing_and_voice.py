@@ -360,6 +360,7 @@ def test_live_voice_skydive_budgets_schemas_and_instructions() -> None:
     assert props["action"].enum == [
         "run",
         "resume",
+        "pause",
         "escalate_last_guide",
         "steer",
         "clear_guide",

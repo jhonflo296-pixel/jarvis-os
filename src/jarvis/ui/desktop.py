@@ -908,6 +908,36 @@ class JarvisMainWindow(QMainWindow):
         app_row.addWidget(b_add_app)
         perm_lay.addLayout(app_row)
 
+        skydive_cfg_row = QHBoxLayout()
+        skydive_cfg_row.addWidget(QLabel("Atajo Skydive:"))
+        self.skydive_hotkey_combo = QComboBox()
+        for hk_key, hk_lbl in (
+            ("ctrl+space", "Ctrl+Space"),
+            ("alt+space", "Alt+Space"),
+            ("ctrl+shift+space", "Ctrl+Shift+Space"),
+        ):
+            self.skydive_hotkey_combo.addItem(hk_lbl, hk_key)
+        cur_hk = GlobalSkydiveHotkeyListener._normalize_summon_hotkey(
+            str(getattr(runtime.voice, "skydive_hotkey", "ctrl+space") or "ctrl+space")
+        )
+        hk_idx = self.skydive_hotkey_combo.findData(cur_hk)
+        if hk_idx >= 0:
+            self.skydive_hotkey_combo.setCurrentIndex(hk_idx)
+        self.skydive_hotkey_combo.currentIndexChanged.connect(self._on_skydive_hotkey_combo_changed)
+        skydive_cfg_row.addWidget(self.skydive_hotkey_combo)
+
+        self.skydive_instructions_input = QLineEdit(
+            str(getattr(runtime.voice, "skydive_custom_instructions", "") or "").strip()[:600]
+        )
+        self.skydive_instructions_input.setPlaceholderText(
+            "Instrucciones personalizadas de Skydive (ej. 'Responde ultra breve en español')..."
+        )
+        skydive_cfg_row.addWidget(self.skydive_instructions_input, 2)
+        b_save_instr = QPushButton("Guardar instrucciones")
+        b_save_instr.clicked.connect(self._save_skydive_instructions_from_ui)
+        skydive_cfg_row.addWidget(b_save_instr)
+        perm_lay.addLayout(skydive_cfg_row)
+
         self.perm_view = QTextEdit()
         self.perm_view.setReadOnly(True)
         perm_lay.addWidget(self.perm_view)
@@ -986,8 +1016,11 @@ class JarvisMainWindow(QMainWindow):
             on_exit_silent=lambda: self._set_skydive_silent_mode(False),
             on_submit_text=self._submit_skydive_bar_text,
             on_open_panel=self.restore_from_compact,
+            on_hotkey_changed=self._on_skydive_hotkey_changed,
+            on_edit_instructions=self._show_skydive_instructions_dialog,
         )
-        self._skydive_hotkey = GlobalSkydiveHotkeyListener(self)
+        init_hotkey = str(getattr(runtime.voice, "skydive_hotkey", "ctrl+space") or "ctrl+space")
+        self._skydive_hotkey = GlobalSkydiveHotkeyListener(self, summon_hotkey=init_hotkey)
         self._skydive_hotkey.triggered.connect(self._on_global_skydive_hotkey, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.stop_triggered.connect(self._trigger_stop, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.toggle_input_triggered.connect(
@@ -1101,7 +1134,9 @@ class JarvisMainWindow(QMainWindow):
         tray.setToolTip("NOVA v4.0 — Agente Autónomo (Clic para abrir y configurar)")
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
-        act_sky_bar = menu.addAction("⚡ Mostrar / Escribir en Skydive (Ctrl+Space)")
+        hk_label = self._format_hotkey_label(self._skydive_hotkey.summon_hotkey)
+        act_sky_bar = menu.addAction(f"⚡ Mostrar / Escribir en Skydive ({hk_label})")
+        self._tray_sky_bar_act = act_sky_bar
         act_sky_mode = menu.addAction("⚡ Alternar Skydive Silencioso / Voz")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
         act_orb = menu.addAction("Modo Orbe Ligero")
@@ -1159,6 +1194,93 @@ class JarvisMainWindow(QMainWindow):
         if not bool(getattr(self.runtime.voice, "skydive_silent_mode", False)):
             self._set_skydive_silent_mode(True)
         self.skydive_bar.toggle_quick_composer()
+
+    @staticmethod
+    def _format_hotkey_label(combo: str) -> str:
+        mapping = {
+            "ctrl+space": "Ctrl+Space",
+            "alt+space": "Alt+Space",
+            "ctrl+shift+space": "Ctrl+Shift+Space",
+        }
+        norm = GlobalSkydiveHotkeyListener._normalize_summon_hotkey(combo)
+        return mapping.get(norm, "Ctrl+Space")
+
+    def _on_skydive_hotkey_changed(self, combo: str) -> str:
+        chosen = self._skydive_hotkey.set_summon_hotkey(combo)
+        if hasattr(self, "skydive_hotkey_combo"):
+            idx = self.skydive_hotkey_combo.findData(chosen)
+            if idx >= 0 and self.skydive_hotkey_combo.currentIndex() != idx:
+                self.skydive_hotkey_combo.blockSignals(True)
+                self.skydive_hotkey_combo.setCurrentIndex(idx)
+                self.skydive_hotkey_combo.blockSignals(False)
+        if hasattr(self, "_tray_sky_bar_act") and self._tray_sky_bar_act is not None:
+            self._tray_sky_bar_act.setText(
+                f"⚡ Mostrar / Escribir en Skydive ({self._format_hotkey_label(chosen)})"
+            )
+        return chosen
+
+    def _on_skydive_hotkey_combo_changed(self) -> None:
+        combo = str(self.skydive_hotkey_combo.currentData() or "ctrl+space")
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_hotkey"):
+            chosen = str(voice.set_skydive_hotkey(combo, event_bus=bus) or combo)
+        else:
+            if voice is not None:
+                voice.skydive_hotkey = GlobalSkydiveHotkeyListener._normalize_summon_hotkey(combo)
+            chosen = GlobalSkydiveHotkeyListener._normalize_summon_hotkey(combo)
+        self._on_skydive_hotkey_changed(chosen)
+
+    def set_skydive_custom_instructions(self, text: str) -> str:
+        clean = str(text or "").strip()[:600]
+        voice = getattr(self.runtime, "voice", None)
+        bus = getattr(self.runtime, "event_bus", None)
+        if voice is not None and hasattr(voice, "set_skydive_custom_instructions"):
+            saved = str(voice.set_skydive_custom_instructions(clean, event_bus=bus) or "")
+        else:
+            if voice is not None:
+                voice.skydive_custom_instructions = clean
+            saved = clean
+        if hasattr(self, "skydive_instructions_input") and self.skydive_instructions_input.text() != saved:
+            self.skydive_instructions_input.setText(saved)
+        return saved
+
+    def _save_skydive_instructions_from_ui(self) -> str:
+        saved = self.set_skydive_custom_instructions(self.skydive_instructions_input.text())
+        self.chat_log.append(
+            "<i>[Skydive] Instrucciones personalizadas actualizadas.</i>"
+            if saved
+            else "<i>[Skydive] Instrucciones personalizadas limpiadas.</i>"
+        )
+        return saved
+
+    def _show_skydive_instructions_dialog(self, *, text_override: str | None = None) -> str:
+        if text_override is not None:
+            return self.set_skydive_custom_instructions(text_override)
+        cur = str(getattr(self.runtime.voice, "skydive_custom_instructions", "") or "").strip()[:600]
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return cur
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Instrucciones personalizadas — Skydive")
+        dlg.setMinimumWidth(460)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Indicaciones permanentes para NOVA en modo Skydive (máx. 600 caracteres):"))
+        editor = QTextEdit(dlg)
+        editor.setPlainText(cur)
+        editor.setMaximumHeight(140)
+        lay.addWidget(editor)
+        btn_row = QHBoxLayout()
+        btn_save = QPushButton("Guardar")
+        btn_cancel = QPushButton("Cancelar")
+        btn_save.clicked.connect(dlg.accept)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        lay.addLayout(btn_row)
+        if dlg.exec() == int(QDialog.DialogCode.Accepted):
+            return self.set_skydive_custom_instructions(editor.toPlainText())
+        return cur
 
     def _submit_skydive_bar_text(self, text: str) -> None:
         clean = str(text or "").strip()
@@ -1548,10 +1670,24 @@ class JarvisMainWindow(QMainWindow):
             self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
 
     def _trigger_stop(self) -> None:
-        if self.runtime.live_voice is not None:
+        try:
+            from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+            trigger_visual_safety_stop(event_bus=None)
+        except Exception:
+            pass
+        try:
+            from jarvis.tools.windows_control import release_all_held_inputs
+
+            release_all_held_inputs()
+        except Exception:
+            pass
+        if self.runtime.live_voice is not None and hasattr(self.runtime.live_voice, "interrupt_audio"):
             self.runtime.live_voice.interrupt_audio()
         self.runtime.perception.emergency_stop()
         self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
+        if hasattr(self, "guidance_overlay") and self.guidance_overlay is not None:
+            self.guidance_overlay.clear_guidance()
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
         self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
 

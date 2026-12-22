@@ -8,7 +8,7 @@ import time
 from ctypes import wintypes
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -45,6 +45,42 @@ _COLOR_NAME_MAP: dict[str, str] = {
     "blanco": "#f8fafc",
     "white": "#f8fafc",
 }
+
+
+_BROWSER_FAMILY_TOKENS = (
+    "chrome",
+    "edge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "safari",
+    "chromium",
+    "arc",
+)
+_BROWSER_SUBPAGE_TOKENS = frozenset(
+    {
+        "ajustes",
+        "configuración",
+        "configuracion",
+        "settings",
+        "preferencias",
+        "preferences",
+        "perfil",
+        "profile",
+        "cuenta",
+        "account",
+        "dominios",
+        "domains",
+        "panel",
+        "dashboard",
+        "inicio",
+        "home",
+        "facturación",
+        "facturacion",
+        "billing",
+    }
+)
 
 
 def _safe_float(value: Any, default: float) -> float:
@@ -132,6 +168,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._phase = 0.0
         self._closed = False
         self._prev_left_down = False
+        self._pressed_step: int | None = None
         self._hovered_step: int | None = None
         self._completed_hold_s = 0.65
 
@@ -164,12 +201,47 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self._stop_sub_id = bus.subscribe("agent.safety_stop", self._on_bus_event)
 
     # ------------------------------------------------------------------ DPI & geometry
+    @staticmethod
+    def _valid_dpr(raw: Any) -> float:
+        dpr = _safe_float(raw, 1.0)
+        return dpr if math.isfinite(dpr) and dpr >= 1.0 else 1.0
+
     def _get_dpr(self) -> float:
         screen = QGuiApplication.primaryScreen()
-        dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
-        if not math.isfinite(dpr) or dpr < 1.0:
-            return 1.0
-        return dpr
+        return self._valid_dpr(screen.devicePixelRatio() if screen is not None else 1.0)
+
+    def _dpr_for_point(self, x: float, y: float, *, logical: bool = False) -> float:
+        screens = QGuiApplication.screens() if hasattr(QGuiApplication, "screens") else []
+        if len(screens) <= 1:
+            return self._get_dpr()
+        fx = _safe_float(x, 0.0)
+        fy = _safe_float(y, 0.0)
+        for scr in screens:
+            if scr is None:
+                continue
+            geo = scr.geometry() if hasattr(scr, "geometry") else None
+            if geo is None or not geo.isValid():
+                continue
+            dpr = self._valid_dpr(scr.devicePixelRatio() if hasattr(scr, "devicePixelRatio") else 1.0)
+            if logical:
+                x0, y0 = float(geo.left()), float(geo.top())
+                x1, y1 = x0 + float(geo.width()), y0 + float(geo.height())
+            else:
+                x0, y0 = float(geo.left()) * dpr, float(geo.top()) * dpr
+                x1, y1 = x0 + float(geo.width()) * dpr, y0 + float(geo.height()) * dpr
+            if x0 <= fx < x1 and y0 <= fy < y1:
+                return dpr
+        if not logical:
+            for scr in screens:
+                if scr is None:
+                    continue
+                geo = scr.geometry() if hasattr(scr, "geometry") else None
+                if geo is None or not geo.isValid():
+                    continue
+                x0, y0 = float(geo.left()), float(geo.top())
+                if x0 <= fx < x0 + float(geo.width()) and y0 <= fy < y0 + float(geo.height()):
+                    return self._valid_dpr(scr.devicePixelRatio() if hasattr(scr, "devicePixelRatio") else 1.0)
+        return self._get_dpr()
 
     def physical_to_logical(
         self,
@@ -180,14 +252,31 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         dpr: float | None = None,
     ) -> tuple[float, float, float, float]:
-        scale = self._get_dpr() if dpr is None else max(1.0, _safe_float(dpr, 1.0))
+        scale = self._dpr_for_point(x, y) if dpr is None else max(1.0, _safe_float(dpr, 1.0))
         return (x / scale, y / scale, max(0.0, width) / scale, max(0.0, height) / scale)
 
     def _sync_screen_geometry(self) -> None:
+        screens = QGuiApplication.screens() if hasattr(QGuiApplication, "screens") else []
         screen = QGuiApplication.primaryScreen()
+        if len(screens) > 1:
+            if screen is not None and hasattr(screen, "virtualGeometry"):
+                vgeo = screen.virtualGeometry()
+                if vgeo is not None and vgeo.isValid() and vgeo.width() > 0 and vgeo.height() > 0:
+                    self.setGeometry(vgeo)
+                    return
+            union_geo: QRect | None = None
+            for scr in screens:
+                if scr is None or not hasattr(scr, "geometry"):
+                    continue
+                g = scr.geometry()
+                if g is not None and g.isValid() and g.width() > 0 and g.height() > 0:
+                    union_geo = g if union_geo is None else union_geo.united(g)
+            if union_geo is not None and union_geo.isValid():
+                self.setGeometry(union_geo)
+                return
         if screen is not None:
             geo = screen.geometry()
-            if geo.isValid() and geo.width() > 0 and geo.height() > 0:
+            if geo is not None and geo.isValid() and geo.width() > 0 and geo.height() > 0:
                 self.setGeometry(geo)
                 return
         self.resize(1280, 720)
@@ -304,7 +393,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._goal = str(goal or "").strip()[:120]
         self._source_window_title = str(source_window_title or "").strip()
         self._hovered_step = None
-        self._prev_left_down = self._poll_left_button_down()
+        self._pressed_step = None
+        is_down, _was_pressed = self._poll_primary_button_state()
+        self._prev_left_down = is_down
         self._sync_screen_geometry()
         if not self.isVisible():
             self.show()
@@ -314,11 +405,100 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self.update()
         return len(normalized)
 
+    def move_annotation(
+        self,
+        step_number: int,
+        x: float,
+        y: float,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Dynamically repositions an active annotation by step_number."""
+        if self._closed or not self._annotations:
+            return False
+        nx = _safe_float(x, float("nan"))
+        ny = _safe_float(y, float("nan"))
+        if not (math.isfinite(nx) and math.isfinite(ny)):
+            return False
+        try:
+            target_step = int(step_number)
+        except (TypeError, ValueError):
+            return False
+        ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        moved = False
+        for ann in self._annotations:
+            if int(ann["step_number"]) == target_step:
+                ann["x"] = nx
+                ann["y"] = ny
+                ttl_s = _safe_float(ann.get("ttl_seconds"), self.DEFAULT_TTL_SECONDS)
+                ann["expires_at"] = max(float(ann["expires_at"]), ts + ttl_s)
+                moved = True
+                break
+        if moved:
+            self.update()
+        return moved
+
+    def resize_annotation(
+        self,
+        step_number: int,
+        width: float,
+        height: float,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Dynamically resizes an active annotation by step_number."""
+        if self._closed or not self._annotations:
+            return False
+        nw = _safe_float(width, float("nan"))
+        nh = _safe_float(height, float("nan"))
+        if not (math.isfinite(nw) and math.isfinite(nh)):
+            return False
+        try:
+            target_step = int(step_number)
+        except (TypeError, ValueError):
+            return False
+        ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        resized = False
+        for ann in self._annotations:
+            if int(ann["step_number"]) == target_step:
+                ann["width"] = max(0.0, nw)
+                ann["height"] = max(0.0, nh)
+                ttl_s = _safe_float(ann.get("ttl_seconds"), self.DEFAULT_TTL_SECONDS)
+                ann["expires_at"] = max(float(ann["expires_at"]), ts + ttl_s)
+                resized = True
+                break
+        if resized:
+            self.update()
+        return resized
+
+    def delete_annotation(self, step_number: int) -> bool:
+        """Removes a single active annotation by step_number, hiding overlay if empty."""
+        if self._closed or not self._annotations:
+            return False
+        try:
+            target_step = int(step_number)
+        except (TypeError, ValueError):
+            return False
+        kept = [ann for ann in self._annotations if int(ann["step_number"]) != target_step]
+        if len(kept) == len(self._annotations):
+            return False
+        self._annotations = kept
+        if self._hovered_step == target_step:
+            self._hovered_step = None
+        if self._pressed_step == target_step:
+            self._pressed_step = None
+        if not self._annotations:
+            self.clear_guidance()
+        else:
+            self.update()
+        return True
+
     def clear_guidance(self) -> None:
         self._annotations.clear()
         self._goal = ""
         self._source_window_title = ""
         self._hovered_step = None
+        self._pressed_step = None
         self._prev_left_down = False
         self._timer.stop()
         if self.isVisible():
@@ -334,7 +514,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             pt = wintypes.POINT()
             if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
                 return None
-            dpr = self._get_dpr()
+            dpr = self._dpr_for_point(float(pt.x), float(pt.y))
             geo = self.geometry()
             lx = (float(pt.x) / dpr) - float(geo.left())
             ly = (float(pt.y) / dpr) - float(geo.top())
@@ -342,11 +522,32 @@ class ScreenGuidanceOverlayWidget(QWidget):
         except Exception:
             return None
 
+    @staticmethod
+    def _primary_mouse_vk() -> int:
+        try:
+            if os.name == "nt" and ctypes.windll.user32.GetSystemMetrics(23):
+                return 0x02  # VK_RBUTTON when SM_SWAPBUTTON (left-handed mouse) is active
+        except Exception:
+            pass
+        return 0x01  # VK_LBUTTON
+
+    def _poll_primary_button_state(self) -> tuple[bool, bool]:
+        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return (False, False)
+        try:
+            vk = self._primary_mouse_vk()
+            raw = int(ctypes.windll.user32.GetAsyncKeyState(vk))
+            return (bool(raw & 0x8000), bool(raw & 0x0001))
+        except Exception:
+            return (False, False)
+
     def _poll_left_button_down(self) -> bool:
         if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return False
         try:
-            return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+            vk = self._primary_mouse_vk()
+            raw = int(ctypes.windll.user32.GetAsyncKeyState(vk))
+            return bool(raw & (0x8000 | 0x0001))
         except Exception:
             return False
 
@@ -375,8 +576,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
         parts = [p.strip() for p in raw.split(" - ") if p.strip()]
         return parts[-1] if parts else raw
 
+    @staticmethod
+    def _is_browser_family(family_token: str) -> bool:
+        low = str(family_token or "").strip().lower()
+        return any(tok in low for tok in _BROWSER_FAMILY_TOKENS)
+
     def check_active_window_changed(self, current_title: str | None = None) -> bool:
-        """Clears stale page annotations if the user switches to a completely different app window."""
+        """Clears stale page annotations if the user switches app window or unrelated browser site/tab."""
         if not self._annotations or not self._source_window_title:
             return False
         fg = self._poll_foreground_title() if current_title is None else str(current_title or "").strip()
@@ -385,12 +591,61 @@ class ScreenGuidanceOverlayWidget(QWidget):
         low = fg.lower()
         if "nova" in low or "jarvis" in low or "skydive" in low:
             return False
+        src_low = self._source_window_title.lower()
+        if low == src_low:
+            return False
         src_fam = self._app_family_token(self._source_window_title)
         fg_fam = self._app_family_token(fg)
-        if src_fam and fg_fam and src_fam != fg_fam and src_fam not in low and fg_fam not in self._source_window_title.lower():
+        if src_fam and fg_fam and src_fam != fg_fam and src_fam not in low and fg_fam not in src_low:
             self.clear_guidance()
             return True
+        if src_fam and fg_fam and src_fam == fg_fam and self._is_browser_family(src_fam):
+            src_parts = [p.strip().lower() for p in self._source_window_title.split(" - ") if p.strip()]
+            fg_parts = [p.strip().lower() for p in fg.split(" - ") if p.strip()]
+            if len(src_parts) >= 3:
+                src_site = src_parts[-2]
+                if src_site and src_site not in low:
+                    self.clear_guidance()
+                    return True
+            if len(fg_parts) >= 3:
+                fg_site = fg_parts[-2]
+                if fg_site and fg_site not in src_low:
+                    self.clear_guidance()
+                    return True
+            if len(src_parts) == 2 and len(fg_parts) == 2:
+                src_page, fg_page = src_parts[0], fg_parts[0]
+                if (
+                    src_page != fg_page
+                    and fg_page not in _BROWSER_SUBPAGE_TOKENS
+                    and src_page not in fg_page
+                    and fg_page not in src_page
+                ):
+                    self.clear_guidance()
+                    return True
         return False
+
+    def _annotation_logical_center(
+        self,
+        ann: dict[str, Any],
+        *,
+        view_w: float,
+        view_h: float,
+        dpr: float | None = None,
+    ) -> tuple[float, float, float, float]:
+        lx, ly, lw, lh = self.physical_to_logical(
+            ann["x"],
+            ann["y"],
+            ann["width"],
+            ann["height"],
+            dpr=dpr,
+        )
+        geo = self.geometry()
+        if geo.isValid() and (geo.left() != 0 or geo.top() != 0):
+            lx -= float(geo.left())
+            ly -= float(geo.top())
+        lx = _clamp(lx, 8.0, max(8.0, view_w - 8.0))
+        ly = _clamp(ly, 8.0, max(8.0, view_h - 8.0))
+        return lx, ly, lw, lh
 
     def update_cursor_interaction(
         self,
@@ -400,18 +655,27 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         dpr: float | None = None,
         now: float | None = None,
+        was_pressed: bool = False,
+        complete_on_release: bool = False,
     ) -> dict[str, Any]:
         """Interactive click-through tracking: highlights target on hover and completes step on click."""
         if not self._annotations:
             self._prev_left_down = bool(left_down)
+            self._pressed_step = None
             return {"hovered": None, "completed": None}
         ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
-        scale = self._get_dpr() if dpr is None else max(1.0, _safe_float(dpr, 1.0))
-        click_edge = bool(left_down) and not self._prev_left_down
-        self._prev_left_down = bool(left_down)
+        prev_down = self._prev_left_down
+        cur_down = bool(left_down)
+        press_edge = cur_down and not prev_down
+        release_edge = (not cur_down) and prev_down
+        fast_tap = (not cur_down) and (not prev_down) and bool(was_pressed)
+        self._prev_left_down = cur_down
 
         pt = QPointF(float(cursor_lx), float(cursor_ly))
+        view_w = float(max(1, self.width()))
+        view_h = float(max(1, self.height()))
         hovered_step: int | None = None
+        hovered_ann: dict[str, Any] | None = None
         completed_ann: dict[str, Any] | None = None
         bus = getattr(self.runtime, "event_bus", None)
 
@@ -419,17 +683,41 @@ class ScreenGuidanceOverlayWidget(QWidget):
             if ann.get("completed"):
                 ann["hovered"] = False
                 continue
-            lx, ly, lw, lh = self.physical_to_logical(ann["x"], ann["y"], ann["width"], ann["height"], dpr=scale)
+            lx, ly, lw, lh = self._annotation_logical_center(
+                ann,
+                view_w=view_w,
+                view_h=view_h,
+                dpr=dpr,
+            )
             t_rect = self._compute_target_rect(ann["kind"], lx, ly, lw, lh, pulse=0.0).adjusted(-8.0, -8.0, 8.0, 8.0)
             inside = t_rect.contains(pt)
             ann["hovered"] = inside
-            if inside:
+            if inside and hovered_ann is None:
                 hovered_step = int(ann["step_number"])
-                if click_edge and completed_ann is None:
-                    ann["completed"] = True
-                    ann["completed_at"] = ts
-                    ann["expires_at"] = min(float(ann["expires_at"]), ts + self._completed_hold_s)
-                    completed_ann = ann
+                hovered_ann = ann
+
+        if complete_on_release:
+            if press_edge:
+                self._pressed_step = hovered_step
+            elif release_edge:
+                if (
+                    self._pressed_step is not None
+                    and hovered_ann is not None
+                    and hovered_step == self._pressed_step
+                ):
+                    completed_ann = hovered_ann
+                self._pressed_step = None
+            elif fast_tap and hovered_ann is not None:
+                completed_ann = hovered_ann
+                self._pressed_step = None
+        else:
+            if (press_edge or fast_tap) and hovered_ann is not None:
+                completed_ann = hovered_ann
+
+        if completed_ann is not None:
+            completed_ann["completed"] = True
+            completed_ann["completed_at"] = ts
+            completed_ann["expires_at"] = min(float(completed_ann["expires_at"]), ts + self._completed_hold_s)
 
         if hovered_step != self._hovered_step:
             self._hovered_step = hovered_step
@@ -488,6 +776,19 @@ class ScreenGuidanceOverlayWidget(QWidget):
                         source_window_title=str(ev.get("source_window_title") or ""),
                         now=now,
                     )
+                elif action == "move":
+                    raw_x = ev.get("x") if ev.get("x") is not None else ev.get("px")
+                    raw_y = ev.get("y") if ev.get("y") is not None else ev.get("py")
+                    if ev.get("step_number") is not None and raw_x is not None and raw_y is not None:
+                        self.move_annotation(ev["step_number"], raw_x, raw_y, now=now)
+                elif action == "resize":
+                    raw_w = ev.get("width") if ev.get("width") is not None else ev.get("w")
+                    raw_h = ev.get("height") if ev.get("height") is not None else ev.get("h")
+                    if ev.get("step_number") is not None and raw_w is not None and raw_h is not None:
+                        self.resize_annotation(ev["step_number"], raw_w, raw_h, now=now)
+                elif action in ("delete", "remove"):
+                    if ev.get("step_number") is not None:
+                        self.delete_annotation(ev["step_number"])
         except queue.Empty:
             pass
         return changed
@@ -515,7 +816,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
             return
         cur_pt = self._poll_physical_cursor_logical()
         if cur_pt is not None:
-            self.update_cursor_interaction(cur_pt[0], cur_pt[1], self._poll_left_button_down())
+            is_down, was_pressed = self._poll_primary_button_state()
+            self.update_cursor_interaction(
+                cur_pt[0],
+                cur_pt[1],
+                is_down,
+                was_pressed=was_pressed,
+                complete_on_release=True,
+            )
         self.prune_expired()
         if self.isVisible() and self._annotations:
             self.update()
@@ -548,7 +856,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 p,
                 self.width(),
                 self.height(),
-                dpr=self._get_dpr(),
+                dpr=None,
                 phase=None,
             )
         finally:
@@ -574,7 +882,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         cur_phase = self._phase if phase is None else phase
         pulse = 0.5 + 0.5 * math.sin(cur_phase)
-        scale = self._get_dpr() if dpr is None else max(1.0, _safe_float(dpr, 1.0))
+        scale = None if dpr is None else max(1.0, _safe_float(dpr, 1.0))
         now = time.monotonic()
         multi_step = len(self._annotations) > 1
 
@@ -607,7 +915,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         view_w: float,
         view_h: float,
-        dpr: float,
+        dpr: float | None,
         pulse: float,
         progress: float,
         multi_step: bool,
@@ -616,15 +924,12 @@ class ScreenGuidanceOverlayWidget(QWidget):
         is_hovered = bool(ann.get("hovered", False))
         is_completed = bool(ann.get("completed", False))
         color = QColor("#10b981") if is_completed else _safe_color(ann.get("color"))
-        lx, ly, lw, lh = self.physical_to_logical(
-            ann["x"],
-            ann["y"],
-            ann["width"],
-            ann["height"],
+        lx, ly, lw, lh = self._annotation_logical_center(
+            ann,
+            view_w=view_w,
+            view_h=view_h,
             dpr=dpr,
         )
-        lx = _clamp(lx, 8.0, max(8.0, view_w - 8.0))
-        ly = _clamp(ly, 8.0, max(8.0, view_h - 8.0))
         seed = int(ann["step_number"]) * 73 + int(round(lx)) * 13 + int(round(ly)) * 29
 
         target_rect = self._compute_target_rect(kind, lx, ly, lw, lh, pulse=pulse)

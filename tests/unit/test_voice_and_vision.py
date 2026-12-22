@@ -400,8 +400,16 @@ def test_capture_empty_exclusions_and_allow_all_apps_permissions(tmp_path: Path)
     assert cap_none.is_window_excluded("KeePass - vault") is True
 
     cap_empty = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
-    assert cap_empty.is_window_excluded("KeePass - vault") is False
+    assert cap_empty.is_window_excluded("KeePass - vault") is True
+    assert cap_empty.is_window_excluded("Incógnito - Google Chrome") is True
     assert cap_empty.is_window_excluded("TradingView - Google Chrome") is False
+
+    cap_opt_out = ScreenCaptureService(
+        excluded_titles=[],
+        camera_enabled=False,
+        enforce_critical_defaults=False,
+    )
+    assert cap_opt_out.is_window_excluded("KeePass - vault") is False
 
     from jarvis.core.state import BoundedEventBus
     from jarvis.security.persistent_permissions import PersistentPermissionManager

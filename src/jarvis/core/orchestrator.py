@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import os
 import subprocess
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Callable
 
 from jarvis.core.contracts import (
+    JarvisError,
     TaskState,
     TaskStatus,
     UserRequest,
@@ -476,6 +479,31 @@ def _format_mission_results(task: TaskState) -> str:
                 steps_n = int(out.get("steps_completed") or 0)
                 summary = str(out.get("summary_es") or f"Automatización visual en {steps_n} pasos.")
                 lines.append(f"Operador visual [{st_op or 'ok'}, {steps_n} pasos]: {summary}")
+        elif (
+            "action_steps" in out
+            and "sources" in out
+            and ("summary_es" in out or "research_context" in out)
+        ):
+            summary_es = str(out.get("summary_es") or "").strip()
+            if summary_es:
+                lines.append(summary_es)
+            action_steps = [
+                str(st).strip()
+                for st in (out.get("action_steps") or [])
+                if str(st).strip()
+            ]
+            if action_steps:
+                lines.append(
+                    "Pasos sugeridos:\n"
+                    + "\n".join(f"{idx}. {st}" for idx, st in enumerate(action_steps[:6], start=1))
+                )
+            src_links = [
+                f"- [{str(s.get('title') or s.get('url')).strip()}]({str(s.get('url')).strip()})"
+                for s in (out.get("sources") or [])[:4]
+                if isinstance(s, dict) and str(s.get("url") or "").strip()
+            ]
+            if src_links:
+                lines.append("Fuentes:\n" + "\n".join(src_links))
         elif "results" in out and "query" in out and isinstance(out.get("results"), list):
             top = (out.get("results") or [{}])[0] if out.get("results") else {}
             lines.append(
@@ -776,6 +804,141 @@ class MissionOrchestrator:
                 repair_note = str(rep.get("acknowledgment_prefix") or "").strip()
         return effective_goal, repair_note, None, ledger
 
+    def _resolve_visual_sessions_dirs(self) -> list[Path]:
+        candidates: list[Path] = []
+        db_path = getattr(self.store, "db_path", None) if self.store is not None else None
+        if db_path is not None:
+            base = Path(db_path).resolve().parent
+            candidates.append(base / "workspace" / "visual_sessions")
+            candidates.append(base / "data" / "workspace" / "visual_sessions")
+        skills_dir = getattr(self.hermes, "skills_dir", None) if self.hermes is not None else None
+        if skills_dir is not None:
+            candidates.append(Path(skills_dir).resolve().parent / "visual_sessions")
+        if not candidates:
+            candidates.append(Path("data") / "workspace" / "visual_sessions")
+        seen: set[str] = set()
+        unique: list[Path] = []
+        for p in candidates:
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(p)
+        return unique
+
+    def _collect_paused_visual_session_summary(self) -> dict[str, Any] | None:
+        paused_statuses = {
+            "awaiting_user_input",
+            "yielded_to_user",
+            "in_progress",
+            "paused",
+            "interrupted",
+            "stuck",
+        }
+        finished_statuses = {"completed", "succeeded", "done", "cancelled", "stopped_by_user"}
+        entries: list[dict[str, Any]] = []
+        for vs_dir in self._resolve_visual_sessions_dirs():
+            if not vs_dir.is_dir():
+                continue
+            idx_path = vs_dir / "sessions_index.json"
+            latest_path = vs_dir / "latest_session.json"
+            by_id: dict[str, dict[str, Any]] = {}
+            order: list[str] = []
+            if idx_path.is_file():
+                try:
+                    raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                    raw_list = (
+                        raw_idx
+                        if isinstance(raw_idx, list)
+                        else (
+                            raw_idx.get("sessions")
+                            or raw_idx.get("items")
+                            or []
+                            if isinstance(raw_idx, dict)
+                            else []
+                        )
+                    )
+                    for item in raw_list:
+                        if not isinstance(item, dict):
+                            continue
+                        sid = str(item.get("session_id") or f"idx_{len(order)}")
+                        by_id[sid] = dict(item)
+                        if sid not in order:
+                            order.append(sid)
+                except Exception:
+                    pass
+            if latest_path.is_file():
+                try:
+                    raw_latest = json.loads(latest_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_latest, dict):
+                        sid = str(raw_latest.get("session_id") or "latest")
+                        merged = dict(by_id.get(sid) or {})
+                        merged.update(raw_latest)
+                        by_id[sid] = merged
+                        if sid in order:
+                            order.remove(sid)
+                        order.insert(0, sid)
+                except Exception:
+                    pass
+            for sid in order:
+                entries.append(by_id[sid])
+            if entries:
+                break
+
+        for s in entries:
+            st = str(s.get("status") or "").strip().lower()
+            can_resume = bool(s.get("can_resume", False))
+            if st in paused_statuses or (can_resume and st not in finished_statuses):
+                filled = s.get("filled_fields")
+                return {
+                    "session_id": str(s.get("session_id") or ""),
+                    "goal": str(s.get("goal") or "")[:120],
+                    "status": st or "paused",
+                    "blocker_type": str(s.get("blocker_type") or ""),
+                    "steps_completed": int(s.get("steps_completed") or 0),
+                    "can_resume": can_resume,
+                    "filled_fields": filled if isinstance(filled, (dict, list)) else None,
+                    "summary_es": str(s.get("summary_es") or s.get("user_action_prompt") or "")[:180],
+                    "updated_at": str(s.get("updated_at") or s.get("saved_at") or ""),
+                }
+        return None
+
+    def _collect_unfinished_missions_summary(self, *, exclude_task_id: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        by_id: dict[str, TaskState] = {}
+        if self.store is not None:
+            try:
+                for t in self.store.load_tasks(limit=40):
+                    by_id[t.task_id] = t
+            except Exception:
+                pass
+        for tid, t in self.session.tasks.items():
+            by_id[tid] = t
+
+        unfinished: list[TaskState] = [
+            t
+            for tid, t in by_id.items()
+            if tid != exclude_task_id
+            and t.status in (TaskStatus.INTERRUPTED, TaskStatus.AWAITING_APPROVAL)
+        ]
+        unfinished.sort(key=lambda t: t.updated_at, reverse=True)
+
+        summary: list[dict[str, Any]] = []
+        for t in unfinished[:limit]:
+            all_steps = list(t.plan.steps) if t.plan is not None else []
+            completed_set = set(t.completed_steps or [])
+            pending_steps = [s.title or s.step_id for s in all_steps if s.step_id not in completed_set]
+            summary.append(
+                {
+                    "task_id": t.task_id,
+                    "goal": t.goal[:120],
+                    "status": t.status.value,
+                    "completed_steps": len(completed_set),
+                    "total_steps": len(all_steps),
+                    "pending_steps": pending_steps[:4],
+                    "updated_at": t.updated_at.isoformat(),
+                }
+            )
+        return summary
+
     def _collect_planning_context(self, req: UserRequest, task: TaskState) -> tuple[Any, dict[str, Any]]:
         facts = self.perceive_world()
         intent = self.planner.classify_intent(task.goal)
@@ -784,6 +947,8 @@ class MissionOrchestrator:
         user_profile = self.hermes.profile.compact_summary(max_items=6) if self.hermes is not None else []
         recent_conv = self.store.format_recent_dialogue_context(limit=10) if self.store is not None else ""
         wm_hints = self.world_model.compact_prompt_summary(limit=5) if self.world_model is not None else []
+        unfinished_missions = self._collect_unfinished_missions_summary(exclude_task_id=task.task_id, limit=5)
+        paused_visual_session = self._collect_paused_visual_session_summary()
         ctx = {
             "mode": req.mode.value,
             "facts": facts,
@@ -792,6 +957,8 @@ class MissionOrchestrator:
             "hermes_skills_index": hermes_skills,
             "user_profile": user_profile,
             "recent_conversation": recent_conv,
+            "unfinished_missions": unfinished_missions,
+            "paused_visual_session": paused_visual_session,
         }
         return intent, ctx
 
@@ -806,6 +973,20 @@ class MissionOrchestrator:
         wm_hints = list(plan_ctx.get("world_model") or [])
         recent_conv = str(plan_ctx.get("recent_conversation") or "")
         wm_ctx = ("\nPRINCIPIOS CAUSALES:\n- " + "\n- ".join(wm_hints)) if wm_hints else ""
+        pending_lines: list[str] = []
+        for um in list(plan_ctx.get("unfinished_missions") or [])[:3]:
+            if isinstance(um, dict):
+                pending_lines.append(
+                    f"- Misión {um.get('task_id')} [{um.get('status')}]: {um.get('goal')} "
+                    f"({um.get('completed_steps', 0)}/{um.get('total_steps', 0)} pasos)"
+                )
+        pvs = plan_ctx.get("paused_visual_session")
+        if isinstance(pvs, dict) and pvs.get("goal"):
+            pending_lines.append(
+                f"- Sesión visual pausada [{pvs.get('status')}]: {pvs.get('goal')} "
+                f"({pvs.get('steps_completed', 0)} pasos completados)"
+            )
+        pending_ctx = ("\nTAREAS PENDIENTES:\n" + "\n".join(pending_lines)) if pending_lines else ""
         web_ctx = ""
         use_google_search = False
         if (
@@ -829,8 +1010,8 @@ class MissionOrchestrator:
                 pass
 
         conv_prompt = (
-            f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}{web_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
-            if (recent_conv or wm_ctx or web_ctx)
+            f"HISTORIAL RECIENTE:\n{recent_conv}{wm_ctx}{pending_ctx}{web_ctx}\n\nMENSAJE ACTUAL DEL USUARIO: {req.text}"
+            if (recent_conv or wm_ctx or pending_ctx or web_ctx)
             else req.text
         )
         reply = self.router.route_and_generate(
@@ -879,6 +1060,25 @@ class MissionOrchestrator:
     def _compute_step_retry_backoff(retry_index: int) -> float:
         return min(0.25, 0.03 * (2 ** max(0, int(retry_index) - 1)))
 
+    @staticmethod
+    def _resolve_step_arguments(step: Any, task: TaskState) -> dict[str, Any]:
+        """Builds an execution copy of `step.arguments`, wiring `research_context` from completed dependencies."""
+        args = dict(step.arguments or {})
+        if step.tool_name == "operate_screen_and_web" and not str(args.get("research_context") or "").strip():
+            for dep_id in step.depends_on or []:
+                dep_entry = task.step_results.get(dep_id)
+                if not isinstance(dep_entry, dict):
+                    continue
+                if dep_entry.get("ok") is False:
+                    continue
+                dep_out = dep_entry.get("output") if isinstance(dep_entry.get("output"), dict) else dep_entry
+                if isinstance(dep_out, dict):
+                    rc = dep_out.get("research_context")
+                    if isinstance(rc, str) and rc.strip():
+                        args["research_context"] = rc
+                        break
+        return args
+
     def _execute_step_with_retry(
         self,
         step: Any,
@@ -889,12 +1089,13 @@ class MissionOrchestrator:
         retry_state: dict[str, int],
         retry_lock: threading.Lock,
     ) -> tuple[Any, Any, Any]:
+        effective_args = self._resolve_step_arguments(step, task)
         res, pause_status, apr_req = self.executor.execute_step(
             task_id=task.task_id,
             step_id=step.step_id,
             correlation_id=task.correlation_id,
             tool_name=step.tool_name,
-            arguments=step.arguments,
+            arguments=effective_args,
             mode=req.mode,
             approval_id=cur_approval,
             resource_key=step.resource_key,
@@ -924,10 +1125,11 @@ class MissionOrchestrator:
                 step_id=step.step_id,
                 correlation_id=task.correlation_id,
                 tool_name=step.tool_name,
-                arguments=step.arguments,
+                arguments=effective_args,
                 mode=req.mode,
                 approval_id=cur_approval,
                 resource_key=step.resource_key,
+                idempotency_key=step.idempotency_key,
                 cancel_token=tok,
             )
         return res, pause_status, apr_req
@@ -1008,7 +1210,8 @@ class MissionOrchestrator:
             task.evidence.append(summarize_step_evidence(s.step_id, res))
             if res.ok:
                 s.status = TaskStatus.SUCCEEDED
-                task.completed_steps.append(s.step_id)
+                if s.step_id not in task.completed_steps:
+                    task.completed_steps.append(s.step_id)
                 if ledger is not None and s.step_id in ledger_ids:
                     done_targ = str(res.output.get("app") or "") if isinstance(res.output, dict) else ""
                     ledger.mark_status(ledger_ids[s.step_id], "completed", target=done_targ or None)
@@ -1041,6 +1244,9 @@ class MissionOrchestrator:
                 self._release_token(task.task_id)
                 self._record_latency("orchestrator.mission", started_at)
                 return task
+
+        # Checkpoint every completed wave so completed_steps & step_results survive crashes
+        self._persist(task)
         return None
 
     def _finalize_mission_success(
@@ -1109,12 +1315,17 @@ class MissionOrchestrator:
                 self._record_latency("orchestrator.mission", started_at)
                 return task
 
+            no_tool_progressed = False
             for s in ready:
                 if not s.tool_name:
                     s.status = TaskStatus.SUCCEEDED
-                    task.completed_steps.append(s.step_id)
+                    if s.step_id not in task.completed_steps:
+                        task.completed_steps.append(s.step_id)
+                    no_tool_progressed = True
             runnable = [s for s in ready if s.tool_name]
             if not runnable:
+                if no_tool_progressed:
+                    self._persist(task)
                 continue
 
             wave, outcomes, approval_id = self._execute_ready_wave(
@@ -1227,6 +1438,78 @@ class MissionOrchestrator:
             mode=task.mode,
         )
         return self.run_mission(req, approval_id=approval_id, existing_task=task)
+
+    def resume_interrupted_task(self, task_id: str, *, confirm_non_idempotent: bool = False) -> TaskState:
+        """
+        Resumes an INTERRUPTED (or paused) task from its last persisted wave checkpoint.
+        Blocks resumption if any pending step has `idempotent=False` unless `confirm_non_idempotent=True`.
+        Skips all already-completed steps (`1..K-1`) and executes only pending steps (`K..N`).
+        """
+        task = self.session.tasks.get(task_id)
+        if task is None and self.store is not None:
+            try:
+                for saved in self.store.load_tasks(limit=200):
+                    if saved.task_id == task_id:
+                        task = saved
+                        self.session.tasks[task_id] = task
+                        break
+            except Exception:
+                task = None
+        if task is None:
+            raise KeyError(f"No se encontró la tarea '{task_id}' para reanudar.")
+
+        if task.status == TaskStatus.SUCCEEDED:
+            return task
+        if task.status == TaskStatus.AWAITING_APPROVAL:
+            return task
+        if task.status not in (
+            TaskStatus.INTERRUPTED,
+            TaskStatus.QUEUED,
+            TaskStatus.PLANNING,
+            TaskStatus.RUNNING,
+            TaskStatus.VERIFYING,
+        ):
+            return task
+
+        completed_set = set(task.completed_steps or [])
+        all_steps = list(task.plan.steps) if task.plan is not None else []
+        pending_steps = [s for s in all_steps if s.step_id not in completed_set]
+        pending_non_idem = [s for s in pending_steps if not s.idempotent]
+
+        if pending_non_idem and not confirm_non_idempotent:
+            step_labels = ", ".join(
+                f"{s.step_id} ({s.title or s.tool_name or 'paso'})" for s in pending_non_idem
+            )
+            task.status = TaskStatus.INTERRUPTED
+            task.error = JarvisError(
+                code="CONFIRM_NON_IDEMPOTENT_REQUIRED",
+                message=(
+                    "Reanudación bloqueada: se requiere confirmación explícita para pasos no idempotentes pendientes: "
+                    f"{step_labels}."
+                ),
+                recoverable=True,
+                context={"pending_non_idempotent_steps": [s.step_id for s in pending_non_idem]},
+            )
+            task.response_text = (
+                "Reanudación bloqueada: los siguientes pasos pendientes no son idempotentes y requieren confirmación "
+                f"explícita (`confirm_non_idempotent=True`): {step_labels}."
+            )
+            self._persist(task)
+            return task
+
+        if task.error is not None and task.error.code == "CONFIRM_NON_IDEMPOTENT_REQUIRED":
+            task.error = None
+        self._release_token(task.task_id)
+
+        req = UserRequest(
+            request_id=task.task_id,
+            correlation_id=task.correlation_id,
+            source=task.source,
+            scope=task.scope,
+            text=task.goal,
+            mode=task.mode,
+        )
+        return self.run_mission(req, existing_task=task)
 
     def startup_reconcile(self, saved_tasks: list[TaskState]) -> list[dict[str, Any]]:
         for t in saved_tasks:

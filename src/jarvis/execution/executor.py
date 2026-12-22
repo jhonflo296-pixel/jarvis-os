@@ -23,6 +23,62 @@ from jarvis.security.policy import DeterministicPolicyEngine
 from jarvis.security.sandbox import PromptInjectionGuard
 from jarvis.tools.registry import InMemoryToolRegistry
 
+_UNTRUSTED_VISUAL_RESEARCH_TOOLS = frozenset(
+    {
+        "research_and_prepare_solution",
+        "operate_screen_and_web",
+        "find_on_screen",
+        "interact_with_screen",
+        "observe_screen",
+        "capture_screen",
+        "read_screen_ocr",
+        "analyze_screen",
+        "web_search",
+        "analyze_web_page",
+        "synthesize_scientific_research",
+        "autonomous_web_self_learn",
+    }
+)
+
+_UNTRUSTED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
+    "content",
+    "text",
+    "ocr_text",
+    "matched_text",
+    "window_title",
+    "summary_es",
+    "research_context",
+)
+
+
+def _extract_untrusted_text_fields(raw_out: dict[str, Any]) -> list[tuple[str, str]]:
+    """Collects top-level and nested untrusted text fields from tool output for prompt-injection scanning."""
+    fields: list[tuple[str, str]] = []
+    for key in _UNTRUSTED_TOP_LEVEL_FIELDS:
+        val = raw_out.get(key)
+        if isinstance(val, str) and val.strip():
+            fields.append((key, val))
+
+    capture_meta = raw_out.get("capture_meta")
+    if isinstance(capture_meta, dict):
+        for subkey in ("ocr_text", "window_title", "text"):
+            subval = capture_meta.get(subkey)
+            if isinstance(subval, str) and subval.strip():
+                fields.append((f"capture_meta.{subkey}", subval))
+
+    for list_key in ("matches", "results", "sources"):
+        items = raw_out.get(list_key)
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items[:10]):
+            if not isinstance(item, dict):
+                continue
+            for item_key in ("matched_text", "ocr_text", "text", "snippet", "title"):
+                ival = item.get(item_key)
+                if isinstance(ival, str) and ival.strip():
+                    fields.append((f"{list_key}[{idx}].{item_key}", ival))
+    return fields
+
 
 class SafeToolExecutor:
     """
@@ -183,12 +239,26 @@ class SafeToolExecutor:
         dur = round((time.perf_counter() - t0) * 1000.0, 2)
         self.metrics.record_latency(f"tool.{tool_name}", dur)
 
-        # Prompt-injection guard on untrusted outputs
-        untrusted = reg.untrusted_output
+        # Prompt-injection guard on untrusted outputs (top-level + OCR/visual/research + nested capture_meta)
+        untrusted = bool(
+            reg.untrusted_output
+            or getattr(reg.spec, "untrusted_output", False)
+            or tool_name in _UNTRUSTED_VISUAL_RESEARCH_TOOLS
+        )
         if untrusted and isinstance(raw_out, dict):
-            txt_blob = str(raw_out.get("content") or raw_out.get("text") or "")
-            hits = PromptInjectionGuard.detect(txt_blob)
-            if hits:
+            scanned_fields = _extract_untrusted_text_fields(raw_out)
+            all_hits: list[str] = []
+            matched_fields: list[str] = []
+            flagged_blobs: list[str] = []
+            for field_name, text_val in scanned_fields:
+                field_hits = PromptInjectionGuard.detect(text_val)
+                if field_hits:
+                    matched_fields.append(field_name)
+                    flagged_blobs.append(text_val)
+                    for h in field_hits:
+                        if h not in all_hits:
+                            all_hits.append(h)
+            if all_hits:
                 self.audit.record(
                     AuditEvent(
                         correlation_id=correlation_id,
@@ -197,11 +267,23 @@ class SafeToolExecutor:
                         action="prompt_injection_detected",
                         risk_level=RiskLevel.R2,
                         decision="isolated",
-                        details={"tool": tool_name, "patterns_matched": len(hits)},
+                        details={
+                            "tool": tool_name,
+                            "patterns_matched": len(all_hits),
+                            "fields": matched_fields,
+                        },
                     )
                 )
                 raw_out["injection_warning"] = True
-                raw_out["wrapped_content"] = PromptInjectionGuard.wrap_untrusted(tool_name, txt_blob)
+                raw_out["injection_detected"] = True
+                raw_out["injection_fields"] = matched_fields
+                primary_blob = str(raw_out.get("content") or raw_out.get("text") or "")
+                wrap_source_blob = (
+                    primary_blob
+                    if primary_blob and PromptInjectionGuard.detect(primary_blob)
+                    else "\n".join(flagged_blobs)
+                )
+                raw_out["wrapped_content"] = PromptInjectionGuard.wrap_untrusted(tool_name, wrap_source_blob)
 
         verification = verify_tool_execution(reg, arguments, raw_out)
         ok_flag = bool(verification.verified) if reg.verifier is not None else True

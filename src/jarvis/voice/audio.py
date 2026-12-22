@@ -253,6 +253,8 @@ class VoiceSubsystem:
         skydive_minimal_icon: bool = True,
         skydive_guide_color: str = "#38bdf8",
         skydive_bar_theme: str = "light",
+        skydive_hotkey: str = "ctrl+space",
+        skydive_custom_instructions: str = "",
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
@@ -265,6 +267,8 @@ class VoiceSubsystem:
         self.skydive_minimal_icon: bool = bool(skydive_minimal_icon)
         self.skydive_guide_color: str = self._normalize_skydive_guide_color(skydive_guide_color)
         self.skydive_bar_theme: str = self._normalize_skydive_bar_theme(skydive_bar_theme)
+        self.skydive_hotkey: str = self._normalize_skydive_hotkey(skydive_hotkey)
+        self.skydive_custom_instructions: str = self._normalize_skydive_custom_instructions(skydive_custom_instructions)
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -307,6 +311,14 @@ class VoiceSubsystem:
                     if saved.get("skydive_bar_theme"):
                         self.skydive_bar_theme = self._normalize_skydive_bar_theme(
                             str(saved["skydive_bar_theme"])
+                        )
+                    if saved.get("skydive_hotkey"):
+                        self.skydive_hotkey = self._normalize_skydive_hotkey(
+                            str(saved["skydive_hotkey"])
+                        )
+                    if isinstance(saved.get("skydive_custom_instructions"), str):
+                        self.skydive_custom_instructions = self._normalize_skydive_custom_instructions(
+                            saved["skydive_custom_instructions"]
                         )
             except Exception:
                 pass
@@ -362,6 +374,8 @@ class VoiceSubsystem:
                         "skydive_minimal_icon": self.skydive_minimal_icon,
                         "skydive_guide_color": self.skydive_guide_color,
                         "skydive_bar_theme": self.skydive_bar_theme,
+                        "skydive_hotkey": self.skydive_hotkey,
+                        "skydive_custom_instructions": self.skydive_custom_instructions,
                     },
                 )
             except Exception:
@@ -565,6 +579,39 @@ class VoiceSubsystem:
     def _normalize_skydive_bar_theme(raw: str) -> str:
         return "dark" if str(raw or "").strip().lower() in ("dark", "oscuro") else "light"
 
+    @staticmethod
+    def _normalize_skydive_hotkey(raw: str) -> str:
+        cleaned = "+".join(p.strip().lower() for p in str(raw or "").split("+") if p.strip())
+        if cleaned in ("ctrl+space", "alt+space", "ctrl+shift+space"):
+            return cleaned
+        return "ctrl+space"
+
+    @staticmethod
+    def _normalize_skydive_custom_instructions(raw: str) -> str:
+        return str(raw or "").strip()[:600]
+
+    def set_skydive_hotkey(self, combo: str, *, event_bus: Any = None) -> str:
+        """Persists Skydive global summon hotkey combo and notifies the floating HUD."""
+        self.skydive_hotkey = self._normalize_skydive_hotkey(combo)
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "hotkey", "hotkey": self.skydive_hotkey, "combo": self.skydive_hotkey},
+            )
+        return self.skydive_hotkey
+
+    def set_skydive_custom_instructions(self, text: str, *, event_bus: Any = None) -> str:
+        """Persists custom user Skydive instructions (max 600 chars) into voice_preferences.json."""
+        self.skydive_custom_instructions = self._normalize_skydive_custom_instructions(text)
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "custom_instructions", "text": self.skydive_custom_instructions},
+            )
+        return self.skydive_custom_instructions
+
     def set_skydive_guide_color(self, color: str, *, event_bus: Any = None) -> str:
         """Persists Skydive overlay accent color and notifies active UI."""
         self.skydive_guide_color = self._normalize_skydive_guide_color(color)
@@ -622,6 +669,22 @@ class VoiceSubsystem:
     def set_muted(self, muted: bool) -> None:
         self.gate.muted = bool(muted)
 
+    def set_mic_muted(self, muted: bool) -> bool:
+        """Independently mutes/unmutes microphone capture without altering speaker playback."""
+        self.gate.mic_muted = bool(muted)
+        return self.gate.mic_muted
+
+    def set_speaker_muted(self, muted: bool) -> bool:
+        """Independently mutes/unmutes loudspeaker TTS output without altering microphone capture."""
+        target = bool(muted)
+        self.gate.speaker_muted = target
+        if target:
+            self.gate.is_speaking = False
+            self.gate.last_tts_ts = 0.0
+            self.gate.output_level = 0.0
+            self.cognitive_state.update(speaking=False)
+        return self.gate.speaker_muted
+
     def set_listen_mode(self, mode: str) -> str:
         norm = str(mode or "").strip().lower()
         if norm in ("continuous", "wakeword", "push_to_talk"):
@@ -666,6 +729,8 @@ class VoiceSubsystem:
             "async_performance": self.async_profiler.snapshot(),
             "vad_telemetry": self.gate.telemetry(),
             "muted": self.gate.muted,
+            "mic_muted": self.gate.mic_muted,
+            "speaker_muted": self.gate.speaker_muted,
             "is_speaking": self.gate.is_speaking,
             "stt_installed": self.stt.is_available(),
             "tts_installed": self.tts.is_available(),
@@ -676,6 +741,8 @@ class VoiceSubsystem:
             "skydive_minimal_icon": self.skydive_minimal_icon,
             "skydive_guide_color": self.skydive_guide_color,
             "skydive_bar_theme": self.skydive_bar_theme,
+            "skydive_hotkey": self.skydive_hotkey,
+            "skydive_custom_instructions": self.skydive_custom_instructions,
             "mode": (
                 "skydive_silent"
                 if self.skydive_silent_mode

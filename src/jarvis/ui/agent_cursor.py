@@ -168,11 +168,44 @@ class JarvisAgentCursorWidget(QWidget):
             if self.isVisible():
                 self.update()
 
-    def _sync_window_pos(self) -> None:
+    @staticmethod
+    def _valid_dpr(raw: Any) -> float:
+        try:
+            dpr = float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+        return dpr if math.isfinite(dpr) and dpr >= 1.0 else 1.0
+
+    def _dpr_for_point(self, x: float, y: float) -> float:
+        screens = QGuiApplication.screens() if hasattr(QGuiApplication, "screens") else []
+        if len(screens) <= 1:
+            screen = QGuiApplication.primaryScreen()
+            return self._valid_dpr(screen.devicePixelRatio() if screen is not None else 1.0)
+        for scr in screens:
+            if scr is None:
+                continue
+            geo = scr.geometry() if hasattr(scr, "geometry") else None
+            if geo is None or not geo.isValid():
+                continue
+            dpr = self._valid_dpr(scr.devicePixelRatio() if hasattr(scr, "devicePixelRatio") else 1.0)
+            x0, y0 = float(geo.left()) * dpr, float(geo.top()) * dpr
+            x1, y1 = x0 + float(geo.width()) * dpr, y0 + float(geo.height()) * dpr
+            if x0 <= x < x1 and y0 <= y < y1:
+                return dpr
+        for scr in screens:
+            if scr is None:
+                continue
+            geo = scr.geometry() if hasattr(scr, "geometry") else None
+            if geo is None or not geo.isValid():
+                continue
+            x0, y0 = float(geo.left()), float(geo.top())
+            if x0 <= x < x0 + float(geo.width()) and y0 <= y < y0 + float(geo.height()):
+                return self._valid_dpr(scr.devicePixelRatio() if hasattr(scr, "devicePixelRatio") else 1.0)
         screen = QGuiApplication.primaryScreen()
-        dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
-        if not math.isfinite(dpr) or dpr < 1.0:
-            dpr = 1.0
+        return self._valid_dpr(screen.devicePixelRatio() if screen is not None else 1.0)
+
+    def _sync_window_pos(self) -> None:
+        dpr = self._dpr_for_point(self._cur_x, self._cur_y)
         lx = self._cur_x / dpr
         ly = self._cur_y / dpr
         self.move(int(round(lx - self.HOTSPOT_X)), int(round(ly - self.HOTSPOT_Y)))

@@ -17,6 +17,19 @@ except Exception:
     mss = None
 
 
+CRITICAL_EXCLUDED_WINDOW_TITLES: tuple[str, ...] = (
+    "keepass",
+    "1password",
+    "bitwarden",
+    "windows security",
+    "credentialuibroker",
+    "incógnito",
+    "incognito",
+    "inprivate",
+    "private browsing",
+)
+
+
 def enable_dpi_awareness() -> None:
     if os.name != "nt":
         return
@@ -56,6 +69,120 @@ def _open_sct():
     return factory()
 
 
+def crop_jpeg_region(
+    jpeg_bytes: bytes,
+    x_norm: float,
+    y_norm: float,
+    w_norm: float,
+    h_norm: float,
+    *,
+    max_dim: int = 1280,
+    quality: int = 88,
+) -> dict[str, Any]:
+    """Produces a crisp native-resolution ROI crop from JPEG bytes using normalized 0..1000 coords."""
+    if not jpeg_bytes:
+        return {"ok": False, "reason": "Imagen JPEG vacía."}
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as src:
+            img = src.convert("RGB")
+        img_w, img_h = img.size
+        if img_w <= 0 or img_h <= 0:
+            return {"ok": False, "reason": "Dimensiones de imagen inválidas."}
+
+        xn = max(0.0, min(1000.0, float(x_norm)))
+        yn = max(0.0, min(1000.0, float(y_norm)))
+        wn = max(1.0, min(1000.0, float(w_norm)))
+        hn = max(1.0, min(1000.0, float(h_norm)))
+
+        x0 = max(0, min(img_w - 1, int(round((xn / 1000.0) * img_w))))
+        y0 = max(0, min(img_h - 1, int(round((yn / 1000.0) * img_h))))
+        cw = max(1, int(round((wn / 1000.0) * img_w)))
+        ch = max(1, int(round((hn / 1000.0) * img_h)))
+        x1 = max(x0 + 1, min(img_w, x0 + cw))
+        y1 = max(y0 + 1, min(img_h, y0 + ch))
+        crop_w = x1 - x0
+        crop_h = y1 - y0
+
+        cropped = img.crop((x0, y0, x1, y1))
+        safe_max = int(max_dim or 0)
+        if safe_max > 0 and max(cropped.width, cropped.height) > safe_max:
+            cropped.thumbnail((safe_max, safe_max), Image.Resampling.LANCZOS)
+
+        safe_q = max(10, min(95, int(quality or 88)))
+        out_buf = io.BytesIO()
+        cropped.save(out_buf, format="JPEG", quality=safe_q, subsampling=0)
+        return {
+            "ok": True,
+            "jpeg_bytes": out_buf.getvalue(),
+            "width": cropped.width,
+            "height": cropped.height,
+            "source_width": img_w,
+            "source_height": img_h,
+            "crop_x": x0,
+            "crop_y": y0,
+            "crop_w": crop_w,
+            "crop_h": crop_h,
+            "x_norm": round((x0 / img_w) * 1000.0, 2),
+            "y_norm": round((y0 / img_h) * 1000.0, 2),
+            "w_norm": round((crop_w / img_w) * 1000.0, 2),
+            "h_norm": round((crop_h / img_h) * 1000.0, 2),
+        }
+    except Exception as exc:
+        return {"ok": False, "reason": f"Error al recortar ROI: {type(exc).__name__}"}
+
+
+def mask_sensitive_rects_in_jpeg(
+    jpeg_bytes: bytes,
+    rects_norm: list[dict[str, Any]],
+    *,
+    quality: int = 80,
+) -> bytes:
+    """Draws solid dark privacy masks over normalized 0..1000 rects `{x_norm, y_norm, w_norm, h_norm}`."""
+    if not jpeg_bytes or not rects_norm:
+        return jpeg_bytes
+    try:
+        from PIL import Image, ImageDraw
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as src:
+            img = src.convert("RGB")
+        img_w, img_h = img.size
+        if img_w <= 0 or img_h <= 0:
+            return jpeg_bytes
+
+        draw = ImageDraw.Draw(img)
+        masked_any = False
+        for rect in rects_norm:
+            if not isinstance(rect, dict):
+                continue
+            try:
+                xn = max(0.0, min(1000.0, float(rect.get("x_norm", 0.0))))
+                yn = max(0.0, min(1000.0, float(rect.get("y_norm", 0.0))))
+                wn = float(rect.get("w_norm", 0.0))
+                hn = float(rect.get("h_norm", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if wn <= 0.0 or hn <= 0.0:
+                continue
+            x0 = max(0, min(img_w - 1, int(round((xn / 1000.0) * img_w))))
+            y0 = max(0, min(img_h - 1, int(round((yn / 1000.0) * img_h))))
+            x1 = max(x0 + 1, min(img_w, int(round(((xn + wn) / 1000.0) * img_w))))
+            y1 = max(y0 + 1, min(img_h, int(round(((yn + hn) / 1000.0) * img_h))))
+            draw.rectangle([x0, y0, max(x0, x1 - 1), max(y0, y1 - 1)], fill=(12, 14, 18))
+            masked_any = True
+
+        if not masked_any:
+            return jpeg_bytes
+
+        safe_q = max(10, min(95, int(quality or 80)))
+        out_buf = io.BytesIO()
+        img.save(out_buf, format="JPEG", quality=safe_q)
+        return out_buf.getvalue()
+    except Exception:
+        return jpeg_bytes
+
+
 class ScreenCaptureService:
     """
     Privacy-gated DPI-aware multi-monitor desktop capture + frame change detection + Windows OCR.
@@ -68,14 +195,25 @@ class ScreenCaptureService:
         excluded_titles: list[str] | None = None,
         screen_enabled: bool = True,
         camera_enabled: bool = False,
+        enforce_critical_defaults: bool = True,
     ) -> None:
         enable_dpi_awareness()
-        raw_excluded = (
-            ["KeePass", "1Password", "Bitwarden", "Windows Security", "CredentialUIBroker"]
-            if excluded_titles is None
-            else excluded_titles
-        )
-        self.excluded_titles = [t.lower() for t in raw_excluded]
+        merged: list[str] = []
+        seen: set[str] = set()
+        if enforce_critical_defaults or excluded_titles is None:
+            for item in CRITICAL_EXCLUDED_WINDOW_TITLES:
+                low = str(item or "").strip().lower()
+                if low and low not in seen:
+                    seen.add(low)
+                    merged.append(low)
+        if excluded_titles is not None:
+            for item in excluded_titles:
+                low = str(item or "").strip().lower()
+                if low and low not in seen:
+                    seen.add(low)
+                    merged.append(low)
+        self.excluded_titles = merged
+        self.enforce_critical_defaults = bool(enforce_critical_defaults)
         self.screen_enabled = screen_enabled
         self.camera_enabled = camera_enabled
         self._last_thumb: np.ndarray | None = None
@@ -95,7 +233,15 @@ class ScreenCaptureService:
                         "top": m.get("top", 0),
                         "width": m.get("width", 0),
                         "height": m.get("height", 0),
-                        "is_primary": bool(m.get("is_primary", idx == 1)),
+                        "is_primary": bool(
+                            m["is_primary"]
+                            if "is_primary" in m
+                            else (
+                                idx >= 1
+                                and int(m.get("left", 0) or 0) == 0
+                                and int(m.get("top", 0) or 0) == 0
+                            )
+                        ),
                     }
                     for idx, m in enumerate(sct.monitors)
                 ]
@@ -105,6 +251,40 @@ class ScreenCaptureService:
     def is_window_excluded(self, title: str) -> bool:
         low = (title or "").lower()
         return any(ex in low for ex in self.excluded_titles)
+
+    def _any_visible_excluded_window(self) -> str | None:
+        """Returns the title of any visible (non-minimized) excluded window via EnumWindows on Windows."""
+        if os.name != "nt" or not self.excluded_titles:
+            return None
+        try:
+            u = ctypes.windll.user32
+            is_iconic_fn = getattr(u, "IsIconic", None)
+            matched: list[str] = []
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _cb(hwnd: int, _lp: int) -> bool:
+                try:
+                    if not u.IsWindowVisible(hwnd):
+                        return True
+                    if callable(is_iconic_fn) and is_iconic_fn(hwnd):
+                        return True
+                    ln = u.GetWindowTextLengthW(hwnd)
+                    if ln <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    u.GetWindowTextW(hwnd, buf, ln + 1)
+                    title = buf.value.strip()
+                    if title and self.is_window_excluded(title):
+                        matched.append(title)
+                        return False
+                except Exception:
+                    return True
+                return True
+
+            u.EnumWindows(_cb, 0)
+            return matched[0] if matched else None
+        except Exception:
+            return None
 
     def _compute_change_ratio(self, img: Any) -> tuple[bool, float]:
         gray_full = img.convert("L")
@@ -153,6 +333,15 @@ class ScreenCaptureService:
                 "blocked": True,
                 "reason": f"Ventana excluida por seguridad crítica: '{title}'",
             }
+        if window_title_override is None:
+            visible_excluded = self._any_visible_excluded_window()
+            if visible_excluded:
+                self.last_capture_ok = False
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": f"Ventana excluida visible en pantalla por seguridad crítica: '{visible_excluded}'",
+                }
 
         if mss is None:
             self.last_capture_ok = False
@@ -194,6 +383,10 @@ class ScreenCaptureService:
                 "blocked": False,
                 "monitor_index": idx,
                 "monitors_count": monitors_count,
+                "monitor_left": int(mon.get("left", 0) or 0),
+                "monitor_top": int(mon.get("top", 0) or 0),
+                "monitor_width": int(mon.get("width", raw.width) or raw.width),
+                "monitor_height": int(mon.get("height", raw.height) or raw.height),
                 "window_title": title,
                 "width": raw.width,
                 "height": raw.height,
@@ -225,6 +418,15 @@ class ScreenCaptureService:
         if self.is_window_excluded(title):
             self.last_capture_ok = False
             return {"ok": False, "blocked": True, "reason": f"Ventana excluida por seguridad: '{title}'"}
+        if window_title_override is None:
+            visible_excluded = self._any_visible_excluded_window()
+            if visible_excluded:
+                self.last_capture_ok = False
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": f"Ventana excluida visible en pantalla por seguridad: '{visible_excluded}'",
+                }
 
         if mss is None:
             self.last_capture_ok = False
@@ -261,6 +463,10 @@ class ScreenCaptureService:
                 "ok": True,
                 "blocked": False,
                 "monitor_index": idx,
+                "monitor_left": int(mon.get("left", 0) or 0),
+                "monitor_top": int(mon.get("top", 0) or 0),
+                "monitor_width": int(mon.get("width", raw.width) or raw.width),
+                "monitor_height": int(mon.get("height", raw.height) or raw.height),
                 "window_title": title,
                 "width": img.width,
                 "height": img.height,
@@ -272,6 +478,53 @@ class ScreenCaptureService:
         except Exception as exc:
             self.last_capture_ok = False
             return {"ok": False, "blocked": False, "reason": f"Captura no disponible: {type(exc).__name__}"}
+
+    def capture_region_hd(
+        self,
+        x_norm: float,
+        y_norm: float,
+        w_norm: float,
+        h_norm: float,
+        *,
+        monitor_index: int = 1,
+        quality: int = 88,
+        max_dim: int = 1280,
+        window_title_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Captures full monitor frame and returns a native-resolution HD JPEG crop of the requested ROI."""
+        cap = self.capture_screen(
+            monitor_index=monitor_index,
+            window_title_override=window_title_override,
+            with_local_ocr=False,
+        )
+        if not cap.get("ok"):
+            return cap
+        cropped = crop_jpeg_region(
+            bytes(cap.get("jpeg_bytes") or b""),
+            x_norm,
+            y_norm,
+            w_norm,
+            h_norm,
+            max_dim=max_dim,
+            quality=quality,
+        )
+        if not cropped.get("ok"):
+            return cropped
+        mon_left = int(cap.get("monitor_left", 0) or 0)
+        mon_top = int(cap.get("monitor_top", 0) or 0)
+        return {
+            **cropped,
+            "blocked": False,
+            "monitor_index": int(cap.get("monitor_index", monitor_index)),
+            "monitor_left": mon_left,
+            "monitor_top": mon_top,
+            "monitor_width": int(cap.get("monitor_width", cap.get("width", 0)) or 0),
+            "monitor_height": int(cap.get("monitor_height", cap.get("height", 0)) or 0),
+            "abs_crop_left": mon_left + int(cropped.get("crop_x", 0)),
+            "abs_crop_top": mon_top + int(cropped.get("crop_y", 0)),
+            "window_title": str(cap.get("window_title") or ""),
+            "captured_at": float(cap.get("captured_at") or time.time()),
+        }
 
     @staticmethod
     def sanitize_ocr_or_screen_text(source: str, text: str) -> dict[str, Any]:

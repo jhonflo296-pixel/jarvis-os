@@ -34,6 +34,96 @@ MAX_SKILL_TRIGGERS = 20
 MAX_PROFILE_TRAITS_PER_SECTION = 100
 
 
+_SEARCH_STOPWORDS = frozenset(
+    {
+        "que",
+        "como",
+        "donde",
+        "cual",
+        "cuales",
+        "cuando",
+        "quien",
+        "para",
+        "con",
+        "por",
+        "las",
+        "los",
+        "una",
+        "uno",
+        "del",
+        "deje",
+        "paso",
+        "pasos",
+        "estaba",
+        "quede",
+        "hicimos",
+        "sesiones",
+        "pasadas",
+        "sobre",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "what",
+        "where",
+    }
+)
+
+
+def _fold_search_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _extract_search_terms(query: str) -> list[str]:
+    folded = _fold_search_text(query)
+    raw = [t for t in re.findall(r"[a-z0-9_]{3,}", folded)]
+    content = [t for t in raw if t not in _SEARCH_STOPWORDS]
+    return content or raw
+
+
+def _matches_search_terms(haystack: str, terms: list[str]) -> bool:
+    if not terms:
+        return True
+    hay = _fold_search_text(haystack)
+    for term in terms:
+        if term in hay:
+            return True
+        if len(term) >= 6 and term[:-1] in hay:
+            return True
+    return False
+
+
+def _summarize_step_results(step_results: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+    summaries: dict[str, str] = {}
+    filled_fields: dict[str, Any] = {}
+    for sid, sr in (step_results or {}).items():
+        if not isinstance(sr, dict):
+            continue
+        out = sr.get("output") if isinstance(sr.get("output"), dict) else sr
+        ok_flag = sr.get("ok")
+        if isinstance(out, dict):
+            ff = out.get("filled_fields")
+            if isinstance(ff, dict):
+                for fk, fv in ff.items():
+                    filled_fields[str(fk)] = fv
+            elif isinstance(ff, list):
+                for idx, item in enumerate(ff):
+                    filled_fields[f"field_{idx + 1}"] = item
+            snippet = (
+                str(out.get("summary_es") or out.get("user_action_prompt") or out.get("status") or out.get("message") or "")
+                .strip()[:160]
+            )
+            if not snippet:
+                snippet = json.dumps(out, ensure_ascii=False)[:160]
+        else:
+            snippet = str(out or "")[:160]
+        prefix = "ok" if ok_flag is not False else "error"
+        summaries[str(sid)] = f"[{prefix}] {snippet}".strip()
+    return summaries, filled_fields
+
+
 def _safe_int(value: Any, default: int) -> int:
     if isinstance(value, bool) or value is None:
         return default
@@ -728,24 +818,201 @@ class HermesCoreEngine:
             )
         return None
 
+    def _resolve_visual_sessions_dirs(self) -> list[Path]:
+        candidates: list[Path] = []
+        db_path = getattr(self.store, "db_path", None)
+        if db_path is not None:
+            base = Path(db_path).resolve().parent
+            candidates.append(base / "workspace" / "visual_sessions")
+            candidates.append(base / "data" / "workspace" / "visual_sessions")
+        prof_path = getattr(self.profile, "profile_path", None)
+        if prof_path is not None:
+            pbase = Path(prof_path).resolve().parent
+            candidates.append(pbase / "workspace" / "visual_sessions")
+            candidates.append(pbase / "data" / "workspace" / "visual_sessions")
+        if self.skills_dir is not None:
+            candidates.append(Path(self.skills_dir).resolve().parent / "visual_sessions")
+        if not candidates:
+            candidates.append(Path("data") / "workspace" / "visual_sessions")
+        seen: set[str] = set()
+        unique: list[Path] = []
+        for p in candidates:
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(p)
+        return unique
+
+    def _load_visual_sessions(self) -> list[dict[str, Any]]:
+        for vs_dir in self._resolve_visual_sessions_dirs():
+            if not vs_dir.is_dir():
+                continue
+            idx_path = vs_dir / "sessions_index.json"
+            latest_path = vs_dir / "latest_session.json"
+            by_id: dict[str, dict[str, Any]] = {}
+            order: list[str] = []
+
+            if idx_path.is_file():
+                try:
+                    raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                    raw_list = (
+                        raw_idx
+                        if isinstance(raw_idx, list)
+                        else (
+                            raw_idx.get("sessions")
+                            or raw_idx.get("items")
+                            or []
+                            if isinstance(raw_idx, dict)
+                            else []
+                        )
+                    )
+                    for item in raw_list:
+                        if not isinstance(item, dict):
+                            continue
+                        sid = str(item.get("session_id") or f"vs_{len(order)}")
+                        by_id[sid] = dict(item)
+                        if sid not in order:
+                            order.append(sid)
+                except Exception:
+                    pass
+
+            if latest_path.is_file():
+                try:
+                    raw_latest = json.loads(latest_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_latest, dict):
+                        sid = str(raw_latest.get("session_id") or "latest")
+                        merged = dict(by_id.get(sid) or {})
+                        merged.update(raw_latest)
+                        by_id[sid] = merged
+                        if sid in order:
+                            order.remove(sid)
+                        order.insert(0, sid)
+                except Exception:
+                    pass
+
+            if order:
+                return [by_id[sid] for sid in order]
+        return []
+
+    @staticmethod
+    def _normalize_visual_session_hit(vs: dict[str, Any]) -> dict[str, Any]:
+        raw_completed = vs.get("completed_steps")
+        completed_steps: list[str] = []
+        if isinstance(raw_completed, list):
+            completed_steps = [str(x).strip() for x in raw_completed if str(x).strip()]
+        elif isinstance(vs.get("steps_log"), list):
+            for idx, entry in enumerate(vs["steps_log"], start=1):
+                if isinstance(entry, dict):
+                    lbl = str(
+                        entry.get("element_label")
+                        or entry.get("thought")
+                        or entry.get("action")
+                        or f"paso_{idx}"
+                    ).strip()
+                    if lbl:
+                        completed_steps.append(lbl[:120])
+                elif str(entry).strip():
+                    completed_steps.append(str(entry).strip()[:120])
+
+        raw_pending = vs.get("pending_steps")
+        pending_steps: list[str] = []
+        if isinstance(raw_pending, list):
+            pending_steps = [str(x).strip() for x in raw_pending if str(x).strip()]
+        else:
+            for hint_key in ("next_step", "user_action_prompt"):
+                hv = str(vs.get(hint_key) or "").strip()
+                if hv:
+                    pending_steps.append(hv[:160])
+                    break
+            if not pending_steps and str(vs.get("blocker_type") or "").strip() not in ("", "none"):
+                pending_steps.append(f"Resolver bloqueo: {vs.get('blocker_type')}")
+
+        filled_fields = vs.get("filled_fields")
+        if not isinstance(filled_fields, (dict, list)):
+            filled_fields = {}
+
+        steps_completed = _safe_int(vs.get("steps_completed"), len(completed_steps))
+        return {
+            "session_id": str(vs.get("session_id") or ""),
+            "goal": str(vs.get("goal") or ""),
+            "status": str(vs.get("status") or ""),
+            "blocker_type": str(vs.get("blocker_type") or ""),
+            "can_resume": bool(vs.get("can_resume", False)),
+            "steps_completed": steps_completed,
+            "completed_steps": completed_steps,
+            "pending_steps": pending_steps,
+            "filled_fields": filled_fields,
+            "start_url": str(vs.get("start_url") or ""),
+            "summary_es": str(vs.get("summary_es") or vs.get("user_action_prompt") or "")[:200],
+            "updated_at": str(vs.get("updated_at") or vs.get("saved_at") or ""),
+        }
+
     def search_sessions(self, query: str = "", *, limit: int = 8) -> dict[str, Any]:
-        """Cross-session recall across historical missions, memories, preference shifts, and skills."""
+        """Cross-session recall across historical missions (with step progress), visual sessions, memories, and skills."""
         lim = max(1, min(50, _safe_int(limit, 8)))
         q_clean = (query or "").strip().lower()
-        terms = [t for t in re.findall(r"[a-zA-Záéíóúñ0-9_]{3,}", q_clean)]
+        terms = _extract_search_terms(q_clean)
         past_tasks = self.store.load_tasks(limit=80)
         matched_missions: list[dict[str, Any]] = []
         for t in past_tasks:
-            hay = f"{t.goal} {t.response_text} {t.status.value}".lower()
-            if not terms or any(term in hay for term in terms):
+            all_steps = list(t.plan.steps) if t.plan is not None else []
+            completed_set = set(t.completed_steps or [])
+            completed_step_details = [
+                {"step_id": s.step_id, "title": s.title, "tool_name": s.tool_name}
+                for s in all_steps
+                if s.step_id in completed_set
+            ]
+            pending_step_details = [
+                {
+                    "step_id": s.step_id,
+                    "title": s.title,
+                    "tool_name": s.tool_name,
+                    "idempotent": bool(s.idempotent),
+                }
+                for s in all_steps
+                if s.step_id not in completed_set
+            ]
+            step_results_summary, mission_filled_fields = _summarize_step_results(t.step_results or {})
+            step_text = " ".join(f"{s.step_id} {s.title} {s.tool_name or ''}" for s in all_steps)
+            sr_text = " ".join(step_results_summary.values())
+            ff_text = json.dumps(mission_filled_fields, ensure_ascii=False) if mission_filled_fields else ""
+            hay = f"{t.goal} {t.response_text} {t.status.value} {step_text} {sr_text} {ff_text}"
+            if _matches_search_terms(hay, terms):
                 matched_missions.append({
                     "task_id": t.task_id,
                     "goal": t.goal,
                     "status": t.status.value,
                     "response": (t.response_text or "")[:200],
                     "updated_at": t.updated_at.isoformat(),
+                    "completed_steps": list(t.completed_steps or []),
+                    "completed_step_details": completed_step_details,
+                    "pending_steps": [s["step_id"] for s in pending_step_details],
+                    "pending_step_details": pending_step_details,
+                    "total_steps": len(all_steps),
+                    "step_results_summary": step_results_summary,
+                    "filled_fields": mission_filled_fields,
                 })
             if len(matched_missions) >= lim:
+                break
+
+        matched_visual_sessions: list[dict[str, Any]] = []
+        for raw_vs in self._load_visual_sessions():
+            norm_vs = self._normalize_visual_session_hit(raw_vs)
+            vs_hay = " ".join(
+                [
+                    norm_vs["goal"],
+                    norm_vs["status"],
+                    norm_vs["blocker_type"],
+                    norm_vs["summary_es"],
+                    norm_vs["start_url"],
+                    " ".join(norm_vs["completed_steps"]),
+                    " ".join(norm_vs["pending_steps"]),
+                    json.dumps(norm_vs["filled_fields"], ensure_ascii=False),
+                ]
+            )
+            if _matches_search_terms(vs_hay, terms):
+                matched_visual_sessions.append(norm_vs)
+            if len(matched_visual_sessions) >= lim:
                 break
 
         mems = [
@@ -762,8 +1029,8 @@ class HermesCoreEngine:
                     raw_body = Path(s["path"]).read_text(encoding="utf-8", errors="replace")
                 except Exception:
                     raw_body = ""
-                skill_hay = f"{s['name']} {s['description']} {' '.join(s.get('triggers') or [])} {raw_body}".lower()
-                if any(term in skill_hay for term in terms):
+                skill_hay = f"{s['name']} {s['description']} {' '.join(s.get('triggers') or [])} {raw_body}"
+                if _matches_search_terms(skill_hay, terms):
                     matching_skills.append(s)
             if len(matching_skills) >= lim:
                 break
@@ -777,7 +1044,34 @@ class HermesCoreEngine:
                 f"{len(conv_turns)} mensajes conversados (último: '{last_t['speaker']}: {last_t['content'][:110]}')"
             )
         if matched_missions:
-            summary_bits.append(f"{len(matched_missions)} misiones previas (última: '{matched_missions[0]['goal'][:60]}')")
+            top_m = matched_missions[0]
+            progress_note = ""
+            if top_m["total_steps"] > 0:
+                progress_note = (
+                    f", {len(top_m['completed_steps'])}/{top_m['total_steps']} pasos completados"
+                    + (
+                        f", pendientes: {', '.join(d['title'] or d['step_id'] for d in top_m['pending_step_details'][:2])}"
+                        if top_m["pending_step_details"]
+                        else ""
+                    )
+                )
+            summary_bits.append(
+                f"{len(matched_missions)} misiones previas (última: '{top_m['goal'][:60]}'{progress_note})"
+            )
+        if matched_visual_sessions:
+            top_vs = matched_visual_sessions[0]
+            ff = top_vs["filled_fields"]
+            ff_keys = (
+                list(ff.keys())[:4]
+                if isinstance(ff, dict)
+                else [str(x) for x in ff[:4]]
+            )
+            ff_note = f", campos llenados: {', '.join(ff_keys)}" if ff_keys else ""
+            pend_note = f", pendiente: {top_vs['pending_steps'][0][:60]}" if top_vs["pending_steps"] else ""
+            summary_bits.append(
+                f"{len(matched_visual_sessions)} sesiones visuales ('{top_vs['goal'][:50]}': "
+                f"{top_vs['steps_completed']} pasos completados, estado={top_vs['status']}{ff_note}{pend_note})"
+            )
         if matching_skills:
             summary_bits.append(f"{len(matching_skills)} skills aplicables ({', '.join(s['name'] for s in matching_skills[:3])})")
         if mems:
@@ -788,6 +1082,7 @@ class HermesCoreEngine:
             "query": query,
             "conversation_turns": conv_turns,
             "missions": matched_missions,
+            "visual_sessions": matched_visual_sessions,
             "memories": mems,
             "skills": matching_skills,
             "rag_hits": [{"path": h.get("path"), "score": h.get("score"), "text": h.get("text")} for h in rag_hits],

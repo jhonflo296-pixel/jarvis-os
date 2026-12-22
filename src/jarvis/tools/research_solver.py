@@ -15,6 +15,7 @@ import httpx
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.security.sandbox import PromptInjectionGuard
 from jarvis.tools.browser import (
+    _analyze_page_playwright,
     _normalize_search_result_url,
     _strip_html_tags,
     _web_search_fast_http,
@@ -778,6 +779,91 @@ def _restore_focus_to_app(
     return False
 
 
+def _unwrap_untrusted_tags(text: str) -> str:
+    clean = (text or "").strip()
+    clean = re.sub(r'^<untrusted_data\b[^>]*>\s*', "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r'\s*</untrusted_data>\s*$', "", clean, flags=re.IGNORECASE)
+    return clean.strip()
+
+
+def _extract_playwright_fallback_doc(pw_raw: Any) -> dict[str, Any] | None:
+    """Normalizes output from `playwright_fetcher` or `_analyze_page_playwright` into structured doc content."""
+    if pw_raw is None:
+        return None
+    if isinstance(pw_raw, bytes):
+        return _extract_structured_doc_content(pw_raw[:MAX_FETCH_BYTES].decode("utf-8", errors="replace"))
+    if isinstance(pw_raw, str):
+        return _extract_structured_doc_content(pw_raw[:MAX_FETCH_BYTES])
+    if isinstance(pw_raw, dict):
+        if pw_raw.get("ok") is False or pw_raw.get("blocked_by_captcha_or_auth") is True:
+            return None
+        if isinstance(pw_raw.get("html"), str) and pw_raw["html"].strip():
+            return _extract_structured_doc_content(pw_raw["html"][:MAX_FETCH_BYTES])
+        raw_text = ""
+        for k in ("text", "content", "plain_text", "wrapped_text"):
+            v = pw_raw.get(k)
+            if isinstance(v, str) and v.strip():
+                raw_text = _unwrap_untrusted_tags(v) if k == "wrapped_text" else v
+                break
+        doc = _extract_structured_doc_content(raw_text[:MAX_FETCH_BYTES]) if raw_text else {
+            "title": "",
+            "headings": [],
+            "list_items": [],
+            "paragraphs": [],
+            "plain_text": "",
+        }
+        pw_title = str(pw_raw.get("title") or "").strip()[:160]
+        if pw_title and not doc["title"]:
+            doc["title"] = pw_title
+        pw_headings = [
+            _strip_html_tags(str(h))
+            for h in (pw_raw.get("headings") or [])
+            if 4 <= len(_strip_html_tags(str(h))) <= 180
+        ][:12]
+        if pw_headings and not doc["headings"]:
+            doc["headings"] = pw_headings
+        if not doc["plain_text"] and pw_headings:
+            doc["plain_text"] = " ".join(pw_headings)[:4000]
+        return doc
+    return None
+
+
+def _call_playwright_fetcher(playwright_fetcher: Any, url: str) -> dict[str, Any] | None:
+    try:
+        raw = playwright_fetcher(url)
+    except Exception:
+        return None
+    return _extract_playwright_fallback_doc(raw)
+
+
+def _has_readable_doc_content(doc: dict[str, Any] | None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    plain = str(doc.get("plain_text") or "").strip()
+    if len(plain) >= 20:
+        return True
+    return bool(doc.get("headings") or doc.get("list_items") or doc.get("paragraphs"))
+
+
+def _publish_skydive_sources(event_bus: Any, sources: list[dict[str, str]], summary_es: str) -> None:
+    if not sources or event_bus is None:
+        return
+    publish_fn = getattr(event_bus, "publish", None)
+    if not callable(publish_fn):
+        return
+    try:
+        publish_fn(
+            "agent.skydive_bar",
+            {
+                "action": "sources",
+                "sources": [{"title": s["title"], "url": s["url"]} for s in sources[:4]],
+                "summary": summary_es,
+            },
+        )
+    except Exception:
+        pass
+
+
 def research_topic_for_task(
     query: str,
     *,
@@ -786,7 +872,9 @@ def research_topic_for_task(
     return_to_origin: bool = True,
     max_sources: int = 4,
     allow_network: bool = True,
+    allow_playwright_fallback: bool = True,
     fetcher: Any = None,
+    playwright_fetcher: Any = None,
     search_fn: Any = None,
     focus_fn: Any = None,
     opener_fn: Any = None,
@@ -823,6 +911,8 @@ def research_topic_for_task(
             "origin_hwnd": origin_hwnd,
             "top_url": "",
             "pages_fetched": 0,
+            "grounding_quality": "empty",
+            "playwright_fallback_used": False,
             "rejected_urls_count": 0,
             "prompt_injection_detected": False,
             "injection_warnings": [],
@@ -902,9 +992,11 @@ def research_topic_for_task(
         )
 
     # 3. Bounded fetch + clean HTML stripping from top 1..2 authoritative pages
+    #    with optional Playwright JS-rendering fallback on empty/JS-shell/403/503 responses.
     extracted_pages: list[dict[str, Any]] = []
     page_excerpts: list[tuple[str, str]] = []
     pages_fetched = 0
+    playwright_fallback_used = False
 
     for src in clean_sources[:MAX_PAGES_TO_FETCH]:
         src_url = src["url"]
@@ -917,11 +1009,31 @@ def research_topic_for_task(
         except Exception:
             raw_page_html = ""
 
-        if not raw_page_html:
+        doc = _extract_structured_doc_content(raw_page_html) if raw_page_html else {
+            "title": "",
+            "headings": [],
+            "list_items": [],
+            "paragraphs": [],
+            "plain_text": "",
+        }
+        plain_len = len(str(doc.get("plain_text") or "").strip())
+
+        if allow_playwright_fallback and (not raw_page_html or plain_len < 80):
+            pw_doc: dict[str, Any] | None = None
+            if playwright_fetcher is not None:
+                pw_doc = _call_playwright_fetcher(playwright_fetcher, src_url)
+            elif allow_network and fetcher is None:
+                pw_doc = _call_playwright_fetcher(_analyze_page_playwright, src_url)
+            if pw_doc is not None and _has_readable_doc_content(pw_doc):
+                pw_plain_len = len(str(pw_doc.get("plain_text") or "").strip())
+                if pw_plain_len > plain_len:
+                    doc = pw_doc
+                    playwright_fallback_used = True
+
+        if not _has_readable_doc_content(doc):
             continue
 
         pages_fetched += 1
-        doc = _extract_structured_doc_content(raw_page_html)
 
         # Scan full plain text with PromptInjectionGuard before trusting any excerpt
         safe_plain, inj_plain = _sanitize_untrusted_text(doc["plain_text"], warnings_out=injection_warnings)
@@ -932,19 +1044,30 @@ def research_topic_for_task(
         if safe_plain:
             page_excerpts.append((src_url, safe_plain[:600]))
 
-    # 4. Distill concise actionable steps + research_context
-    action_steps, inj_steps = _distill_action_steps(
-        query=q_clean,
-        target_label=effective_target_label,
-        extracted_pages=extracted_pages,
-        sources=clean_sources,
-        warnings_out=injection_warnings,
-    )
-    if inj_steps:
-        prompt_injection_detected = True
+    has_readable_snippets = any(bool(str(s.get("snippet") or "").strip()) for s in clean_sources)
+    if pages_fetched > 0 and clean_sources:
+        grounding_quality = "full"
+    elif clean_sources and has_readable_snippets:
+        grounding_quality = "snippet_only"
+    else:
+        grounding_quality = "empty"
+
+    # 4. Distill concise actionable steps + research_context (NEVER fabricate steps when grounding is empty)
+    if grounding_quality == "empty":
+        action_steps: list[str] = []
+    else:
+        action_steps, inj_steps = _distill_action_steps(
+            query=q_clean,
+            target_label=effective_target_label,
+            extracted_pages=extracted_pages,
+            sources=clean_sources,
+            warnings_out=injection_warnings,
+        )
+        if inj_steps:
+            prompt_injection_detected = True
 
     top_url = clean_sources[0]["url"] if clean_sources else ""
-    ok = len(clean_sources) > 0
+    ok = grounding_quality in ("full", "snippet_only")
 
     # 5. Optional live Chrome viewing (single verified HTTPS URL in existing Chrome window)
     opened_in_chrome = False
@@ -990,14 +1113,27 @@ def research_topic_for_task(
             f"Investigué «{q_clean}» en {len(clean_sources)} fuente(s) HTTPS verificada(s) (principal: {top_host}) "
             f"y preparé {len(action_steps)} pasos concretos."
         ]
+        if grounding_quality == "snippet_only":
+            parts_es.append(
+                "Nota: las páginas completas no pudieron descargarse; la guía se basa solo en extractos de búsqueda (snippet_only)."
+            )
         if prompt_injection_detected:
             parts_es.append("Se filtró contenido sospechoso de inyección de instrucciones en la web.")
         if returned_to_app and effective_target_label:
             parts_es.append(f"Enfoque devuelto a {effective_target_label}.")
         summary_es = " ".join(parts_es)
+    elif clean_sources:
+        summary_es = (
+            f"Incertidumbre: se encontraron {len(clean_sources)} enlace(s) HTTPS para «{q_clean}», "
+            "pero no se pudo leer contenido de las páginas ni obtener extractos legibles (grounding_quality=empty). "
+            "No se inventaron pasos."
+        )
     else:
         reason_es = f" ({search_error})" if search_error else ""
         summary_es = f"No se encontraron fuentes HTTPS confiables para «{q_clean}»{reason_es}."
+
+    if clean_sources:
+        _publish_skydive_sources(event_bus, clean_sources, summary_es)
 
     return {
         "ok": ok,
@@ -1012,6 +1148,8 @@ def research_topic_for_task(
         "origin_hwnd": origin_hwnd,
         "top_url": top_url,
         "pages_fetched": pages_fetched,
+        "grounding_quality": grounding_quality,
+        "playwright_fallback_used": playwright_fallback_used,
         "rejected_urls_count": rejected_urls_count,
         "prompt_injection_detected": prompt_injection_detected,
         "injection_warnings": injection_warnings,
@@ -1031,6 +1169,8 @@ def register_research_solver_tools(registry: InMemoryToolRegistry, *, event_bus:
         max_sources = _safe_int(args.get("max_sources"), 4, low=1, high=8)
         raw_allow_net = args.get("allow_network", True)
         allow_network = True if raw_allow_net is None else bool(raw_allow_net)
+        raw_allow_pw = args.get("allow_playwright_fallback", True)
+        allow_playwright_fallback = True if raw_allow_pw is None else bool(raw_allow_pw)
         return research_topic_for_task(
             query,
             target_app=target_app,
@@ -1038,6 +1178,7 @@ def register_research_solver_tools(registry: InMemoryToolRegistry, *, event_bus:
             return_to_origin=return_to_origin,
             max_sources=max_sources,
             allow_network=allow_network,
+            allow_playwright_fallback=allow_playwright_fallback,
             event_bus=event_bus,
         )
 
@@ -1054,6 +1195,7 @@ def register_research_solver_tools(registry: InMemoryToolRegistry, *, event_bus:
             evidence={
                 "sources_count": len((out or {}).get("sources") or []) if isinstance(out, dict) else 0,
                 "steps_count": len((out or {}).get("action_steps") or []) if isinstance(out, dict) else 0,
+                "grounding_quality": str((out or {}).get("grounding_quality") or "empty") if isinstance(out, dict) else "empty",
                 "returned_to_app": bool((out or {}).get("returned_to_app", False)) if isinstance(out, dict) else False,
                 "prompt_injection_detected": bool((out or {}).get("prompt_injection_detected", False))
                 if isinstance(out, dict)

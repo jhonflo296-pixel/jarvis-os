@@ -61,10 +61,35 @@ _SKYDIVE_SILENT_OFF_RE = re.compile(
     r"activa(?:r)?\s+(?:tu\s+|la\s+)?voz)\b",
     flags=re.IGNORECASE,
 )
+_SKYDIVE_SILENCE_TURN_RE = re.compile(
+    r"(?:^|[,;.!?\s])(?:(?:oye|nova|jarvis|por\s+favor|ya)[,\s]+)*"
+    r"(?:c[aá]llate|silencio|shh+|deja\s+de\s+hablar|basta\s+de\s+hablar)"
+    r"(?:\s+(?:ya|ahora|por\s+favor|un\s+momento|nova|jarvis|skydive))?[.!,\s]*$",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_PAUSE_RE = re.compile(
+    r"(?:^|[,;.!?\s])(?:(?:oye|nova|jarvis|por\s+favor)[,\s]+)*"
+    r"(?:pausa(?:r)?(?:\s+(?:la\s+tarea|esto|un\s+momento|por\s+favor))?|"
+    r"espera(?:\s+(?:un\s+momento|un\s+segundo|un\s+poco|por\s+favor))?|"
+    r"un\s+momento|aguanta(?:\s+(?:un\s+momento|un\s+segundo|un\s+poco|ah[ií]|por\s+favor))?)"
+    r"(?:\s+(?:por\s+favor|nova|jarvis|skydive))?[.!,\s]*$",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_RESUME_RE = re.compile(
+    r"(?:^|[,;.!?\s])(?:(?:oye|nova|jarvis|por\s+favor|ok|bueno|ya)[,\s]+)*"
+    r"(?:contin[uú]a|reanuda(?:r)?|sigue\s+adelante|"
+    r"sigue(?:\s+(?:con\s+la\s+tarea|con\s+eso|por\s+favor))?|"
+    r"puedes\s+(?:seguir|continuar))"
+    r"(?:\s+(?:por\s+favor|nova|jarvis|skydive|ahora|ya))?[.!,\s]*$",
+    flags=re.IGNORECASE,
+)
 _SKYDIVE_STOP_WORD_RE = re.compile(
-    r"^\s*(?:(?:espera|alto|un\s+momento|oye|nova|jarvis)[,\s]+)?"
-    r"(?:detente|para|para\s+ya|ya\s+basta|basta|stop|cancela|cancelar|frena|alto)"
-    r"(?:\s+(?:ahora|ya|por\s+favor|skydive|nova))?[.!,\s]*$",
+    r"(?:^|[,;.!?\s])(?:(?:espera|alto|un\s+momento|oye|nova|jarvis|ya)[,\s]+)*"
+    r"(?:detente|para(?:\s+ya)?|ya\s+basta|basta|stop|"
+    r"cancela(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
+    r"aborta(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
+    r"frena|(?<!muy\s)(?<!tan\s)(?<!mas\s)(?<!m[aá]s\s)alto)"
+    r"(?:\s+(?:ahora|ya|todo|eso|por\s+favor|skydive|nova|jarvis))?[.!,\s]*$",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_REDIRECTION_RE = re.compile(
@@ -74,6 +99,19 @@ _SKYDIVE_REDIRECTION_RE = re.compile(
     r"|espera\s*,?\s+(?:pon|usa|elige|selecciona|abre|ve|entra|escribe|llena|rellena|completa|baja|sube|cambia|haz|mejor|no\b)"
     r"|(?:baja|sube)\s+(?:m[aá]s|un\s+poco|la\s+p[aá]gina|la\s+lista)"
     r"|(?:elige|selecciona|cambia\s+(?:a|el|la)|pon\s+otr[oa]|usa\s+otr[oa]|en\s+vez\s+de|en\s+lugar\s+de|redirige)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_ACTIONABLE_REDIRECT_CUE_RE = re.compile(
+    r"\b(?:"
+    r"abre|abrir|pon|poner|ponle|reproduce|reproducir|busca|buscar|escribe|escribir|"
+    r"llena|rellena|completa|cambia|cambiar|usa|usar|elige|elegir|selecciona|seleccionar|"
+    r"clic|click|pulsa|presiona|aprieta|toca|entra|entrar|navega|cierra|cerrar|"
+    r"baja|sube|scrollea|desliza|vuelve|regresa|borra|limpia|reemplaza|actualiza|"
+    r"envia|manda|guarda|copia|pega|descarga|muestra|senala|encuentra|ubica|"
+    r"corrige|corregir|modifica|redirige|haz\s+clic|ve\s+a|anda\s+a|ir\s+a|pasa\s+a|salta\s+a|"
+    r"en\s+vez\s+de|en\s+lugar\s+de|mejor\s+|ahora\s+(?:abre|pon|busca|usa|ve|entra|escribe|cambia|selecciona|elige|haz)|"
+    r"no\s+(?:ese|esa|eso|ahi|alli)|pon\s+otr[oa]|usa\s+otr[oa]|otr[oa]\s+(?:video|cancion|pestana|opcion|pagina|campo|nombre)"
     r")\b",
     flags=re.IGNORECASE,
 )
@@ -608,12 +646,13 @@ VOICE_TOOLS = [
             "type": "OBJECT",
             "properties": {
                 "goal": {"type": "STRING", "description": "Tarea completa a realizar en pantalla o navegador."},
-                "action": {"type": "STRING", "enum": ["run", "resume", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
+                "action": {"type": "STRING", "enum": ["run", "resume", "pause", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
                 "mode": {"type": "STRING", "enum": ["act", "guide"]},
                 "speed": {"type": "STRING", "enum": ["turbo", "fast", "normal"]},
                 "start_url": {"type": "STRING", "description": "URL o sitio inicial opcional (ej. 'https://dash.cloudflare.com', 'yunamo')."},
                 "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar/abrir (ej. 'ChatGPT', 'Codex', 'Word')."},
                 "resume_note": {"type": "STRING"},
+                "research_context": {"type": "STRING"},
                 "max_steps": {"type": "INTEGER"},
             },
         },
@@ -1633,12 +1672,13 @@ LIVE_FAST_TOOLS = [
             "type": "OBJECT",
             "properties": {
                 "goal": {"type": "STRING"},
-                "action": {"type": "STRING", "enum": ["run", "resume", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
+                "action": {"type": "STRING", "enum": ["run", "resume", "pause", "escalate_last_guide", "steer", "clear_guide", "status", "cancel"]},
                 "mode": {"type": "STRING", "enum": ["act", "guide"]},
                 "speed": {"type": "STRING", "enum": ["turbo", "fast", "normal"]},
                 "start_url": {"type": "STRING"},
                 "target_app": {"type": "STRING"},
                 "resume_note": {"type": "STRING"},
+                "research_context": {"type": "STRING"},
                 "max_steps": {"type": "INTEGER"},
             },
         },
@@ -1862,9 +1902,13 @@ class LiveVoiceBridge:
         self._visual_op_last_opened_ts: float = 0.0
         self._visual_op_lock: threading.Lock = threading.Lock()
         self._visual_op_run_id: int = 0
+        self._visual_op_preempt_gen: int = 0
+        self._visual_op_cancelled_runs: set[int] = set()
+        self._visual_paused: bool = False
         self._user_turn_seq: int = 0
         self._visual_op_user_turn_seq: int = 0
         self._last_interrupted_visual_context: dict[str, Any] | None = None
+        self._audio_in_q: asyncio.Queue[bytes] | None = None
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2237,6 +2281,251 @@ class LiveVoiceBridge:
             summary = "Modo Skydive silencioso desactivado: vuelvo a responderte con voz normal."
         return {"ok": True, "skydive_silent_mode": target, "summary_es": summary}
 
+    @staticmethod
+    def _release_held_inputs_safe() -> None:
+        try:
+            from jarvis.tools.windows_control import release_all_held_inputs
+
+            release_all_held_inputs()
+        except Exception:
+            pass
+
+    def _visual_latest_session_path(self) -> Path:
+        data_dir = getattr(self.runtime, "data_dir", None)
+        if not data_dir:
+            cfg = getattr(self.runtime, "config", None)
+            data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
+        base = Path(data_dir) if data_dir else Path("data")
+        return base / "workspace" / "visual_sessions" / "latest_session.json"
+
+    def _update_visual_session_file_state(
+        self,
+        *,
+        status: str,
+        can_resume: bool,
+        summary_es: str,
+    ) -> None:
+        path = self._visual_latest_session_path()
+        try:
+            existing: dict[str, Any] = {}
+            if path.is_file():
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    existing = raw
+            updated = {
+                **existing,
+                "status": status,
+                "can_resume": bool(can_resume),
+                "summary_es": summary_es,
+            }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _handle_silence_turn(self, *, source: str = "voice") -> dict[str, Any]:
+        """State 1 (Callar): stops ONLY current spoken playback; NEVER cancels visual/orchestrator tasks or flips permanent silent mode."""
+        self.interrupt_audio(suppress_old_turn_s=0.6)
+        return {
+            "ok": True,
+            "action": "silenced_turn",
+            "source": source,
+            "cancelled_tasks": False,
+            "skydive_silent_mode": self._is_skydive_silent(),
+            "summary_es": "Audio silenciado.",
+        }
+
+    def _pause_active_visual_op(self, *, source: str = "voice") -> dict[str, Any]:
+        """State 2 (Pausar): freezes active visual operation with can_resume=True and 'Pausado' HUD status (never 'Detenido')."""
+        self._visual_paused = True
+        voice = getattr(self.runtime, "voice", None)
+        if voice is not None and hasattr(voice, "cognitive_state"):
+            voice.cognitive_state.update(paused=True)
+
+        handled_by_tool = False
+        reg = getattr(self.runtime, "registry", None)
+        if reg is not None and hasattr(reg, "get_spec"):
+            try:
+                spec = reg.get_spec("operate_screen_and_web")
+                if spec is not None and callable(getattr(spec, "handler", None)):
+                    res = spec.handler({"action": "pause"})
+                    if isinstance(res, dict) and (res.get("status") == "paused_by_user" or res.get("paused") is True):
+                        handled_by_tool = True
+            except Exception:
+                pass
+
+        if not handled_by_tool:
+            try:
+                from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+                # Trip pause signal silently without event_bus so agent.safety_stop / "Detenido" is NOT emitted.
+                trigger_visual_safety_stop(event_bus=None)
+            except Exception:
+                pass
+            self._release_held_inputs_safe()
+            self._update_visual_session_file_state(
+                status="paused_by_user",
+                can_resume=True,
+                summary_es="Tarea visual pausada por el usuario.",
+            )
+
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                bus.publish("agent.paused", {"paused": True, "source": source, "can_resume": True})
+                bus.publish("agent.skydive_bar", {"action": "status", "status": "Pausado"})
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "action": "paused",
+            "status": "paused_by_user",
+            "paused": True,
+            "can_resume": True,
+            "summary_es": "Pausado.",
+        }
+
+    def _resume_paused_visual_op(self, *, source: str = "voice") -> dict[str, Any]:
+        """Resumes after State 2 (Pausar): clears paused flag and allows clean action='resume'."""
+        self._visual_paused = False
+        voice = getattr(self.runtime, "voice", None)
+        if voice is not None and hasattr(voice, "cognitive_state"):
+            voice.cognitive_state.update(paused=False)
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                bus.publish("agent.paused", {"paused": False, "source": source})
+                bus.publish("agent.skydive_bar", {"action": "status", "status": "Escuchando"})
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "action": "resumed",
+            "paused": False,
+            "summary_es": "Reanudado.",
+        }
+
+    def _cancel_all_active_work(
+        self,
+        *,
+        source: str = "voice",
+        publish_bar_text: bool = False,
+    ) -> dict[str, Any]:
+        """State 3 (Cancelar): hard-stops visual op, orchestrator, audio, and held inputs with can_resume=False."""
+        was_paused = bool(self._visual_paused)
+        self._visual_paused = False
+        with self._visual_op_lock:
+            self._visual_op_preempt_gen += 1
+            if self._visual_op_run_id > 0:
+                self._visual_op_cancelled_runs.add(self._visual_op_run_id)
+                if len(self._visual_op_cancelled_runs) > 32:
+                    self._visual_op_cancelled_runs.clear()
+            self._last_interrupted_visual_context = None
+
+        voice = getattr(self.runtime, "voice", None)
+        if voice is not None and hasattr(voice, "cognitive_state"):
+            voice.cognitive_state.update(paused=False, speaking=False, interrupted=True)
+
+        self.interrupt_audio(suppress_old_turn_s=0.6)
+
+        bus = getattr(self.runtime, "event_bus", None)
+        try:
+            from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+            trigger_visual_safety_stop(event_bus=bus)
+        except Exception:
+            pass
+
+        orch = getattr(self.runtime, "orchestrator", None)
+        if orch is not None and hasattr(orch, "stop_all"):
+            try:
+                orch.stop_all(f"Detenido ({source})")
+            except Exception:
+                pass
+
+        self._release_held_inputs_safe()
+
+        cancelled_by_tool = False
+        reg = getattr(self.runtime, "registry", None)
+        if reg is not None and hasattr(reg, "get_spec"):
+            try:
+                spec = reg.get_spec("operate_screen_and_web")
+                if spec is not None and callable(getattr(spec, "handler", None)):
+                    res = spec.handler({"action": "cancel"})
+                    if isinstance(res, dict) and res.get("status") == "cancelled":
+                        cancelled_by_tool = True
+            except Exception:
+                pass
+        if not cancelled_by_tool:
+            self._update_visual_session_file_state(
+                status="cancelled",
+                can_resume=False,
+                summary_es="Automatización visual cancelada.",
+            )
+
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                if was_paused:
+                    bus.publish("agent.paused", {"paused": False, "source": source})
+                bus.publish("agent.safety_stop", {"source": source, "can_resume": False})
+                bus.publish("agent.skydive_bar", {"action": "status", "status": "Detenido."})
+                if publish_bar_text:
+                    bus.publish("agent.skydive_bar", {"action": "text", "text": "Detenido.", "streaming": False})
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "action": "stopped",
+            "status": "cancelled",
+            "can_resume": False,
+            "summary_es": "Detenido.",
+        }
+
+    def _trigger_visual_redirect(
+        self,
+        *,
+        redirect_text: str,
+        source: str = "voice",
+    ) -> dict[str, Any] | None:
+        """State 4 (Corregir): preempts inflight visual op silently and emits agent.redirecting (NEVER agent.safety_stop)."""
+        clean_red = str(redirect_text or "").strip()
+        ctx = self._capture_interrupted_visual_context(redirect_text=clean_red)
+        now_r = time.monotonic()
+        self._active_visual_boost_until = max(
+            self._active_visual_boost_until,
+            now_r + self.SCREEN_BOOST_WINDOW_S,
+        )
+        with self._visual_op_lock:
+            self._visual_op_preempt_gen += 1
+            if self._visual_op_run_id > 0:
+                self._visual_op_cancelled_runs.add(self._visual_op_run_id)
+                if len(self._visual_op_cancelled_runs) > 32:
+                    self._visual_op_cancelled_runs.clear()
+        try:
+            from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+            # Silent preemption (no event_bus) so HUD NEVER receives agent.safety_stop / red "Detenido".
+            trigger_visual_safety_stop()
+        except Exception:
+            pass
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                bus.publish(
+                    "agent.redirecting",
+                    {
+                        "status": "Redirigiendo…",
+                        "redirect_text": clean_red[:240],
+                        "source": source,
+                    },
+                )
+                bus.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
+            except Exception:
+                pass
+        return ctx
+
     def submit_text_command(self, text: str) -> dict[str, Any]:
         """Submits a typed Skydive command into the active Live session (or orchestrator fallback) seamlessly."""
         clean = str(text or "").strip()
@@ -2247,25 +2536,47 @@ class LiveVoiceBridge:
         if toggle is not None and toggle != self._is_skydive_silent():
             return self.set_skydive_silent_mode(toggle, source="skydive_composer")
 
-        bus = getattr(self.runtime, "event_bus", None)
-        if _SKYDIVE_STOP_WORD_RE.match(clean):
-            try:
-                from jarvis.tools.visual_agent import trigger_visual_safety_stop
+        # State 1: Callar (audio ONLY — never cancels active visual/orchestrator work or flips silent mode)
+        if _SKYDIVE_SILENCE_TURN_RE.search(clean):
+            return self._handle_silence_turn(source="skydive_composer")
 
-                trigger_visual_safety_stop(event_bus=bus)
-            except Exception:
-                pass
-            orch = getattr(self.runtime, "orchestrator", None)
-            if orch is not None and hasattr(orch, "stop_all"):
+        # State 3: Cancelar (standalone or suffix stop word -> hard stop all active work)
+        if _SKYDIVE_STOP_WORD_RE.search(clean):
+            return self._cancel_all_active_work(source="skydive_composer", publish_bar_text=True)
+
+        # State 2: Pausar / Reanudar
+        if _SKYDIVE_PAUSE_RE.search(clean):
+            return self._pause_active_visual_op(source="skydive_composer")
+
+        voice = getattr(self.runtime, "voice", None)
+        cog = getattr(voice, "cognitive_state", None) if voice is not None else None
+        is_paused_now = bool(self._visual_paused or (cog is not None and bool(getattr(cog, "paused", False))))
+        if is_paused_now and _SKYDIVE_RESUME_RE.search(clean):
+            resume_res = self._resume_paused_visual_op(source="skydive_composer")
+            sess_r = self._session
+            loop_r = self._loop
+            if sess_r is not None and loop_r is not None and loop_r.is_running() and not loop_r.is_closed():
+                async def _push_resume() -> None:
+                    try:
+                        if self._session is sess_r and self._send_lock is not None:
+                            async with self._send_lock:
+                                await sess_r.send_realtime_input(text=clean)
+                    except Exception:
+                        pass
+
                 try:
-                    orch.stop_all("Detenido desde barra Skydive")
+                    asyncio.run_coroutine_threadsafe(_push_resume(), loop_r)
+                    return {**resume_res, "route": "live_session", "text": clean}
                 except Exception:
                     pass
-            if bus is not None and hasattr(bus, "publish"):
-                bus.publish("agent.safety_stop", {"source": "skydive_composer"})
-                bus.publish("agent.skydive_bar", {"action": "text", "text": "Detenido.", "streaming": False})
-            return {"ok": True, "action": "stopped", "summary_es": "Detenido."}
+            return resume_res
 
+        if is_paused_now:
+            self._visual_paused = False
+            if cog is not None:
+                cog.update(paused=False)
+
+        bus = getattr(self.runtime, "event_bus", None)
         if bus is not None and hasattr(bus, "publish"):
             bus.publish("agent.skydive_bar", {"action": "user", "text": clean[-90:]})
             bus.publish("agent.thinking", {"active": True})
@@ -2277,18 +2588,7 @@ class LiveVoiceBridge:
         if not self._maybe_trigger_visual_cue_boost(clean, duration_s=18.0):
             self._boost_screen_stream(duration_s=self.SCREEN_BOOST_WINDOW_S)
         if op_busy:
-            self._capture_interrupted_visual_context(redirect_text=clean)
-            if bus is not None and hasattr(bus, "publish"):
-                try:
-                    bus.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
-                except Exception:
-                    pass
-            try:
-                from jarvis.tools.visual_agent import trigger_visual_safety_stop
-
-                trigger_visual_safety_stop(event_bus=bus)
-            except Exception:
-                pass
+            self._trigger_visual_redirect(redirect_text=clean, source="skydive_composer")
 
         sess = self._session
         loop = self._loop
@@ -2336,8 +2636,12 @@ class LiveVoiceBridge:
             return {"ok": True, "route": "orchestrator_async", "text": clean}
         return {"ok": False, "error": "no_active_backend"}
 
+    def _is_speaker_muted(self) -> bool:
+        gate = getattr(getattr(self.runtime, "voice", None), "gate", None)
+        return bool(getattr(gate, "speaker_muted", False)) if gate is not None else False
+
     def enqueue_pcm(self, data: bytes) -> None:
-        if not data or self.runtime.voice.gate.muted:
+        if not data or self._is_speaker_muted():
             return
         if self._is_skydive_silent():
             return
@@ -2392,11 +2696,12 @@ class LiveVoiceBridge:
     def pull_playback_frame(self, num_bytes: int) -> bytes:
         if num_bytes <= 0:
             return b""
-        if self.runtime.voice.gate.muted or self._is_skydive_silent():
+        if self._is_speaker_muted() or self._is_skydive_silent():
             with self._buf_lock:
                 self._audio_buf.clear()
                 self._prebuffering = True
             self.runtime.voice.gate.is_speaking = False
+            self.runtime.voice.gate.last_tts_ts = 0.0
             if hasattr(self.runtime.voice, "cognitive_state"):
                 self.runtime.voice.cognitive_state.update(speaking=False)
             return b"\x00" * num_bytes
@@ -2474,7 +2779,7 @@ class LiveVoiceBridge:
 
     def speak_local_fallback(self, text: str) -> None:
         raw_clean = (text or "").strip()[:320]
-        if not raw_clean or self.runtime.voice.gate.muted:
+        if not raw_clean:
             return
         if self._is_skydive_silent():
             self._publish_skydive_bar_text(raw_clean, streaming=False)
@@ -2492,6 +2797,8 @@ class LiveVoiceBridge:
                     )
                 except Exception:
                     pass
+            return
+        if self._is_speaker_muted():
             return
         voice = self.runtime.voice
         coord = getattr(voice, "output_coordinator", None)
@@ -2598,7 +2905,7 @@ class LiveVoiceBridge:
 
     def say_text(self, text: str) -> None:
         clean_txt = str(text or "")
-        if not clean_txt.strip() or self.runtime.voice.gate.muted:
+        if not clean_txt.strip():
             return
         if self._is_skydive_silent():
             shown = clean_txt.strip()[:420]
@@ -2617,6 +2924,8 @@ class LiveVoiceBridge:
                     )
                 except Exception:
                     pass
+            return
+        if self._is_speaker_muted():
             return
         if self._session is not None and self._loop is not None and self._loop.is_running() and not self._loop.is_closed():
             sess_ref = self._session
@@ -2822,10 +3131,17 @@ class LiveVoiceBridge:
         perc_summary = _safe_str(cstore.compact_voice_summary) if cstore is not None else ""
         perc_block = ("\nCONTEXTO ACTUAL:\n" + perc_summary) if perc_summary else ""
 
-        cur_mood = str(getattr(getattr(self.runtime, "voice", None), "mood", "natural_expresiva") or "natural_expresiva")
+        voice_obj = getattr(self.runtime, "voice", None)
+        cur_mood = str(getattr(voice_obj, "mood", "natural_expresiva") or "natural_expresiva")
+        custom_instr = str(getattr(voice_obj, "skydive_custom_instructions", "") or "").strip()[:600]
+        custom_instr_block = (
+            f"\nINSTRUCCIONES PERSONALIZADAS DEL USUARIO:\n{custom_instr}"
+            if custom_instr
+            else ""
+        )
         silent_directive = ""
         if self._is_skydive_silent():
-            v_obj = getattr(self.runtime, "voice", None)
+            v_obj = voice_obj
             def_mode = str(getattr(v_obj, "skydive_action_mode", "act") or "act")
             def_speed = str(getattr(v_obj, "skydive_speed", "turbo") or "turbo")
             silent_directive = (
@@ -2851,6 +3167,7 @@ class LiveVoiceBridge:
             VOICE_LIVE_COMPACT_INSTRUCTION
             + (f"\nNombre del usuario: {uname}." if uname else "")
             + f"\nEstilo emocional vocal activo: {cur_mood}."
+            + custom_instr_block
             + silent_directive
             + perc_block
             + learned_block
@@ -3243,6 +3560,7 @@ class LiveVoiceBridge:
             return
         loop = asyncio.get_running_loop()
         audio_in_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
+        self._audio_in_q = audio_in_q
         silent_frame = b"\x00" * (320 * 2)
 
         def _enqueue(frame: bytes, flush_queue: bool = False) -> None:
@@ -3328,49 +3646,53 @@ class LiveVoiceBridge:
                 pass
 
         mic_latency: str = "low"
-        while self.running:
-            ws_err: Exception | None = None
-            try:
-                with sd.RawInputStream(
-                    samplerate=16000,
-                    blocksize=320,
-                    dtype="int16",
-                    channels=1,
-                    latency=mic_latency,
-                    callback=mic_cb,
-                ):
-                    while self.running:
-                        chunk = await audio_in_q.get()
-                        bridge = self._meet_bridge()
-                        if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
-                            if self._loopback.running:
-                                self._loopback.stop()
-                            continue
-                        self._schedule_loopback_sync()
-                        chunk, _lb_used = self._mix_loopback_into_mic_frame(chunk)
-                        try:
-                            async with send_lock:
-                                await session.send_realtime_input(
-                                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
-                                )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            ws_err = exc
-                            raise
-            except asyncio.CancelledError:
-                self._loopback.stop()
-                raise
-            except Exception as exc:
-                self._loopback.stop()
-                if ws_err is not None:
-                    raise ws_err
-                if mic_latency == "low":
-                    mic_latency = "high"
-                logger = getattr(self.runtime, "logger", None)
-                if logger is not None:
-                    logger.warning(f"Micrófono local reintentando: {type(exc).__name__}: {str(exc)[:140]}")
-                await asyncio.sleep(1.0)
+        try:
+            while self.running:
+                ws_err: Exception | None = None
+                try:
+                    with sd.RawInputStream(
+                        samplerate=16000,
+                        blocksize=320,
+                        dtype="int16",
+                        channels=1,
+                        latency=mic_latency,
+                        callback=mic_cb,
+                    ):
+                        while self.running:
+                            chunk = await audio_in_q.get()
+                            bridge = self._meet_bridge()
+                            if bridge is not None and bridge.is_active_in_call and bridge.remote_tracks_count > 0:
+                                if self._loopback.running:
+                                    self._loopback.stop()
+                                continue
+                            self._schedule_loopback_sync()
+                            chunk, _lb_used = self._mix_loopback_into_mic_frame(chunk)
+                            try:
+                                async with send_lock:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                                    )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                ws_err = exc
+                                raise
+                except asyncio.CancelledError:
+                    self._loopback.stop()
+                    raise
+                except Exception as exc:
+                    self._loopback.stop()
+                    if ws_err is not None:
+                        raise ws_err
+                    if mic_latency == "low":
+                        mic_latency = "high"
+                    logger = getattr(self.runtime, "logger", None)
+                    if logger is not None:
+                        logger.warning(f"Micrófono local reintentando: {type(exc).__name__}: {str(exc)[:140]}")
+                    await asyncio.sleep(1.0)
+        finally:
+            if self._audio_in_q is audio_in_q:
+                self._audio_in_q = None
 
     async def _stream_meet_audio(self, session: Any, send_lock: asyncio.Lock) -> None:
         """Streams remote participant audio captured inside NOVA's Google Meet tab straight to Gemini Live."""
@@ -3433,12 +3755,22 @@ class LiveVoiceBridge:
         if voice is None:
             return False
         gate = getattr(voice, "gate", None)
-        if gate is not None and bool(getattr(gate, "muted", False)):
+        if gate is not None and bool(getattr(gate, "mic_muted", getattr(gate, "muted", False))):
             return True
         cog = getattr(voice, "cognitive_state", None)
         if cog is not None and bool(getattr(cog, "paused", False)):
             return True
         return False
+
+    def _should_defer_screen_for_audio(self, *, max_audio_qsize: int = 6) -> bool:
+        """Prioritizes microphone PCM frames over screen JPEGs so send_lock never starves live audio."""
+        q = self._audio_in_q
+        if q is None:
+            return False
+        try:
+            return int(q.qsize()) >= int(max_audio_qsize)
+        except Exception:
+            return False
 
     def _is_watchdog_busy(self) -> bool:
         """True while tools are active, model is thinking/speaking, or voice is muted/paused."""
@@ -3660,6 +3992,8 @@ class LiveVoiceBridge:
             capture_svc = getattr(self.runtime, "capture", None)
             if capture_svc is None or not getattr(capture_svc, "screen_enabled", False):
                 return False
+            if self._should_defer_screen_for_audio():
+                return False
             try:
                 cap = await asyncio.to_thread(capture_svc.capture_stream_jpeg, max_w, max_h, quality)
             except asyncio.CancelledError:
@@ -3679,6 +4013,8 @@ class LiveVoiceBridge:
                     or cap.get("screen_changed")
                     or (now_inner - last_video_sent_ts) >= max_heartbeat_s
                 ):
+                    if self._should_defer_screen_for_audio():
+                        return False
                     async with send_lock:
                         await session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
@@ -3816,6 +4152,8 @@ class LiveVoiceBridge:
             self._record_non_nova_window_title(cap_title)
         jpeg = cap.get("jpeg_bytes")
         if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
+            if self._should_defer_screen_for_audio():
+                return False
             async with send_lock:
                 await session.send_realtime_input(
                     video=types.Blob(data=jpeg, mime_type="image/jpeg")
@@ -4217,7 +4555,16 @@ class LiveVoiceBridge:
                 fallback_app = str(sub_args.get("app_name") or sub_args.get("app") or "").strip()
                 if fallback_app:
                     sub_args["target_app"] = _extract_clean_desktop_app_name(fallback_app) or fallback_app
-            for str_k in ("action", "mode", "speed", "start_url", "target_app", "resume_note", "profile_hint"):
+            for str_k in (
+                "action",
+                "mode",
+                "speed",
+                "start_url",
+                "target_app",
+                "resume_note",
+                "research_context",
+                "profile_hint",
+            ):
                 if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
                     val = str(args[str_k]).strip()
                     if str_k == "target_app":
@@ -4927,16 +5274,21 @@ class LiveVoiceBridge:
 
     @classmethod
     def _is_mid_task_spoken_redirection(cls, text: str) -> bool:
-        """Detects a genuine spoken mid-task redirection/correction while ignoring tiny noise artifacts."""
+        """Detects a genuine spoken mid-task redirection/correction while ignoring noise and casual/polite remarks."""
         clean = str(text or "").strip()
         if not clean or not cls._has_meaningful_speech_text(clean):
             return False
-        if _SKYDIVE_STOP_WORD_RE.match(clean):
+        if (
+            _SKYDIVE_STOP_WORD_RE.search(clean)
+            or _SKYDIVE_SILENCE_TURN_RE.search(clean)
+            or _SKYDIVE_PAUSE_RE.search(clean)
+            or _SKYDIVE_RESUME_RE.search(clean)
+        ):
             return False
         if _SKYDIVE_REDIRECTION_RE.search(clean):
             return True
-        words = [w for w in re.findall(r"[a-z0-9]+", fold_accents(clean)) if w not in _SKYDIVE_FILLER_TOKENS]
-        return len(words) >= 3
+        folded = fold_accents(clean).lower()
+        return bool(_SKYDIVE_ACTIONABLE_REDIRECT_CUE_RE.search(folded))
 
     @staticmethod
     def _infer_skydive_action_status(name: str, args: dict[str, Any]) -> str:
@@ -4975,7 +5327,7 @@ class LiveVoiceBridge:
         return label
 
     def _capture_interrupted_visual_context(self, *, redirect_text: str = "") -> dict[str, Any] | None:
-        """Snapshots the active visual task goal, URL, and window title so a redirection keeps continuity."""
+        """Snapshots active visual task goal, URL, window title, and partial steps_log summary so redirection preserves progress."""
         with self._visual_op_lock:
             prev_goal = (self._visual_op_raw_goal or self._visual_op_last_goal).strip()
             prev_url = (self._visual_op_last_url or self._visual_op_last_opened_url).strip()
@@ -4986,11 +5338,44 @@ class LiveVoiceBridge:
             win_title = str(get_foreground_window_title() or "").strip()
         except Exception:
             win_title = ""
+        steps_summary: list[str] = []
+        steps_completed = 0
+        filled_fields: list[str] = []
+        try:
+            sess_path = self._visual_latest_session_path()
+            if sess_path.is_file():
+                saved = json.loads(sess_path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    raw_log = saved.get("steps_log")
+                    if isinstance(raw_log, list) and raw_log:
+                        steps_completed = len(raw_log)
+                        for st in raw_log[-6:]:
+                            if not isinstance(st, dict):
+                                continue
+                            act = str(st.get("action") or "").strip()
+                            lbl = str(
+                                st.get("element_label")
+                                or st.get("label")
+                                or st.get("url")
+                                or st.get("opened")
+                                or st.get("text")
+                                or ""
+                            ).strip()[:40]
+                            if act or lbl:
+                                steps_summary.append(f"{act}:{lbl}" if (act and lbl) else (act or lbl))
+                    raw_fields = saved.get("filled_fields")
+                    if isinstance(raw_fields, list):
+                        filled_fields = [str(f).strip()[:40] for f in raw_fields if str(f).strip()][:12]
+        except Exception:
+            pass
         ctx = {
             "previous_goal": prev_goal,
             "previous_url": prev_url,
             "window_title": win_title,
             "redirect_text": str(redirect_text or "").strip(),
+            "steps_completed": steps_completed,
+            "steps_log_summary": steps_summary,
+            "filled_fields": filled_fields,
             "turn_seq": turn_seq,
             "ts": time.monotonic(),
         }
@@ -5008,20 +5393,36 @@ class LiveVoiceBridge:
         should_preempt = False
         should_check_strip_url = False
         my_run_id = 0
+        my_preempt_gen = 0
         redirect_ctx: dict[str, Any] | None = None
+
+        if op_action == "resume":
+            self._visual_paused = False
+            v_res = getattr(self.runtime, "voice", None)
+            if v_res is not None and hasattr(v_res, "cognitive_state"):
+                v_res.cognitive_state.update(paused=False)
 
         with self._visual_op_lock:
             now = time.monotonic()
+            is_new_user_turn = (
+                self._user_turn_seq > 0
+                and self._visual_op_user_turn_seq != self._user_turn_seq
+            )
+            same_live_user_turn = (
+                op_action == "run"
+                and self._user_turn_seq > 0
+                and self._visual_op_user_turn_seq == self._user_turn_seq
+            )
+            same_turn_or_untracked = not is_new_user_turn
+
             if self._visual_op_inflight:
                 elapsed = now - self._visual_op_started_ts
-                same_url_inflight = bool(norm_url and norm_url == self._visual_op_last_url)
-                same_live_user_turn = (
-                    op_action == "run"
-                    and self._user_turn_seq > 0
-                    and self._visual_op_user_turn_seq == self._user_turn_seq
+                same_url_inflight = bool(
+                    same_turn_or_untracked and norm_url and norm_url == self._visual_op_last_url
                 )
                 same_media_inflight = (
                     op_action == "run"
+                    and same_turn_or_untracked
                     and elapsed <= self._VISUAL_DEDUP_WINDOW_S
                     and self._is_same_platform_media_goal(
                         raw_goal,
@@ -5034,7 +5435,8 @@ class LiveVoiceBridge:
                     same_live_user_turn
                     or same_media_inflight
                     or (
-                        elapsed <= self._VISUAL_DEDUP_WINDOW_S
+                        same_turn_or_untracked
+                        and elapsed <= self._VISUAL_DEDUP_WINDOW_S
                         and (
                             self._is_similar_visual_goal(norm_goal, self._visual_op_last_goal)
                             or same_url_inflight
@@ -5048,10 +5450,15 @@ class LiveVoiceBridge:
                         "summary_es": "Ya estoy ejecutando esa acción en pantalla en este momento.",
                     }
                 should_preempt = True
+                self._visual_op_preempt_gen += 1
+                my_preempt_gen = self._visual_op_preempt_gen
+                if self._visual_op_run_id > 0:
+                    self._visual_op_cancelled_runs.add(self._visual_op_run_id)
             else:
                 last_res = self._visual_op_last_result
                 if (
                     op_action == "run"
+                    and same_turn_or_untracked
                     and isinstance(last_res, dict)
                     and str(last_res.get("status") or "").strip().lower() == "completed"
                     and self._visual_op_finished_ts > 0.0
@@ -5117,19 +5524,47 @@ class LiveVoiceBridge:
 
         if should_preempt:
             redirect_ctx = self._capture_interrupted_visual_context(redirect_text=raw_goal)
+            bus_pre = getattr(self.runtime, "event_bus", None)
             try:
                 from jarvis.tools.visual_agent import trigger_visual_safety_stop
 
                 trigger_visual_safety_stop()
             except Exception:
                 pass
+            if bus_pre is not None and hasattr(bus_pre, "publish"):
+                try:
+                    bus_pre.publish(
+                        "agent.redirecting",
+                        {
+                            "status": "Redirigiendo…",
+                            "redirect_text": raw_goal[:240],
+                            "source": "visual_preempt",
+                        },
+                    )
+                    bus_pre.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
+                except Exception:
+                    pass
             deadline = time.monotonic() + self._VISUAL_PREEMPT_WAIT_S
             while time.monotonic() < deadline:
                 with self._visual_op_lock:
+                    if self._visual_op_preempt_gen != my_preempt_gen:
+                        return {
+                            "ok": True,
+                            "status": "superseded",
+                            "superseded": True,
+                            "summary_es": "Instrucción reemplazada por una corrección más reciente.",
+                        }
                     if not self._visual_op_inflight:
                         break
                 await asyncio.sleep(0.015)
             with self._visual_op_lock:
+                if self._visual_op_preempt_gen != my_preempt_gen:
+                    return {
+                        "ok": True,
+                        "status": "superseded",
+                        "superseded": True,
+                        "summary_es": "Instrucción reemplazada por una corrección más reciente.",
+                    }
                 now_post = time.monotonic()
                 if (
                     op_action == "run"
@@ -5159,12 +5594,15 @@ class LiveVoiceBridge:
             prev_g = str(redirect_ctx.get("previous_goal") or "").strip()
             prev_w = str(redirect_ctx.get("window_title") or "").strip()
             prev_u = str(redirect_ctx.get("previous_url") or "").strip()
+            prev_steps = list(redirect_ctx.get("steps_log_summary") or [])
             same_or_no_url = (not norm_url) or (norm_url == prev_u)
             if prev_g and same_or_no_url and not str(dispatch_args.get("target_app") or "").strip():
                 if not self._is_similar_visual_goal(norm_goal, prev_g):
                     note = f"Redirección en vivo sobre tarea previa ('{prev_g[:140]}')"
                     if prev_w:
                         note += f" en ventana '{prev_w[:80]}'"
+                    if prev_steps:
+                        note += f". Pasos previos completados: {', '.join(prev_steps[:5])}"
                     note += ". Continúa desde el estado actual de la pantalla sin reiniciar desde cero."
                     dispatch_args["resume_note"] = note
                     if not norm_url:
@@ -5764,7 +6202,9 @@ class LiveVoiceBridge:
         turn_toggled_silent: bool | None = None
         user_turn_bumped = False
         redirect_stop_sent_for_turn = False
+        silence_sent_for_turn = False
         visual_cue_pushed_for_turn = False
+        last_tool_turn_u_txt = ""
         prev_in_ts = 0.0
 
         try:
@@ -5820,6 +6260,7 @@ class LiveVoiceBridge:
                             turn_toggled_silent = None
                             user_turn_bumped = False
                             redirect_stop_sent_for_turn = False
+                            silence_sent_for_turn = False
                             visual_cue_pushed_for_turn = False
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
@@ -5866,6 +6307,7 @@ class LiveVoiceBridge:
                                     self._user_turn_seq += 1
                                 user_turn_bumped = True
                                 redirect_stop_sent_for_turn = False
+                                silence_sent_for_turn = False
                                 visual_cue_pushed_for_turn = False
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
@@ -5889,20 +6331,36 @@ class LiveVoiceBridge:
                                         bus_in.publish("agent.skydive_bar", {"action": "user", "text": acc_raw[-90:]})
                                     except Exception:
                                         pass
-                            if op_active_now and _SKYDIVE_STOP_WORD_RE.match(acc_low):
+                            v_cog = getattr(getattr(self.runtime, "voice", None), "cognitive_state", None)
+                            paused_now = bool(self._visual_paused or (v_cog is not None and bool(getattr(v_cog, "paused", False))))
+                            # Strict 4-state separation:
+                            # 1) Callar -> audio ONLY (never cancels visual/orchestrator tasks or flips silent mode)
+                            if not silence_sent_for_turn and _SKYDIVE_SILENCE_TURN_RE.search(acc_raw):
+                                silence_sent_for_turn = True
+                                self._handle_silence_turn(source="voice_instant")
+                            # 2) Cancelar -> hard stop all active work (visual + orchestrator + audio + held inputs)
+                            elif not redirect_stop_sent_for_turn and (
+                                (
+                                    (op_active_now or paused_now or self._active_tool_calls > 0)
+                                    and _SKYDIVE_STOP_WORD_RE.search(acc_raw)
+                                )
+                                or _SKYDIVE_STOP_WORD_RE.match(acc_raw)
+                            ):
                                 redirect_stop_sent_for_turn = True
-                                bus_stop = getattr(self.runtime, "event_bus", None)
-                                try:
-                                    from jarvis.tools.visual_agent import trigger_visual_safety_stop
-
-                                    trigger_visual_safety_stop(event_bus=bus_stop)
-                                except Exception:
-                                    pass
-                                if bus_stop is not None and hasattr(bus_stop, "publish"):
-                                    try:
-                                        bus_stop.publish("agent.skydive_bar", {"action": "status", "status": "Detenido."})
-                                    except Exception:
-                                        pass
+                                self._cancel_all_active_work(source="voice_instant", publish_bar_text=False)
+                            # 3) Pausar -> freeze active visual op cleanly with can_resume=True + "Pausado"
+                            elif (
+                                op_active_now
+                                and not paused_now
+                                and not redirect_stop_sent_for_turn
+                                and _SKYDIVE_PAUSE_RE.search(acc_raw)
+                            ):
+                                redirect_stop_sent_for_turn = True
+                                self._pause_active_visual_op(source="voice_instant")
+                            # 4) Reanudar -> unpause cleanly when paused
+                            elif paused_now and _SKYDIVE_RESUME_RE.search(acc_raw):
+                                self._resume_paused_visual_op(source="voice_instant")
+                            # 5) Corregir -> silent preemption + agent.redirecting (NEVER agent.safety_stop)
                             elif (
                                 op_active_now
                                 and user_turn_bumped
@@ -5910,23 +6368,7 @@ class LiveVoiceBridge:
                                 and self._is_mid_task_spoken_redirection(acc_raw)
                             ):
                                 redirect_stop_sent_for_turn = True
-                                self._capture_interrupted_visual_context(redirect_text=acc_raw)
-                                self._active_visual_boost_until = max(
-                                    self._active_visual_boost_until,
-                                    now_in + self.SCREEN_BOOST_WINDOW_S,
-                                )
-                                bus_red = getattr(self.runtime, "event_bus", None)
-                                try:
-                                    from jarvis.tools.visual_agent import trigger_visual_safety_stop
-
-                                    trigger_visual_safety_stop(event_bus=bus_red)
-                                except Exception:
-                                    pass
-                                if bus_red is not None and hasattr(bus_red, "publish"):
-                                    try:
-                                        bus_red.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
-                                    except Exception:
-                                        pass
+                                self._trigger_visual_redirect(redirect_text=acc_raw, source="voice_instant")
                             wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
                             if (
                                 self._has_meaningful_speech_text(chunk_txt)
@@ -5965,12 +6407,14 @@ class LiveVoiceBridge:
                             turn_toggled_silent = None
                             user_turn_bumped = False
                             redirect_stop_sent_for_turn = False
+                            silence_sent_for_turn = False
                             visual_cue_pushed_for_turn = False
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             if coord is not None:
                                 coord.end_output("live")
-                            turn_u_txt = "".join(in_buf).strip()
+                            turn_u_txt = "".join(in_buf).strip() or last_tool_turn_u_txt
+                            last_tool_turn_u_txt = ""
                             self._persist_voice_buffers(in_buf, out_buf)
                             ra = getattr(self.runtime, "realtime_adapter", None)
                             if turn_u_txt and ra is not None:
@@ -6002,6 +6446,10 @@ class LiveVoiceBridge:
                         self._first_unanswered_speech_ts = None
                         user_turn_bumped = False
                         redirect_stop_sent_for_turn = False
+                        silence_sent_for_turn = False
+                        if in_buf:
+                            last_tool_turn_u_txt = "".join(in_buf).strip()
+                            self._persist_voice_buffers(in_buf, [])
                         tool_task = asyncio.create_task(
                             self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls)),
                             name="voice_tool_batch",

@@ -131,7 +131,8 @@ class AdaptiveVoiceGate:
 
         self.is_speaking = False
         self.last_tts_ts = 0.0
-        self.muted = False
+        self.mic_muted: bool = False
+        self.speaker_muted: bool = False
         # Telemetría ligera para el indicador de escritorio y lip-sync del holograma (0.0 - 1.0)
         self.level = 0.0
         self.output_level = 0.0
@@ -200,6 +201,15 @@ class AdaptiveVoiceGate:
         self._preroll_lock = threading.Lock()
         self._preroll: deque[bytes] = deque(maxlen=18)  # 360 ms @ 20 ms frames (RAM-only, never persisted)
         self._speech_active = False
+
+    @property
+    def muted(self) -> bool:
+        """Backward-compatible microphone mute property (decoupled from `speaker_muted`)."""
+        return bool(self.mic_muted)
+
+    @muted.setter
+    def muted(self, value: bool) -> None:
+        self.mic_muted = bool(value)
 
     def _refresh_oversub_vec(self) -> None:
         if np is None:
@@ -293,6 +303,8 @@ class AdaptiveVoiceGate:
             "is_speaking": self.is_speaking,
             "output_level": round(self.output_level, 3),
             "muted": self.muted,
+            "mic_muted": self.mic_muted,
+            "speaker_muted": self.speaker_muted,
             "noise_suppression_enabled": self.noise_suppression_enabled,
             "noise_suppression_strength": round(strength, 3),
             "noise_suppressed_frames": self._noise_suppressed_frames,
@@ -782,7 +794,7 @@ class AdaptiveVoiceGate:
         Returns `(filtered_pcm, speech_detected, barge_in_triggered)`.
         """
         ts = now if now is not None else time.monotonic()
-        if self.muted or not raw_pcm16 or len(raw_pcm16) < 2:
+        if self.mic_muted or not raw_pcm16 or len(raw_pcm16) < 2:
             self.level = 0.0
             self.last_frame_ts = ts
             self._clear_preroll()
