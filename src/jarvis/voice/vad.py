@@ -153,6 +153,8 @@ class AdaptiveVoiceGate:
         self._noise_suppressed_frames = 0
         self._noise_reduction_db = 0.0
         self._ns_adapt_frames = 0
+        self._quiet_hangover_frames = 0
+        self._fast_endpoint_closures = 0
 
         # Spectral Wiener / Ephraim-Malah state (lazily initialized on first frame, cleared by reset())
         self._noise_psd: Any = None
@@ -295,6 +297,7 @@ class AdaptiveVoiceGate:
             "noise_suppression_strength": round(strength, 3),
             "noise_suppressed_frames": self._noise_suppressed_frames,
             "noise_reduction_db": round(nr_db, 2),
+            "fast_endpoint_closures": self._fast_endpoint_closures,
         }
 
     def reset(self) -> None:
@@ -306,6 +309,7 @@ class AdaptiveVoiceGate:
         self._hp2_zi = None
         self._barge_streak = 0
         self._speech_active = False
+        self._quiet_hangover_frames = 0
         self.level = 0.0
         self._noise_psd = None
         self._smooth_psd = None
@@ -783,6 +787,7 @@ class AdaptiveVoiceGate:
             self.last_frame_ts = ts
             self._clear_preroll()
             self._speech_active = False
+            self._quiet_hangover_frames = 0
             return b"\x00" * (len(raw_pcm16) if raw_pcm16 else 0), False, False
 
         rms = rms_int16(raw_pcm16)
@@ -826,12 +831,18 @@ class AdaptiveVoiceGate:
             self.last_tts_ts = 0.0
             self.last_user_ts = ts
             self._speech_active = True
+            self._quiet_hangover_frames = 0
             return filtered_candidate, True, True
 
         self._barge_streak = 0
 
         crest, zcr = self._signal_stats(raw_pcm16)
-        if not self._speech_active and rms >= self.min_speech_rms and ((crest > 7.5 and zcr > 0.38) or crest > 8.8) and rms < 2200.0:
+        if (
+            not self._speech_active
+            and rms >= self.min_speech_rms
+            and ((crest > 5.4 and zcr > 0.25) or crest > 7.2)
+            and rms < 2400.0
+        ):
             self._non_vocal_rejected += 1
             return b"\x00" * len(raw_pcm16), False, False
 
@@ -857,11 +868,32 @@ class AdaptiveVoiceGate:
         if speech_energy_ok:
             self.last_user_ts = ts
             self._speech_active = True
+            self._quiet_hangover_frames = 0
             if denoised_f is not None:
                 return self._apply_agc_float(denoised_f, vad_rms, vocal_snr_db=vocal_snr_db), True, False
             return self._apply_hp_agc(raw_pcm16, vad_rms), True, False
 
         if self.last_user_ts > 0.0 and (ts - self.last_user_ts) <= self.hangover_seconds:
+            is_deep_quiet_or_noise = (
+                vad_rms < max(12.0, self.ambient_floor * 0.55)
+                or (
+                    self.noise_suppression_enabled
+                    and is_stationary_noise
+                    and vocal_snr_db is not None
+                    and vocal_snr_db < 1.5
+                )
+            )
+            if is_deep_quiet_or_noise:
+                self._quiet_hangover_frames += 1
+                fast_close_s = min(self.hangover_seconds, 0.20)
+                if self._quiet_hangover_frames >= 8 and (ts - self.last_user_ts) >= fast_close_s:
+                    self._speech_active = False
+                    self._quiet_hangover_frames = 0
+                    self._fast_endpoint_closures += 1
+                    self.last_user_ts = 0.0
+                    return b"\x00" * len(raw_pcm16), False, False
+            else:
+                self._quiet_hangover_frames = 0
             if denoised_f is not None:
                 return (
                     self._apply_agc_float(denoised_f, max(vad_rms, self.ambient_floor), vocal_snr_db=vocal_snr_db),
@@ -871,6 +903,7 @@ class AdaptiveVoiceGate:
             return self._apply_hp_agc(raw_pcm16, max(vad_rms, self.ambient_floor)), True, False
 
         self._speech_active = False
+        self._quiet_hangover_frames = 0
         if vad_rms >= max(18.0, self.ambient_floor * 0.85) and not is_stationary_noise:
             if denoised_f is not None:
                 self._append_preroll(

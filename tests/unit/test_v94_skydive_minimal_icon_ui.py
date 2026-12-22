@@ -111,45 +111,67 @@ def test_skydive_widget_default_minimal_dock_false_preserves_legacy_contract(tmp
         rt.shutdown()
 
 
-def test_skydive_minimal_icon_boots_72x40_renders_clean_and_preserves_anchor(tmp_path: Path) -> None:
+def test_skydive_minimal_icon_boots_compact_renders_clean_and_preserves_anchor(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     _app = QApplication.instance() or QApplication([])
     rt = build_runtime(_isolated_repo(tmp_path, "v94_min"), offline=True)
     bar = SkydiveFloatingBarWidget(rt, minimal_dock=True)
     try:
+        min_dims = (bar.MINIMAL_ICON_WIDTH, bar.MINIMAL_ICON_HEIGHT)
+        assert min_dims == (136, 104)
         assert bar.minimal_dock is True
         assert bar.is_collapsed is True
-        assert (bar.width(), bar.height()) == (72, 40)
+        assert (bar.width(), bar.height()) == min_dims
         assert bool(bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
 
         rt.event_bus.publish("agent.skydive_mode", {"enabled": True, "source": "test"})
         bar.process_pending_events(now=1.0)
         assert bar.is_active is True
         assert bar.is_collapsed is True
-        assert (bar.width(), bar.height()) == (72, 40)
+        assert (bar.width(), bar.height()) == min_dims
         assert bar._mode_btn_rect.isEmpty()
         assert bar._type_btn_rect.isEmpty()
-        assert bar._stop_btn_rect.isEmpty()
+        # Collapsed pill exposes a clickable Stop button directly alongside live status
+        assert not bar._stop_btn_rect.isEmpty()
+        assert not bar._badge_rect.isEmpty()
         assert bar._exit_btn_rect.isEmpty()
         assert bar._close_btn_rect.isEmpty()
         assert bar._card_rect.isEmpty()
 
-        # Render minimal icon offscreen and verify frosted white rim + dark lozenge + green dot
+        # Render minimal icon offscreen and verify red scalloped badge + dark pointer + frosted white pill + Stop button
         pm = QPixmap(bar.MINIMAL_ICON_WIDTH, bar.MINIMAL_ICON_HEIGHT)
         pm.fill(QColor(0, 0, 0, 0))
         p = QPainter(pm)
         bar.render_bar(p, float(bar.MINIMAL_ICON_WIDTH), float(bar.MINIMAL_ICON_HEIGHT), phase=0.8)
         p.end()
         img = pm.toImage()
-        assert _median_surface_luminance(img, 14, 5, 58, 9) > 215.0
-        assert _luminance(img.pixelColor(13, 20)) < 50.0  # dark obsidian lozenge
-        dot_px = img.pixelColor(60, 20)
-        assert dot_px.alpha() > 200 and dot_px.green() > dot_px.red()  # listening emerald dot
+        # Frosted white pill surface below badge
+        pill_r = bar._pill_rect
+        assert _median_surface_luminance(
+            img,
+            int(pill_r.left()) + 6,
+            int(pill_r.bottom()) - 8,
+            int(bar._stop_btn_rect.left()) - 6,
+            int(pill_r.bottom()) - 3,
+        ) > 210.0
+        # Red scalloped badge body (upper-right lobe/body away from center arrow)
+        bc = bar._badge_rect.center()
+        red_px = img.pixelColor(int(bc.x() + 16), int(bc.y() - 10))
+        assert red_px.alpha() > 200 and red_px.red() > red_px.green() + 50 and red_px.red() > red_px.blue() + 50
+        # Centered dark charcoal pointer arrow inside red badge
+        arrow_px = img.pixelColor(int(bc.x()), int(bc.y()))
+        assert arrow_px.alpha() > 200 and _luminance(arrow_px) < 70.0
+        # Dark circular Stop button with crisp white square inside
+        sc = bar._stop_btn_rect.center()
+        stop_center = img.pixelColor(int(sc.x()), int(sc.y()))
+        stop_ring = img.pixelColor(int(sc.x() + 8), int(sc.y()))
+        assert _luminance(stop_center) > 220.0
+        assert _luminance(stop_ring) < 75.0
 
-        # Drag collapsed icon to custom position without expanding
+        # Drag collapsed icon (on red badge) to custom position without expanding
         start_pos = QPoint(bar.pos())
-        local_c = QPointF(36.0, 20.0)
-        start_g = QPointF(float(start_pos.x()) + 36.0, float(start_pos.y()) + 20.0)
+        local_c = QPointF(bc.x(), bc.y())
+        start_g = QPointF(float(start_pos.x()) + bc.x(), float(start_pos.y()) + bc.y())
         end_g = QPointF(start_g.x() + 180.0, start_g.y() + 62.0)
         bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, local_c, start_g))
         bar.mouseMoveEvent(_make_mouse_event(QEvent.Type.MouseMove, local_c, end_g))
@@ -162,13 +184,13 @@ def test_skydive_minimal_icon_boots_72x40_renders_clean_and_preserves_anchor(tmp
             )
         )
         assert bar.is_collapsed is True
-        assert (bar.width(), bar.height()) == (72, 40)
+        assert (bar.width(), bar.height()) == min_dims
         dragged_x, dragged_y = bar.x(), bar.y()
         dragged_cx = dragged_x + (bar.width() // 2)
         assert bar.pos() != start_pos
 
-        # Quick left click (no drag) expands capsule preserving horizontal center and y
-        click_g = QPointF(float(dragged_x) + 36.0, float(dragged_y) + 20.0)
+        # Quick left click (no drag) on badge expands capsule preserving horizontal center and y
+        click_g = QPointF(float(dragged_x) + bc.x(), float(dragged_y) + bc.y())
         bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, local_c, click_g))
         bar.mouseReleaseEvent(
             _make_mouse_event(
@@ -189,7 +211,7 @@ def test_skydive_minimal_icon_boots_72x40_renders_clean_and_preserves_anchor(tmp
         assert bar.expire_collapse_if_needed(now=bar._hover_collapse_deadline - 0.1) is False
         assert bar.expire_collapse_if_needed(now=bar._hover_collapse_deadline + 0.05) is True
         assert bar.is_collapsed is True
-        assert (bar.x(), bar.y(), bar.width(), bar.height()) == (dragged_x, dragged_y, 72, 40)
+        assert (bar.x(), bar.y(), bar.width(), bar.height()) == (dragged_x, dragged_y, min_dims[0], min_dims[1])
 
         # Hover (enterEvent / mouseMoveEvent) expands cleanly
         bar.enterEvent(QEnterEvent(local_c, local_c, click_g))
@@ -234,10 +256,10 @@ def test_skydive_minimal_icon_boots_72x40_renders_clean_and_preserves_anchor(tmp
         bar._hover_collapse_deadline = 1.0
         assert bar.expire_collapse_if_needed(now=200.0) is False
 
-        # Reply expiry returns straight to 72x40 when minimal_dock is active & not hovering
+        # Reply expiry returns straight to compact minimal icon when minimal_dock is active & not hovering
         assert bar.expire_reply_if_needed(now=100.0) is True
         assert bar.is_collapsed is True
-        assert (bar.width(), bar.height()) == (72, 40)
+        assert (bar.width(), bar.height()) == min_dims
 
         # dock_mode event switches to always-visible capsule and back
         rt.event_bus.publish("agent.skydive_bar", {"action": "dock_mode", "minimal": False})
@@ -250,7 +272,7 @@ def test_skydive_minimal_icon_boots_72x40_renders_clean_and_preserves_anchor(tmp
         bar.process_pending_events(now=111.0)
         assert bar.minimal_dock is True
         assert bar.is_collapsed is True
-        assert (bar.width(), bar.height()) == (72, 40)
+        assert (bar.width(), bar.height()) == min_dims
     finally:
         bar.close()
         rt.shutdown()
@@ -347,7 +369,10 @@ def test_desktop_window_wires_minimal_dock_and_open_panel_from_prefs(tmp_path: P
     try:
         assert win_min.skydive_bar.minimal_dock is True
         assert win_min.skydive_bar.is_collapsed is True
-        assert (win_min.skydive_bar.width(), win_min.skydive_bar.height()) == (72, 40)
+        assert (win_min.skydive_bar.width(), win_min.skydive_bar.height()) == (
+            SkydiveFloatingBarWidget.MINIMAL_ICON_WIDTH,
+            SkydiveFloatingBarWidget.MINIMAL_ICON_HEIGHT,
+        )
         assert win_min.skydive_bar._on_open_panel == win_min.restore_from_compact
     finally:
         win_min.close()

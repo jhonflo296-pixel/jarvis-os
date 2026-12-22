@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import math
@@ -176,6 +177,204 @@ def send_vk_combo(combo: str) -> bool:
     arr = (_INPUT * len(inputs))(*inputs)
     sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
     return sent == len(inputs)
+
+
+_CLIPBOARD_PASTE_LOCK = threading.Lock()
+_DROPDOWN_ARROW_RE = re.compile(r"^(down|up|abajo|arriba)(?:\s*[:x*]\s*(\d+))?$", flags=re.IGNORECASE)
+
+
+def _open_win32_clipboard_retry(win32clipboard: Any, attempts: int = 3, delay_s: float = 0.015) -> None:
+    last_exc: Exception | None = None
+    for idx in range(max(1, attempts)):
+        try:
+            win32clipboard.OpenClipboard()
+            return
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                time.sleep(delay_s)
+    if last_exc is not None:
+        raise last_exc
+
+
+def _clipboard_read_text() -> tuple[bool, str | None]:
+    """Reads CF_UNICODETEXT from the Windows clipboard without altering its contents."""
+    if os.name != "nt":
+        return False, None
+    try:
+        import win32clipboard
+        import win32con
+    except Exception:
+        return False, None
+    try:
+        _open_win32_clipboard_retry(win32clipboard)
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                data = str(win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT) or "")
+                return True, data
+            return True, None
+        finally:
+            with contextlib.suppress(Exception):
+                win32clipboard.CloseClipboard()
+    except Exception:
+        return False, None
+
+
+def _clipboard_write_text(text: str | None) -> bool:
+    """Writes CF_UNICODETEXT to the Windows clipboard (or clears it when text is None)."""
+    if os.name != "nt":
+        return False
+    try:
+        import win32clipboard
+        import win32con
+    except Exception:
+        return False
+    try:
+        _open_win32_clipboard_retry(win32clipboard)
+        try:
+            win32clipboard.EmptyClipboard()
+            if text is not None:
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+            return True
+        finally:
+            with contextlib.suppress(Exception):
+                win32clipboard.CloseClipboard()
+    except Exception:
+        return False
+
+
+def send_clear_and_type(text: str, *, clear_first: bool = True) -> dict[str, Any]:
+    """
+    Reliably clears the active field (Ctrl+A -> Backspace) when `clear_first=True` and enters full
+    Unicode text (accents, ñ, emojis, multiline descriptions, emails, URLs). Uses atomic clipboard
+    backup/restore + Ctrl+V for long/multiline/emoji strings and `_send_unicode_text` for short text.
+    """
+    payload = "" if text is None else str(text)
+    if os.name != "nt":
+        return {
+            "ok": False,
+            "cleared": False,
+            "typed": False,
+            "method": "unsupported",
+            "chars": len(payload),
+            "clipboard_restored": False,
+            "error": "Entrada Win32 solo disponible en Windows.",
+        }
+
+    cleared = False
+    if clear_first:
+        sel_ok = bool(send_vk_combo("ctrl+a"))
+        time.sleep(0.02)
+        bs_ok = bool(send_vk_combo("backspace"))
+        time.sleep(0.02)
+        cleared = sel_ok and bs_ok
+
+    if not payload:
+        return {
+            "ok": cleared if clear_first else True,
+            "cleared": cleared,
+            "typed": False,
+            "method": "clear_only" if clear_first else "noop",
+            "chars": 0,
+            "clipboard_restored": False,
+        }
+
+    use_clipboard = (
+        len(payload) >= 32
+        or "\n" in payload
+        or "\r" in payload
+        or any(ord(ch) > 0xFFFF for ch in payload)
+    )
+    if use_clipboard:
+        with _CLIPBOARD_PASTE_LOCK:
+            backup_ok, prev_clip = _clipboard_read_text()
+            if backup_ok and _clipboard_write_text(payload):
+                pasted = False
+                clipboard_restored = False
+                try:
+                    time.sleep(0.02)
+                    pasted = bool(send_vk_combo("ctrl+v"))
+                    if pasted:
+                        time.sleep(0.04)
+                finally:
+                    clipboard_restored = bool(_clipboard_write_text(prev_clip))
+                if pasted:
+                    return {
+                        "ok": True,
+                        "cleared": cleared,
+                        "typed": True,
+                        "method": "clipboard_paste",
+                        "chars": len(payload),
+                        "clipboard_restored": clipboard_restored,
+                    }
+
+    sent = int(_send_unicode_text(payload) or 0)
+    return {
+        "ok": sent > 0,
+        "cleared": cleared,
+        "typed": sent > 0,
+        "method": "unicode_sendinput",
+        "chars": len(payload),
+        "sent_events": sent,
+        "clipboard_restored": False,
+    }
+
+
+def select_dropdown_option(
+    option_text: str,
+    *,
+    press_enter: bool = True,
+    step_delay_s: float = 0.08,
+) -> dict[str, Any]:
+    """
+    Selects an option from an open native or web dropdown either by arrow-key steps (e.g. `down:3`,
+    `up:2`, `abajo:2`) or by typing Unicode option text, then optionally confirming with `Enter`.
+    """
+    raw = str(option_text or "").strip()
+    if os.name != "nt":
+        return {"ok": False, "option": raw, "confirmed": False, "error": "Control Win32 solo disponible en Windows."}
+    if not raw:
+        return {"ok": False, "option": "", "confirmed": False, "error": "Opción de lista desplegable vacía."}
+
+    delay = max(0.0, min(0.5, float(step_delay_s)))
+    arrow_match = _DROPDOWN_ARROW_RE.match(raw)
+    if arrow_match:
+        direction = "down" if arrow_match.group(1).lower() in ("down", "abajo") else "up"
+        count = max(1, min(50, int(arrow_match.group(2)))) if arrow_match.group(2) else 1
+        steps_ok = True
+        for idx in range(count):
+            if not send_vk_combo(direction):
+                steps_ok = False
+                break
+            if delay > 0.0 and idx + 1 < count:
+                time.sleep(delay)
+        enter_ok = False
+        if press_enter and steps_ok:
+            if delay > 0.0:
+                time.sleep(delay)
+            enter_ok = bool(send_vk_combo("enter"))
+        return {
+            "ok": steps_ok and (enter_ok if press_enter else True),
+            "mode": "arrow_steps",
+            "direction": direction,
+            "steps": count,
+            "confirmed": bool(press_enter and enter_ok),
+            "option": raw,
+        }
+
+    sent = int(_send_unicode_text(raw) or 0)
+    enter_ok = False
+    if press_enter and sent > 0:
+        if delay > 0.0:
+            time.sleep(delay)
+        enter_ok = bool(send_vk_combo("enter"))
+    return {
+        "ok": sent > 0 and (enter_ok if press_enter else True),
+        "mode": "type_select",
+        "option": raw,
+        "confirmed": bool(press_enter and enter_ok),
+        "sent_events": sent,
+    }
 
 
 def smooth_move_cursor(
@@ -475,6 +674,48 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
 
 
 enum_visible_windows = _enum_visible_windows
+_DEFAULT_ENUM_VISIBLE_WINDOWS = _enum_visible_windows
+
+_IGNORED_INTERACTIVE_WINDOW_MARKERS: tuple[str, ...] = (
+    "nova v",
+    "nova — orbe",
+    "nova — indicador",
+    "nova — cursor",
+    "jarvis v",
+    "jarvis — orbe",
+    "jarvis — indicador",
+    "jarvis — cursor",
+    "program manager",
+    "windows input experience",
+    "microsoft text input application",
+)
+
+_WINDOW_PROCESS_HINTS: dict[str, tuple[str, ...]] = {
+    "chrome": ("google chrome", "chrome"),
+    "msedge": ("microsoft edge", "edge", "msedge"),
+    "firefox": ("mozilla firefox", "firefox"),
+    "brave": ("brave",),
+    "excel": ("microsoft excel", "excel"),
+    "winword": ("microsoft word", "word", "winword"),
+    "powerpnt": ("microsoft powerpoint", "powerpoint", "powerpnt"),
+    "notepad": ("bloc de notas", "notepad"),
+    "explorer": ("explorador", "file explorer", "explorer"),
+    "systemsettings": ("configuracion", "settings", "ajustes"),
+    "code": ("visual studio code", "vs code", "vscode", "code"),
+    "whatsapp": ("whatsapp",),
+    "discord": ("discord",),
+    "spotify": ("spotify",),
+    "calculatorapp": ("calculadora", "calculator", "calc"),
+    "calc": ("calculadora", "calculator", "calc"),
+    "taskmgr": ("administrador de tareas", "task manager", "taskmgr"),
+    "windowsterminal": ("windows terminal", "terminal"),
+    "powershell": ("powershell", "windows powershell"),
+    "cmd": ("cmd", "command prompt", "simbolo del sistema"),
+    "outlook": ("outlook",),
+    "ms-teams": ("microsoft teams", "teams"),
+    "msteams": ("microsoft teams", "teams"),
+    "mspaint": ("paint", "mspaint"),
+}
 
 _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "antigravity": ("antigravity",),
@@ -487,6 +728,7 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "tiktok studio": ("tiktok live studio", "com.tiktok.livestudio.desktop"),
     "vscode": ("visual studio code", "code"),
     "vs code": ("visual studio code", "code"),
+    "visual studio code": ("visual studio code", "code"),
     "code": ("visual studio code", "code"),
     "chrome": ("google chrome", "chrome"),
     "google chrome": ("google chrome", "chrome"),
@@ -503,6 +745,7 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "bloc de notas": ("bloc de notas", "notepad"),
     "notepad": ("notepad", "bloc de notas"),
     "calculadora": ("calculadora", "calculator", "calc"),
+    "calculator": ("calculator", "calculadora", "calc"),
     "calc": ("calculadora", "calculator", "calc"),
     "spotify": ("spotify",),
     "discord": ("discord",),
@@ -549,6 +792,7 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "tiempo": ("el tiempo", "weather"),
     "el tiempo": ("el tiempo", "weather"),
     "explorador": ("explorador", "file explorer", "explorer"),
+    "file explorer": ("file explorer", "explorador", "explorer"),
     "explorer": ("explorador", "file explorer", "explorer"),
     "administrador de tareas": ("administrador de tareas", "task manager", "taskmgr"),
     "task manager": ("task manager", "administrador de tareas", "taskmgr"),
@@ -557,6 +801,7 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "taskbar": ("taskbar", "barra de tareas", "configuración"),
     "configuracion": ("configuración", "settings"),
     "configuración": ("configuración", "settings"),
+    "settings": ("settings", "configuración"),
     "ajustes": ("configuración", "settings"),
     "panel de control": ("panel de control", "control panel"),
     "control panel": ("control panel", "panel de control"),
@@ -1356,6 +1601,210 @@ def _focus_hwnd_win32(hwnd: int) -> bool:
         return False
 
 
+_DEFAULT_FOCUS_HWND_WIN32 = _focus_hwnd_win32
+
+
+def _inspect_hwnd_metadata(hwnd: int) -> tuple[int, str, bool]:
+    """Safely reads (pid, process_name, minimized) for a real Win32 HWND."""
+    if os.name != "nt" or hwnd <= 0:
+        return 0, "", False
+    pid = 0
+    proc_name = ""
+    minimized = False
+    try:
+        user32 = ctypes.windll.user32
+        is_iconic = getattr(user32, "IsIconic", None)
+        if callable(is_iconic):
+            minimized = bool(is_iconic(hwnd))
+        get_tid = getattr(user32, "GetWindowThreadProcessId", None)
+        if callable(get_tid):
+            p_dw = wintypes.DWORD(0)
+            get_tid(hwnd, ctypes.byref(p_dw))
+            pid = int(p_dw.value or 0)
+            if pid > 4:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                    proc_name = str(psutil.Process(pid).name() or "")
+    except Exception:
+        pass
+    return pid, proc_name, minimized
+
+
+def list_interactive_windows(limit: int = 25) -> list[dict[str, Any]]:
+    """
+    Lists visible interactive desktop windows (excluding internal NOVA/JARVIS overlays and OS shells),
+    enriched with `hwnd`, `title`, `pid`, `process_name`, and `minimized` state.
+    """
+    cap = max(1, min(100, int(limit or 25)))
+    raw_wins = _enum_visible_windows()
+    allow_live_win32 = _enum_visible_windows is _DEFAULT_ENUM_VISIBLE_WINDOWS
+    out: list[dict[str, Any]] = []
+    for win in raw_wins:
+        if not isinstance(win, dict):
+            continue
+        title = str(win.get("title") or "").strip()
+        if not title:
+            continue
+        tl = title.lower()
+        if any(marker in tl for marker in _IGNORED_INTERACTIVE_WINDOW_MARKERS):
+            continue
+        hwnd = int(win.get("hwnd") or 0)
+        if hwnd <= 0:
+            continue
+
+        pid = int(win.get("pid") or 0)
+        proc_name = str(win.get("process_name") or "").strip()
+        has_min = "minimized" in win
+        minimized = bool(win.get("minimized", False))
+
+        if allow_live_win32 and (not proc_name or pid <= 0 or not has_min):
+            live_pid, live_proc, live_min = _inspect_hwnd_metadata(hwnd)
+            if pid <= 0:
+                pid = live_pid
+            if not proc_name:
+                proc_name = live_proc
+            if not has_min:
+                minimized = live_min
+
+        out.append(
+            {
+                "hwnd": hwnd,
+                "title": title,
+                "pid": pid,
+                "process_name": proc_name,
+                "minimized": minimized,
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _score_interactive_window(
+    win: dict[str, Any],
+    hints: list[str],
+    query_tokens: list[str],
+    *,
+    wants_browser_or_chat: bool,
+) -> int:
+    title = str(win.get("title") or "").strip()
+    tl = title.lower()
+    title_f = _fold_text(title)
+    if not title_f:
+        return 0
+
+    proc_name = str(win.get("process_name") or "").strip().lower()
+    proc_stem = proc_name[:-4] if proc_name.endswith(".exe") else proc_name
+    proc_hints = _WINDOW_PROCESS_HINTS.get(proc_stem, (proc_stem,)) if proc_stem else ()
+
+    best_title_score = 0
+    for idx, h in enumerate(hints):
+        penalty = min(160, idx * 20)
+        s1 = _hint_matches_title(h, tl)
+        s2 = _score_candidate_text(title, [h])
+        sc = max(s1, s2)
+        if sc > 0:
+            best_title_score = max(best_title_score, max(1, sc - penalty))
+
+    if query_tokens:
+        title_toks = set(_TOKEN_RE.findall(title_f))
+        overlap = sum(1 for t in query_tokens if t in title_toks)
+        if overlap == len(query_tokens):
+            best_title_score = max(best_title_score, 720 + overlap * 25)
+        elif overlap > 0 and len(query_tokens) > 1:
+            ratio_score = int(420 * (overlap / len(query_tokens)))
+            if ratio_score >= 200:
+                best_title_score = max(best_title_score, ratio_score)
+
+    best_proc_score = 0
+    if proc_stem and proc_stem != "applicationframehost":
+        for ph in proc_hints:
+            sc_p = _score_candidate_text(ph, hints)
+            if sc_p > 0:
+                best_proc_score = max(best_proc_score, sc_p)
+
+    if best_title_score <= 0 and best_proc_score <= 0:
+        return 0
+
+    total = max(best_title_score, int(best_proc_score * 0.92))
+    if best_title_score > 0 and best_proc_score > 0:
+        total += 160
+
+    is_browser_tab = any(tl.endswith(sfx) for sfx in _BROWSER_TITLE_SUFFIXES)
+    if is_browser_tab and not wants_browser_or_chat:
+        total = max(1, total - 220)
+    elif not is_browser_tab and not wants_browser_or_chat:
+        total += 40
+    return total
+
+
+def focus_window_by_query(query: str) -> dict[str, Any]:
+    """
+    Fuzzy-matches ANY visible desktop application window using folded tokens + process-name hints,
+    restores minimized windows (`SW_RESTORE`), and brings the best window cleanly to the foreground.
+    """
+    raw_q = re.sub(r"\s+", " ", (query or "").strip())
+    if not raw_q:
+        return {"ok": False, "found": False, "query": "", "error": "Consulta de ventana vacía."}
+
+    cleaned = normalize_desktop_app_query(raw_q) or raw_q
+    norm = re.sub(r"\s+", " ", cleaned.strip().lower())
+    folded_q = _fold_text(norm)
+    hints = _build_app_hints(norm)
+    if _fold_text(raw_q) and _fold_text(raw_q) not in {_fold_text(h) for h in hints}:
+        hints.append(_fold_text(raw_q))
+    query_tokens = [tok for tok in _TOKEN_RE.findall(folded_q) if len(tok) >= 2]
+    wants_browser_or_chat = any(tok in folded_q for tok in _BROWSER_OR_CHAT_TOKENS)
+
+    windows = list_interactive_windows(limit=60)
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, win in enumerate(windows):
+        score = _score_interactive_window(
+            win,
+            hints,
+            query_tokens,
+            wants_browser_or_chat=wants_browser_or_chat,
+        )
+        if score > 0:
+            scored.append((score, -idx, win))
+
+    if not scored:
+        return {
+            "ok": False,
+            "found": False,
+            "query": raw_q,
+            "error": f"No se encontró ninguna ventana interactiva que coincida con '{raw_q}'.",
+            "available_count": len(windows),
+        }
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_score, _neg_idx, best = scored[0]
+    hwnd = int(best["hwnd"])
+    was_minimized = bool(best.get("minimized", False))
+
+    if was_minimized and os.name == "nt" and _focus_hwnd_win32 is _DEFAULT_FOCUS_HWND_WIN32:
+        try:
+            user32 = ctypes.windll.user32
+            show_win = getattr(user32, "ShowWindow", None)
+            if callable(show_win):
+                show_win(hwnd, SW_RESTORE)
+        except Exception:
+            pass
+
+    focused = bool(_focus_hwnd_win32(hwnd))
+    return {
+        "ok": focused,
+        "found": True,
+        "query": raw_q,
+        "window": str(best.get("title") or ""),
+        "hwnd": hwnd,
+        "pid": int(best.get("pid") or 0),
+        "process_name": str(best.get("process_name") or ""),
+        "was_minimized": was_minimized,
+        "restored": bool(was_minimized and focused),
+        "score": best_score,
+    }
+
+
 def _hwnd_belongs_to_protected_process(hwnd: int) -> str | None:
     if os.name != "nt" or hwnd <= 0:
         return None
@@ -1455,6 +1904,7 @@ def register_advanced_windows_tools(
         user32.GetCursorPos(ctypes.byref(pt))
         tx = int(x) if x is not None else pt.x
         ty = int(y) if y is not None else pt.y
+        extra_result: dict[str, Any] | None = None
 
         try:
             if action == "move":
@@ -1475,6 +1925,18 @@ def register_advanced_windows_tools(
                     time.sleep(0.05)
                 if text:
                     _send_unicode_text(text)
+            elif action == "clear_and_type":
+                if x is not None and y is not None:
+                    perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
+                    time.sleep(0.05)
+                clear_first = True if args.get("clear_first") is None else bool(args.get("clear_first"))
+                extra_result = send_clear_and_type(text, clear_first=clear_first)
+            elif action == "select_dropdown":
+                if x is not None and y is not None:
+                    perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
+                    time.sleep(0.06)
+                press_enter = True if args.get("press_enter") is None else bool(args.get("press_enter"))
+                extra_result = select_dropdown_option(text, press_enter=press_enter)
             elif action == "hotkey":
                 if text and not send_vk_combo(text):
                     safe = text.replace("'", "''")
@@ -1503,7 +1965,16 @@ def register_advanced_windows_tools(
 
         after_pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(after_pt))
-        return {"action": action, "target_xy": [tx, ty], "actual_xy": [after_pt.x, after_pt.y], "text_len": len(text)}
+        res_out: dict[str, Any] = {
+            "action": action,
+            "target_xy": [tx, ty],
+            "actual_xy": [after_pt.x, after_pt.y],
+            "text_len": len(text),
+        }
+        if extra_result is not None:
+            res_out["details"] = extra_result
+            res_out["ok"] = bool(extra_result.get("ok", True))
+        return res_out
 
     def verify_km(args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and "actual_xy" in out
@@ -1519,11 +1990,19 @@ def register_advanced_windows_tools(
         wins = _enum_visible_windows()
         if action == "list":
             return {"count": len(wins), "windows": wins[:30]}
+        if action == "list_interactive":
+            lim = max(1, min(100, int(args.get("limit") or 25)))
+            iwins = list_interactive_windows(limit=lim)
+            return {"ok": True, "count": len(iwins), "windows": iwins}
+        if action == "focus_fuzzy":
+            return focus_window_by_query(str(args.get("window_hint") or args.get("query") or "").strip())
 
         if os.name != "nt":
             return {"ok": False, "found": False, "error": "Gestión Win32 de ventanas solo disponible en Windows."}
 
         match = next((w for w in wins if hint and hint in w["title"].lower()), None)
+        if not match and action == "focus" and hint:
+            return focus_window_by_query(str(args.get("window_hint") or "").strip())
         if not match:
             return {"ok": False, "found": False, "error": f"No se encontró ventana que coincida con '{hint}'."}
 
@@ -1871,10 +2350,27 @@ def register_advanced_windows_tools(
         ok = isinstance(out, dict) and bool(out.get("ok"))
         return VerificationResult(verified=ok, strategy="windows_event_log", evidence={"errors": (out or {}).get("recent_errors_count", 0)})
 
+    def list_interactive_windows_handler(args: dict[str, Any]) -> dict[str, Any]:
+        lim = max(1, min(100, int(args.get("limit") or 25)))
+        wins = list_interactive_windows(limit=lim)
+        return {"ok": True, "count": len(wins), "windows": wins}
+
+    def focus_window_query_handler(args: dict[str, Any]) -> dict[str, Any]:
+        q = str(args.get("query") or args.get("window_hint") or args.get("app_name") or "").strip()
+        return focus_window_by_query(q)
+
+    def verify_focus_window_query(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="win32_hwnd_action",
+            evidence={"window": (out or {}).get("window"), "hwnd": (out or {}).get("hwnd")},
+        )
+
     registry.register(
         ToolSpec(
             name="keyboard_mouse_action",
-            description="Control real de teclado y ratón (move, click, double_click, right_click, scroll, type_text, hotkey) con escala DPI.",
+            description="Control real de teclado y ratón (move, click, double_click, right_click, scroll, type_text, clear_and_type, select_dropdown, hotkey) con escala DPI.",
             risk_level=RiskLevel.R1,
             side_effects=["gui_input"],
             verification_strategy="win32_cursor_readback",
@@ -1895,6 +2391,30 @@ def register_advanced_windows_tools(
         ),
         manage_window,
         verify_window,
+    )
+    registry.register(
+        ToolSpec(
+            name="list_interactive_windows",
+            description="Lista las ventanas interactivas visibles del escritorio de Windows con proceso y estado minimizado.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="win32_enum_windows",
+            parameters_schema={"limit": "integer"},
+        ),
+        list_interactive_windows_handler,
+        verify_window,
+    )
+    registry.register(
+        ToolSpec(
+            name="focus_window_by_query",
+            description="Enfoca y restaura cualquier ventana de escritorio de Windows mediante búsqueda difusa por título o proceso.",
+            risk_level=RiskLevel.R1,
+            side_effects=["window_focus"],
+            reversible=True,
+            verification_strategy="win32_hwnd_action",
+            parameters_schema={"query": "string"},
+        ),
+        focus_window_query_handler,
+        verify_focus_window_query,
     )
     registry.register(
         ToolSpec(

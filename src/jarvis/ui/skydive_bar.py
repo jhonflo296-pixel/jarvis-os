@@ -23,6 +23,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu, QWidget
 
+from jarvis.ui.minimal_orb import draw_red_skydive_badge
+
 _STATE_WAVE_COLORS: dict[str, str] = {
     "listening": "#f8fafc",
     "thinking": "#a5b4fc",
@@ -206,8 +208,8 @@ class SkydiveFloatingBarWidget(QWidget):
 
     TICK_MS = 60
     RESPONSE_TTL_S = 18.0
-    MINIMAL_ICON_WIDTH = 72
-    MINIMAL_ICON_HEIGHT = 40
+    MINIMAL_ICON_WIDTH = 136
+    MINIMAL_ICON_HEIGHT = 104
     AUTO_COLLAPSE_DELAY_S = 1.1
     CAPSULE_WIDTH = 392
     CAPSULE_HEIGHT = 42
@@ -256,6 +258,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._phase = 0.0
         self._smoothed_level = 0.0
         self._pill_rect = QRectF()
+        self._badge_rect = QRectF()
         self._card_rect = QRectF()
         self._card_header_rect = QRectF()
         self._card_dismiss_rect = QRectF()
@@ -593,6 +596,7 @@ class SkydiveFloatingBarWidget(QWidget):
         """Deterministically computes pill, button, card, header, and dismiss hitboxes."""
         if view_w <= 20.0 or view_h <= 20.0:
             self._pill_rect = QRectF()
+            self._badge_rect = QRectF()
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
@@ -606,22 +610,36 @@ class SkydiveFloatingBarWidget(QWidget):
             return
 
         if self.is_collapsed:
-            pill_w = min(max(44.0, view_w - 6.0), 66.0)
-            pill_h = min(max(24.0, view_h - 6.0), 34.0)
+            # Top/center red 7-lobed scalloped badge (~64x64 visual inside 68x68 box)
+            badge_d = min(68.0, max(36.0, min(view_w - 16.0, view_h * 0.65)))
+            badge_x = (view_w - badge_d) * 0.5
+            badge_y = max(2.0, (view_h - (badge_d + 28.0)) * 0.25)
+            self._badge_rect = QRectF(badge_x, badge_y, badge_d, badge_d)
+
+            # Frosted status + Stop pill directly below, tucked slightly under the bottom scallop
+            pill_w = min(max(96.0, view_w - 8.0), 128.0)
+            pill_h = min(34.0, max(26.0, view_h * 0.33))
             pill_x = (view_w - pill_w) * 0.5
-            pill_y = (view_h - pill_h) * 0.5
+            pill_y = min(view_h - pill_h - 5.0, badge_y + badge_d - 9.0)
             self._pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+            stop_d = min(24.0, max(18.0, pill_h - 10.0))
+            stop_x = self._pill_rect.right() - 5.0 - stop_d
+            stop_y = self._pill_rect.center().y() - stop_d * 0.5
+            self._stop_btn_rect = QRectF(stop_x, stop_y, stop_d, stop_d)
+
             self._card_rect = QRectF()
             self._card_header_rect = QRectF()
             self._card_dismiss_rect = QRectF()
             self._wave_rect = QRectF()
             self._mode_btn_rect = QRectF()
             self._type_btn_rect = QRectF()
-            self._stop_btn_rect = QRectF()
             self._exit_btn_rect = QRectF()
             self._close_btn_rect = QRectF()
             self._div_x = 0.0
             return
+
+        self._badge_rect = QRectF()
 
         pill_h = min(float(self.CAPSULE_HEIGHT), max(28.0, view_h - 2.0))
         pill_w = min(max(180.0, view_w - 4.0), float(self.CAPSULE_WIDTH))
@@ -1171,7 +1189,14 @@ class SkydiveFloatingBarWidget(QWidget):
         self._hovering_widget = True
         self._hover_collapse_deadline = 0.0
         if self.is_collapsed and not self._dragging:
-            self.expand_bar()
+            self._ensure_layout_rects()
+            pos = event.position() if hasattr(event, "position") else QPointF()
+            if (not self._stop_btn_rect.isEmpty()) and self._stop_btn_rect.contains(pos):
+                self._hover_btn = "stop"
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.update()
+            else:
+                self.expand_bar()
         super().enterEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -1195,8 +1220,12 @@ class SkydiveFloatingBarWidget(QWidget):
             self._ensure_layout_rects()
             pos = event.position()
             if self.is_collapsed:
+                if (not self._stop_btn_rect.isEmpty()) and self._stop_btn_rect.contains(pos):
+                    self._trigger_stop_action()
+                    event.accept()
+                    return
                 bounds = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
-                if self._pill_rect.contains(pos) or bounds.contains(pos):
+                if self._badge_rect.contains(pos) or self._pill_rect.contains(pos) or bounds.contains(pos):
                     self._dragging = True
                     self._pressed_on_collapsed = True
                     self._drag_moved = False
@@ -1267,13 +1296,20 @@ class SkydiveFloatingBarWidget(QWidget):
 
         self._hovering_widget = True
         self._hover_collapse_deadline = 0.0
+        pos = event.position()
         if self.is_collapsed:
+            if (not self._stop_btn_rect.isEmpty()) and self._stop_btn_rect.contains(pos):
+                if self._hover_btn != "stop":
+                    self._hover_btn = "stop"
+                    self.update()
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                event.accept()
+                return
             self.expand_bar()
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             event.accept()
             return
 
-        pos = event.position()
         self._hovering_card = (not self._card_rect.isEmpty()) and self._card_rect.contains(pos)
         hit = self._hit_test_button(pos)
         if hit is not None:
@@ -1457,6 +1493,24 @@ class SkydiveFloatingBarWidget(QWidget):
         finally:
             p.end()
 
+    def _collapsed_status_label(self) -> str:
+        if self._is_mic_muted():
+            return "Silenciado"
+        if self._state == "stopped":
+            return "Detenido"
+        if self._state == "acting":
+            return "Actuando"
+        if self._state == "thinking":
+            return "Pensando"
+        if self._state == "writing":
+            return "Escribiendo"
+        if self.action_mode == "guide" and self._status in ("", "Escuchando", "Guía"):
+            return "Guía"
+        raw = str(self._status or "Escuchando").strip()
+        if raw.lower() == "mic silenciado":
+            return "Silenciado"
+        return raw or "Escuchando"
+
     def _render_minimal_icon(
         self,
         p: QPainter,
@@ -1464,71 +1518,101 @@ class SkydiveFloatingBarWidget(QWidget):
         cur_phase: float,
     ) -> None:
         rad = rect.height() * 0.5
-        pulse = 0.5 + 0.5 * math.sin(cur_phase * 1.4)
-
-        # Soft tight elevation shadow inside 72x40 bounds
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(15, 23, 42, 24))
-        p.drawRoundedRect(rect.adjusted(-1.0, 1.0, 1.0, 2.0), rad + 0.5, rad + 0.5)
-
         is_dark = self._bar_theme() == "dark"
-        # Frosted porcelain-white (default) or high-contrast obsidian (user-selectable readability theme)
+        mic_muted = self._is_mic_muted()
+
+        # 1. Soft elevation shadow under the frosted status+Stop pill
+        p.setPen(Qt.PenStyle.NoPen)
+        for dy, spread, alpha in ((3.2, 2.0, 14), (1.8, 1.0, 22), (0.8, 0.4, 20)):
+            p.setBrush(QColor(15, 23, 42, alpha))
+            p.drawRoundedRect(
+                rect.adjusted(-spread, dy, spread, dy + spread * 0.6),
+                rad + spread * 0.5,
+                rad + spread * 0.5,
+            )
+
+        # 2. Frosted white (default) or dark obsidian rounded pill
         grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
         if is_dark:
-            grad.setColorAt(0.0, QColor(15, 23, 42, 244))
-            grad.setColorAt(1.0, QColor(30, 41, 59, 240))
-            border_col = QColor(248, 250, 252, 52)
-            hi_col = QColor(255, 255, 255, 65)
+            grad.setColorAt(0.0, QColor(18, 24, 38, 244))
+            grad.setColorAt(1.0, QColor(30, 39, 56, 240))
+            border_col = QColor(248, 250, 252, 48)
+            hi_col = QColor(255, 255, 255, 32)
+            txt_col = QColor("#f8fafc")
         else:
-            grad.setColorAt(0.0, QColor(252, 253, 255, 246))
-            grad.setColorAt(1.0, QColor(244, 246, 250, 242))
-            border_col = QColor(15, 23, 42, 30)
-            hi_col = QColor(255, 255, 255, 224)
+            grad.setColorAt(0.0, QColor(252, 253, 255, 244))
+            grad.setColorAt(1.0, QColor(238, 243, 250, 238))
+            border_col = QColor(15, 23, 42, 28)
+            hi_col = QColor(255, 255, 255, 232)
+            txt_col = QColor("#111827")
+
         p.setBrush(grad)
         p.setPen(QPen(border_col, 1.0))
         p.drawRoundedRect(rect, rad, rad)
 
-        # Crisp top specular highlight
-        p.setPen(QPen(hi_col, 0.9))
-        p.drawLine(
-            QPointF(rect.left() + rad, rect.top() + 1.0),
-            QPointF(rect.right() - rad, rect.top() + 1.0),
+        # Subtle top glass inner highlight wrapping smoothly around pill corners
+        hi_grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.center().y())
+        hi_grad.setColorAt(0.0, hi_col)
+        hi_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(hi_grad, 1.0))
+        p.drawRoundedRect(rect.adjusted(0.8, 0.8, -0.8, -0.8), max(1.0, rad - 0.8), max(1.0, rad - 0.8))
+
+        # 3. Clickable dark circular Stop button on the right of the pill
+        stop_rect = self._stop_btn_rect
+        if not stop_rect.isEmpty():
+            hovered = self._hover_btn == "stop"
+            is_stopped = self._state == "stopped"
+            if is_stopped:
+                stop_bg = QColor("#dc2626")
+                stop_rim = QColor(254, 202, 202, 130)
+            elif is_dark:
+                stop_bg = QColor("#52525b") if hovered else QColor("#3f3f46")
+                stop_rim = QColor(248, 250, 252, 95 if hovered else 65)
+            else:
+                stop_bg = QColor("#18181b") if hovered else QColor("#27272a")
+                stop_rim = QColor(15, 23, 42, 70 if hovered else 45)
+            p.setBrush(stop_bg)
+            p.setPen(QPen(stop_rim, 0.9))
+            p.drawEllipse(stop_rect)
+
+            sq = max(6.8, min(9.2, stop_rect.width() * 0.355))
+            sc = stop_rect.center()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#ffffff"))
+            p.drawRoundedRect(QRectF(sc.x() - sq * 0.5, sc.y() - sq * 0.5, sq, sq), 2.1, 2.1)
+
+        # 4. Crisp live Spanish status label on the left of the pill
+        lbl_left = rect.left() + 12.0
+        lbl_right = (stop_rect.left() - 5.0) if not stop_rect.isEmpty() else (rect.right() - 10.0)
+        lbl_w = max(24.0, lbl_right - lbl_left)
+        st_font = QFont("Segoe UI")
+        st_font.setPointSizeF(9.5)
+        st_font.setWeight(QFont.Weight.Medium)
+        p.setFont(st_font)
+        p.setPen(txt_col)
+        status_lbl = self._collapsed_status_label()
+        elided = QFontMetricsF(st_font).elidedText(
+            status_lbl,
+            Qt.TextElideMode.ElideRight,
+            lbl_w,
+        )
+        p.drawText(
+            QRectF(lbl_left, rect.top() - 0.5, lbl_w, rect.height() - 1.0),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            elided,
         )
 
-        cy = rect.center().y()
-        mic_muted = self._is_mic_muted()
-
-        # Inner dark obsidian waveform lozenge (44x22px)
-        loz_h = min(22.0, max(16.0, rect.height() - 12.0))
-        loz_w = min(44.0, max(30.0, rect.width() - 22.0))
-        loz_rect = QRectF(rect.left() + 5.0, cy - loz_h * 0.5, loz_w, loz_h)
-        loz_rad = loz_rect.height() * 0.5
-        p.setBrush(QColor("#334155") if mic_muted else QColor("#111827"))
-        p.setPen(QPen(QColor(15, 23, 42, 48), 0.8))
-        p.drawRoundedRect(loz_rect, loz_rad, loz_rad)
-
-        bar_heights = [3.0] * 7 if mic_muted else self.waveform_bar_heights(phase=cur_phase)
-        wave_col = QColor("#94a3b8") if mic_muted else self._waveform_color()
-        bar_w = 2.2
-        bar_gap = 2.4
-        total_wave_w = len(bar_heights) * bar_w + (len(bar_heights) - 1) * bar_gap
-        wave_x = loz_rect.center().x() - total_wave_w * 0.5
-        p.setPen(Qt.PenStyle.NoPen)
-        for idx, bh in enumerate(bar_heights):
-            draw_h = min(15.0, max(2.8, bh * 0.72))
-            bx = wave_x + idx * (bar_w + bar_gap)
-            alpha = int(170 + 75 * _WAVE_ENVELOPE[idx]) if mic_muted else int(190 + 65 * _WAVE_ENVELOPE[idx])
-            p.setBrush(QColor(wave_col.red(), wave_col.green(), wave_col.blue(), alpha))
-            p.drawRoundedRect(QRectF(bx, cy - draw_h * 0.5, bar_w, draw_h), bar_w * 0.5, bar_w * 0.5)
-
-        # Breathing state dot beside the lozenge
-        dot_x = loz_rect.right() + (rect.right() - loz_rect.right()) * 0.5
-        dot_col = QColor("#94a3b8") if mic_muted else QColor(_STATE_DOT_COLORS.get(self._state, "#10b981"))
-        halo_alpha = int(28 + pulse * 44)
-        p.setBrush(QColor(dot_col.red(), dot_col.green(), dot_col.blue(), halo_alpha))
-        p.drawEllipse(QPointF(dot_x, cy), 4.8, 4.8)
-        p.setBrush(dot_col)
-        p.drawEllipse(QPointF(dot_x, cy), 2.6, 2.6)
+        # 5. Red 7-lobed scalloped cloud badge + centered dark rounded pointer arrow
+        # Drawn ON TOP so the bottom scallop gently tucks over the pill's top edge (matching reference)
+        if not self._badge_rect.isEmpty():
+            draw_red_skydive_badge(
+                p,
+                self._badge_rect,
+                phase=cur_phase,
+                state=self._state,
+                muted=mic_muted,
+            )
 
     def _render_capsule(
         self,

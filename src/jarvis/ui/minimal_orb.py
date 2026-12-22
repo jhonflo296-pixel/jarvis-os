@@ -66,6 +66,259 @@ def default_orb_icon_path() -> Path:
     return assets / "nova_orb_icon.png"
 
 
+def _build_scalloped_cloud_path(
+    cx: float,
+    cy: float,
+    radius: float,
+    *,
+    lobes: int = 7,
+    amplitude: float = 0.135,
+    roundness: float = 0.56,
+    phase_offset_deg: float = -100.0,
+    samples: int = 280,
+) -> QPainterPath:
+    """Builds a plump 7-lobed puffy cloud/rosette path matching the Skydive icon silhouette."""
+    path = QPainterPath()
+    if radius <= 0.5:
+        return path
+    base_angle = math.radians(phase_offset_deg)
+    r_valley = radius * (1.0 - amplitude)
+    r_span = radius * amplitude
+
+    for i in range(samples):
+        theta = (math.tau * i) / samples
+        u = float(lobes) * (theta - base_angle)
+        # Smooth [0, 1] lobe profile shaped with power < 1 for broad, pillowy cloud puffs
+        t = 0.5 + 0.5 * math.cos(u)
+        lobe = (t + 0.015) ** roundness / (1.015 ** roundness)
+        r = r_valley + r_span * lobe
+        x = cx + r * math.cos(theta)
+        y = cy + r * math.sin(theta)
+        if i == 0:
+            path.moveTo(x, y)
+        else:
+            path.lineTo(x, y)
+    path.closeSubpath()
+    return path
+
+
+def _build_rounded_pointer_path(
+    cx: float,
+    cy: float,
+    scale: float,
+    *,
+    angle_deg: float = -42.0,
+) -> QPainterPath:
+    """Builds a chunky, softly rounded cursor arrow pointing upper-left with a smooth concave notch."""
+    # Symmetric chunky rounded cursor pointing straight up (0, -1), rotated counter-clockwise.
+    rad = math.radians(angle_deg)
+    ca = math.cos(rad)
+    sa = math.sin(rad)
+
+    def _pt(lx: float, ly: float) -> QPointF:
+        rx = (lx * ca - ly * sa) * scale + cx
+        ry = (lx * sa + ly * ca) * scale + cy
+        return QPointF(rx, ry)
+
+    path = QPainterPath()
+    # Start on upper-left shoulder
+    path.moveTo(_pt(-0.27, -0.66))
+    # Broad, friendly rounded tip cap
+    path.cubicTo(_pt(-0.11, -1.02), _pt(0.11, -1.02), _pt(0.27, -0.66))
+    # Right flank sweeping down to plump rounded right wing
+    path.lineTo(_pt(0.76, 0.30))
+    path.cubicTo(_pt(0.95, 0.66), _pt(0.74, 0.90), _pt(0.38, 0.67))
+    # Smooth gentle concave base notch
+    path.cubicTo(_pt(0.14, 0.50), _pt(-0.14, 0.50), _pt(-0.38, 0.67))
+    # Plump rounded left wing sweeping back up
+    path.cubicTo(_pt(-0.74, 0.90), _pt(-0.95, 0.66), _pt(-0.76, 0.30))
+    path.closeSubpath()
+    return path
+
+
+def draw_red_skydive_badge(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    phase: float = 0.0,
+    state: str = "listening",
+    muted: bool = False,
+) -> None:
+    """High-DPI Qt vector painter for NOVA's red 7-lobed translucent scalloped Skydive badge."""
+    if rect.width() <= 4.0 or rect.height() <= 4.0:
+        return
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    cx = rect.center().x()
+    cy = rect.center().y()
+    base_r = min(rect.width(), rect.height()) * 0.455
+
+    is_muted = bool(muted) or str(state or "").strip().lower() == "muted"
+    clean_state = str(state or "listening").strip().lower()
+    active_breath = (
+        0.0
+        if (is_muted or clean_state in ("stopped", "idle"))
+        else (0.016 * math.sin(float(phase) * 1.45))
+    )
+    outer_r = base_r * (1.0 + active_breath)
+
+    # 1. Soft multi-layered ambient drop shadow underneath the puffy scalloped cloud
+    painter.setPen(Qt.PenStyle.NoPen)
+    for dy_f, scale_f, alpha in (
+        (0.090, 1.045, 11),
+        (0.062, 1.028, 16),
+        (0.036, 1.012, 20),
+        (0.016, 1.003, 18),
+    ):
+        sh_path = _build_scalloped_cloud_path(
+            cx,
+            cy + outer_r * dy_f,
+            outer_r * scale_f,
+        )
+        painter.setBrush(QColor(68, 12, 22, alpha) if not is_muted else QColor(28, 24, 28, alpha))
+        painter.drawPath(sh_path)
+
+    # 2. Outer frosted translucent glass rim/halo (~12% border thickness, smooth glass surface)
+    outer_path = _build_scalloped_cloud_path(cx, cy, outer_r)
+    rim_grad = QLinearGradient(
+        cx - outer_r * 0.25,
+        cy - outer_r,
+        cx + outer_r * 0.25,
+        cy + outer_r,
+    )
+    if is_muted:
+        rim_grad.setColorAt(0.0, QColor(248, 244, 246, 224))
+        rim_grad.setColorAt(0.50, QColor(232, 224, 228, 208))
+        rim_grad.setColorAt(1.0, QColor(206, 194, 200, 198))
+        rim_edge = QColor(120, 106, 112, 58)
+    else:
+        rim_grad.setColorAt(0.0, QColor(255, 244, 246, 232))
+        rim_grad.setColorAt(0.45, QColor(255, 224, 230, 214))
+        rim_grad.setColorAt(1.0, QColor(244, 192, 202, 204))
+        rim_edge = QColor(168, 36, 62, 42)
+
+    painter.setBrush(rim_grad)
+    painter.setPen(QPen(rim_edge, max(0.7, outer_r * 0.020)))
+    painter.drawPath(outer_path)
+
+    # 3. Smooth airbrushed feathering from the frosted rim into the inner crimson cloud (no hard rings!)
+    painter.setPen(Qt.PenStyle.NoPen)
+    feather_steps = 8
+    for step in range(feather_steps):
+        frac = step / float(feather_steps - 1)
+        step_r = outer_r * (0.945 - 0.095 * frac)
+        step_path = _build_scalloped_cloud_path(cx, cy, step_r)
+        step_grad = QLinearGradient(
+            cx - step_r * 0.16,
+            cy - step_r * 0.96,
+            cx + step_r * 0.16,
+            cy + step_r * 0.96,
+        )
+        # Progressive soft alpha accumulation creates a true frosted-glass blur edge
+        layer_alpha = int(20 + 26 * frac) if step < feather_steps - 1 else 224
+        if is_muted:
+            step_grad.setColorAt(0.0, QColor(214, 196, 200, layer_alpha))
+            step_grad.setColorAt(0.50, QColor(164, 138, 146, layer_alpha))
+            step_grad.setColorAt(1.0, QColor(116, 92, 100, min(238, layer_alpha + 10)))
+        elif clean_state in ("acting", "thinking", "speaking", "directing_flow"):
+            pulse_boost = int(8.0 * (0.5 + 0.5 * math.sin(float(phase) * 2.2)))
+            step_grad.setColorAt(
+                0.0,
+                QColor(255, min(255, 138 + pulse_boost), min(255, 152 + pulse_boost), layer_alpha),
+            )
+            step_grad.setColorAt(0.38, QColor(246, 78, 92, layer_alpha))
+            step_grad.setColorAt(0.72, QColor(218, 34, 48, min(240, layer_alpha + 8)))
+            step_grad.setColorAt(1.0, QColor(156, 22, 36, min(244, layer_alpha + 12)))
+        elif clean_state == "stopped":
+            step_grad.setColorAt(0.0, QColor(246, 122, 134, layer_alpha))
+            step_grad.setColorAt(0.45, QColor(212, 42, 56, layer_alpha))
+            step_grad.setColorAt(1.0, QColor(136, 20, 34, min(244, layer_alpha + 12)))
+        else:
+            step_grad.setColorAt(0.0, QColor(253, 142, 156, layer_alpha))
+            step_grad.setColorAt(0.34, QColor(244, 84, 98, layer_alpha))
+            step_grad.setColorAt(0.68, QColor(218, 36, 52, min(240, layer_alpha + 8)))
+            step_grad.setColorAt(1.0, QColor(154, 22, 36, min(244, layer_alpha + 12)))
+        painter.setBrush(step_grad)
+        painter.drawPath(step_path)
+
+    # 4. Clipped upper atmospheric frosted light & soft lower ruby volume inside the badge
+    painter.save()
+    painter.setClipPath(outer_path)
+
+    top_sheen = QRadialGradient(
+        cx - outer_r * 0.08,
+        cy - outer_r * 0.56,
+        outer_r * 0.96,
+    )
+    top_sheen.setColorAt(0.0, QColor(255, 248, 250, 122 if not is_muted else 82))
+    top_sheen.setColorAt(0.46, QColor(255, 212, 220, 42 if not is_muted else 24))
+    top_sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.setBrush(top_sheen)
+    painter.drawEllipse(QPointF(cx - outer_r * 0.06, cy - outer_r * 0.42), outer_r * 1.05, outer_r * 0.85)
+
+    # Subtle rich ruby glow in lower half for frosted glass depth
+    lower_depth = QRadialGradient(
+        cx + outer_r * 0.06,
+        cy + outer_r * 0.52,
+        outer_r * 0.88,
+    )
+    lower_depth.setColorAt(0.0, QColor(136, 16, 30, 56 if not is_muted else 38))
+    lower_depth.setColorAt(1.0, QColor(136, 16, 30, 0))
+    painter.setBrush(lower_depth)
+    painter.drawEllipse(QPointF(cx + outer_r * 0.06, cy + outer_r * 0.46), outer_r * 0.96, outer_r * 0.80)
+    painter.restore()
+
+    # Delicate crisp outer glass highlight bevel
+    outer_hi_path = _build_scalloped_cloud_path(cx, cy, outer_r * 0.985)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor(255, 255, 255, 130 if not is_muted else 95), max(0.65, outer_r * 0.022)))
+    painter.drawPath(outer_hi_path)
+
+    # 5. Centered chunky rounded dark pointer arrow pointing upper-left (~42 deg)
+    arrow_cx = cx + outer_r * 0.02
+    arrow_cy = cy + outer_r * 0.02
+    arrow_scale = outer_r * 0.355
+
+    # Soft grounded shadow under the pointer arrow
+    arrow_shadow = _build_rounded_pointer_path(
+        arrow_cx,
+        arrow_cy + max(0.8, outer_r * 0.032),
+        arrow_scale * 1.02,
+        angle_deg=-42.0,
+    )
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(95, 10, 22, 62) if not is_muted else QColor(30, 24, 28, 48))
+    painter.drawPath(arrow_shadow)
+
+    arrow_path = _build_rounded_pointer_path(
+        arrow_cx,
+        arrow_cy,
+        arrow_scale,
+        angle_deg=-42.0,
+    )
+    arrow_grad = QLinearGradient(
+        arrow_cx - arrow_scale,
+        arrow_cy - arrow_scale,
+        arrow_cx + arrow_scale,
+        arrow_cy + arrow_scale,
+    )
+    if is_muted:
+        arrow_grad.setColorAt(0.0, QColor("#3f444d"))
+        arrow_grad.setColorAt(1.0, QColor("#2a2e36"))
+    else:
+        arrow_grad.setColorAt(0.0, QColor("#2c3038"))
+        arrow_grad.setColorAt(0.55, QColor("#22262d"))
+        arrow_grad.setColorAt(1.0, QColor("#181b20"))
+    painter.setBrush(arrow_grad)
+    painter.setPen(QPen(QColor(15, 17, 22, 85), max(0.45, outer_r * 0.012)))
+    painter.drawPath(arrow_path)
+
+    painter.restore()
+
+
 def _draw_crest_vector(
     p: QPainter,
     cx: float,
@@ -370,32 +623,33 @@ def _draw_orb_vector(
     c_halo = QColor(halo_hex)
     c_accent = QColor(accent_hex)
 
-    # 1. Multi-layered soft radial atmospheric halo (outer bloom + tighter corona)
-    outer_halo_r = radius * (1.34 + 0.14 * energy + 0.03 * math.sin(phase * 1.35))
-    grad_outer = QRadialGradient(cx, cy, outer_halo_r)
-    c_h0 = QColor(c_halo)
-    c_h0.setAlpha(int(56 + 58 * energy) if state != "muted" else 22)
-    c_h1 = QColor(c_halo)
-    c_h1.setAlpha(int(18 + 20 * energy) if state != "muted" else 8)
-    c_h2 = QColor(c_halo)
-    c_h2.setAlpha(0)
-    grad_outer.setColorAt(0.20, c_h0)
-    grad_outer.setColorAt(0.62, c_h1)
-    grad_outer.setColorAt(1.0, c_h2)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(grad_outer)
-    p.drawEllipse(QPointF(cx, cy), outer_halo_r, outer_halo_r)
+    # 1. Soft atmospheric halo only for geometric crest; red scalloped badge paints its own frosted glass rim
+    if style == "crest":
+        outer_halo_r = radius * (1.34 + 0.14 * energy + 0.03 * math.sin(phase * 1.35))
+        grad_outer = QRadialGradient(cx, cy, outer_halo_r)
+        c_h0 = QColor(c_halo)
+        c_h0.setAlpha(int(56 + 58 * energy) if state != "muted" else 22)
+        c_h1 = QColor(c_halo)
+        c_h1.setAlpha(int(18 + 20 * energy) if state != "muted" else 8)
+        c_h2 = QColor(c_halo)
+        c_h2.setAlpha(0)
+        grad_outer.setColorAt(0.20, c_h0)
+        grad_outer.setColorAt(0.62, c_h1)
+        grad_outer.setColorAt(1.0, c_h2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad_outer)
+        p.drawEllipse(QPointF(cx, cy), outer_halo_r, outer_halo_r)
 
-    corona_r = radius * (1.06 + 0.08 * energy)
-    grad_corona = QRadialGradient(cx, cy, corona_r)
-    c_cor0 = QColor(c_ring)
-    c_cor0.setAlpha(int(64 + 62 * energy) if state != "muted" else 20)
-    c_cor1 = QColor(c_ring)
-    c_cor1.setAlpha(0)
-    grad_corona.setColorAt(0.45, c_cor0)
-    grad_corona.setColorAt(1.0, c_cor1)
-    p.setBrush(grad_corona)
-    p.drawEllipse(QPointF(cx, cy), corona_r, corona_r)
+        corona_r = radius * (1.06 + 0.08 * energy)
+        grad_corona = QRadialGradient(cx, cy, corona_r)
+        c_cor0 = QColor(c_ring)
+        c_cor0.setAlpha(int(64 + 62 * energy) if state != "muted" else 20)
+        c_cor1 = QColor(c_ring)
+        c_cor1.setAlpha(0)
+        grad_corona.setColorAt(0.45, c_cor0)
+        grad_corona.setColorAt(1.0, c_cor1)
+        p.setBrush(grad_corona)
+        p.drawEllipse(QPointF(cx, cy), corona_r, corona_r)
 
     if style == "crest":
         _draw_crest_vector(
@@ -411,18 +665,13 @@ def _draw_orb_vector(
             c_halo=c_halo,
         )
     else:
-        _draw_luminous_orb_vector(
+        badge_r = radius * (1.16 + 0.05 * energy)
+        draw_red_skydive_badge(
             p,
-            cx,
-            cy,
-            radius,
-            state=state,
+            QRectF(cx - badge_r, cy - badge_r, badge_r * 2.0, badge_r * 2.0),
             phase=phase,
-            energy=energy,
-            c_core=c_core,
-            c_ring=c_ring,
-            c_halo=c_halo,
-            c_accent=c_accent,
+            state=state,
+            muted=(state == "muted"),
         )
 
     if show_status_indicator:
@@ -449,7 +698,7 @@ def render_minimal_orb_pixmap(
     phase: float = 0.6,
     show_status_indicator: bool = False,
 ) -> QPixmap:
-    dim = max(32, int(size))
+    dim = max(16, int(size))
     pm = QPixmap(dim, dim)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -457,17 +706,27 @@ def render_minimal_orb_pixmap(
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     clean_style = "crest" if str(style).strip().lower() == "crest" else "orb"
     clean_state = state if state in _STATE_PALETTES else "idle"
-    _draw_orb_vector(
-        p,
-        dim / 2.0,
-        dim / 2.0,
-        dim * 0.39,
-        style=clean_style,
-        state=clean_state,
-        phase=float(phase),
-        energy=max(0.0, min(1.0, float(energy))),
-        show_status_indicator=show_status_indicator,
-    )
+    if clean_style == "orb" and not show_status_indicator:
+        pad = dim * 0.03
+        draw_red_skydive_badge(
+            p,
+            QRectF(pad, pad, dim - 2.0 * pad, dim - 2.0 * pad),
+            phase=float(phase),
+            state=clean_state,
+            muted=(clean_state == "muted"),
+        )
+    else:
+        _draw_orb_vector(
+            p,
+            dim / 2.0,
+            dim / 2.0,
+            dim * 0.39,
+            style=clean_style,
+            state=clean_state,
+            phase=float(phase),
+            energy=max(0.0, min(1.0, float(energy))),
+            show_status_indicator=show_status_indicator,
+        )
     p.end()
     return pm
 

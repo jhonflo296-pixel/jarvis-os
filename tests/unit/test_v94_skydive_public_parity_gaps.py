@@ -71,7 +71,7 @@ def test_skydive_bar_dark_theme_context_menu_color_consent_and_stop_signal(tmp_p
         assert hasattr(hk, "triggered")
         assert hasattr(hk, "stop_triggered")
 
-        # Default frosted white minimal icon
+        # Default frosted white pill below red scalloped icon
         rt.event_bus.publish("agent.skydive_mode", {"enabled": True, "source": "test"})
         bar.process_pending_events(now=1.0)
         pm_light = QPixmap(bar.MINIMAL_ICON_WIDTH, bar.MINIMAL_ICON_HEIGHT)
@@ -79,9 +79,11 @@ def test_skydive_bar_dark_theme_context_menu_color_consent_and_stop_signal(tmp_p
         p_l = QPainter(pm_light)
         bar.render_bar(p_l, float(bar.MINIMAL_ICON_WIDTH), float(bar.MINIMAL_ICON_HEIGHT), phase=0.5)
         p_l.end()
-        assert _luminance(pm_light.toImage().pixelColor(60, 12)) > 210.0
+        probe_x = int(bar._pill_rect.left() + 10)
+        probe_y = int(bar._pill_rect.bottom() - 5)
+        assert _luminance(pm_light.toImage().pixelColor(probe_x, probe_y)) > 210.0
 
-        # Switch to high-contrast dark theme -> surface becomes dark obsidian
+        # Switch to high-contrast dark theme -> pill surface becomes dark obsidian
         rt.voice.set_skydive_bar_theme("dark", event_bus=rt.event_bus)
         bar.process_pending_events(now=1.5)
         pm_dark = QPixmap(bar.MINIMAL_ICON_WIDTH, bar.MINIMAL_ICON_HEIGHT)
@@ -89,7 +91,7 @@ def test_skydive_bar_dark_theme_context_menu_color_consent_and_stop_signal(tmp_p
         p_d = QPainter(pm_dark)
         bar.render_bar(p_d, float(bar.MINIMAL_ICON_WIDTH), float(bar.MINIMAL_ICON_HEIGHT), phase=0.5)
         p_d.end()
-        assert _luminance(pm_dark.toImage().pixelColor(60, 12)) < 60.0
+        assert _luminance(pm_dark.toImage().pixelColor(probe_x, probe_y)) < 60.0
 
         # Context menu contains Color de guía, Tema barra, screen consent, and Ctrl+Shift+X stop
         menu = bar.build_context_menu()

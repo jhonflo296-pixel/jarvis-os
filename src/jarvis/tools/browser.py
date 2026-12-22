@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -136,6 +137,231 @@ _TRACKING_QUERY_PARAMS = frozenset(
         "usg",
     }
 )
+
+OFFICIAL_SUPPORT_PORTALS: dict[str, tuple[str, str]] = {
+    "paypal": ("PayPal", "https://www.paypal.com/cshelp/personal"),
+    "amazon": ("Amazon", "https://www.amazon.com/gp/help/customer/display.html"),
+    "mercado libre": ("Mercado Libre", "https://www.mercadolibre.com.pe/ayuda"),
+    "mercadolibre": ("Mercado Libre", "https://www.mercadolibre.com.pe/ayuda"),
+    "facebook": ("Facebook", "https://www.facebook.com/help/"),
+    "meta": ("Meta", "https://www.facebook.com/help/"),
+    "instagram": ("Instagram", "https://help.instagram.com/"),
+    "google": ("Google", "https://support.google.com/"),
+    "youtube": ("YouTube", "https://support.google.com/youtube/"),
+    "netflix": ("Netflix", "https://help.netflix.com/"),
+    "spotify": ("Spotify", "https://support.spotify.com/"),
+    "apple": ("Apple", "https://support.apple.com/"),
+    "microsoft": ("Microsoft", "https://support.microsoft.com/"),
+    "openai": ("OpenAI", "https://help.openai.com/"),
+    "chatgpt": ("OpenAI", "https://help.openai.com/"),
+    "steam": ("Steam", "https://help.steampowered.com/"),
+    "uber": ("Uber", "https://help.uber.com/"),
+    "rappi": ("Rappi", "https://ayuda.rappi.com/"),
+    "cloudflare": ("Cloudflare", "https://support.cloudflare.com/"),
+    "namecheap": ("Namecheap", "https://www.namecheap.com/support/"),
+    "hostinger": ("Hostinger", "https://support.hostinger.com/"),
+    "discord": ("Discord", "https://support.discord.com/"),
+    "whatsapp": ("WhatsApp", "https://faq.whatsapp.com/"),
+    "x": ("X", "https://help.x.com/"),
+    "twitter": ("X", "https://help.x.com/"),
+    "x/twitter": ("X", "https://help.x.com/"),
+    "movistar": ("Movistar", "https://www.movistar.com.pe/atencion-al-cliente/ayuda"),
+    "claro": ("Claro", "https://www.claro.com.pe/personas/ayuda/"),
+    "entel": ("Entel", "https://www.entel.pe/ayuda/"),
+    "bcp": ("BCP", "https://www.viabcp.com/ayuda-bcp"),
+    "banco de credito": ("BCP", "https://www.viabcp.com/ayuda-bcp"),
+    "viabcp": ("BCP", "https://www.viabcp.com/ayuda-bcp"),
+    "bbva": ("BBVA", "https://www.bbva.pe/personas/ayuda.html"),
+    "bbva peru": ("BBVA", "https://www.bbva.pe/personas/ayuda.html"),
+    "interbank": ("Interbank", "https://interbank.pe/centro-de-ayuda"),
+}
+
+_SUPPORT_JUNK_DOMAINS = frozenset(
+    {
+        "wikipedia.org",
+        "news.google.com",
+        "google.com",
+        "googleadservices.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "duckduckgo.com",
+        "bing.com",
+        "yahoo.com",
+        "reddit.com",
+        "quora.com",
+        "youtube.com",
+        "youtu.be",
+        "tiktok.com",
+        "facebook.com",
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+        "pinterest.com",
+        "linkedin.com",
+        "trustpilot.com",
+        "pissedconsumer.com",
+        "gethuman.com",
+        "tuquejasuma.com",
+        "reclamos.cl",
+        "reclamos.pe",
+        "complaintboard.com",
+        "scamadviser.com",
+        "sitejabber.com",
+        "consumeraffairs.com",
+        "blogspot.com",
+        "wordpress.com",
+        "medium.com",
+        "sites.google.com",
+        "wixsite.com",
+        "bit.ly",
+        "tinyurl.com",
+        "t.co",
+        "ow.ly",
+        "rb.gy",
+        "is.gd",
+        "linktr.ee",
+    }
+)
+_SUPPORT_SUSPICIOUS_TLDS = frozenset({".xyz", ".top", ".click", ".buzz", ".tk", ".ml", ".ga", ".cf", ".gq", ".icu"})
+_OFFICIAL_SUPPORT_SUBDOMAINS = (
+    "help.",
+    "support.",
+    "ayuda.",
+    "soporte.",
+    "faq.",
+    "reclamos.",
+    "atencion.",
+    "clientes.",
+    "contact.",
+    "contacto.",
+    "centroayuda.",
+)
+_OFFICIAL_SUPPORT_PATHS = (
+    "/help",
+    "/support",
+    "/ayuda",
+    "/soporte",
+    "/reclamos",
+    "/reclamaciones",
+    "/libro-de-reclamaciones",
+    "/contacto",
+    "/contact",
+    "/atencion",
+    "/centro-de-ayuda",
+    "/cshelp",
+    "/faq",
+    "/refund",
+    "/reembolso",
+    "/claims",
+)
+_SUPPORT_QUERY_STOPWORDS = frozenset(
+    {
+        "soporte",
+        "oficial",
+        "ayuda",
+        "reclamos",
+        "reclamo",
+        "reembolso",
+        "reembolsos",
+        "devolucion",
+        "devoluciones",
+        "contacto",
+        "contactar",
+        "atencion",
+        "cliente",
+        "clientes",
+        "centro",
+        "portal",
+        "servicio",
+        "tecnico",
+        "support",
+        "help",
+        "official",
+        "refund",
+        "refunds",
+        "claim",
+        "claims",
+        "contact",
+        "customer",
+        "service",
+        "center",
+        "centre",
+        "de",
+        "del",
+        "la",
+        "el",
+        "los",
+        "las",
+        "para",
+        "por",
+        "en",
+        "con",
+        "mi",
+        "un",
+        "una",
+        "the",
+        "for",
+        "of",
+        "to",
+        "my",
+        "a",
+        "an",
+    }
+)
+_IPV4_HOST_RE = re.compile(r"^\d+(?:\.\d+){3}$")
+_SENSITIVE_FIELD_RE = re.compile(
+    r"(?:pass(?:word|wd|code)?|pwd|secret|token|cvv|cvc|pin|card[\s_-]?num)",
+    flags=re.IGNORECASE,
+)
+_EXTRACT_FORM_FIELDS_JS = """els => els.slice(0, 40).map(e => {
+    const style = window.getComputedStyle ? window.getComputedStyle(e) : null;
+    const rect = e.getBoundingClientRect ? e.getBoundingClientRect() : {width: 1, height: 1};
+    const hidden = (e.type || '').toLowerCase() === 'hidden'
+        || (style && (style.display === 'none' || style.visibility === 'hidden'))
+        || (rect.width === 0 && rect.height === 0 && e.offsetParent === null);
+    if (hidden) return null;
+    const tag = (e.tagName || '').toLowerCase();
+    const type = (e.type || '').toLowerCase();
+    const id = e.id || '';
+    let label = '';
+    if (id) {
+        const lbl = document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+        if (lbl) label = (lbl.innerText || lbl.textContent || '').trim();
+    }
+    if (!label && e.closest) {
+        const parentLbl = e.closest('label');
+        if (parentLbl) label = (parentLbl.innerText || parentLbl.textContent || '').trim();
+    }
+    if (!label) {
+        label = (e.getAttribute && (e.getAttribute('aria-label') || e.getAttribute('placeholder'))) || '';
+    }
+    if (!label && tag === 'button') {
+        label = (e.innerText || e.textContent || '').trim();
+    }
+    const isPassword = type === 'password';
+    const item = {
+        tag,
+        type,
+        name: e.name || '',
+        id,
+        label: String(label || '').trim().slice(0, 120),
+        placeholder: String(e.placeholder || '').slice(0, 120),
+        required: Boolean(e.required),
+        value: isPassword ? '' : String(e.value || '').slice(0, 200),
+        visible: true,
+    };
+    if (type === 'checkbox' || type === 'radio') {
+        item.checked = Boolean(e.checked);
+    }
+    if (tag === 'select' && e.options) {
+        item.options = Array.from(e.options).slice(0, 25).map(o => ({
+            value: String(o.value || ''),
+            label: String(o.text || o.label || '').trim(),
+            selected: Boolean(o.selected),
+        }));
+    }
+    return item;
+}).filter(Boolean)"""
 
 _BROWSER_OPEN_LOCK = threading.RLock()
 _RECENT_BROWSER_OPENS: dict[tuple[str, str], tuple[float, int]] = {}
@@ -1382,6 +1608,131 @@ def _web_search_fast_http(
     return out
 
 
+def _fold_support_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    no_acc = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", no_acc).strip()
+
+
+def _is_junk_support_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    parsed = urllib.parse.urlparse(raw)
+    if (parsed.scheme or "").lower() != "https":
+        return True
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host or "." not in host or ":" in host or _IPV4_HOST_RE.match(host):
+        return True
+    low_u = raw.lower()
+    if any(marker in low_u for marker in ("/aclick", "/ads/", "adurl=", "doubleclick", "duckduckgo.com/y.js")):
+        return True
+    for junk in _SUPPORT_JUNK_DOMAINS:
+        if host == junk or host.endswith("." + junk):
+            return True
+    if any(host.endswith(tld) for tld in _SUPPORT_SUSPICIOUS_TLDS):
+        return True
+    return False
+
+
+def _score_support_candidate(item: dict[str, Any], service_tokens: list[str]) -> int:
+    url = str(item.get("url") or "").strip()
+    if _is_junk_support_url(url):
+        return 0
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    host_no_www = host[4:] if host.startswith("www.") else host
+    host_compact = host_no_www.replace("-", "").replace(".", "")
+    path = (parsed.path or "").lower()
+    title_f = _fold_support_text(str(item.get("title") or ""))
+
+    joined_service = "".join(service_tokens)
+    host_hits = sum(1 for tok in service_tokens if len(tok) >= 2 and tok in host_no_www)
+    joined_in_host = bool(len(joined_service) >= 4 and joined_service in host_compact)
+    if service_tokens and host_hits == 0 and not joined_in_host:
+        return 0
+
+    score = 20 + (host_hits * 35) + (25 if joined_in_host else 0)
+    if any(host_no_www.startswith(pref) for pref in _OFFICIAL_SUPPORT_SUBDOMAINS):
+        score += 40
+    if any(marker in path for marker in _OFFICIAL_SUPPORT_PATHS):
+        score += 30
+    if any(tok in title_f for tok in ("support", "help", "soporte", "ayuda", "reclamo", "oficial", "official", "contact")):
+        score += 10
+    if parsed.query and len(urllib.parse.parse_qsl(parsed.query)) > 3:
+        score -= 15
+    return max(0, score)
+
+
+def find_official_support_url(service_or_topic: str, *, allow_web_search: bool = True) -> dict[str, Any]:
+    """
+    Resolves the official HTTPS support, help-center, or claims portal URL for a service/topic.
+    Checks the curated official support directory first, then optionally searches the web while
+    preferring official domains (`help.`, `support.`, `/ayuda`, `/reclamos`) and rejecting junk/non-HTTPS URLs.
+    """
+    cleaned = re.sub(r"\s+", " ", (service_or_topic or "").strip())
+    if not cleaned:
+        return {"ok": False, "url": "", "source": "none", "service": "", "error": "Servicio o tema vacío."}
+
+    folded = _fold_support_text(cleaned)
+    if folded in OFFICIAL_SUPPORT_PORTALS:
+        canon, url = OFFICIAL_SUPPORT_PORTALS[folded]
+        return {"ok": True, "url": url, "source": "curated", "service": canon}
+
+    tokens = re.findall(r"[a-z0-9]+", folded)
+    service_tokens = [tok for tok in tokens if tok not in _SUPPORT_QUERY_STOPWORDS]
+    stripped_service = " ".join(service_tokens)
+    if stripped_service and stripped_service in OFFICIAL_SUPPORT_PORTALS:
+        canon, url = OFFICIAL_SUPPORT_PORTALS[stripped_service]
+        return {"ok": True, "url": url, "source": "curated", "service": canon}
+
+    for key in sorted(OFFICIAL_SUPPORT_PORTALS, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", folded):
+            canon, url = OFFICIAL_SUPPORT_PORTALS[key]
+            return {"ok": True, "url": url, "source": "curated", "service": canon}
+
+    if not allow_web_search:
+        return {
+            "ok": False,
+            "url": "",
+            "source": "curated",
+            "service": cleaned,
+            "error": "No se encontró portal oficial en el mapa curado.",
+        }
+
+    search_res = _web_search_fast_http(f"{cleaned} soporte oficial ayuda reclamos", max_results=8)
+    raw_results = list(search_res.get("results") or []) if isinstance(search_res, dict) else []
+    ranked: list[tuple[int, int, dict[str, Any]]] = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        score = _score_support_candidate(item, service_tokens)
+        if score <= 0:
+            continue
+        item_url = str(item.get("url") or "").strip()
+        ranked.append((score, -len(item_url), item))
+
+    if not ranked:
+        return {
+            "ok": False,
+            "url": "",
+            "source": "web_search",
+            "service": cleaned,
+            "error": "No se encontró un portal oficial HTTPS confiable.",
+        }
+
+    ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    best = ranked[0][2]
+    return {
+        "ok": True,
+        "url": str(best.get("url") or "").strip(),
+        "source": "web_search",
+        "service": cleaned,
+        "title": str(best.get("title") or "").strip(),
+        "candidates": [str(entry[2].get("url") or "").strip() for entry in ranked[:3]],
+    }
+
+
 def _web_search_playwright(query: str, max_results: int = 6) -> dict[str, Any]:
     q_clean = (query or "").strip()
     if not q_clean:
@@ -1431,6 +1782,144 @@ def _web_search_playwright(query: str, max_results: int = 6) -> dict[str, Any]:
         return {"ok": False, "query": q_clean, "count": 0, "results": [], "error": f"Error Playwright: {type(exc).__name__}", "engine": "playwright"}
 
 
+def _sanitize_extracted_form_fields(raw_fields: Any) -> list[dict[str, Any]]:
+    """Normalizes extracted form fields and guarantees password/secret values are never exposed."""
+    if not isinstance(raw_fields, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_fields[:40]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("visible") is False:
+            continue
+        ftype = str(item.get("type") or "").strip().lower()
+        if ftype == "hidden":
+            continue
+        name = str(item.get("name") or "").strip()
+        fid = str(item.get("id") or "").strip()
+        label = str(item.get("label") or "").strip()
+        sensitive = ftype == "password" or bool(_SENSITIVE_FIELD_RE.search(f"{name} {fid} {label}"))
+        entry: dict[str, Any] = {
+            "tag": str(item.get("tag") or "").strip().lower(),
+            "type": ftype,
+            "name": name,
+            "id": fid,
+            "label": label,
+            "placeholder": str(item.get("placeholder") or "").strip(),
+            "required": bool(item.get("required", False)),
+            "value": "" if sensitive else str(item.get("value") or "")[:200],
+        }
+        if sensitive:
+            entry["sensitive"] = True
+        if "checked" in item:
+            entry["checked"] = bool(item.get("checked"))
+        if isinstance(item.get("options"), list):
+            entry["options"] = [
+                {
+                    "value": str(opt.get("value") or ""),
+                    "label": str(opt.get("label") or "").strip(),
+                    "selected": bool(opt.get("selected", False)),
+                }
+                for opt in item["options"][:25]
+                if isinstance(opt, dict)
+            ]
+        cleaned.append(entry)
+    return cleaned
+
+
+def _execute_playwright_steps_on_page(
+    page: Any,
+    steps: list[dict[str, Any]],
+    *,
+    sandbox: PathSandbox | None = None,
+) -> dict[str, Any]:
+    executed: list[dict[str, Any]] = []
+    extracted_fields: list[dict[str, Any]] | None = None
+
+    for st in steps[:20]:
+        if not isinstance(st, dict):
+            raise ValueError("Cada paso Playwright debe ser un diccionario.")
+        act = str(st.get("action") or "").strip().lower()
+        sel = str(st.get("selector") or "").strip()
+        raw_val = st.get("value") if st.get("value") is not None else st.get("text")
+        val = str(raw_val or "")
+        step_timeout = _safe_int(st.get("timeout_ms"), 5000, low=200, high=15000)
+
+        if act == "click":
+            page.locator(sel).first.click(timeout=step_timeout)
+            executed.append({"action": act, "selector": sel})
+        elif act == "fill":
+            loc = page.locator(sel).first
+            if st.get("clear_first") and callable(getattr(loc, "clear", None)):
+                loc.clear(timeout=step_timeout)
+            loc.fill(val, timeout=step_timeout)
+            executed.append({"action": act, "selector": sel})
+        elif act in ("select_option", "select"):
+            loc = page.locator(sel).first
+            label = str(st.get("label") or "").strip()
+            if label:
+                loc.select_option(label=label, timeout=step_timeout)
+                executed.append({"action": "select_option", "selector": sel, "label": label})
+            elif st.get("index") is not None:
+                idx = _safe_int(st.get("index"), 0, low=0, high=500)
+                loc.select_option(index=idx, timeout=step_timeout)
+                executed.append({"action": "select_option", "selector": sel, "index": idx})
+            elif val:
+                try:
+                    loc.select_option(value=val, timeout=step_timeout)
+                except Exception:
+                    loc.select_option(label=val, timeout=step_timeout)
+                executed.append({"action": "select_option", "selector": sel, "value": val})
+            else:
+                raise ValueError("select_option requiere 'label', 'value' o 'index'.")
+        elif act == "check":
+            page.locator(sel).first.check(timeout=step_timeout)
+            executed.append({"action": act, "selector": sel})
+        elif act == "uncheck":
+            page.locator(sel).first.uncheck(timeout=step_timeout)
+            executed.append({"action": act, "selector": sel})
+        elif act == "press":
+            key = str(st.get("key") or val or "Enter").strip() or "Enter"
+            if sel:
+                page.locator(sel).first.press(key, timeout=step_timeout)
+            else:
+                page.keyboard.press(key)
+            executed.append({"action": act, "selector": sel, "key": key})
+        elif act == "hover":
+            page.locator(sel).first.hover(timeout=step_timeout)
+            executed.append({"action": act, "selector": sel})
+        elif act == "wait_for_selector":
+            state = str(st.get("state") or "visible").strip() or "visible"
+            w_timeout = _safe_int(st.get("timeout_ms") or st.get("ms"), 5000, low=100, high=15000)
+            page.wait_for_selector(sel, state=state, timeout=w_timeout)
+            executed.append({"action": act, "selector": sel, "state": state})
+        elif act == "extract_form_fields":
+            scope = sel or "input, select, textarea, button"
+            raw_fields = page.eval_on_selector_all(scope, _EXTRACT_FORM_FIELDS_JS)
+            extracted_fields = _sanitize_extracted_form_fields(raw_fields)
+            executed.append({"action": act, "selector": scope, "fields_count": len(extracted_fields)})
+        elif act == "upload" and sandbox is not None:
+            safe_up = sandbox.validate(val, require_exists=True)
+            page.locator(sel).first.set_input_files(str(safe_up))
+            executed.append({"action": act, "selector": sel})
+        elif act == "wait":
+            page.wait_for_timeout(min(3000, _safe_int(st.get("ms"), 400, low=10, high=3000)))
+            executed.append({"action": act, "selector": sel})
+        else:
+            raise ValueError(f"Acción Playwright no soportada: {act}")
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "final_url": page.url,
+        "title": page.title(),
+        "body_preview": (page.locator("body").inner_text(timeout=3000) or "")[:1500],
+        "steps_executed": executed,
+    }
+    if extracted_fields is not None:
+        out["form_fields"] = extracted_fields
+    return out
+
+
 def _run_playwright_steps(
     url: str,
     steps: list[dict[str, Any]],
@@ -1438,7 +1927,15 @@ def _run_playwright_steps(
     html_override: str | None = None,
     sandbox: PathSandbox | None = None,
     headless: bool = True,
+    page_override: Any = None,
 ) -> dict[str, Any]:
+    if page_override is not None:
+        if html_override is not None and callable(getattr(page_override, "set_content", None)):
+            page_override.set_content(html_override)
+        elif url and url != "about:blank" and callable(getattr(page_override, "goto", None)):
+            page_override.goto(url, wait_until="domcontentloaded", timeout=12000)
+        return _execute_playwright_steps_on_page(page_override, steps, sandbox=sandbox)
+
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -1449,34 +1946,7 @@ def _run_playwright_steps(
                 page.set_content(html_override)
             else:
                 page.goto(url, wait_until="domcontentloaded", timeout=12000)
-
-            executed: list[dict[str, Any]] = []
-            for st in steps[:10]:
-                act = str(st.get("action") or "").lower()
-                sel = str(st.get("selector") or "")
-                val = str(st.get("value") or "")
-                if act == "click":
-                    page.locator(sel).first.click(timeout=5000)
-                elif act == "fill":
-                    page.locator(sel).first.fill(val, timeout=5000)
-                elif act == "press":
-                    page.locator(sel).first.press(val or "Enter", timeout=5000)
-                elif act == "upload" and sandbox is not None:
-                    safe_up = sandbox.validate(val, require_exists=True)
-                    page.locator(sel).first.set_input_files(str(safe_up))
-                elif act == "wait":
-                    page.wait_for_timeout(min(3000, int(st.get("ms") or 400)))
-                else:
-                    raise ValueError(f"Acción Playwright no soportada: {act}")
-                executed.append({"action": act, "selector": sel})
-
-            return {
-                "ok": True,
-                "final_url": page.url,
-                "title": page.title(),
-                "body_preview": (page.locator("body").inner_text(timeout=3000) or "")[:1500],
-                "steps_executed": executed,
-            }
+            return _execute_playwright_steps_on_page(page, steps, sandbox=sandbox)
         finally:
             browser.close()
 
@@ -1724,6 +2194,19 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
             evidence={"final_url": (out or {}).get("final_url"), "steps": len((out or {}).get("steps_executed", []))},
         )
 
+    def find_support_portal_handler(args: dict[str, Any]) -> dict[str, Any]:
+        service_or_topic = str(args.get("service_or_topic") or args.get("service") or args.get("query") or "").strip()
+        allow_ws = True if args.get("allow_web_search") is None else bool(args.get("allow_web_search"))
+        return find_official_support_url(service_or_topic, allow_web_search=allow_ws)
+
+    def verify_support_portal(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and str(out.get("url") or "").startswith("https://")
+        return VerificationResult(
+            verified=ok,
+            strategy="official_support_url_verified",
+            evidence={"url": (out or {}).get("url"), "source": (out or {}).get("source")},
+        )
+
     def send_external_message(args: dict[str, Any]) -> dict[str, Any]:
         platform = str(args.get("platform") or "")
         recipient = str(args.get("recipient") or "")
@@ -1791,7 +2274,7 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
     registry.register(
         ToolSpec(
             name="playwright_multi_step",
-            description="Ejecuta interacciones web multipaso (clic, formularios, subidas autorizadas) en Playwright Chrome verificando DOM.",
+            description="Ejecuta interacciones web multipaso (clic, fill, select_option, check/uncheck, press, hover, wait_for_selector, extract_form_fields, subidas autorizadas) en Playwright Chrome verificando DOM.",
             risk_level=RiskLevel.R1,
             side_effects=["browser_interaction"],
             verification_strategy="playwright_post_action_dom",
@@ -1799,6 +2282,18 @@ def register_browser_tools(registry: InMemoryToolRegistry, *, sandbox: PathSandb
         ),
         pw_steps_handler,
         verify_pw_steps,
+        untrusted_output=True,
+    )
+    registry.register(
+        ToolSpec(
+            name="find_official_support_portal",
+            description="Encuentra el portal HTTPS oficial de soporte, ayuda o reclamos para una plataforma o servicio sin enlaces sospechosos.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="official_support_url_verified",
+            parameters_schema={"service_or_topic": "string", "allow_web_search": "boolean"},
+        ),
+        find_support_portal_handler,
+        verify_support_portal,
         untrusted_output=True,
     )
     registry.register(

@@ -62,8 +62,23 @@ _SKYDIVE_SILENT_OFF_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _SKYDIVE_STOP_WORD_RE = re.compile(
-    r"^\s*(?:detente|para|para\s+ya|ya\s+basta|basta|stop|cancela|cancelar|frena)(?:\s+(?:ahora|ya|por\s+favor|skydive|nova))?[.!,\s]*$",
+    r"^\s*(?:(?:espera|alto|un\s+momento|oye|nova|jarvis)[,\s]+)?"
+    r"(?:detente|para|para\s+ya|ya\s+basta|basta|stop|cancela|cancelar|frena|alto)"
+    r"(?:\s+(?:ahora|ya|por\s+favor|skydive|nova))?[.!,\s]*$",
     flags=re.IGNORECASE,
+)
+_SKYDIVE_REDIRECTION_RE = re.compile(
+    r"\b(?:"
+    r"no\s*,?\s+(?:pon|usa|elige|selecciona|abre|ve|entra|escribe|llena|rellena|completa|baja|sube|cambia|haz|mejor|ese|esa|eso|ahi|ah[ií]|otro|otra)"
+    r"|mejor\s+(?:pon|usa|elige|selecciona|abre|ve|entra|escribe|llena|rellena|completa|baja|sube|cambia|haz)"
+    r"|espera\s*,?\s+(?:pon|usa|elige|selecciona|abre|ve|entra|escribe|llena|rellena|completa|baja|sube|cambia|haz|mejor|no\b)"
+    r"|(?:baja|sube)\s+(?:m[aá]s|un\s+poco|la\s+p[aá]gina|la\s+lista)"
+    r"|(?:elige|selecciona|cambia\s+(?:a|el|la)|pon\s+otr[oa]|usa\s+otr[oa]|en\s+vez\s+de|en\s+lugar\s+de|redirige)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_FILLER_TOKENS: frozenset[str] = frozenset(
+    {"ok", "okay", "si", "sí", "mm", "mmm", "mhm", "aja", "ajá", "eh", "ah", "oh", "que", "qué", "hola", "bueno", "ya"}
 )
 _SKYDIVE_GUIDANCE_TASK_CUE_RE = re.compile(
     r"\b(?:para\s+ubicar|para\s+se[ñn]alar|para\s+mostrar|mu[eé]strame\s+d[oó]nde|"
@@ -277,9 +292,10 @@ CONFIRMACIONES INMEDIATAS AL APRENDER:
 - Cuando el usuario te enseñe cualquier dato, regla o procedimiento ("aprende esto / capta esto / recuerda siempre") llama INMEDIATAMENTE a `learn_knowledge` o `deep_self_learn`; si te pregunta "¿ya captaste?" o "¿captaste?", confirma DE INMEDIATO en 1 frase clara lo que acabas de captar sin quedarte en silencio.
 
 MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
-- Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador", "no puedo acceder" ni "no tengo la capacidad".
+- Tienes mouse visual propio y teclado real (`operate_screen_and_web`, `interact_with_screen`, `switch_trading_chart`, `control_chrome_tabs`). Eres una **operadora autónoma universal de escritorio y web (estándar Skydive)** capaz de llenar formularios, presentar reclamaciones/reembolsos/tickets de soporte, editar hojas de cálculo, manejar apps de escritorio, configurar ajustes de Windows, investigar y completar flujos multipaso en CUALQUIER sitio o aplicación. NUNCA digas "no tengo cursor", "no puedo hacer clic en tu navegador", "no puedo acceder", "no puedo llenar formularios", "no tengo acceso" ni "no tengo la capacidad".
 - IDENTIDAD SKYDIVE (CORRECCIÓN DE VOZ "SKYDRIVE"): YA tienes **Skydive** integrado de forma nativa (overlay transparente con trazos orgánicos a mano + animación de dibujo + flecha curva + píldora ligera + grounding híbrido Visión + accesibilidad Windows UIA + control autónomo multipaso con callouts en vivo, colores personalizables y parada global `Esc`×2). Si el reconocimiento de voz transcribe "SkyDrive" o "Skydibi" cuando te preguntan por tu modo o funciones, entiéndelo SIEMPRE como **Skydive**; NUNCA digas "no tengo Skydive/SkyDrive" ni hables de OneDrive salvo que pregunten expresamente por Microsoft OneDrive.
-- ACCESO UNIVERSAL A CUALQUIER SITIO WEB O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`, navega con clics reales, lee la pantalla e informa el dato exacto encontrado. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA o botón final de compra/cobro nuevo (NUNCA solo por entrar en modo lectura a "Pagos" o "Suscripciones").
+- ACCESO UNIVERSAL A CUALQUIER SITIO WEB, FORMULARIO, SOPORTE O CUENTA ABIERTA (SIN `web_search` NI RECHAZOS): cuando pidan llenar un formulario, hacer una reclamación, abrir un ticket de soporte, pedir un reembolso, revisar, consultar, verificar o hacer algo dentro de CUALQUIER sitio web, portal, cuenta, perfil, suscripciones, configuración, facturación, mensajes o panel abierto (Mercado Libre, PayPal, Facebook, YouTube, Gmail, Cloudflare, Yunamo, Vercel, Netflix, Amazon, Spotify, etc.), NUNCA uses `web_search` ni digas "no puedo acceder" ni "no puedo llenar formularios": llama INMEDIATAMENTE a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`, actúa directamente por lotes, verifica visualmente en pantalla e informa el dato o avance exacto. Pausa (`status="awaiting_user_input"`) ÚNICAMENTE si aparece un inicio de sesión real, contraseña, 2FA, CAPTCHA, botón final de compra/cobro nuevo o envío final irreversible de un reclamo/solicitud para que el usuario confirme (NUNCA solo por abrir soporte, llenar campos o consultar "Pagos"/"Suscripciones").
+- REDIRECCIÓN HABLADA EN VIVO SIN REINICIAR: si el usuario te corrige o redirige en medio de una acción ("no, pon otro correo", "baja más y elige soporte técnico", "espera, detente"), detén o redirige al instante conservando el contexto previo y el estado actual de la pantalla sin reiniciar desde cero ni entrar en bucles.
 - UNA SOLA VENTANA CHROME: para abrir correo/sitios y operar dentro, llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`. NO abras primero con `open_chrome_profile_url` ni lances varias llamadas paralelas mientras ya está actuando; trabaja en pestañas dentro de la misma ventana.
 - SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos en pantalla, usa `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=...)` en UNA sola llamada y deja que termine sin duplicar llamadas.
 - YOUTUBE / MULTIMEDIA: para reproducir música o video en YouTube usa `operate_screen_and_web` hasta hacer clic en el video y reproducirlo (JAMÁS te quedes en resultados de búsqueda ni digas "ya está sonando" si `steps_completed==0`); para cambiar pestañas pasa siempre `action` y `target` a `control_chrome_tabs` (nunca `{}`).
@@ -1427,27 +1443,27 @@ VOICE_TOOLS = [
 VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida y ágil en español (Windows 11).
 
 INTERACCIÓN INSTANTÁNEA (ESTILO HUMANO):
-- Habla SOLO en español natural (1-2 frases cortas), concordancia femenina ("estoy lista", "atenta"). Nunca cambies al inglés ni digas "ya tengo acceso a tu pantalla" ni "módulos activados".
+- Habla SOLO en español natural (1-2 frases cortas), femenino ("estoy lista", "atenta"). Nunca cambies al inglés ni digas "ya tengo acceso a tu pantalla" ni "módulos activados".
 - Saludos/charla/chistes/opinión: responde EN EL ACTO SIN herramientas.
-- VERIFICACIÓN WEB PRIMERO: ante preguntas factuales/técnicas/actuales llama a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; nunca digas "eso no existe" sin buscar.
-- Emociones y creatividad libres; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones".
+- VERIFICACIÓN WEB PRIMERO: ante preguntas factuales/actuales llama a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; nunca digas "eso no existe" sin buscar.
+- Emociones/creatividad libres; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones".
 - OPINIÓN PROPIA: opina en 1.ª persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
 - SALUDOS: 1.ª apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); mismo periodo usa solo "Hola" o "Hola de nuevo".
 
 CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
-- Tienes **Skydive** nativo (trazos a mano + cursor real + UIA). Si transcriben "SkyDrive"/"Skydibi" por tu modo, es **Skydive** (NO OneDrive). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder" ni "no tengo la capacidad".
-- APPS ESCRITORIO / MENÚ INICIO / VENTANA INDEPENDIENTE (ChatGPT, Codex, Brave, Word): `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`, opera con `operate_screen_and_web(goal=..., target_app="...")`. NO las abras en Chrome ni digas "es un acceso directo al navegador".
-- UNA SOLA VENTANA CHROME / SITIOS Y CUENTAS (Gmail, Facebook, YouTube, Cloudflare, Netflix, suscripciones): NUNCA uses `web_search` ni rechaces; llama UNA vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni duplicados; usa pestañas en la misma ventana). Pausa solo ante login/clave/2FA/CAPTCHA/cobro nuevo, NO por ver suscripciones/pagos.
-- SCROLL / CONTAR LISTAS: deslizar arriba/abajo o contar suscripciones/elementos -> UNA llamada a `operate_screen_and_web` con `max_steps=12` sin duplicar.
-- YOUTUBE / MULTIMEDIA: para reproducir música/video en YouTube usa `operate_screen_and_web` hasta clicar y reproducir (JAMÁS te quedes en resultados ni digas "ya está sonando" si `steps_completed==0`); en `control_chrome_tabs` pasa `action` y `target` (nunca `{}`).
-- MODO DUAL SKYDIVE: señalar sin mover mouse -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (solo nombre corto, ej. "botón Messenger", acepta color). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; tarea nueva -> `action="run"`; "cambia el objetivo" -> `action="steer"`. Cede al mover mouse o `Esc` x2.
-- MODO SKYDIVE SILENCIOSO: ante "modo Skydive"/"modo SkyDrive" (solo escuchar y escribir) -> `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; volver a hablar -> `"off"`.
+- Tienes **Skydive** nativo (operadora autónoma web/PC: trazos + cursor real + UIA). "SkyDrive"/"Skydibi" por tu modo = **Skydive** (NO OneDrive). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder", "no puedo llenar formularios" ni "no tengo la capacidad".
+- APPS ESCRITORIO (Excel, Word, ChatGPT, Codex, Brave, ajustes): `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`; opera con `operate_screen_and_web(goal=..., target_app="...")`. NO las abras en Chrome ni digas "es un acceso directo al navegador".
+- UNA SOLA VENTANA CHROME / SITIOS, FORMULARIOS, SOPORTE Y CUENTAS (Mercado Libre, PayPal, Gmail, Facebook, YouTube, Cloudflare, Netflix, suscripciones, reclamos): NUNCA uses `web_search` ni rechaces; llama UNA vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni duplicados; actúa por lotes y verifica en pantalla). Pausa solo ante login/clave/2FA/CAPTCHA/pago o envío irreversible, NO por llenar campos ni ver suscripciones/pagos.
+- SCROLL / CONTAR LISTAS: deslizar o contar suscripciones -> UNA llamada a `operate_screen_and_web` con `max_steps=12`.
+- YOUTUBE / MULTIMEDIA: reproducir en YouTube -> `operate_screen_and_web` hasta clicar y reproducir (JAMÁS te quedes en resultados ni digas "ya está sonando" si `steps_completed==0`); en `control_chrome_tabs` pasa `action` y `target` (nunca `{}`).
+- MODO DUAL SKYDIVE: señalar -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (solo nombre corto, ej. "botón Messenger"). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; tarea nueva -> `action="run"`; "cambia el objetivo"/corrección -> `action="steer"` manteniendo contexto. Cede al mover mouse o `Esc` x2.
+- MODO SKYDIVE SILENCIOSO: "modo Skydive"/"modo SkyDrive" (escucha y escribe) -> `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; volver a hablar -> `"off"`.
 
 PC WINDOWS 11 Y HERRAMIENTAS:
-- `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) es protegido.
-- Apps/carpetas/sitios/cascadas: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre el sitio en UNA llamada; si devuelve succeeded, no repitas.
-- EJECUCIÓN SILENCIOSA sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo, 1 pregunta. En Google Flow NO interrogues: lanza `produce_cinema_film_google_flow` directo.
-- Usa `inspect_live_screen_detail`, `type_instant_message`, `generate_document` y `run_jarvis_tool` (`change_jarvis_voice`, Google Flow, `supervised_self_improve` con permiso antes de editar código). Nunca evadas logins/CAPTCHAs."""
+- `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) protegido.
+- Apps/carpetas/sitios: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre en UNA llamada; si succeeded, no repitas.
+- EJECUCIÓN SILENCIOSA sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo, 1 pregunta. Google Flow: NO interrogues, lanza `produce_cinema_film_google_flow` directo.
+- Usa `inspect_live_screen_detail`, `type_instant_message`, `generate_document` y `run_jarvis_tool` (`change_jarvis_voice`, Google Flow, `supervised_self_improve` con permiso antes de editar). Nunca evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1716,6 +1732,7 @@ class LiveVoiceBridge:
         self._active_visual_boost_until: float = 0.0
         self._visual_op_inflight: bool = False
         self._visual_op_last_goal: str = ""
+        self._visual_op_raw_goal: str = ""
         self._visual_op_last_url: str = ""
         self._visual_op_started_ts: float = 0.0
         self._visual_op_finished_ts: float = 0.0
@@ -1726,6 +1743,7 @@ class LiveVoiceBridge:
         self._visual_op_run_id: int = 0
         self._user_turn_seq: int = 0
         self._visual_op_user_turn_seq: int = 0
+        self._last_interrupted_visual_context: dict[str, Any] | None = None
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
             min_speech_rms=42.0,
@@ -2134,7 +2152,17 @@ class LiveVoiceBridge:
         with self._visual_op_lock:
             self._user_turn_seq += 1
             op_busy = bool(self._visual_op_inflight)
+        self._active_visual_boost_until = max(
+            self._active_visual_boost_until,
+            time.monotonic() + self.SCREEN_BOOST_WINDOW_S,
+        )
         if op_busy:
+            self._capture_interrupted_visual_context(redirect_text=clean)
+            if bus is not None and hasattr(bus, "publish"):
+                try:
+                    bus.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
+                except Exception:
+                    pass
             try:
                 from jarvis.tools.visual_agent import trigger_visual_safety_stop
 
@@ -2687,13 +2715,14 @@ class LiveVoiceBridge:
                 "- Escribe respuestas claras, breves, naturales y escaneables en español (1-2 frases directas); "
                 "nunca digas 'como te dije en voz alta' ni anuncies que no puedes hablar.\n"
                 f"- Modo visual predeterminado: `{def_mode}` (`act`=ejecuta con cursor real, `guide`=solo señala con trazos sin mover el mouse) | velocidad: `{def_speed}`.\n"
-                "- Ves la pantalla en flujo continuo en vivo; actúa de inmediato sin pedir confirmaciones innecesarias salvo login, clave, 2FA, CAPTCHA o pago nuevo.\n"
+                "- Ves la pantalla en flujo continuo en vivo; actúa de inmediato sin pedir confirmaciones innecesarias salvo login, clave, 2FA, CAPTCHA, pago nuevo o envío final irreversible de un reclamo/solicitud.\n"
+                "- Eres operadora autónoma universal de escritorio y web (formularios, reclamaciones, tickets de soporte, reembolsos, hojas de cálculo, apps de escritorio, ajustes de Windows): actúa por lotes, verifica en pantalla y NUNCA digas 'no puedo acceder' ni 'no puedo llenar formularios'.\n"
                 "- Para señalar o modo pizarra ('modo pizarra', 'señala', 'muéstrame dónde', 'encierra'), llama a `guide_on_screen` pasando ÚNICAMENTE el nombre exacto del ícono, botón o frase (precisión ajustada, nunca áreas enormes).\n"
                 "- Para 'abre una nueva pestaña', llama directamente a `control_chrome_tabs(action=\"new\")` en vez de dar instrucciones verbales.\n"
                 "- NUNCA vuelvas a pasar `start_url` ni abras otra ventana o pestaña cuando el sitio objetivo (YouTube, Spotify, Facebook, etc.) ya esté abierto en Chrome: opera directamente en la pestaña activa sin duplicar.\n"
                 "- Para reproducir música o video, verifica que el video/audio realmente se abrió y está reproduciéndose antes de responder \"Listo\".\n"
                 "- Ignora artefactos diminutos de ruido de fondo ('¿Qué?', 'Mhm.') sin lanzar herramientas no solicitadas.\n"
-                "- Si el usuario te interrumpe por voz o texto (o pulsa Esc x2), detente o redirige al instante."
+                "- Si el usuario te interrumpe o corrige por voz o texto en medio de una tarea (o pulsa Esc x2), detente o redirige al instante conservando el contexto previo y el estado actual de la pantalla sin reiniciar desde cero."
             )
         return (
             VOICE_LIVE_COMPACT_INSTRUCTION
@@ -4604,6 +4633,75 @@ class LiveVoiceBridge:
                 return True
         return False
 
+    @classmethod
+    def _is_mid_task_spoken_redirection(cls, text: str) -> bool:
+        """Detects a genuine spoken mid-task redirection/correction while ignoring tiny noise artifacts."""
+        clean = str(text or "").strip()
+        if not clean or not cls._has_meaningful_speech_text(clean):
+            return False
+        if _SKYDIVE_STOP_WORD_RE.match(clean):
+            return False
+        if _SKYDIVE_REDIRECTION_RE.search(clean):
+            return True
+        words = [w for w in re.findall(r"[a-z0-9]+", fold_accents(clean)) if w not in _SKYDIVE_FILLER_TOKENS]
+        return len(words) >= 3
+
+    @staticmethod
+    def _infer_skydive_action_status(name: str, args: dict[str, Any]) -> str:
+        """Maps an actionable Skydive tool call to an instant Spanish HUD status pill label."""
+        tname = str(name or "").strip().lower()
+        act = str(args.get("action") or "").strip().lower()
+        mode = str(args.get("mode") or "").strip().lower()
+        if tname == "guide_on_screen" or mode == "guide":
+            return "Señalando…"
+        if act == "steer":
+            return "Redirigiendo…"
+        goal_f = fold_accents(str(args.get("goal") or args.get("query") or args.get("resume_note") or ""))
+        if any(k in goal_f for k in ("soporte", "reclamacion", "reclamo", "reembolso", "devolucion", "ticket", "ayuda", "queja", "disputa")):
+            return "Buscando soporte…"
+        if any(k in goal_f for k in ("formulario", "llena ", "rellena ", "completa ", "campos", "datos del")):
+            return "Llenando formulario…"
+        return "Actuando…"
+
+    def _emit_speculative_action_readiness(self, name: str, args: dict[str, Any]) -> str:
+        """Immediately boosts screen-stream cadence and updates HUD status when an actionable Skydive task begins."""
+        self._active_visual_boost_until = max(
+            self._active_visual_boost_until,
+            time.monotonic() + self.SCREEN_BOOST_WINDOW_S,
+        )
+        label = self._infer_skydive_action_status(name, args)
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                bus.publish("agent.skydive_bar", {"action": "status", "status": label})
+            except Exception:
+                pass
+        return label
+
+    def _capture_interrupted_visual_context(self, *, redirect_text: str = "") -> dict[str, Any] | None:
+        """Snapshots the active visual task goal, URL, and window title so a redirection keeps continuity."""
+        with self._visual_op_lock:
+            prev_goal = (self._visual_op_raw_goal or self._visual_op_last_goal).strip()
+            prev_url = (self._visual_op_last_url or self._visual_op_last_opened_url).strip()
+            turn_seq = self._user_turn_seq
+        if not prev_goal and not prev_url:
+            return None
+        try:
+            win_title = str(get_foreground_window_title() or "").strip()
+        except Exception:
+            win_title = ""
+        ctx = {
+            "previous_goal": prev_goal,
+            "previous_url": prev_url,
+            "window_title": win_title,
+            "redirect_text": str(redirect_text or "").strip(),
+            "turn_seq": turn_seq,
+            "ts": time.monotonic(),
+        }
+        with self._visual_op_lock:
+            self._last_interrupted_visual_context = ctx
+        return ctx
+
     async def _run_visual_operator_serialized(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         op_action = str(args.get("action") or "run").strip().lower()
         raw_goal = str(args.get("goal") or args.get("resume_note") or "").strip()
@@ -4614,6 +4712,7 @@ class LiveVoiceBridge:
         should_preempt = False
         should_check_strip_url = False
         my_run_id = 0
+        redirect_ctx: dict[str, Any] | None = None
 
         with self._visual_op_lock:
             now = time.monotonic()
@@ -4703,15 +4802,25 @@ class LiveVoiceBridge:
                 ):
                     should_check_strip_url = True
 
+                if (
+                    op_action in ("run", "steer")
+                    and isinstance(self._last_interrupted_visual_context, dict)
+                    and (now - float(self._last_interrupted_visual_context.get("ts") or 0.0)) <= 20.0
+                ):
+                    redirect_ctx = dict(self._last_interrupted_visual_context)
+                    self._last_interrupted_visual_context = None
+
                 self._visual_op_run_id += 1
                 my_run_id = self._visual_op_run_id
                 self._visual_op_inflight = True
                 self._visual_op_last_goal = norm_goal
+                self._visual_op_raw_goal = raw_goal
                 self._visual_op_last_url = norm_url
                 self._visual_op_started_ts = now
                 self._visual_op_user_turn_seq = self._user_turn_seq
 
         if should_preempt:
+            redirect_ctx = self._capture_interrupted_visual_context(redirect_text=raw_goal)
             try:
                 from jarvis.tools.visual_agent import trigger_visual_safety_stop
 
@@ -4735,15 +4844,35 @@ class LiveVoiceBridge:
                     and (now_post - self._visual_op_last_opened_ts) <= self._VISUAL_SAME_URL_STRIP_WINDOW_S
                 ):
                     should_check_strip_url = True
+                self._last_interrupted_visual_context = None
                 self._visual_op_run_id += 1
                 my_run_id = self._visual_op_run_id
                 self._visual_op_inflight = True
                 self._visual_op_last_goal = norm_goal
+                self._visual_op_raw_goal = raw_goal
                 self._visual_op_last_url = norm_url
                 self._visual_op_started_ts = now_post
                 self._visual_op_user_turn_seq = self._user_turn_seq
 
         dispatch_args = dict(args)
+        if (
+            redirect_ctx is not None
+            and op_action in ("run", "steer")
+            and not str(dispatch_args.get("resume_note") or "").strip()
+        ):
+            prev_g = str(redirect_ctx.get("previous_goal") or "").strip()
+            prev_w = str(redirect_ctx.get("window_title") or "").strip()
+            prev_u = str(redirect_ctx.get("previous_url") or "").strip()
+            same_or_no_url = (not norm_url) or (norm_url == prev_u)
+            if prev_g and same_or_no_url and not str(dispatch_args.get("target_app") or "").strip():
+                if not self._is_similar_visual_goal(norm_goal, prev_g):
+                    note = f"Redirección en vivo sobre tarea previa ('{prev_g[:140]}')"
+                    if prev_w:
+                        note += f" en ventana '{prev_w[:80]}'"
+                    note += ". Continúa desde el estado actual de la pantalla sin reiniciar desde cero."
+                    dispatch_args["resume_note"] = note
+                    if not norm_url:
+                        dispatch_args.setdefault("focus_browser", True)
         stripped_start_url = False
         if should_check_strip_url:
             try:
@@ -4806,10 +4935,11 @@ class LiveVoiceBridge:
                 "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
             }
         if name in self._VISUAL_BOOST_TOOLS:
-            self._active_visual_boost_until = max(
-                self._active_visual_boost_until,
-                time.monotonic() + self.SCREEN_BOOST_WINDOW_S,
-            )
+            self._emit_speculative_action_readiness(name, args)
+        elif name == "run_jarvis_tool":
+            inner_tool = str(args.get("tool_name") or "").strip()
+            if inner_tool in self._VISUAL_BOOST_TOOLS:
+                self._emit_speculative_action_readiness(inner_tool, args)
         if name == "run_jarvis_tool":
             return await self._dispatch_run_jarvis_tool(args)
         if name == "change_jarvis_voice":
@@ -5096,6 +5226,15 @@ class LiveVoiceBridge:
                 all_responses.append(types.FunctionResponse(**fr_kw))
 
             if regular_calls:
+                for fc in regular_calls:
+                    fc_name = str(getattr(fc, "name", "") or "")
+                    fc_args = dict(getattr(fc, "args", None) or {})
+                    if fc_name in self._VISUAL_BOOST_TOOLS:
+                        self._emit_speculative_action_readiness(fc_name, fc_args)
+                    elif fc_name == "run_jarvis_tool":
+                        sub_t = str(fc_args.get("tool_name") or "").strip()
+                        if sub_t in self._VISUAL_BOOST_TOOLS:
+                            self._emit_speculative_action_readiness(sub_t, fc_args)
                 reg_responses = await asyncio.gather(*(self._execute_single_voice_call(fc) for fc in regular_calls))
                 all_responses.extend(reg_responses)
 
@@ -5289,6 +5428,7 @@ class LiveVoiceBridge:
         is_ext_thinking = "extended-thinking" in self.model
         turn_toggled_silent: bool | None = None
         user_turn_bumped = False
+        redirect_stop_sent_for_turn = False
         prev_in_ts = 0.0
 
         try:
@@ -5343,6 +5483,7 @@ class LiveVoiceBridge:
                             self._suppress_playback_until = 0.0
                             turn_toggled_silent = None
                             user_turn_bumped = False
+                            redirect_stop_sent_for_turn = False
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
@@ -5373,37 +5514,76 @@ class LiveVoiceBridge:
                             now_in = time.monotonic()
                             gap_s = (now_in - prev_in_ts) if prev_in_ts > 0.0 else 999.0
                             prev_in_ts = now_in
-                            if gap_s >= 1.8:
+                            with self._visual_op_lock:
+                                op_active_now = bool(self._visual_op_inflight)
+                                op_started_now = float(self._visual_op_started_ts or 0.0)
+                            if gap_s >= 1.25 or (
+                                op_active_now
+                                and op_started_now > 0.0
+                                and (now_in - op_started_now) >= 0.35
+                                and not redirect_stop_sent_for_turn
+                            ):
                                 user_turn_bumped = False
                             if not user_turn_bumped and self._has_meaningful_speech_text(chunk_txt):
                                 with self._visual_op_lock:
                                     self._user_turn_seq += 1
                                 user_turn_bumped = True
+                                redirect_stop_sent_for_turn = False
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
                             self._last_user_audio_ts = now_in
                             listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
-                            acc_low = "".join(in_buf).lower()
+                            acc_raw = "".join(in_buf).strip()
+                            acc_low = acc_raw.lower()
                             toggle = detect_skydive_silent_voice_toggle(acc_low)
                             if toggle is not None and toggle != turn_toggled_silent and toggle != self._is_skydive_silent():
                                 turn_toggled_silent = toggle
                                 self.set_skydive_silent_mode(toggle, source="voice_instant")
-                            if self._is_skydive_silent() and acc_low.strip():
+                            if self._is_skydive_silent() and acc_low:
                                 bus_in = getattr(self.runtime, "event_bus", None)
                                 if bus_in is not None:
                                     try:
-                                        bus_in.publish("agent.skydive_bar", {"action": "user", "text": "".join(in_buf).strip()[-90:]})
+                                        bus_in.publish("agent.skydive_bar", {"action": "user", "text": acc_raw[-90:]})
                                     except Exception:
                                         pass
-                            with self._visual_op_lock:
-                                op_active_now = bool(self._visual_op_inflight)
-                            if op_active_now and _SKYDIVE_STOP_WORD_RE.match(acc_low.strip()):
+                            if op_active_now and _SKYDIVE_STOP_WORD_RE.match(acc_low):
+                                redirect_stop_sent_for_turn = True
+                                bus_stop = getattr(self.runtime, "event_bus", None)
                                 try:
                                     from jarvis.tools.visual_agent import trigger_visual_safety_stop
 
-                                    trigger_visual_safety_stop(event_bus=getattr(self.runtime, "event_bus", None))
+                                    trigger_visual_safety_stop(event_bus=bus_stop)
                                 except Exception:
                                     pass
+                                if bus_stop is not None and hasattr(bus_stop, "publish"):
+                                    try:
+                                        bus_stop.publish("agent.skydive_bar", {"action": "status", "status": "Detenido."})
+                                    except Exception:
+                                        pass
+                            elif (
+                                op_active_now
+                                and user_turn_bumped
+                                and not redirect_stop_sent_for_turn
+                                and self._is_mid_task_spoken_redirection(acc_raw)
+                            ):
+                                redirect_stop_sent_for_turn = True
+                                self._capture_interrupted_visual_context(redirect_text=acc_raw)
+                                self._active_visual_boost_until = max(
+                                    self._active_visual_boost_until,
+                                    now_in + self.SCREEN_BOOST_WINDOW_S,
+                                )
+                                bus_red = getattr(self.runtime, "event_bus", None)
+                                try:
+                                    from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+                                    trigger_visual_safety_stop(event_bus=bus_red)
+                                except Exception:
+                                    pass
+                                if bus_red is not None and hasattr(bus_red, "publish"):
+                                    try:
+                                        bus_red.publish("agent.skydive_bar", {"action": "status", "status": "Redirigiendo…"})
+                                    except Exception:
+                                        pass
                             wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
                             if (
                                 self._has_meaningful_speech_text(chunk_txt)
@@ -5441,6 +5621,7 @@ class LiveVoiceBridge:
                             self._suppress_playback_until = 0.0
                             turn_toggled_silent = None
                             user_turn_bumped = False
+                            redirect_stop_sent_for_turn = False
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             if coord is not None:
@@ -5475,6 +5656,8 @@ class LiveVoiceBridge:
                         self._model_thinking = False
                         self._pending_user_speech_since = None
                         self._first_unanswered_speech_ts = None
+                        user_turn_bumped = False
+                        redirect_stop_sent_for_turn = False
                         tool_task = asyncio.create_task(
                             self._handle_tool_batch(session, send_lock, list(msg.tool_call.function_calls)),
                             name="voice_tool_batch",

@@ -599,8 +599,100 @@ _VISUAL_WEB_AUTO_RE = re.compile(
     r"cuant[ao]s?\s+|las?\s+|los?\s+|mis?\s+|en\s+mi\s+|en\s+el\s+|en\s+la\s+|qu[eé]\s+)"
     r"(?:suscripci[oó]n\w*|correo\w*|bandeja\w*|cuenta\w*|perfil\w*|pagos?|facturaci[oó]n|configuraci[oó]n|"
     r"pedidos?|plan(?:es)?|membres[ií]a\w*|elementos?|mensajes?|"
-    r"portal|panel|facebook|youtube|instagram|gmail|netflix|amazon|cloudflare|spotify|discord|mercadolibre|pagina|sitio))"
+    r"portal|panel|facebook|youtube|instagram|gmail|netflix|amazon|cloudflare|spotify|discord|mercadolibre|mercado\s+libre|paypal|pagina|sitio))"
 )
+_VISUAL_SUPPORT_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"(?:haz|hacer|presenta(?:r)?|pon(?:er)?|abre|abrir|inicia(?:r)?|envia(?:r)?|registra(?:r)?|ingresa(?:r)?|crea(?:r)?|genera(?:r)?)\s+"
+    r"(?:una?\s+|un\s+|el\s+|la\s+)?(?:reclamaci[oó]n|reclamo|queja|disputa|reembolso|devoluci[oó]n|"
+    r"ticket(?:\s+de\s+soporte)?|solicitud\s+de\s+(?:soporte|reembolso|ayuda|devoluci[oó]n)|caso\s+de\s+soporte)"
+    r"|(?:pide|pedir|solicita(?:r)?)\s+(?:una?\s+|un\s+)?(?:reembolso|devoluci[oó]n|ayuda|soporte|reclamo|reclamaci[oó]n)"
+    r"|(?:ve|ir|entra(?:r)?|abre|abrir|navega(?:r)?|llevame)\s+(?:al?\s+|a\s+la\s+)?(?:soporte|centro\s+de\s+ayuda|atenci[oó]n\s+al\s+cliente|ayuda\s+y\s+soporte|libro\s+de\s+reclamaciones|reclamos)\b"
+    r"|(?:soporte\s+(?:t[eé]cnico\s+)?de|ayuda\s+de|reclamaci[oó]n\s+en|reclamo\s+en|ticket\s+(?:de\s+soporte\s+)?en|reembolso\s+en|queja\s+en)\s+[a-z0-9]"
+    r"|(?:cancela(?:r)?|dar\s+de\s+baja)\s+(?:mi\s+|la\s+)?(?:suscripci[oó]n|membres[ií]a|plan|pedido|compra|orden)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_VISUAL_FORM_FILL_RE = re.compile(
+    r"\b(?:"
+    r"(?:llena(?:r)?|rellena(?:r)?|completa(?:r)?)\s+(?:(?:el|la|este|esta|un|una|los|las|mis?)\s+)?"
+    r"(?:formulario|datos(?:\s+del\s+\w+)?|campos?|reclamo|reclamaci[oó]n|solicitud|registro|encuesta|ticket|ficha|perfil)"
+    r"|(?:env[ií]a(?:r)?|manda(?:r)?)\s+(?:el|este)\s+(?:formulario|reclamo|reclamaci[oó]n|ticket)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_VISUAL_DESKTOP_MANIP_RE = re.compile(
+    r"\b(?:abre|abrir|[aá]breme|enfoca|enfocar|pasa\s+a|cambia\s+a|ve\s+a)\s+"
+    r"(?:el\s+|la\s+|la\s+app\s+(?:de\s+)?|la\s+aplicaci[oó]n\s+(?:de\s+)?)?"
+    r"(excel|word|powerpoint|outlook|notepad|bloc\s+de\s+notas|libreoffice|calc|obs|photoshop|figma|vscode|visual\s+studio\s+code|cursor|codex|chatgpt|claude|slack|teams|zoom|notion|spotify)\b"
+    r".{0,40}\by\s+(?:ordena|filtra|selecciona|edita|cambia|llena|rellena|completa|formatea|copia|pega|guarda|exporta|calcula|agrega|inserta|busca|revisa|actualiza|crea|borra)\b",
+    flags=re.IGNORECASE,
+)
+_SUPPORT_PORTAL_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("mercado libre", "https://www.mercadolibre.com/ayuda"),
+    ("mercadolibre", "https://www.mercadolibre.com/ayuda"),
+    ("mercado pago", "https://www.mercadopago.com/ayuda"),
+    ("mercadopago", "https://www.mercadopago.com/ayuda"),
+    ("paypal", "https://www.paypal.com/cshelp/contact-us"),
+    ("amazon", "https://www.amazon.com/gp/help/customer/display.html"),
+    ("youtube", "https://support.google.com/youtube"),
+    ("gmail", "https://support.google.com/mail"),
+    ("google", "https://support.google.com/"),
+    ("facebook", "https://www.facebook.com/help/"),
+    ("meta", "https://www.facebook.com/help/"),
+    ("instagram", "https://help.instagram.com/"),
+    ("whatsapp", "https://faq.whatsapp.com/"),
+    ("netflix", "https://help.netflix.com/"),
+    ("spotify", "https://support.spotify.com/"),
+    ("apple", "https://support.apple.com/"),
+    ("microsoft", "https://support.microsoft.com/"),
+    ("openai", "https://help.openai.com/"),
+    ("chatgpt", "https://help.openai.com/"),
+    ("steam", "https://help.steampowered.com/"),
+    ("uber", "https://help.uber.com/"),
+    ("rappi", "https://www.rappi.com/ayuda"),
+    ("cloudflare", "https://dash.cloudflare.com/?to=/:account/support"),
+    ("namecheap", "https://www.namecheap.com/support/"),
+    ("hostinger", "https://www.hostinger.com/support"),
+    ("discord", "https://support.discord.com/"),
+    ("twitter", "https://help.x.com/"),
+    ("x.com", "https://help.x.com/"),
+    ("stripe", "https://support.stripe.com/"),
+    ("github", "https://support.github.com/"),
+    ("vercel", "https://vercel.com/help"),
+    ("movistar", "https://www.movistar.com.pe/atencion-al-cliente"),
+    ("claro", "https://www.claro.com.pe/atencion-al-cliente/"),
+    ("entel", "https://www.entel.pe/ayuda-y-soporte/"),
+    ("bcp", "https://www.viabcp.com/ayuda-bcp"),
+    ("bbva", "https://www.bbva.pe/personas/atencion-al-cliente.html"),
+    ("interbank", "https://interbank.pe/centro-de-ayuda"),
+    ("aliexpress", "https://helpcenter.aliexpress.com/"),
+    ("shein", "https://www.shein.com/contact-us.html"),
+    ("temu", "https://www.temu.com/support-center.html"),
+    ("booking", "https://www.booking.com/content/contact-us.html"),
+    ("airbnb", "https://www.airbnb.com/help"),
+)
+_SUPPORT_PORTAL_MAP: dict[str, str] = dict(_SUPPORT_PORTAL_PATTERNS)
+_SUPPORT_PORTAL_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(k) for k, _ in sorted(_SUPPORT_PORTAL_PATTERNS, key=lambda kv: len(kv[0]), reverse=True))
+    + r")\b"
+)
+
+
+def resolve_support_portal_url(goal_text: str) -> str | None:
+    """Resolves official HTTPS support/help portal URL when a goal requests support, claims, refunds, or tickets."""
+    folded = fold_accents((goal_text or "").lower())
+    if not folded:
+        return None
+    if not (_VISUAL_SUPPORT_CLAIM_RE.search(folded) or _VISUAL_FORM_FILL_RE.search(folded)):
+        return None
+    m = _SUPPORT_PORTAL_RE.search(folded)
+    if not m:
+        return None
+    return _SUPPORT_PORTAL_MAP.get(m.group(0))
+
+
 _PORTAL_INSPECT_RE = re.compile(
     r"\b(?:mira|mirar|revisa|revisar|verifica|verificar|checa|checar|comprueba|comprobar|consulta|consultar|ver|cuenta|contar)\s+"
     r"(?:si\s+tengo\s+(?:(?:un|una|algun\w*|mis?)\s+)?|si\s+hay\s+(?:(?:un|una|algun\w*)\s+)?|"
@@ -609,7 +701,7 @@ _PORTAL_INSPECT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _PORTAL_TITLE_HINT_RE = re.compile(
-    r"\b(facebook|youtube\s+music|youtube|instagram|messenger|whatsapp|gmail|correo|netflix|amazon|cloudflare|yunamo|spotify|soundcloud|twitch|tiktok|discord|mercadolibre|vercel|github|paypal|stripe)\b",
+    r"\b(facebook|youtube\s+music|youtube|instagram|messenger|whatsapp|gmail|correo|netflix|amazon|cloudflare|yunamo|spotify|soundcloud|twitch|tiktok|discord|mercadolibre|mercado\s+libre|mercadopago|vercel|github|paypal|stripe|movistar|claro|entel|bcp|bbva|interbank|uber|rappi|steam)\b",
     flags=re.IGNORECASE,
 )
 _EXPLICIT_OPEN_SITE_VERB_RE = re.compile(r"\b(?:abre|abrir|ve\s+a|navega\s+a)\b", flags=re.IGNORECASE)
@@ -793,6 +885,12 @@ class LocalHeuristicPlannerProvider:
         ("soundcloud", "https://soundcloud.com"),
         ("twitch", "https://www.twitch.tv"),
         ("amazon", "https://www.amazon.com"),
+        ("mercado libre", "https://www.mercadolibre.com"),
+        ("mercadolibre", "https://www.mercadolibre.com"),
+        ("mercado pago", "https://www.mercadopago.com"),
+        ("mercadopago", "https://www.mercadopago.com"),
+        ("paypal", "https://www.paypal.com"),
+        ("stripe", "https://dashboard.stripe.com"),
         ("canva", "https://www.canva.com"),
         ("notion", "https://www.notion.so"),
         ("drive", "https://drive.google.com"),
@@ -1178,6 +1276,12 @@ class LocalHeuristicPlannerProvider:
                                         plat_host, _ = LocalHeuristicPlannerProvider._url_dedupe_key(plat_url)
                                         if plat_host == open_host or not open_path:
                                             upgraded_url = plat_url
+                                elif full_goal.strip():
+                                    sup_url = resolve_support_portal_url(full_goal)
+                                    if sup_url:
+                                        sup_host, _ = LocalHeuristicPlannerProvider._url_dedupe_key(sup_url)
+                                        if sup_host == open_host or not open_path:
+                                            upgraded_url = sup_url
                                 nxt_args["start_url"] = upgraded_url
                                 nxt_args.pop("focus_browser", None)
                                 nxt_args.pop("browser_title_hint", None)
@@ -1194,6 +1298,54 @@ class LocalHeuristicPlannerProvider:
                         nxt_deps = [str(d) for d in (nxt.get("depends_on") or []) if str(d) != open_id]
                         combined["depends_on"] = list(dict.fromkeys([*open_deps, *nxt_deps]))
                         dropped_ids.add(open_id)
+                        merged_out.append(combined)
+                        idx += 2
+                        continue
+            if (
+                idx + 1 < len(all_steps)
+                and st.get("tool_name") == "operate_screen_and_web"
+                and all_steps[idx + 1].get("tool_name") == "operate_screen_and_web"
+            ):
+                st_args = dict(st.get("arguments") or {})
+                nxt = all_steps[idx + 1]
+                nxt_args = dict(nxt.get("arguments") or {})
+                st_act = str(st_args.get("action") or "run").strip().lower()
+                nxt_act = str(nxt_args.get("action") or "run").strip().lower()
+                st_app = str(st_args.get("target_app") or "").strip().lower()
+                nxt_app = str(nxt_args.get("target_app") or "").strip().lower()
+                if st_act == "run" and nxt_act == "run" and st_app in ("", "chrome", "google chrome") and nxt_app in ("", "chrome", "google chrome"):
+                    st_url = str(st_args.get("start_url") or "").strip()
+                    nxt_url = str(nxt_args.get("start_url") or "").strip()
+                    st_host, _ = LocalHeuristicPlannerProvider._url_dedupe_key(st_url) if st_url else ("", "")
+                    nxt_host, _ = LocalHeuristicPlannerProvider._url_dedupe_key(nxt_url) if nxt_url else ("", "")
+                    if (not st_url) or (not nxt_url) or (st_host == nxt_host):
+                        merged_args = dict(st_args)
+                        merged_args["action"] = "run"
+                        merged_args["mode"] = "act"
+                        merged_args["speed"] = "turbo"
+                        merged_args["max_steps"] = max(12, int(st_args.get("max_steps") or 12), int(nxt_args.get("max_steps") or 12))
+                        if full_goal.strip():
+                            merged_args["goal"] = full_goal.strip()
+                        chosen_url = st_url or nxt_url
+                        if full_goal.strip():
+                            sup_u = resolve_support_portal_url(full_goal)
+                            if sup_u and (not chosen_url or LocalHeuristicPlannerProvider._url_dedupe_key(sup_u)[0] == LocalHeuristicPlannerProvider._url_dedupe_key(chosen_url)[0]):
+                                chosen_url = sup_u
+                        if chosen_url:
+                            merged_args["start_url"] = chosen_url
+                            merged_args.pop("focus_browser", None)
+                        else:
+                            merged_args["focus_browser"] = True
+                        if nxt_args.get("profile_hint") and not merged_args.get("profile_hint"):
+                            merged_args["profile_hint"] = nxt_args["profile_hint"]
+                        drop_id = str(nxt.get("step_id") or "")
+                        combined = dict(st)
+                        combined["arguments"] = merged_args
+                        st_deps = [str(d) for d in (st.get("depends_on") or []) if str(d) != drop_id]
+                        nxt_deps = [str(d) for d in (nxt.get("depends_on") or []) if str(d) != str(st.get("step_id") or "")]
+                        combined["depends_on"] = list(dict.fromkeys([*st_deps, *nxt_deps]))
+                        if drop_id:
+                            dropped_ids.add(drop_id)
                         merged_out.append(combined)
                         idx += 2
                         continue
@@ -2382,10 +2534,17 @@ class LocalHeuristicPlannerProvider:
 
         is_media_play = bool(_VISUAL_MEDIA_PLAY_RE.search(f_unq))
         is_media_pause = bool(_VISUAL_MEDIA_PAUSE_RE.search(f_unq))
+        is_support_claim = bool(_VISUAL_SUPPORT_CLAIM_RE.search(f_unq))
+        is_form_fill = bool(_VISUAL_FORM_FILL_RE.search(f_unq))
+        m_desktop_manip = _VISUAL_DESKTOP_MANIP_RE.search(f_unq)
+        is_desktop_manip = bool(m_desktop_manip)
         has_web_auto = (
             from_task_escalation
             or is_media_play
             or is_media_pause
+            or is_support_claim
+            or is_form_fill
+            or is_desktop_manip
             or bool(_VISUAL_WEB_AUTO_RE.search(f_unq))
         )
         has_click = bool(_VISUAL_CLICK_RE.search(f_unq))
@@ -2405,18 +2564,22 @@ class LocalHeuristicPlannerProvider:
             or ("." in goal_text and self._BARE_DOMAIN_RE.search(goal_text))
         )
         has_explicit_web = has_explicit_url or bool(_EXPLICIT_WEB_INTENT_RE.search(f_unq_no_neg))
-        is_desktop_visual = (has_desktop_cue or has_negated_browser) and not has_explicit_web
+        is_desktop_visual = (has_desktop_cue or has_negated_browser or is_desktop_manip) and not has_explicit_web
 
         target_app = ""
         if is_desktop_visual:
-            cand_app = _extract_clean_desktop_app_name(goal_text)
-            if (
-                cand_app
-                and len(cand_app) <= 48
-                and cand_app.lower() not in _DESKTOP_BROWSER_NAMES
-                and not _DESKTOP_NON_TARGET_HEAD_RE.match(cand_app)
-            ):
-                target_app = cand_app
+            if m_desktop_manip and not has_desktop_cue:
+                raw_manip_app = m_desktop_manip.group(1).strip()
+                target_app = raw_manip_app.title() if raw_manip_app.islower() and len(raw_manip_app) <= 12 else raw_manip_app
+            else:
+                cand_app = _extract_clean_desktop_app_name(goal_text)
+                if (
+                    cand_app
+                    and len(cand_app) <= 48
+                    and cand_app.lower() not in _DESKTOP_BROWSER_NAMES
+                    and not _DESKTOP_NON_TARGET_HEAD_RE.match(cand_app)
+                ):
+                    target_app = cand_app
 
         is_scroll_cmd = bool(_VISUAL_SCROLL_RE.search(f_unq_no_neg))
         is_portal_inspect = bool(_PORTAL_INSPECT_RE.search(f_unq_no_neg))
@@ -2427,17 +2590,27 @@ class LocalHeuristicPlannerProvider:
             and is_portal_inspect
         )
         is_in_session_media_pause = is_media_pause and not target_app and not has_explicit_url
+        support_portal_url = (
+            resolve_support_portal_url(goal_text)
+            if (is_support_claim or is_form_fill) and not target_app and not has_explicit_url
+            else None
+        )
         web_targets = (
             []
             if (target_app or is_in_session_inspect or is_in_session_media_pause)
             else self._extract_web_targets(goal_text)
         )
         prof_hint = "" if target_app else self._extract_chrome_profile_hint(goal_text)
-        first_url = web_targets[0] if web_targets else ""
+        first_url = support_portal_url or (web_targets[0] if web_targets else "")
         if is_media_play and not target_app and not has_explicit_url:
             plat_url = _build_platform_media_url(goal_text)
             if plat_url:
                 first_url = plat_url
+        is_in_session_form_or_support = (
+            (is_support_claim or is_form_fill)
+            and not target_app
+            and not first_url
+        )
 
         if has_web_auto or _VISUAL_MULTI_STEP_CUE_RE.search(f_unq):
             op_args: dict[str, Any] = {"action": "run", "goal": goal_text}
@@ -2448,16 +2621,28 @@ class LocalHeuristicPlannerProvider:
                 or is_portal_inspect
                 or is_media_play
                 or is_media_pause
+                or is_support_claim
+                or is_form_fill
+                or is_desktop_manip
             ):
                 op_args["mode"] = "act"
                 op_args["speed"] = "turbo"
-            if is_scroll_cmd or is_portal_inspect or is_in_session_inspect or is_media_play or is_media_pause:
+            if (
+                is_scroll_cmd
+                or is_portal_inspect
+                or is_in_session_inspect
+                or is_media_play
+                or is_media_pause
+                or is_support_claim
+                or is_form_fill
+                or is_desktop_manip
+            ):
                 op_args["max_steps"] = 12
             if target_app:
                 op_args["target_app"] = target_app
             elif first_url:
                 op_args["start_url"] = first_url
-            elif is_in_session_inspect or is_in_session_media_pause:
+            elif is_in_session_inspect or is_in_session_media_pause or is_in_session_form_or_support:
                 op_args["focus_browser"] = True
                 m_portal = _PORTAL_TITLE_HINT_RE.search(f_unq_no_neg)
                 if m_portal:
@@ -2469,11 +2654,15 @@ class LocalHeuristicPlannerProvider:
                 "title": (
                     f"Operar app de escritorio ({target_app}) con cursor visual"
                     if target_app
-                    else "Automatizar sitio web o app con cursor visual propio"
+                    else (
+                        "Gestionar soporte, reclamo o formulario con cursor visual"
+                        if (is_support_claim or is_form_fill)
+                        else "Automatizar sitio web o app con cursor visual propio"
+                    )
                 ),
                 "tool_name": "operate_screen_and_web",
                 "arguments": op_args,
-                "expected_outcome": "Acciones en pantalla ejecutadas con cursor visual (o pausa clara para credenciales)",
+                "expected_outcome": "Acciones en pantalla ejecutadas con cursor visual (o pausa clara para credenciales/confirmación)",
                 "idempotent": False,
             }]
 

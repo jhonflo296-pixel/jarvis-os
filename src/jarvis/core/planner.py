@@ -113,6 +113,14 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "pon musica", "pon una musica", "ponme musica", "reproduce", "reproducir",
     "pausa el video", "pausa la musica", "pausalo", "pausala", "pausa los videos",
     "pausar el video", "reanuda el video", "despausa",
+    "reclamacion", "reclamo", "reembolso", "devolucion", "ticket", "soporte",
+    "centro de ayuda", "atencion al cliente", "libro de reclamaciones", "queja", "disputa",
+    "cancelar suscripcion", "cancela mi suscripcion", "dar de baja", "facturacion",
+    "formulario", "llena este", "rellena este", "completa este",
+    "llena los datos", "rellena los datos", "llena los campos", "llena el campo",
+    "completa los datos", "completa los campos", "envia el formulario",
+    "cambia a ", "pasate a ", "ordena esta tabla", "ordena la tabla",
+    "hoja de calculo", "excel", "word", "powerpoint",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.
@@ -134,6 +142,7 @@ Devuelve SOLO un JSON válido con formato:
 Reglas:
 - Usa SOLO herramientas existentes en el catálogo entregado.
 - Nunca inventes rutas fuera del workspace salvo que la herramienta no dependa de rutas.
+- Eres una operadora autónoma universal de escritorio y web (estándar Skydive): para formularios, reclamaciones, tickets de soporte, reembolsos, hojas de cálculo, apps de escritorio, ajustes de Windows o consultas en cuentas/sitios abiertos, planifica directamente con `operate_screen_and_web` (o `open_or_focus_app` para solo abrir una app) sin rechazar ni decir "no puedo acceder / no puedo llenar formularios". Pausa solo ante login, 2FA, CAPTCHA, pagos nuevos o envíos finales irreversibles.
 - Para abrir un sitio web en Chrome, emite UNA sola llamada a open_browser_url con la URL directa del sitio solicitado (NUNCA abras https://www.google.com primero ni abras dos ventanas/pestañas para el mismo sitio).
 - Si es conversación simple sin acción en PC, devuelve `"steps": []`.
 """
