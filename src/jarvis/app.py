@@ -58,6 +58,7 @@ from jarvis.tools.hardware import (
 from jarvis.tools.meet_participant import MeetParticipantBridge
 from jarvis.tools.meetings import register_meeting_tools
 from jarvis.tools.registry import InMemoryToolRegistry
+from jarvis.tools.research_solver import register_research_solver_tools
 from jarvis.tools.system_control import register_system_control_tools
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
 from jarvis.tools.visual_agent import register_visual_agent_tools
@@ -154,6 +155,7 @@ class JarvisRuntime:
             voice=self.voice,
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
+        register_research_solver_tools(self.registry, event_bus=self.event_bus)
         self.meet_participant = MeetParticipantBridge(
             data_dir=self.data_dir,
             learning=self.learning,

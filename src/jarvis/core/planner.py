@@ -6,7 +6,11 @@ from typing import Any
 from jarvis.core.contracts import DataSensitivity, Intent, Plan, PlanStep
 from jarvis.core.router import ModelRouter
 from jarvis.memory.indexing import fold_accents
-from jarvis.providers.llm import LocalHeuristicPlannerProvider
+from jarvis.providers.llm import (
+    _FIND_ON_SCREEN_RE,
+    _RESEARCH_THEN_ACT_RE,
+    LocalHeuristicPlannerProvider,
+)
 from jarvis.tools.registry import InMemoryToolRegistry
 
 _INTENT_WORD_RE = re.compile(
@@ -121,6 +125,10 @@ _INTENT_TOOL_PHRASES: tuple[str, ...] = (
     "completa los datos", "completa los campos", "envia el formulario",
     "cambia a ", "pasate a ", "ordena esta tabla", "ordena la tabla",
     "hoja de calculo", "excel", "word", "powerpoint",
+    "investiga como", "averigua como", "investiga en chrome",
+    "resuelve este error", "soluciona este error", "arregla este error",
+    "barra lateral", "menu izquierdo", "panel izquierdo",
+    "en la pantalla", "en pantalla", "sube arriba", "baja y busca", "sube y busca",
 )
 
 SYSTEM_PLANNER_PROMPT = """Eres el planificador cognitivo DAG de JARVIS v2.0.
@@ -143,6 +151,9 @@ Reglas:
 - Usa SOLO herramientas existentes en el catálogo entregado.
 - Nunca inventes rutas fuera del workspace salvo que la herramienta no dependa de rutas.
 - Eres una operadora autónoma universal de escritorio y web (estándar Skydive): para formularios, reclamaciones, tickets de soporte, reembolsos, hojas de cálculo, apps de escritorio, ajustes de Windows o consultas en cuentas/sitios abiertos, planifica directamente con `operate_screen_and_web` (o `open_or_focus_app` para solo abrir una app) sin rechazar ni decir "no puedo acceder / no puedo llenar formularios". Pausa solo ante login, 2FA, CAPTCHA, pagos nuevos o envíos finales irreversibles.
+- Para integraciones técnicas desconocidas, vinculación de apps o resolución de errores ("vincula X con Y", "investiga cómo ... y hazlo", "resuelve este error en mi app"), planifica en 2 pasos: primero `research_and_prepare_solution` (con `return_to_origin=True`, y `open_in_chrome=True` solo si el usuario menciona Chrome o quiere verlo) y después `operate_screen_and_web` dependiente del paso 1.
+- Para buscar o encontrar un elemento/texto en la pantalla actual o haciendo scroll en la barra lateral ("busca X en pantalla", "encuentra X en la barra lateral", "sube arriba y busca X"), planifica directamente `find_on_screen` (`query`, `direction`, `region`, `click_when_found`, `highlight=True`).
+- NUNCA fuerces `target_app="Chrome"` cuando el usuario esté operando una aplicación de escritorio distinta o no haya pedido Chrome explícitamente.
 - Para abrir un sitio web en Chrome, emite UNA sola llamada a open_browser_url con la URL directa del sitio solicitado (NUNCA abras https://www.google.com primero ni abras dos ventanas/pestañas para el mismo sitio).
 - Si es conversación simple sin acción en PC, devuelve `"steps": []`.
 """
@@ -169,6 +180,8 @@ class CognitivePlanner:
         requires_tools = (
             bool(_INTENT_WORD_RE.search(folded))
             or has_financial_van
+            or bool(_RESEARCH_THEN_ACT_RE.search(folded))
+            or bool(_FIND_ON_SCREEN_RE.search(folded))
             or any(k in folded for k in _INTENT_TOOL_PHRASES)
         )
         return Intent(

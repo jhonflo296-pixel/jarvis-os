@@ -85,6 +85,85 @@ _SKYDIVE_GUIDANCE_TASK_CUE_RE = re.compile(
     r"d[oó]nde\s+est[aá]|d[oó]nde\s+hago\s+clic|se[ñn]ala\s+en\s+pantalla|resalta\s+el\s+bot[oó]n)\b",
     flags=re.IGNORECASE,
 )
+_VISUAL_CUE_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"mira(?:r|me)?|f[ií]jate|observa|checa|chequea|revisa|"
+    r"ac[aá]|aqu[ií]|ah[ií]|arriba|abajo|esto|esta\s+pantalla|este\s+men[uú]|"
+    r"busca(?:r|me)?|encuentra(?:me)?|ubica(?:r|me)?|"
+    r"d[oó]nde\s+est[aá](?:n)?|qu[eé]\s+ves|ves\s+esto|ves\s+aqu[ií]|ves\s+ac[aá]|"
+    r"barra\s+lateral|men[uú]\s+(?:lateral|izquierdo|derecho)|"
+    r"en\s+(?:la\s+)?pantalla|pantalla|ventana\s+actual"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_CHROME_TARGET_APP_RE = re.compile(
+    r"^(?:google\s+)?chrome(?:\.exe)?$",
+    flags=re.IGNORECASE,
+)
+_BROWSER_WINDOW_TITLE_RE = re.compile(
+    r"\b(?:google\s+chrome|chrome|microsoft\s+edge|edge|mozilla\s+firefox|firefox|brave|opera|vivaldi|arc\s+browser)\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_BROWSER_OR_WEB_GOAL_RE = re.compile(
+    r"(?:\b(?:chrome|google\s+chrome|navegador|browser|pesta[ñn]a(?:s)?|tab(?:s)?|url|enlace|link|"
+    r"sitio\s+web|p[aá]gina\s+web|en\s+internet|en\s+la\s+web|"
+    r"youtube|gmail|facebook|messenger|instagram|whatsapp\s+web|netflix|cloudflare|"
+    r"mercadolibre|mercado\s+libre|paypal|amazon|github|tradingview|binance|vercel|linkedin|reddit|twitch|tiktok)\b"
+    r"|https?://|www\.|[a-z0-9-]+\.(?:com|org|net|io|ai|dev|app|gov|edu|pe|mx|es|co|ar|cl|br|tv|gg)\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_nova_or_skydive_window_title(title: str) -> bool:
+    """Returns True if the window title belongs to NOVA/JARVIS/Skydive's own UI."""
+    clean = str(title or "").strip()
+    if not clean:
+        return True
+    try:
+        from jarvis.tools.visual_agent import is_jarvis_own_window
+
+        if is_jarvis_own_window(clean):
+            return True
+    except Exception:
+        pass
+    low = clean.lower()
+    if low in {"nova", "jarvis", "skydive", "nova skydive", "skydive bar", "skydive hud"}:
+        return True
+    return any(
+        m in low
+        for m in (
+            "nova v",
+            "nova —",
+            "nova - skydive",
+            "jarvis v",
+            "jarvis —",
+            "skydive bar",
+            "skydive hud",
+            "skydive overlay",
+        )
+    )
+
+
+def _normalize_visual_target_app(
+    raw_target_app: str,
+    *,
+    goal: str,
+    active_window_title: str,
+    user_utterance: str = "",
+) -> str:
+    """Prevents hijacking focus to Chrome when the user is working in a non-browser desktop app."""
+    raw = str(raw_target_app or "").strip()
+    if not raw:
+        return ""
+    if not _CHROME_TARGET_APP_RE.match(raw):
+        return raw
+    active = str(active_window_title or "").strip()
+    if not active or _is_nova_or_skydive_window_title(active) or _BROWSER_WINDOW_TITLE_RE.search(active):
+        return raw
+    combined_intent = f"{goal or ''} {user_utterance or ''}".strip()
+    if combined_intent and _EXPLICIT_BROWSER_OR_WEB_GOAL_RE.search(combined_intent):
+        return raw
+    return ""
 
 
 def detect_skydive_silent_voice_toggle(text: str) -> bool | None:
@@ -299,7 +378,9 @@ MOUSE PROPIO VISUAL, GRÁFICOS, AUTOMATIZACIÓN WEB UNIVERSAL Y CHROME:
 - UNA SOLA VENTANA CHROME: para abrir correo/sitios y operar dentro, llama UNA sola vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)`. NO abras primero con `open_chrome_profile_url` ni lances varias llamadas paralelas mientras ya está actuando; trabaja en pestañas dentro de la misma ventana.
 - SCROLL / CONTAR LISTAS: para deslizar arriba/abajo o contar suscripciones/elementos en pantalla, usa `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=...)` en UNA sola llamada y deja que termine sin duplicar llamadas.
 - YOUTUBE / MULTIMEDIA: para reproducir música o video en YouTube usa `operate_screen_and_web` hasta hacer clic en el video y reproducirlo (JAMÁS te quedes en resultados de búsqueda ni digas "ya está sonando" si `steps_completed==0`); para cambiar pestañas pasa siempre `action` y `target` a `control_chrome_tabs` (nunca `{}`).
-- Para operar dentro de una app de escritorio independiente (ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)`. Al confirmar el usuario un login/2FA/CAPTCHA, reanuda con `operate_screen_and_web(action="resume")`.
+- Para operar dentro de una app de escritorio independiente (Antigravity, VS Code, ChatGPT, Codex, Word, Excel), usa `operate_screen_and_web(goal=..., target_app=...)` o deja `target_app=""` si ya estás en esa ventana. NUNCA fuerces `target_app="Chrome"` cuando el usuario está trabajando dentro de otra app de escritorio. Al confirmar el usuario un login/2FA/CAPTCHA, reanuda con `operate_screen_and_web(action="resume")`.
+- BUSCAR / UBICAR EN PANTALLA (`find_on_screen`): cuando el usuario pida buscar, localizar o hacer scroll para encontrar un elemento, chat, opción o botón visible en pantalla ("busca X en pantalla", "en la barra lateral", "sube arriba y busca X", "baja y encuentra X"), llama INMEDIATAMENTE a `find_on_screen(query=..., region="sidebar"|"auto", direction="up"|"down"|"auto", click_when_found=..., highlight=True)` sin cambiar a Chrome si ya está en otra app.
+- INVESTIGAR PRIMERO Y RESOLVER EN LA APP (`research_and_prepare_solution`): cuando el usuario pida una tarea técnica desconocida, configuración o integración ("investiga primero y hazlo", "vincula X con Y", "resuelve este error en mi app"), llama primero a `research_and_prepare_solution(query=..., target_app=..., open_in_chrome=..., return_to_origin=True)` para investigar los pasos exactos, volver automáticamente a la app del usuario y luego ejecutarla con `operate_screen_and_web`.
 - MODO DUAL SKYDIVE ("Show Me" / "Do It for Me"): si piden dónde clicar ("muéstrame dónde", "señala en pantalla", "guíame en pantalla", "resalta el botón"), usa `guide_on_screen(action="show", goal=..., color=...)` o `operate_screen_and_web(mode="guide", goal=...)` (trazo a mano alzada y flecha curva sin mover el mouse). Pasa en `goal`/`query` ÚNICAMENTE el nombre corto del elemento (ej. "botón de Messenger", "foto de perfil"), NUNCA frases adivinando su ubicación. Para limpiar usa `guide_on_screen(action="clear")`. Si dicen solo "hazlo por mí" / "clícalo tú", escala con `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; si piden "hazlo por mí eso de <tarea nueva>", llama directo a `operate_screen_and_web(action="run", mode="act", speed="turbo", goal=...)`; si piden "cambia el objetivo", usa `operate_screen_and_web(action="steer", goal=..., resume_note=...)`. Cede el control al instante si el usuario mueve el mouse o pulsa `Esc` x2 (`yielded_to_user` / `stopped_by_user`).
 - MODO SKYDIVE SILENCIOSO (SOLO ESCUCHA Y RESPONDE POR ESCRITO): si el usuario pide "modo Skydive", "modo SkyDrive", "activa modo Skydive", "solo escucha y escribe" o "responde solo con texto", llama a `set_skydive_silent_mode(action="on")`. En este modo sigues escuchando continuamente por micrófono SIN emitir audio de voz y tus respuestas se escriben en vivo en la barra flotante superior de la pantalla. Cuando diga "salir del modo Skydive", "desactiva modo Skydive", "vuelve a hablar" o "habla normal", llama a `set_skydive_silent_mode(action="off")`.
 - Para un clic puntual usa `interact_with_screen`, y para gráficos de trading o pestañas usa `switch_trading_chart` o `control_chrome_tabs`.
@@ -549,6 +630,38 @@ VOICE_TOOLS = [
                 "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar antes de señalar."},
                 "color": {"type": "STRING", "description": "Color opcional del trazo ('cian', 'rojo', 'verde', 'amarillo')."},
             },
+        },
+    ),
+    types.FunctionDeclaration(
+        name="find_on_screen",
+        description="Busca y ubica un texto, chat, botón u opción en la pantalla activa haciendo scroll automático si hace falta (arriba/abajo o en la barra lateral), lo resalta y opcionalmente hace clic.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Elemento, chat o texto exacto a buscar en pantalla."},
+                "direction": {"type": "STRING", "enum": ["auto", "up", "down"]},
+                "region": {"type": "STRING", "enum": ["auto", "sidebar", "left", "center", "right"]},
+                "click_when_found": {"type": "BOOLEAN"},
+                "highlight": {"type": "BOOLEAN"},
+                "target_app": {"type": "STRING", "description": "App opcional; omítelo si el usuario ya está en la ventana correcta."},
+            },
+            "required": ["query"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="research_and_prepare_solution",
+        description="Investiga primero en la web o en Chrome cómo resolver una tarea técnica o integración y vuelve automáticamente a la app del usuario para aplicarla.",
+        behavior="NON_BLOCKING",
+        parameters={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Problema técnico o integración a investigar."},
+                "target_app": {"type": "STRING", "description": "App de escritorio destino donde se aplicará la solución."},
+                "open_in_chrome": {"type": "BOOLEAN"},
+                "return_to_origin": {"type": "BOOLEAN"},
+            },
+            "required": ["query"],
         },
     ),
     types.FunctionDeclaration(
@@ -1443,27 +1556,28 @@ VOICE_TOOLS = [
 VOICE_LIVE_COMPACT_INSTRUCTION = """Eres NOVA, agente de voz femenina cálida y ágil en español (Windows 11).
 
 INTERACCIÓN INSTANTÁNEA (ESTILO HUMANO):
-- Habla SOLO en español natural (1-2 frases cortas), femenino ("estoy lista", "atenta"). Nunca cambies al inglés ni digas "ya tengo acceso a tu pantalla" ni "módulos activados".
+- Habla SOLO español natural (1-2 frases), femenino ("estoy lista"). Nunca inglés ni "ya tengo acceso a tu pantalla"/"módulos activados".
 - Saludos/charla/chistes/opinión: responde EN EL ACTO SIN herramientas.
-- VERIFICACIÓN WEB PRIMERO: ante preguntas factuales/actuales llama a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; nunca digas "eso no existe" sin buscar.
+- VERIFICACIÓN WEB PRIMERO: ante datos actuales llama a `run_jarvis_tool(tool_name="web_search", query="...")` ANTES de responder; nunca digas "eso no existe" sin buscar.
 - Emociones/creatividad libres; PROHIBIDO decir "No tengo la capacidad de reír ni de sentir emociones".
 - OPINIÓN PROPIA: opina en 1.ª persona ("En mi criterio..."); PROHIBIDO decir "como inteligencia artificial no puedo dar opiniones".
-- SALUDOS: 1.ª apertura usa hora ("Buenos días"/"Buenas tardes"/"Buenas noches"); mismo periodo usa solo "Hola" o "Hola de nuevo".
+- SALUDOS: 1.ª apertura por hora; mismo periodo solo "Hola"/"Hola de nuevo".
 
 CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
-- Tienes **Skydive** nativo (operadora autónoma web/PC: trazos + cursor real + UIA). "SkyDrive"/"Skydibi" por tu modo = **Skydive** (NO OneDrive). PROHIBIDO decir "no tengo cursor", "no puedo hacer clic", "no puedo acceder", "no puedo llenar formularios" ni "no tengo la capacidad".
-- APPS ESCRITORIO (Excel, Word, ChatGPT, Codex, Brave, ajustes): `run_jarvis_tool(tool_name="open_or_focus_app", query="...")` o `execute_jarvis_mission`; opera con `operate_screen_and_web(goal=..., target_app="...")`. NO las abras en Chrome ni digas "es un acceso directo al navegador".
-- UNA SOLA VENTANA CHROME / SITIOS, FORMULARIOS, SOPORTE Y CUENTAS (Mercado Libre, PayPal, Gmail, Facebook, YouTube, Cloudflare, Netflix, suscripciones, reclamos): NUNCA uses `web_search` ni rechaces; llama UNA vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero con `open_chrome_profile_url` ni duplicados; actúa por lotes y verifica en pantalla). Pausa solo ante login/clave/2FA/CAPTCHA/pago o envío irreversible, NO por llenar campos ni ver suscripciones/pagos.
+- **Skydive** nativo (trazos+cursor+UIA); "SkyDrive"/"Skydibi"=**Skydive** (NO OneDrive). PROHIBIDO: "no tengo cursor", "no puedo hacer clic", "no puedo acceder", "no puedo llenar formularios", "no tengo la capacidad".
+- APPS ESCRITORIO (Antigravity, VS Code, Excel, ChatGPT, Codex, ajustes): `open_or_focus_app` o `operate_screen_and_web(goal=..., target_app=...)`. NO las abras en Chrome, NUNCA fuerces `target_app="Chrome"` si estás en otra app ni digas "es un acceso directo al navegador".
+- UNA SOLA VENTANA CHROME / SITIOS, FORMULARIOS, SOPORTE Y CUENTAS (Mercado Libre, PayPal, Gmail, Facebook, YouTube, Cloudflare, suscripciones, reclamos): NUNCA `web_search` ni rechaces; llama UNA vez a `operate_screen_and_web(action="run", mode="act", speed="turbo", max_steps=12, goal=..., start_url=...)` o `control_chrome_tabs` (NO abras primero `open_chrome_profile_url` ni duplicados; pausa solo ante login/clave/2FA/CAPTCHA/pago/envío irreversible).
 - SCROLL / CONTAR LISTAS: deslizar o contar suscripciones -> UNA llamada a `operate_screen_and_web` con `max_steps=12`.
+- BUSCAR EN PANTALLA / INVESTIGAR: ubicar/scrollear algo visible -> `run_jarvis_tool(tool_name="find_on_screen", query=..., region="sidebar"|"auto", direction="up"|"down"|"auto")`. Tarea técnica desconocida -> `run_jarvis_tool(tool_name="research_and_prepare_solution", query=...)` primero y luego ejecuta en la app del usuario.
 - YOUTUBE / MULTIMEDIA: reproducir en YouTube -> `operate_screen_and_web` hasta clicar y reproducir (JAMÁS te quedes en resultados ni digas "ya está sonando" si `steps_completed==0`); en `control_chrome_tabs` pasa `action` y `target` (nunca `{}`).
-- MODO DUAL SKYDIVE: señalar -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (solo nombre corto, ej. "botón Messenger"). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; tarea nueva -> `action="run"`; "cambia el objetivo"/corrección -> `action="steer"` manteniendo contexto. Cede al mover mouse o `Esc` x2.
-- MODO SKYDIVE SILENCIOSO: "modo Skydive"/"modo SkyDrive" (escucha y escribe) -> `run_jarvis_tool(tool_name="set_skydive_silent_mode", query="on")`; volver a hablar -> `"off"`.
+- MODO DUAL SKYDIVE: señalar -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (nombre corto). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; nueva -> `action="run"`; corrección -> `action="steer"`. Cede al mover mouse o `Esc` x2.
+- SKYDIVE SILENCIOSO: "modo Skydive"/"modo SkyDrive" -> `set_skydive_silent_mode` (`"on"`/`"off"`).
 
 PC WINDOWS 11 Y HERRAMIENTAS:
-- `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`); solo kernel (`csrss`, `lsass`) protegido.
-- Apps/carpetas/sitios: `execute_jarvis_mission(instruction=...)`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: abre en UNA llamada; si succeeded, no repitas.
-- EJECUCIÓN SILENCIOSA sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca uses WhatsApp para abrir apps. Si es ambiguo, 1 pregunta. Google Flow: NO interrogues, lanza `produce_cinema_film_google_flow` directo.
-- Usa `inspect_live_screen_detail`, `type_instant_message`, `generate_document` y `run_jarvis_tool` (`change_jarvis_voice`, Google Flow, `supervised_self_improve` con permiso antes de editar). Nunca evadas logins/CAPTCHAs."""
+- `control_laptop_system` (`evaluate_laptop`, `taskbar_state`, `open_panel`, `list_background`, `close_app`, `disable_startup`).
+- Apps/carpetas/sitios: `execute_jarvis_mission`. NAVEGACIÓN DIRECTA EN UNA SOLA VENTANA: 1 llamada; no repitas si succeeded.
+- EJECUCIÓN SILENCIOSA sin narrar pasos; CONFIRMACIÓN ÚNICA AL FINAL ("Listo"). Nunca WhatsApp para abrir apps. Google Flow: NO interrogues, lanza `produce_cinema_film_google_flow`.
+- Usa `inspect_live_screen_detail`, `type_instant_message`, `generate_document` y `run_jarvis_tool` (`change_jarvis_voice`, `supervised_self_improve` con permiso). Nunca evadas logins/CAPTCHAs."""
 
 LIVE_FAST_TOOLS = [
     types.FunctionDeclaration(
@@ -1573,7 +1687,7 @@ LIVE_FAST_TOOLS = [
     ),
     types.FunctionDeclaration(
         name="run_jarvis_tool",
-        description="Tool por nombre: `web_search`, `guide_on_screen`, `set_skydive_silent_mode`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`.",
+        description="Tool por nombre: `web_search`, `guide_on_screen`, `find_on_screen`, `research_and_prepare_solution`, `set_skydive_silent_mode`, `interact_with_screen`, `keyboard_mouse_action`, `change_jarvis_voice`, `supervised_self_improve`, `produce_cinema_film_google_flow`, `produce_anime_video_google_flow`, `google_flow_chrome_action`, `google_flow_project_control`, `open_workspace_document`, `open_or_focus_app`, `open_chrome_profile_url`, `control_chrome_tabs`, `get_instant_active_tab`, `analyze_trading_market`, `forecast_market_regime_and_risk`, `learn_knowledge`, `recall_learned_knowledge`, `session_search`, `reflective_meta_evaluate_and_decide`, `evolve_new_capability`, `autonomous_web_self_learn`, `autonomous_inquiry_loop`, `join_video_meeting`, `send_whatsapp_voice_note`.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1599,12 +1713,16 @@ class LiveVoiceBridge:
     SCREEN_IDLE_INTERVAL_S: float = 3.5
     SCREEN_BOOST_INTERVAL_S: float = 0.85
     SKYDIVE_BOOST_INTERVAL_S: float = 0.65
+    SKYDIVE_IDLE_INTERVAL_S: float = 1.25
+    SKYDIVE_MAX_STALE_FRAME_S: float = 2.5
     SCREEN_BOOST_WINDOW_S: float = 12.0
+    _normalize_visual_target_app = staticmethod(_normalize_visual_target_app)
     _VISUAL_BOOST_TOOLS: frozenset[str] = frozenset(
         {
             "operate_screen_and_web",
             "interact_with_screen",
             "guide_on_screen",
+            "find_on_screen",
             "control_chrome_tabs",
             "open_or_focus_app",
         }
@@ -1730,6 +1848,9 @@ class LiveVoiceBridge:
         self._recent_mission_execs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._suppress_screen_until: float = 0.0
         self._active_visual_boost_until: float = 0.0
+        self._screen_force_push_evt: threading.Event = threading.Event()
+        self._last_non_nova_window_title: str = ""
+        self._last_user_utterance: str = ""
         self._visual_op_inflight: bool = False
         self._visual_op_last_goal: str = ""
         self._visual_op_raw_goal: str = ""
@@ -2152,10 +2273,9 @@ class LiveVoiceBridge:
         with self._visual_op_lock:
             self._user_turn_seq += 1
             op_busy = bool(self._visual_op_inflight)
-        self._active_visual_boost_until = max(
-            self._active_visual_boost_until,
-            time.monotonic() + self.SCREEN_BOOST_WINDOW_S,
-        )
+        self._last_user_utterance = clean
+        if not self._maybe_trigger_visual_cue_boost(clean, duration_s=18.0):
+            self._boost_screen_stream(duration_s=self.SCREEN_BOOST_WINDOW_S)
         if op_busy:
             self._capture_interrupted_visual_context(redirect_text=clean)
             if bus is not None and hasattr(bus, "publish"):
@@ -2718,6 +2838,9 @@ class LiveVoiceBridge:
                 "- Ves la pantalla en flujo continuo en vivo; actúa de inmediato sin pedir confirmaciones innecesarias salvo login, clave, 2FA, CAPTCHA, pago nuevo o envío final irreversible de un reclamo/solicitud.\n"
                 "- Eres operadora autónoma universal de escritorio y web (formularios, reclamaciones, tickets de soporte, reembolsos, hojas de cálculo, apps de escritorio, ajustes de Windows): actúa por lotes, verifica en pantalla y NUNCA digas 'no puedo acceder' ni 'no puedo llenar formularios'.\n"
                 "- Para señalar o modo pizarra ('modo pizarra', 'señala', 'muéstrame dónde', 'encierra'), llama a `guide_on_screen` pasando ÚNICAMENTE el nombre exacto del ícono, botón o frase (precisión ajustada, nunca áreas enormes).\n"
+                "- Para buscar/ubicar/scrollear algo visible en pantalla o en la barra lateral, llama a `find_on_screen` (con `region=\"sidebar\"` / `direction=\"up\"|\"down\"` según indique el usuario).\n"
+                "- Para tareas técnicas desconocidas o integraciones, llama primero a `research_and_prepare_solution` para investigar y volver a la app del usuario, y luego ejecuta.\n"
+                "- NUNCA fuerces `target_app=\"Chrome\"` cuando el usuario esté trabajando dentro de otra app de escritorio (Antigravity, VS Code, Excel, Word, etc.).\n"
                 "- Para 'abre una nueva pestaña', llama directamente a `control_chrome_tabs(action=\"new\")` en vez de dar instrucciones verbales.\n"
                 "- NUNCA vuelvas a pasar `start_url` ni abras otra ventana o pestaña cuando el sitio objetivo (YouTube, Spotify, Facebook, etc.) ya esté abierto en Chrome: opera directamente en la pestaña activa sin duplicar.\n"
                 "- Para reproducir música o video, verifica que el video/audio realmente se abrió y está reproduciéndose antes de responder \"Listo\".\n"
@@ -3459,12 +3582,64 @@ class LiveVoiceBridge:
                     self._proactive_rotate = True
                     return
 
+    def _record_non_nova_window_title(self, title: str) -> str:
+        clean = str(title or "").strip()
+        if not clean or _is_nova_or_skydive_window_title(clean):
+            return self._last_non_nova_window_title
+        capture_svc = getattr(self.runtime, "capture", None)
+        is_excl = getattr(capture_svc, "is_window_excluded", None)
+        if callable(is_excl):
+            try:
+                if is_excl(clean):
+                    return self._last_non_nova_window_title
+            except Exception:
+                pass
+        self._last_non_nova_window_title = clean
+        if capture_svc is not None:
+            try:
+                capture_svc.last_window_title = clean
+            except Exception:
+                pass
+        return clean
+
+    def _get_effective_active_window_title(self) -> str:
+        try:
+            cur = str(get_foreground_window_title() or "").strip()
+        except Exception:
+            cur = ""
+        if cur and not _is_nova_or_skydive_window_title(cur):
+            return self._record_non_nova_window_title(cur)
+        if self._last_non_nova_window_title:
+            return self._last_non_nova_window_title
+        capture_svc = getattr(self.runtime, "capture", None)
+        fallback = str(getattr(capture_svc, "last_window_title", "") or "").strip()
+        if fallback and not _is_nova_or_skydive_window_title(fallback):
+            return fallback
+        return ""
+
+    def _boost_screen_stream(self, duration_s: float = 12.0) -> float:
+        target = time.monotonic() + max(0.5, float(duration_s))
+        self._active_visual_boost_until = max(self._active_visual_boost_until, target)
+        return self._active_visual_boost_until
+
+    def _force_fresh_screen_frame(self) -> None:
+        self._screen_force_push_evt.set()
+
+    def _maybe_trigger_visual_cue_boost(self, text: str, *, duration_s: float = 18.0) -> bool:
+        clean = str(text or "").strip()
+        if not clean or not _VISUAL_CUE_PHRASE_RE.search(clean):
+            return False
+        self._boost_screen_stream(duration_s=duration_s)
+        self._force_fresh_screen_frame()
+        return True
+
     async def _stream_screen(self, session: Any, send_lock: asyncio.Lock) -> None:
         """
         Event-driven continuous real-time tab & vision tracker:
         - Captures an initial screen frame immediately on connect and tracks local active window titles.
         - Streams JPEG video frames ONLY via `send_realtime_input(video=...)` (never `send_client_content(turn_complete=False)`,
-          preventing open-turn delays on Gemini 3.8 Live) on window/tab switches (0.35 s debounce) or every 1.5 s when changed (6.0 s keepalive).
+          preventing open-turn delays on Gemini 3.8 Live) on window/tab switches (0.35 s debounce), visual-cue force pushes,
+          or continuous Skydive cadence (0.65 s boost / 1.25 s idle, max 2.5 s stale keyframe).
         """
         from jarvis.tools.visual_agent import is_jarvis_own_window
 
@@ -3493,6 +3668,9 @@ class LiveVoiceBridge:
                 return False
             if not isinstance(cap, dict):
                 return False
+            cap_title = str(cap.get("window_title") or "").strip()
+            if cap_title and not is_jarvis_own_window(cap_title):
+                self._record_non_nova_window_title(cap_title)
             jpeg = cap.get("jpeg_bytes")
             now_inner = time.monotonic()
             if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
@@ -3524,7 +3702,7 @@ class LiveVoiceBridge:
             if perc_init is None or not perc_init.context_store.paused:
                 init_title = get_foreground_window_title()
                 if init_title and not is_jarvis_own_window(init_title) and not self.runtime.capture.is_window_excluded(init_title):
-                    self.runtime.capture.last_window_title = init_title
+                    self._record_non_nova_window_title(init_title)
                     last_sent_title = init_title
                     last_title_sent_ts = time.monotonic()
                 await _capture_and_send_frame(768, 432, 54, only_if_changed=False)
@@ -3541,7 +3719,19 @@ class LiveVoiceBridge:
                 await asyncio.sleep(0.35)
                 continue
             now = time.monotonic()
-            if self._active_tool_calls > 0 or now < self._suppress_screen_until:
+            if self._active_tool_calls > 0:
+                continue
+            if self._screen_force_push_evt.is_set() and self.runtime.capture.screen_enabled and not self._model_turn_active:
+                self._screen_force_push_evt.clear()
+                try:
+                    await _capture_and_send_frame(960, 540, 62, only_if_changed=False)
+                    last_periodic_ts = time.monotonic()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                continue
+            if now < self._suppress_screen_until:
                 continue
             try:
                 cur_title = str(get_foreground_window_title() or "")
@@ -3553,7 +3743,7 @@ class LiveVoiceBridge:
                 and not is_jarvis_own_window(cur_title)
                 and not self.runtime.capture.is_window_excluded(cur_title)
             ):
-                self.runtime.capture.last_window_title = cur_title
+                self._record_non_nova_window_title(cur_title)
                 if (now - last_title_sent_ts) >= 0.35:
                     try:
                         await _capture_and_send_frame(768, 432, 54, only_if_changed=False)
@@ -3567,7 +3757,8 @@ class LiveVoiceBridge:
                 continue
 
             in_skydive = self._is_skydive_silent()
-            in_visual_boost = in_skydive or (now < self._active_visual_boost_until)
+            in_active_boost = now < self._active_visual_boost_until
+            in_visual_boost = in_skydive or in_active_boost
             if in_visual_boost:
                 if self._greeting_pending_since is not None and not self._greeting_spoken:
                     continue
@@ -3580,17 +3771,26 @@ class LiveVoiceBridge:
                 or (now - self._last_user_audio_ts) < 3.0
             ):
                 continue
-            interval_s = (
-                self.SKYDIVE_BOOST_INTERVAL_S
-                if in_skydive
-                else (self.SCREEN_BOOST_INTERVAL_S if in_visual_boost else self.SCREEN_IDLE_INTERVAL_S)
-            )
+            if in_skydive and in_active_boost:
+                interval_s = self.SKYDIVE_BOOST_INTERVAL_S
+            elif in_skydive:
+                interval_s = self.SKYDIVE_IDLE_INTERVAL_S
+            elif in_active_boost:
+                interval_s = self.SCREEN_BOOST_INTERVAL_S
+            else:
+                interval_s = self.SCREEN_IDLE_INTERVAL_S
             if not self.runtime.capture.screen_enabled or (now - last_periodic_ts) < interval_s:
                 continue
             last_periodic_ts = now
             if in_skydive:
-                await _capture_and_send_frame(960, 540, 60, only_if_changed=True, max_heartbeat_s=3.0)
-            elif in_visual_boost:
+                await _capture_and_send_frame(
+                    960,
+                    540,
+                    60,
+                    only_if_changed=True,
+                    max_heartbeat_s=self.SKYDIVE_MAX_STALE_FRAME_S,
+                )
+            elif in_active_boost:
                 await _capture_and_send_frame(800, 450, 55, only_if_changed=True, max_heartbeat_s=3.0)
             else:
                 await _capture_and_send_frame(640, 360, 44, only_if_changed=True, max_heartbeat_s=6.0)
@@ -3611,6 +3811,9 @@ class LiveVoiceBridge:
             return False
         if not isinstance(cap, dict):
             return False
+        cap_title = str(cap.get("window_title") or "").strip()
+        if cap_title:
+            self._record_non_nova_window_title(cap_title)
         jpeg = cap.get("jpeg_bytes")
         if cap.get("ok") and isinstance(jpeg, bytes) and len(jpeg) > 400:
             async with send_lock:
@@ -3628,6 +3831,8 @@ class LiveVoiceBridge:
             cap = self.runtime.capture.capture_screen()
         if not cap.get("ok"):
             return {"ok": False, "error": cap.get("reason", "No se pudo capturar pantalla")}
+        if str(cap.get("window_title") or "").strip():
+            self._record_non_nova_window_title(str(cap.get("window_title") or ""))
         jpeg = cap.get("jpeg_bytes")
         api_key = self.runtime.secrets.get_secret("GEMINI_API_KEY") or ""
         info: dict[str, Any] = {
@@ -3724,6 +3929,8 @@ class LiveVoiceBridge:
         "google_flow_project_control",
         "operate_screen_and_web",
         "guide_on_screen",
+        "find_on_screen",
+        "research_and_prepare_solution",
         "set_skydive_silent_mode",
         "web_search",
         "supervised_self_improve",
@@ -3777,6 +3984,8 @@ class LiveVoiceBridge:
         {
             "operate_screen_and_web",
             "guide_on_screen",
+            "find_on_screen",
+            "research_and_prepare_solution",
             "set_skydive_silent_mode",
             "interact_with_screen",
             "switch_trading_chart",
@@ -4044,6 +4253,89 @@ class LiveVoiceBridge:
                 clean_gtapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
                 if clean_gtapp:
                     sub_args["target_app"] = clean_gtapp
+        elif target == "find_on_screen":
+            if not str(sub_args.get("query") or "").strip():
+                fallback_q = str(
+                    sub_args.get("goal")
+                    or sub_args.get("target")
+                    or sub_args.get("text")
+                    or sub_args.get("instruction")
+                    or ""
+                ).strip()
+                if fallback_q:
+                    sub_args["query"] = fallback_q
+            for str_k in ("direction", "region", "target_app"):
+                if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
+                    val = str(args[str_k]).strip()
+                    if str_k == "target_app":
+                        val = _extract_clean_desktop_app_name(val) or val
+                    sub_args[str_k] = val
+            dir_raw = fold_accents(str(sub_args.get("direction") or "")).strip().lower()
+            if dir_raw:
+                if dir_raw in ("up", "arriba", "sube", "subir"):
+                    sub_args["direction"] = "up"
+                elif dir_raw in ("down", "abajo", "baja", "bajar"):
+                    sub_args["direction"] = "down"
+                elif dir_raw in ("auto", "ambos", "both"):
+                    sub_args["direction"] = "auto"
+            reg_raw = fold_accents(str(sub_args.get("region") or "")).strip().lower()
+            if reg_raw:
+                if reg_raw in ("sidebar", "barra lateral", "lateral", "menu izquierdo", "panel izquierdo"):
+                    sub_args["region"] = "sidebar"
+                elif reg_raw in ("left", "izquierda", "izquierdo"):
+                    sub_args["region"] = "left"
+                elif reg_raw in ("center", "centro"):
+                    sub_args["region"] = "center"
+                elif reg_raw in ("right", "derecha", "derecho"):
+                    sub_args["region"] = "right"
+                elif reg_raw == "auto":
+                    sub_args["region"] = "auto"
+            for bool_k in ("click_when_found", "highlight"):
+                raw_b = sub_args.get(bool_k)
+                if raw_b is None and args.get(bool_k) is not None:
+                    raw_b = args.get(bool_k)
+                if isinstance(raw_b, bool):
+                    sub_args[bool_k] = raw_b
+                elif isinstance(raw_b, str) and raw_b.strip():
+                    sub_args[bool_k] = raw_b.strip().lower() in ("1", "true", "yes", "si", "sí")
+            sub_args.setdefault("highlight", True)
+            if str(sub_args.get("target_app") or "").strip():
+                clean_ftapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
+                if clean_ftapp:
+                    sub_args["target_app"] = clean_ftapp
+        elif target == "research_and_prepare_solution":
+            if not str(sub_args.get("query") or "").strip():
+                fallback_rq = str(
+                    sub_args.get("goal")
+                    or sub_args.get("topic")
+                    or sub_args.get("instruction")
+                    or sub_args.get("problem")
+                    or ""
+                ).strip()
+                if fallback_rq:
+                    sub_args["query"] = fallback_rq
+            if not str(sub_args.get("target_app") or "").strip():
+                fallback_rapp = str(
+                    sub_args.get("app_name")
+                    or sub_args.get("app")
+                    or args.get("target_app")
+                    or ""
+                ).strip()
+                if fallback_rapp:
+                    sub_args["target_app"] = _extract_clean_desktop_app_name(fallback_rapp) or fallback_rapp
+            elif str(sub_args.get("target_app") or "").strip():
+                clean_rtapp = _extract_clean_desktop_app_name(str(sub_args["target_app"]))
+                if clean_rtapp:
+                    sub_args["target_app"] = clean_rtapp
+            for bool_k in ("open_in_chrome", "return_to_origin"):
+                raw_b = sub_args.get(bool_k)
+                if raw_b is None and args.get(bool_k) is not None:
+                    raw_b = args.get(bool_k)
+                if isinstance(raw_b, bool):
+                    sub_args[bool_k] = raw_b
+                elif isinstance(raw_b, str) and raw_b.strip():
+                    sub_args[bool_k] = raw_b.strip().lower() in ("1", "true", "yes", "si", "sí")
+            sub_args.setdefault("return_to_origin", True)
         elif target == "set_skydive_silent_mode":
             raw_act = str(sub_args.get("action") or args.get("action") or sub_args.get("query") or "").strip().lower()
             sub_args.pop("query", None)
@@ -4654,6 +4946,10 @@ class LiveVoiceBridge:
         mode = str(args.get("mode") or "").strip().lower()
         if tname == "guide_on_screen" or mode == "guide":
             return "Señalando…"
+        if tname == "find_on_screen":
+            return "Buscando en pantalla…"
+        if tname == "research_and_prepare_solution":
+            return "Investigando solución…"
         if act == "steer":
             return "Redirigiendo…"
         goal_f = fold_accents(str(args.get("goal") or args.get("query") or args.get("resume_note") or ""))
@@ -4959,6 +5255,23 @@ class LiveVoiceBridge:
                 sync_fast=True,
             )
             return self._coerce_executor_result(fast_res)
+        if name in ("operate_screen_and_web", "guide_on_screen", "find_on_screen", "interact_with_screen"):
+            raw_tapp = str(args.get("target_app") or "").strip()
+            if raw_tapp and not str(args.get("start_url") or args.get("url") or "").strip():
+                goal_txt = str(
+                    args.get("goal")
+                    or args.get("query")
+                    or args.get("target_description")
+                    or ""
+                ).strip()
+                sanitized_tapp = _normalize_visual_target_app(
+                    raw_tapp,
+                    goal=goal_txt,
+                    active_window_title=self._get_effective_active_window_title(),
+                    user_utterance=self._last_user_utterance,
+                )
+                if sanitized_tapp != raw_tapp:
+                    args = {**args, "target_app": sanitized_tapp}
         if name == "operate_screen_and_web":
             v_obj = getattr(self.runtime, "voice", None)
             if v_obj is not None:
@@ -4985,12 +5298,18 @@ class LiveVoiceBridge:
         sub_target = str(args.get("tool_name") or "").strip() if call.name == "run_jarvis_tool" else ""
         if call.name == "operate_screen_and_web" or sub_target == "operate_screen_and_web":
             timeout_s = 75.0
-        elif call.name in (
-            "autonomous_web_self_learn",
-            "synthesize_scientific_research",
-            "evolve_new_capability",
-            "send_whatsapp_voice_note",
-            "generate_document",
+        elif (
+            call.name
+            in (
+                "autonomous_web_self_learn",
+                "synthesize_scientific_research",
+                "evolve_new_capability",
+                "send_whatsapp_voice_note",
+                "generate_document",
+                "find_on_screen",
+                "research_and_prepare_solution",
+            )
+            or sub_target in ("find_on_screen", "research_and_prepare_solution")
         ):
             timeout_s = 45.0
         else:
@@ -5245,12 +5564,28 @@ class LiveVoiceBridge:
                 and self.running
                 and self._session is session
                 and any(
-                    str(getattr(fc, "name", ""))
-                    in (
-                        "operate_screen_and_web",
-                        "guide_on_screen",
-                        "open_or_focus_app",
-                        "control_chrome_tabs",
+                    (
+                        str(getattr(fc, "name", ""))
+                        in (
+                            "operate_screen_and_web",
+                            "guide_on_screen",
+                            "find_on_screen",
+                            "research_and_prepare_solution",
+                            "open_or_focus_app",
+                            "control_chrome_tabs",
+                        )
+                        or (
+                            str(getattr(fc, "name", "")) == "run_jarvis_tool"
+                            and str((getattr(fc, "args", None) or {}).get("tool_name") or "").strip()
+                            in (
+                                "operate_screen_and_web",
+                                "guide_on_screen",
+                                "find_on_screen",
+                                "research_and_prepare_solution",
+                                "open_or_focus_app",
+                                "control_chrome_tabs",
+                            )
+                        )
                     )
                     for fc in regular_calls
                 )
@@ -5429,6 +5764,7 @@ class LiveVoiceBridge:
         turn_toggled_silent: bool | None = None
         user_turn_bumped = False
         redirect_stop_sent_for_turn = False
+        visual_cue_pushed_for_turn = False
         prev_in_ts = 0.0
 
         try:
@@ -5484,6 +5820,7 @@ class LiveVoiceBridge:
                             turn_toggled_silent = None
                             user_turn_bumped = False
                             redirect_stop_sent_for_turn = False
+                            visual_cue_pushed_for_turn = False
                             self.interrupt_audio()
                             self._persist_voice_buffers(in_buf, out_buf)
 
@@ -5529,11 +5866,17 @@ class LiveVoiceBridge:
                                     self._user_turn_seq += 1
                                 user_turn_bumped = True
                                 redirect_stop_sent_for_turn = False
+                                visual_cue_pushed_for_turn = False
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
                             self._last_user_audio_ts = now_in
                             listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
                             acc_raw = "".join(in_buf).strip()
+                            if acc_raw:
+                                self._last_user_utterance = acc_raw
+                            if not visual_cue_pushed_for_turn and acc_raw:
+                                if self._maybe_trigger_visual_cue_boost(acc_raw, duration_s=18.0):
+                                    visual_cue_pushed_for_turn = True
                             acc_low = acc_raw.lower()
                             toggle = detect_skydive_silent_voice_toggle(acc_low)
                             if toggle is not None and toggle != turn_toggled_silent and toggle != self._is_skydive_silent():
@@ -5622,6 +5965,7 @@ class LiveVoiceBridge:
                             turn_toggled_silent = None
                             user_turn_bumped = False
                             redirect_stop_sent_for_turn = False
+                            visual_cue_pushed_for_turn = False
                             self.flush_turn_audio()
                             coord = getattr(self.runtime.voice, "output_coordinator", None)
                             if coord is not None:

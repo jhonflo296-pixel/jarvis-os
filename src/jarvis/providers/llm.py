@@ -821,6 +821,265 @@ _SKYDIVE_GUIDE_RE = re.compile(
     r"modo\s+skydive)\b",
     flags=re.IGNORECASE,
 )
+_RESEARCH_EXPLICIT_HOWTO_ACT_RE = re.compile(
+    r"\b(?:investiga(?:r)?|averigua(?:r)?|busca(?:r)?|consulta(?:r)?)\b"
+    r"(?:.{0,120}?)"
+    r"\b(?:c[oó]mo\s+|pasos?\s+para\s+|la\s+forma\s+de\s+|soluci[oó]n\s+(?:de|para)\s+|por\s+qu[eé]\s+|este\s+error\b|el\s+error\b)"
+    r"(?:.{0,160}?)"
+    r"\by\s+(?:luego\s+|despu[eé]s\s+)?"
+    r"(?:hazlo|haz\s+eso|apl[ií]calo|config[uú]ralo|ejec[uú]talo|resu[eé]lvelo|soluci[oó]nalo|"
+    r"vinc[uú]lalo|con[eé]ctalo|enl[aá]zalo|int[eé]gralo|inst[aá]lalo|arr[eé]glalo|rep[aá]ralo|"
+    r"aplica(?:r)?|configura(?:r)?|ejecuta(?:r)?|resuelve(?:r)?|soluciona(?:r)?)\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_TROUBLESHOOT_RE = re.compile(
+    r"\b(?:resuelve|resolver|soluciona|solucionar|arregla|arreglar|repara|reparar)\s+"
+    r"(?:este\s+|ese\s+|el\s+|mi\s+)?(?:error|fallo|bug|problema(?:\s+t[eé]cnico)?)\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_LINK_INTEGRATE_RE = re.compile(
+    r"(?<!c[oó]mo\s)\b(?:vincula(?:r)?|enlaza(?:r)?|conecta(?:r)?|integra(?:r)?)\s+"
+    r"[^\.,;!?]{2,60}?\s+con\s+[^\.,;!?]{2,60}",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_HOWTO_QUESTION_PREFIX_RE = re.compile(
+    r"\bc[oó]mo\s+(?:puedo\s+|se\s+puede\s+)?(?:vincula(?:r)?|enlaza(?:r)?|conecta(?:r)?|integra(?:r)?)\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_THEN_ACT_RE = re.compile(
+    "(?:"
+    + _RESEARCH_EXPLICIT_HOWTO_ACT_RE.pattern
+    + "|"
+    + _RESEARCH_TROUBLESHOOT_RE.pattern
+    + "|"
+    + _RESEARCH_LINK_INTEGRATE_RE.pattern
+    + ")",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_DOMAIN_LINK_CUE_RE = re.compile(
+    r"\b(?:dominio|dns|nameservers?|servidores?\s+de\s+nombres?)\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_OPEN_CHROME_RE = re.compile(
+    r"\b(?:"
+    r"(?:en\s+|con\s+|usando\s+|abriendo\s+)?(?:google\s+)?chrome"
+    r"|en\s+(?:el\s+|mi\s+)?navegador"
+    r"|para\s+ver(?:lo|la)?|que\s+(?:yo\s+)?vea|quiero\s+ver(?:lo|la)?"
+    r"|mu[eé]strame\s+(?:la\s+)?(?:b[uú]squeda|documentaci[oó]n|gu[ií]a)"
+    r"|abre\s+(?:la\s+)?(?:documentaci[oó]n|gu[ií]a|p[aá]gina)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_DOC_EXCLUDE_RE = re.compile(
+    r"\b(?:monografia|articulo|ensayo|tesis|en\s+(?:pdf|word|docx|txt)|genera\s+un\s+informe)\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_QUERY_LEAD_RE = re.compile(
+    r"^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?"
+    r"(?:investiga(?:r)?|averigua(?:r)?|busca(?:r)?|consulta(?:r)?)\s+"
+    r"(?:(?:en\s+(?:(?:la\s+)?(?:web|internet)|(?:google\s+)?chrome|(?:el\s+|mi\s+)?navegador))\s+)?",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_QUERY_TAIL_ACT_RE = re.compile(
+    r"\s*,?\s*\by\s+(?:luego\s+|despu[eé]s\s+)?"
+    r"(?:hazlo|haz\s+eso|apl[ií]calo|config[uú]ralo|ejec[uú]talo|resu[eé]lvelo|soluci[oó]nalo|"
+    r"vinc[uú]lalo|con[eé]ctalo|enl[aá]zalo|int[eé]gralo|inst[aá]lalo|arr[eé]glalo|rep[aá]ralo|"
+    r"aplica(?:r)?|configura(?:r)?|ejecuta(?:r)?|resuelve(?:r)?|soluciona(?:r)?)\s*[.!?]*$",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_DESKTOP_TARGET_RE = re.compile(
+    r"\b(?:(?:la\s+)?(?:app|aplicaci[oó]n)\s+de\s+escritorio(?:\s+de)?|"
+    r"(?:el\s+)?aplicativo(?:\s+de\s+escritorio)?(?:\s+de)?|"
+    r"(?:la\s+)?(?:app|aplicaci[oó]n)\s+de|"
+    r"(?:el\s+)?programa\s+de)\s+"
+    r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9][A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{1,36}?)"
+    r"(?=$|[.,;!?]|\s+(?:y|con|para|en|sin|desde|por)\b)",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_LINK_SUBJECT_RE = re.compile(
+    r"\b(?:vincula(?:r)?|enlaza(?:r)?|conecta(?:r)?|integra(?:r)?)\s+"
+    r"(?:(?:el|la|mi)\s+)?"
+    r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9][A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{1,36}?)\s+con\b",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_ERROR_APP_RE = re.compile(
+    r"\b(?:error|fallo|bug|problema(?:\s+t[eé]cnico)?)\s+(?:en|de)\s+"
+    r"(?:(?:la\s+)?(?:app|aplicaci[oó]n)\s+(?:de\s+escritorio\s+)?(?:de\s+)?)?"
+    r"([A-ZÁÉÍÓÚÑa-záéíóúñ0-9][A-ZÁÉÍÓÚÑa-záéíóúñ0-9_.\- ]{1,36}?)"
+    r"(?=$|[.,;!?]|\s+(?:y|para|por)\b)",
+    flags=re.IGNORECASE,
+)
+_RESEARCH_GENERIC_APP_WORDS = frozenset(
+    {
+        "mi app",
+        "la app",
+        "mi aplicacion",
+        "mi aplicación",
+        "la aplicacion",
+        "la aplicación",
+        "aplicacion",
+        "aplicación",
+        "app",
+        "pantalla",
+        "mi pc",
+        "la pc",
+        "windows",
+        "chrome",
+        "google chrome",
+        "navegador",
+        "el navegador",
+        "internet",
+        "la web",
+        "web",
+        "sistema",
+        "el sistema",
+        "mi cuenta",
+        "cuenta",
+        "escritorio",
+    }
+)
+_FIND_ON_SCREEN_RE = re.compile(
+    r"(?:"
+    r"\b(?:sube|subir|baja|bajar)(?:\s+(?:m[aá]s\s+)?(?:arriba|abajo))?\s+(?:y\s+(?:luego\s+)?)?(?:busca|buscar|encuentra|encontrar|ubica|ubicar)\b"
+    r"|\b(?:busca|buscar|encuentra|encontrar|ubica|ubicar)\b"
+    r"(?=.*\b(?:en\s+(?:la\s+|esta\s+|mi\s+)?pantalla|en\s+pantalla|en\s+(?:la\s+)?barra\s+lateral|"
+    r"en\s+(?:el\s+)?(?:men[uú]|panel)\s+(?:izquierdo|derecho|lateral|central)|en\s+el\s+centro|en\s+esta\s+ventana|aqu[ií])\b)"
+    r"|\b(?:en\s+(?:la\s+|esta\s+|mi\s+)?pantalla|en\s+pantalla|en\s+(?:la\s+)?barra\s+lateral|"
+    r"en\s+(?:el\s+)?(?:men[uú]|panel)\s+(?:izquierdo|derecho|lateral|central))\b.{0,24}?"
+    r"\b(?:busca|buscar|encuentra|encontrar|ubica|ubicar)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_FIND_DIR_UP_RE = re.compile(r"\b(?:sube|subir|hacia\s+arriba|m[aá]s\s+arriba|arriba)\b", flags=re.IGNORECASE)
+_FIND_DIR_DOWN_RE = re.compile(r"\b(?:baja|bajar|hacia\s+abajo|m[aá]s\s+abajo|abajo)\b", flags=re.IGNORECASE)
+_FIND_REGION_SIDEBAR_RE = re.compile(
+    r"\b(?:barra\s+lateral|sidebar|men[uú]\s+izquierdo|panel\s+lateral)\b",
+    flags=re.IGNORECASE,
+)
+_FIND_REGION_LEFT_RE = re.compile(
+    r"\b(?:panel\s+izquierdo|lado\s+izquierdo|a\s+la\s+izquierda|izquierda)\b",
+    flags=re.IGNORECASE,
+)
+_FIND_REGION_RIGHT_RE = re.compile(
+    r"\b(?:panel\s+derecho|men[uú]\s+derecho|lado\s+derecho|a\s+la\s+derecha|derecha)\b",
+    flags=re.IGNORECASE,
+)
+_FIND_REGION_CENTER_RE = re.compile(
+    r"\b(?:en\s+el\s+centro|panel\s+central|centro)\b",
+    flags=re.IGNORECASE,
+)
+_FIND_CLICK_CUE_RE = re.compile(
+    r"\b(?:selecci[oó]na(?:r|lo|la)?|[aá]bre(?:lo|la)?|abrir(?:lo|la)?|"
+    r"(?:haz|dar|dale)\s+(?:un\s+)?clics?|cl[ií]c(?:a|ea|kea)(?:lo|la)?|cliquear|"
+    r"presi[oó]na(?:r|lo|la)?|p[uú]lsa(?:r|lo|la)?)\b",
+    flags=re.IGNORECASE,
+)
+_FIND_QUERY_LEAD_RE = re.compile(
+    r"^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?"
+    r"(?:(?:(?:sube|subir|baja|bajar)(?:\s+(?:m[aá]s\s+)?(?:arriba|abajo))?\s*(?:y\s+(?:luego\s+)?)?)|"
+    r"(?:en\s+(?:la\s+|esta\s+|mi\s+)?(?:pantalla|barra\s+lateral|ventana)|en\s+pantalla|"
+    r"en\s+(?:el\s+)?(?:men[uú]|panel)\s+(?:izquierdo|derecho|lateral|central)|en\s+el\s+centro)\s*,?\s*)*"
+    r"(?:busca|buscar|encuentra|encontrar|ubica|ubicar)\s+",
+    flags=re.IGNORECASE,
+)
+_FIND_QUERY_INLINE_LOC_RE = re.compile(
+    r"^(?:en\s+(?:la\s+|esta\s+|mi\s+)?(?:pantalla|barra\s+lateral|ventana)|en\s+pantalla|"
+    r"en\s+(?:el\s+)?(?:men[uú]|panel)\s+(?:izquierdo|derecho|lateral|central)|en\s+el\s+centro)\s+",
+    flags=re.IGNORECASE,
+)
+_FIND_QUERY_TAIL_CLICK_RE = re.compile(
+    r"\s*(?:,\s*|\s+y\s+(?:luego\s+)?)?"
+    r"(?:(?:haz|dar|dale)\s+(?:un\s+)?clics?(?:\s+(?:en\s+[eé]l|en\s+ella|ah[ií]|encima))?|"
+    r"cl[ií]c(?:a|ea|kea)(?:lo|la)?|cliquear|selecci[oó]na(?:r|lo|la)?|"
+    r"[aá]bre(?:lo|la)?|abrir(?:lo|la)?|presi[oó]na(?:r|lo|la)?|p[uú]lsa(?:r|lo|la)?)\s*[.!?]*$",
+    flags=re.IGNORECASE,
+)
+_FIND_QUERY_TAIL_LOC_RE = re.compile(
+    r"\s*(?:,\s*|\s+)"
+    r"(?:en\s+(?:la\s+|esta\s+|mi\s+)?(?:pantalla|barra\s+lateral|ventana)|en\s+pantalla|"
+    r"en\s+(?:el\s+)?(?:men[uú]|panel)\s+(?:izquierdo|derecho|lateral|central)|en\s+el\s+centro|"
+    r"aqu[ií]|(?:m[aá]s\s+)?(?:arriba|abajo)|por\s+favor)\s*[.!?]*$",
+    flags=re.IGNORECASE,
+)
+_FIND_QUERY_UI_NOUN_RE = re.compile(
+    r"^(?:(?:el|la|los|las|un|una)\s+)?"
+    r"(?:opci[oó]n(?:\s+de)?|bot[oó]n(?:\s+de)?|chat(?:\s+de)?|conversaci[oó]n(?:\s+de)?|"
+    r"elemento(?:\s+de)?|campo(?:\s+de)?|enlace(?:\s+de)?|secci[oó]n(?:\s+de)?|"
+    r"pesta[ñn]a(?:\s+de)?|men[uú](?:\s+de)?|[ií]cono(?:\s+de)?|texto(?:\s+de)?|apartado(?:\s+de)?)\s+",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_research_query(goal_text: str) -> str:
+    cleaned = _RESEARCH_QUERY_LEAD_RE.sub("", (goal_text or "").strip()).strip()
+    cleaned = _RESEARCH_QUERY_TAIL_ACT_RE.sub("", cleaned).strip(" .,:;\"'¿?¡!")
+    return cleaned or (goal_text or "").strip()
+
+
+def _extract_research_target_app(goal_text: str, f_unq_no_neg: str, *, has_desktop_cue: bool) -> str:
+    raw = (goal_text or "").strip()
+    if not raw:
+        return ""
+    m_desk = _RESEARCH_DESKTOP_TARGET_RE.search(raw)
+    if m_desk:
+        cand = m_desk.group(1).strip(" .,:;\"'")
+        if cand and fold_accents(cand.lower()) not in _RESEARCH_GENERIC_APP_WORDS:
+            return cand
+    if has_desktop_cue:
+        m_subj = _RESEARCH_LINK_SUBJECT_RE.search(raw)
+        if m_subj:
+            cand = m_subj.group(1).strip(" .,:;\"'")
+            if cand and fold_accents(cand.lower()) not in _RESEARCH_GENERIC_APP_WORDS:
+                return cand
+    m_err = _RESEARCH_ERROR_APP_RE.search(raw)
+    if m_err:
+        cand = m_err.group(1).strip(" .,:;\"'")
+        if cand and fold_accents(cand.lower()) not in _RESEARCH_GENERIC_APP_WORDS:
+            return cand
+    return ""
+
+
+def _parse_find_on_screen_args(goal_text: str, f_unq: str) -> dict[str, Any]:
+    direction = "auto"
+    if _FIND_DIR_UP_RE.search(f_unq):
+        direction = "up"
+    elif _FIND_DIR_DOWN_RE.search(f_unq):
+        direction = "down"
+
+    region = "auto"
+    if _FIND_REGION_SIDEBAR_RE.search(f_unq):
+        region = "sidebar"
+    elif _FIND_REGION_LEFT_RE.search(f_unq):
+        region = "left"
+    elif _FIND_REGION_RIGHT_RE.search(f_unq):
+        region = "right"
+    elif _FIND_REGION_CENTER_RE.search(f_unq):
+        region = "center"
+
+    click_when_found = bool(_FIND_CLICK_CUE_RE.search(f_unq))
+
+    m_quoted = _QUOTED_CAPTURE_RE.search(goal_text or "")
+    if m_quoted and m_quoted.group(1).strip():
+        query = m_quoted.group(1).strip()
+    else:
+        q = _FIND_QUERY_LEAD_RE.sub("", (goal_text or "").strip()).strip()
+        q = _FIND_QUERY_INLINE_LOC_RE.sub("", q).strip()
+        for _ in range(4):
+            prev = q
+            q = _FIND_QUERY_TAIL_CLICK_RE.sub("", q).strip(" .,:;\"'¿?¡!")
+            q = _FIND_QUERY_TAIL_LOC_RE.sub("", q).strip(" .,:;\"'¿?¡!")
+            if q == prev:
+                break
+        q_unwrapped = _FIND_QUERY_UI_NOUN_RE.sub("", q).strip(" .,:;\"'¿?¡!")
+        query = q_unwrapped if q_unwrapped else (q or (goal_text or "").strip())
+
+    return {
+        "query": query,
+        "direction": direction,
+        "region": region,
+        "click_when_found": click_when_found,
+        "highlight": True,
+    }
 _APP_CANDIDATE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"\b{re.escape(pattern)}\b"), canonical) for pattern, canonical in _APP_CANDIDATES
 )
@@ -1192,6 +1451,10 @@ class LocalHeuristicPlannerProvider:
         folded_head = _NON_SPLIT_HEAD_RE.sub("", fold_accents(clean)).strip()
         if any(folded_head.startswith(p) for p in self._NON_SPLIT_PREFIXES):
             return [(clean, False)] if clean else []
+        if clean and ";" not in clean:
+            f_clean = fold_accents(clean.lower())
+            if _RESEARCH_EXPLICIT_HOWTO_ACT_RE.search(f_clean) or _FIND_ON_SCREEN_RE.search(f_clean):
+                return [(clean, False)]
 
         # Collect quoted spans so connectors inside literals are never split
         quote_spans = [(m.start(), m.end()) for m in _QUOTE_SPAN_RE.finditer(clean)] if ("'" in clean or '"' in clean) else []
@@ -2489,6 +2752,64 @@ class LocalHeuristicPlannerProvider:
                 "idempotent": False,
             }]
 
+        def _build_research_then_act_plan() -> list[dict[str, Any]]:
+            if "chrome" in f_unq or "navegador" in f_unq:
+                f_no_neg, _ = _NEGATED_BROWSER_RE.subn(" ", f_unq)
+            else:
+                f_no_neg = f_unq
+            has_desk_cue = bool(_DESKTOP_APP_INTENT_RE.search(f_no_neg))
+            open_in_chrome = bool(_RESEARCH_OPEN_CHROME_RE.search(f_no_neg))
+            res_target_app = _extract_research_target_app(goal_text, f_no_neg, has_desktop_cue=has_desk_cue)
+            res_query = _extract_research_query(goal_text)
+            research_args: dict[str, Any] = {
+                "query": res_query,
+                "open_in_chrome": open_in_chrome,
+                "return_to_origin": True,
+            }
+            if res_target_app:
+                research_args["target_app"] = res_target_app
+
+            op_args: dict[str, Any] = {
+                "action": "run",
+                "goal": goal_text,
+                "mode": "act",
+                "speed": "turbo",
+                "max_steps": 12,
+            }
+            if res_target_app:
+                op_args["target_app"] = res_target_app
+            else:
+                res_web_targets = self._extract_web_targets(goal_text)
+                if res_web_targets:
+                    op_args["start_url"] = res_web_targets[0]
+
+            return [
+                {
+                    "step_id": f"{p}1",
+                    "title": f"Investigar solución verificada ({res_query[:40]})",
+                    "tool_name": "research_and_prepare_solution",
+                    "arguments": research_args,
+                    "expected_outcome": "Pasos verificados obtenidos en la web y foco devuelto a la app objetivo",
+                    "idempotent": True,
+                },
+                {
+                    "step_id": f"{p}2",
+                    "title": (
+                        f"Aplicar solución en {res_target_app} con cursor visual"
+                        if res_target_app
+                        else "Aplicar solución investigada con cursor visual"
+                    ),
+                    "tool_name": "operate_screen_and_web",
+                    "arguments": op_args,
+                    "depends_on": [f"{p}1"],
+                    "expected_outcome": "Solución investigada ejecutada sobre la aplicación o sitio objetivo",
+                    "idempotent": False,
+                },
+            ]
+
+        if _RESEARCH_EXPLICIT_HOWTO_ACT_RE.search(f_unq) and not _RESEARCH_DOC_EXCLUDE_RE.search(f_unq):
+            return _build_research_then_act_plan()
+
         if _VISUAL_EXCLUDE_RE.search(f_unq):
             return None
 
@@ -2531,6 +2852,35 @@ class LocalHeuristicPlannerProvider:
                 "expected_outcome": "Tarea visual en pantalla reanudada desde el punto pausado",
                 "idempotent": False,
             }]
+
+        if _FIND_ON_SCREEN_RE.search(f_unq):
+            find_args = _parse_find_on_screen_args(goal_text, f_unq)
+            return [{
+                "step_id": f"{p}1",
+                "title": f"Buscar en pantalla ({find_args['query'][:36]})",
+                "tool_name": "find_on_screen",
+                "arguments": find_args,
+                "expected_outcome": "Elemento localizado en pantalla con OCR/UIA y resaltado visualmente",
+                "idempotent": not bool(find_args.get("click_when_found")),
+            }]
+
+        if _RESEARCH_TROUBLESHOOT_RE.search(f_unq):
+            return _build_research_then_act_plan()
+
+        if _RESEARCH_LINK_INTEGRATE_RE.search(f_unq) and not _RESEARCH_HOWTO_QUESTION_PREFIX_RE.search(f_unq):
+            f_link_no_neg = (
+                _NEGATED_BROWSER_RE.sub(" ", f_unq)
+                if ("chrome" in f_unq or "navegador" in f_unq)
+                else f_unq
+            )
+            has_desk_link = bool(_DESKTOP_APP_INTENT_RE.search(f_link_no_neg))
+            is_known_domain_dns_link = (
+                not has_desk_link
+                and bool(_RESEARCH_DOMAIN_LINK_CUE_RE.search(f_unq))
+                and len(self._extract_web_targets(goal_text)) >= 2
+            )
+            if not is_known_domain_dns_link:
+                return _build_research_then_act_plan()
 
         is_media_play = bool(_VISUAL_MEDIA_PLAY_RE.search(f_unq))
         is_media_pause = bool(_VISUAL_MEDIA_PAUSE_RE.search(f_unq))
@@ -3270,9 +3620,25 @@ class LocalHeuristicPlannerProvider:
             return steps
 
         if (
-            bool(_ANALYZE_VERB_RE.search(f_unq))
-            or any(k in f_unq for k in ("cotizacion", "precio de"))
-            or bool(_MARKET_WORD_RE.search(f_non))
+            not any(
+                k in f_unq
+                for k in (
+                    "busca en la web",
+                    "busca en internet",
+                    "buscar en la web",
+                    "buscar en internet",
+                    "investiga en la web",
+                    "investiga en internet",
+                    "revisa en la web",
+                    "verifica en internet",
+                    "averigua en internet",
+                )
+            )
+            and (
+                bool(_ANALYZE_VERB_RE.search(f_unq))
+                or any(k in f_unq for k in ("cotizacion", "precio de"))
+                or bool(_MARKET_WORD_RE.search(f_non))
+            )
         ):
             sym = self._extract_market_symbol(f_non, default="BTC-USD", candidates=_MARKET_SYMBOLS)
             return [{

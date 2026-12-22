@@ -1149,6 +1149,22 @@ def _open_url_in_existing_chrome_window(
         return {"reused_window": False, "focused": False, "pid": 0}
 
 
+def open_url_in_existing_chrome_window(
+    target_url: str,
+    *,
+    allow_blank_reuse: bool = True,
+    allow_same_site_inplace: bool = False,
+    focus_window: bool = True,
+) -> dict[str, Any]:
+    """Opens a single URL inside the user's existing Chrome window without spawning a duplicate window."""
+    return _open_url_in_existing_chrome_window(
+        target_url,
+        allow_blank_reuse=allow_blank_reuse,
+        allow_same_site_inplace=allow_same_site_inplace,
+        focus_window=focus_window,
+    )
+
+
 def _open_urls_in_existing_chrome_window(target_urls: list[str]) -> dict[str, Any]:
     """
     Opens multiple URLs sequentially as separate tabs inside ONE already-open Chrome window.
