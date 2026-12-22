@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import queue
 import time
+from ctypes import wintypes
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -19,7 +22,7 @@ from PySide6.QtWidgets import QWidget
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
 DEFAULT_TTL_SECONDS = 12.0
-_VALID_KINDS = frozenset({"circle", "box", "arrow", "note"})
+_VALID_KINDS = frozenset({"circle", "box", "arrow", "note", "highlight", "underline"})
 _COLOR_NAME_MAP: dict[str, str] = {
     "cian": "#38bdf8",
     "cyan": "#38bdf8",
@@ -125,8 +128,12 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._annotations: list[dict[str, Any]] = []
         self._goal = ""
+        self._source_window_title = ""
         self._phase = 0.0
         self._closed = False
+        self._prev_left_down = False
+        self._hovered_step: int | None = None
+        self._completed_hold_s = 0.65
 
         self.setWindowTitle("NOVA — Guía Visual en Pantalla")
         self.setWindowFlags(
@@ -261,6 +268,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "ttl_seconds": ttl_s,
             "created_at": now,
             "expires_at": now + ttl_s,
+            "hovered": False,
+            "completed": False,
+            "completed_at": 0.0,
         }
 
     def show_annotations(
@@ -269,6 +279,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         ttl_seconds: float | None = None,
         goal: str = "",
+        source_window_title: str = "",
         now: float | None = None,
     ) -> int:
         if self._closed:
@@ -291,6 +302,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         self._annotations = normalized
         self._goal = str(goal or "").strip()[:120]
+        self._source_window_title = str(source_window_title or "").strip()
+        self._hovered_step = None
+        self._prev_left_down = self._poll_left_button_down()
         self._sync_screen_geometry()
         if not self.isVisible():
             self.show()
@@ -303,11 +317,138 @@ class ScreenGuidanceOverlayWidget(QWidget):
     def clear_guidance(self) -> None:
         self._annotations.clear()
         self._goal = ""
+        self._source_window_title = ""
+        self._hovered_step = None
+        self._prev_left_down = False
         self._timer.stop()
         if self.isVisible():
             self.hide()
         else:
             self.update()
+
+    # ------------------------------------------------------------------ interactive click-through tracking
+    def _poll_physical_cursor_logical(self) -> tuple[float, float] | None:
+        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return None
+        try:
+            pt = wintypes.POINT()
+            if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return None
+            dpr = self._get_dpr()
+            geo = self.geometry()
+            lx = (float(pt.x) / dpr) - float(geo.left())
+            ly = (float(pt.y) / dpr) - float(geo.top())
+            return (lx, ly)
+        except Exception:
+            return None
+
+    def _poll_left_button_down(self) -> bool:
+        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return False
+        try:
+            return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+        except Exception:
+            return False
+
+    def _poll_foreground_title(self) -> str:
+        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return ""
+        try:
+            u32 = ctypes.windll.user32
+            hwnd = u32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            ln = u32.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            u32.GetWindowTextW(hwnd, buf, ln + 1)
+            return buf.value.strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _app_family_token(window_title: str) -> str:
+        raw = str(window_title or "").strip().lower()
+        if not raw:
+            return ""
+        parts = [p.strip() for p in raw.split(" - ") if p.strip()]
+        return parts[-1] if parts else raw
+
+    def check_active_window_changed(self, current_title: str | None = None) -> bool:
+        """Clears stale page annotations if the user switches to a completely different app window."""
+        if not self._annotations or not self._source_window_title:
+            return False
+        fg = self._poll_foreground_title() if current_title is None else str(current_title or "").strip()
+        if not fg:
+            return False
+        low = fg.lower()
+        if "nova" in low or "jarvis" in low or "skydive" in low:
+            return False
+        src_fam = self._app_family_token(self._source_window_title)
+        fg_fam = self._app_family_token(fg)
+        if src_fam and fg_fam and src_fam != fg_fam and src_fam not in low and fg_fam not in self._source_window_title.lower():
+            self.clear_guidance()
+            return True
+        return False
+
+    def update_cursor_interaction(
+        self,
+        cursor_lx: float,
+        cursor_ly: float,
+        left_down: bool,
+        *,
+        dpr: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Interactive click-through tracking: highlights target on hover and completes step on click."""
+        if not self._annotations:
+            self._prev_left_down = bool(left_down)
+            return {"hovered": None, "completed": None}
+        ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        scale = self._get_dpr() if dpr is None else max(1.0, _safe_float(dpr, 1.0))
+        click_edge = bool(left_down) and not self._prev_left_down
+        self._prev_left_down = bool(left_down)
+
+        pt = QPointF(float(cursor_lx), float(cursor_ly))
+        hovered_step: int | None = None
+        completed_ann: dict[str, Any] | None = None
+        bus = getattr(self.runtime, "event_bus", None)
+
+        for ann in self._annotations:
+            if ann.get("completed"):
+                ann["hovered"] = False
+                continue
+            lx, ly, lw, lh = self.physical_to_logical(ann["x"], ann["y"], ann["width"], ann["height"], dpr=scale)
+            t_rect = self._compute_target_rect(ann["kind"], lx, ly, lw, lh, pulse=0.0).adjusted(-8.0, -8.0, 8.0, 8.0)
+            inside = t_rect.contains(pt)
+            ann["hovered"] = inside
+            if inside:
+                hovered_step = int(ann["step_number"])
+                if click_edge and completed_ann is None:
+                    ann["completed"] = True
+                    ann["completed_at"] = ts
+                    ann["expires_at"] = min(float(ann["expires_at"]), ts + self._completed_hold_s)
+                    completed_ann = ann
+
+        if hovered_step != self._hovered_step:
+            self._hovered_step = hovered_step
+            if hovered_step is not None and bus is not None and hasattr(bus, "publish"):
+                bus.publish("agent.guidance_interaction", {"action": "hovered", "step_number": hovered_step})
+
+        if completed_ann is not None and bus is not None and hasattr(bus, "publish"):
+            remaining = sum(1 for a in self._annotations if not a.get("completed"))
+            bus.publish(
+                "agent.guidance_interaction",
+                {
+                    "action": "completed",
+                    "step_number": int(completed_ann["step_number"]),
+                    "label": str(completed_ann.get("label") or ""),
+                    "remaining": remaining,
+                },
+            )
+
+        return {"hovered": hovered_step, "completed": int(completed_ann["step_number"]) if completed_ann else None}
 
     def prune_expired(self, now: float | None = None) -> bool:
         if not self._annotations:
@@ -344,6 +485,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                         raw_anns,
                         ttl_seconds=ev.get("ttl_seconds"),
                         goal=str(ev.get("goal") or ""),
+                        source_window_title=str(ev.get("source_window_title") or ""),
                         now=now,
                     )
         except queue.Empty:
@@ -369,6 +511,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
         if not self._annotations:
             self.clear_guidance()
             return
+        if self.check_active_window_changed():
+            return
+        cur_pt = self._poll_physical_cursor_logical()
+        if cur_pt is not None:
+            self.update_cursor_interaction(cur_pt[0], cur_pt[1], self._poll_left_button_down())
         self.prune_expired()
         if self.isVisible() and self._annotations:
             self.update()
@@ -466,7 +613,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         multi_step: bool,
     ) -> None:
         kind = ann["kind"]
-        color = _safe_color(ann.get("color"))
+        is_hovered = bool(ann.get("hovered", False))
+        is_completed = bool(ann.get("completed", False))
+        color = QColor("#10b981") if is_completed else _safe_color(ann.get("color"))
         lx, ly, lw, lh = self.physical_to_logical(
             ann["x"],
             ann["y"],
@@ -487,6 +636,16 @@ class ScreenGuidanceOverlayWidget(QWidget):
             multi_step=multi_step,
         )
 
+        # Interactive luminous hover fill when user's cursor enters the highlighted control
+        if (is_hovered or is_completed) and kind in ("circle", "box", "arrow", "highlight"):
+            p.setPen(Qt.PenStyle.NoPen)
+            glow_a = 38 if is_completed else 28
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), glow_a))
+            if kind in ("box", "highlight"):
+                p.drawRoundedRect(target_rect, 9.0, 9.0)
+            else:
+                p.drawEllipse(target_rect)
+
         # Draw organic hand-drawn ink highlight tightly around target
         if kind == "circle":
             self._draw_hand_drawn_loop(
@@ -495,19 +654,32 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 target_rect.width() / 2.0,
                 color,
                 ry=target_rect.height() / 2.0,
-                pulse=pulse,
+                pulse=min(1.0, pulse + (0.45 if is_hovered else 0.0)),
                 progress=progress,
                 seed=seed,
             )
-        elif kind == "box":
+        elif kind in ("box", "highlight"):
             self._draw_hand_drawn_box(
                 p,
                 target_rect,
                 color,
-                pulse=pulse,
+                pulse=min(1.0, pulse + (0.45 if is_hovered else 0.0)),
                 progress=progress,
                 seed=seed,
             )
+        elif kind == "underline":
+            y_u = target_rect.bottom() - 2.0
+            pts = [
+                QPointF(target_rect.left(), y_u),
+                QPointF(target_rect.center().x(), y_u + 2.2),
+                QPointF(target_rect.right(), y_u - 1.0),
+            ]
+            u_path = self._smooth_polyline_path(pts)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 110), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPath(u_path)
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 252), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPath(u_path)
         elif kind == "arrow":
             self._draw_hand_drawn_loop(
                 p,
@@ -515,13 +687,26 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 target_rect.width() / 2.0,
                 color,
                 ry=target_rect.height() / 2.0,
-                pulse=pulse,
+                pulse=min(1.0, pulse + (0.45 if is_hovered else 0.0)),
                 progress=progress,
                 seed=seed,
             )
         else:
             # 'note': crisp soft ink dot beacon
             self._draw_anchor_beacon(p, QPointF(lx, ly), color, pulse)
+
+        if is_completed:
+            # Crisp emerald checkmark completion badge right on the target
+            chk_c = QPointF(target_rect.right() - 2.0, target_rect.top() + 2.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#10b981"))
+            p.drawEllipse(chk_c, 10.0, 10.0)
+            p.setPen(QPen(QColor("#ffffff"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            chk = QPainterPath()
+            chk.moveTo(chk_c.x() - 4.2, chk_c.y() + 0.4)
+            chk.lineTo(chk_c.x() - 1.2, chk_c.y() + 3.4)
+            chk.lineTo(chk_c.x() + 4.4, chk_c.y() - 3.2)
+            p.drawPath(chk)
 
         # Draw fluid curved hand-drawn swoop arrow + compact floating pill
         if pill_rect is not None:
@@ -571,7 +756,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         *,
         pulse: float,
     ) -> QRectF:
-        if kind == "box":
+        if kind in ("box", "highlight", "underline"):
             bw = _clamp(lw, 28.0, 420.0) if lw >= 16.0 else self.DEFAULT_BOX_W
             bh = _clamp(lh, 20.0, 220.0) if lh >= 16.0 else self.DEFAULT_BOX_H
             return QRectF(lx - bw / 2.0, ly - bh / 2.0, bw, bh)

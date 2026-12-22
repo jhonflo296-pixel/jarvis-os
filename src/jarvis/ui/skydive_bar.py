@@ -47,10 +47,12 @@ _WAVE_ENVELOPE: tuple[float, ...] = (0.42, 0.70, 0.92, 1.00, 0.92, 0.70, 0.42)
 
 
 class GlobalSkydiveHotkeyListener(QWidget):
-    """Lightweight Windows global Ctrl+Space (summon) and Ctrl+Shift+X (emergency stop) listener."""
+    """Lightweight Windows global Ctrl+Space (summon), Ctrl+D (voice<->text), Ctrl+Shift+C (clear overlay), Ctrl+Shift+X (stop)."""
 
     triggered = Signal()
     stop_triggered = Signal()
+    toggle_input_triggered = Signal()
+    clear_guidance_triggered = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -77,14 +79,21 @@ class GlobalSkydiveHotkeyListener(QWidget):
         user32 = ctypes.windll.user32
         prev_summon = False
         prev_stop = False
+        prev_toggle_input = False
+        prev_clear_guide = False
         while not self._stop_evt.is_set():
             try:
                 ctrl_down = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
                 shift_down = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+                alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
                 space_down = bool(user32.GetAsyncKeyState(0x20) & 0x8000)
                 x_down = bool(user32.GetAsyncKeyState(0x58) & 0x8000)
-                summon_combo = ctrl_down and space_down and not shift_down
+                d_down = bool(user32.GetAsyncKeyState(0x44) & 0x8000)
+                c_down = bool(user32.GetAsyncKeyState(0x43) & 0x8000)
+                summon_combo = ctrl_down and space_down and not shift_down and not alt_down
                 stop_combo = ctrl_down and shift_down and x_down
+                toggle_input_combo = ctrl_down and shift_down and d_down
+                clear_guide_combo = ctrl_down and shift_down and c_down
                 if summon_combo and not prev_summon:
                     try:
                         self.triggered.emit()
@@ -95,8 +104,20 @@ class GlobalSkydiveHotkeyListener(QWidget):
                         self.stop_triggered.emit()
                     except RuntimeError:
                         return
+                if toggle_input_combo and not prev_toggle_input:
+                    try:
+                        self.toggle_input_triggered.emit()
+                    except RuntimeError:
+                        return
+                if clear_guide_combo and not prev_clear_guide:
+                    try:
+                        self.clear_guidance_triggered.emit()
+                    except RuntimeError:
+                        return
                 prev_summon = summon_combo
                 prev_stop = stop_combo
+                prev_toggle_input = toggle_input_combo
+                prev_clear_guide = clear_guide_combo
             except Exception:
                 return
             self._stop_evt.wait(0.04)
@@ -315,6 +336,7 @@ class SkydiveFloatingBarWidget(QWidget):
                 "agent.thinking",
                 "agent.cursor",
                 "agent.safety_stop",
+                "agent.guidance_interaction",
             ):
                 self._sub_ids.append(bus.subscribe(topic, self._on_bus_event))
 
@@ -889,6 +911,12 @@ class SkydiveFloatingBarWidget(QWidget):
                     self._streaming = False
                     self._status = "Detenido"
                     self.update()
+                elif topic == "agent.guidance_interaction":
+                    act_i = str(ev.get("action") or "").strip().lower()
+                    if act_i == "completed":
+                        self._state = "reply"
+                        self._status = "Paso completado ✓"
+                        self.update()
         except queue.Empty:
             pass
         return changed
@@ -1076,9 +1104,18 @@ class SkydiveFloatingBarWidget(QWidget):
         else:
             act_panel.setEnabled(False)
 
+        act_clear_guide = menu.addAction("Limpiar pizarra (Ctrl+Shift+C)")
+        act_clear_guide.triggered.connect(lambda _checked=False: self._clear_guidance_action())
+
         act_stop = menu.addAction("Detener acción (Esc×2 · Ctrl+Shift+X)")
         act_stop.triggered.connect(lambda _checked=False: self._trigger_stop_action())
         return menu
+
+    def _clear_guidance_action(self) -> None:
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            bus.publish("agent.guidance", {"action": "clear"})
+        self.update()
 
     def _bar_theme(self) -> str:
         voice = getattr(self.runtime, "voice", None)
@@ -1631,15 +1668,15 @@ class SkydiveFloatingBarWidget(QWidget):
         # Frosted porcelain-white (default) or high-contrast obsidian glass capsule
         grad = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
         if is_dark:
-            grad.setColorAt(0.0, QColor(15, 23, 42, 246))
-            grad.setColorAt(1.0, QColor(30, 41, 59, 242))
-            border_col = QColor(248, 250, 252, 48)
-            hi_col = QColor(255, 255, 255, 60)
+            grad.setColorAt(0.0, QColor(15, 23, 42, 252))
+            grad.setColorAt(1.0, QColor(24, 34, 52, 250))
+            border_col = QColor(248, 250, 252, 54)
+            hi_col = QColor(255, 255, 255, 65)
         else:
-            grad.setColorAt(0.0, QColor(252, 253, 255, 244))
-            grad.setColorAt(1.0, QColor(244, 246, 250, 240))
-            border_col = QColor(15, 23, 42, 30)
-            hi_col = QColor(255, 255, 255, 220)
+            grad.setColorAt(0.0, QColor(255, 255, 255, 252))
+            grad.setColorAt(1.0, QColor(247, 249, 252, 250))
+            border_col = QColor(15, 23, 42, 34)
+            hi_col = QColor(255, 255, 255, 235)
         p.setBrush(grad)
         p.setPen(QPen(border_col, 1.0))
         p.drawRoundedRect(pill_rect, rad, rad)
@@ -1766,15 +1803,15 @@ class SkydiveFloatingBarWidget(QWidget):
         # Frosted white (default) or dark high-contrast popover response card
         grad = QLinearGradient(card_rect.left(), card_rect.top(), card_rect.left(), card_rect.bottom())
         if is_dark:
-            grad.setColorAt(0.0, QColor(15, 23, 42, 246))
-            grad.setColorAt(1.0, QColor(30, 41, 59, 240))
-            card_border = QColor(248, 250, 252, 42)
-            card_hi = QColor(255, 255, 255, 55)
+            grad.setColorAt(0.0, QColor(15, 23, 42, 252))
+            grad.setColorAt(1.0, QColor(24, 34, 52, 248))
+            card_border = QColor(248, 250, 252, 48)
+            card_hi = QColor(255, 255, 255, 60)
         else:
-            grad.setColorAt(0.0, QColor(255, 255, 255, 244))
-            grad.setColorAt(1.0, QColor(248, 250, 252, 238))
-            card_border = QColor(15, 23, 42, 26)
-            card_hi = QColor(255, 255, 255, 230)
+            grad.setColorAt(0.0, QColor(255, 255, 255, 252))
+            grad.setColorAt(1.0, QColor(248, 250, 252, 248))
+            card_border = QColor(15, 23, 42, 30)
+            card_hi = QColor(255, 255, 255, 235)
         p.setBrush(grad)
         p.setPen(QPen(card_border, 1.0))
         p.drawRoundedRect(card_rect, rad, rad)

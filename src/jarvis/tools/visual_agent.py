@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import ctypes
 import hashlib
 import io
@@ -634,6 +635,7 @@ def _refine_coords_with_uia(
     snap_limit = max(0.0, float(max_snap_dist))
     direct_limit = min(22.0, snap_limit)
     best_text_match: tuple[float, int, float, dict[str, Any]] | None = None
+    best_global_text_match: tuple[float, int, float, dict[str, Any]] | None = None
     best_direct_match: tuple[int, float, dict[str, Any]] | None = None
 
     for ctrl in uia_controls:
@@ -656,14 +658,23 @@ def _refine_coords_with_uia(
                     in_form_box = True
             except (TypeError, ValueError):
                 in_form_box = False
-        if dist > snap_limit and not in_form_box:
-            continue
         nm = str(ctrl.get("name") or "").strip()
         ht = str(ctrl.get("help_text") or ctrl.get("placeholder") or "").strip()
         sim_nm = _uia_label_similarity(label, nm) if (label and nm) else 0.0
         sim_ht = _uia_label_similarity(label, ht) if (label and ht) else 0.0
         sim = max(sim_nm, sim_ht)
         role_pref = 1 if (preferred_roles and role in preferred_roles) else 0
+        if dist > snap_limit and not in_form_box:
+            # Allow global high-confidence label snapping when Vision drifts horizontally/vertically
+            if sim >= 0.85 and dist <= 480.0:
+                g_cand = (sim, role_pref, -dist, {**ctrl, "role": role, "x_norm": cx, "y_norm": cy, "_dist": dist})
+                if best_global_text_match is None or (g_cand[0], g_cand[1], g_cand[2]) > (
+                    best_global_text_match[0],
+                    best_global_text_match[1],
+                    best_global_text_match[2],
+                ):
+                    best_global_text_match = g_cand
+            continue
         if sim >= 0.6:
             cand = (sim, role_pref, -dist, {**ctrl, "role": role, "x_norm": cx, "y_norm": cy, "_dist": dist})
             if best_text_match is None or (cand[0], cand[1], cand[2]) > (
@@ -680,7 +691,11 @@ def _refine_coords_with_uia(
     chosen = (
         best_text_match[3]
         if best_text_match is not None
-        else (best_direct_match[2] if best_direct_match is not None else None)
+        else (
+            best_global_text_match[3]
+            if best_global_text_match is not None
+            else (best_direct_match[2] if best_direct_match is not None else None)
+        )
     )
     if chosen is None:
         return no_snap
@@ -708,6 +723,212 @@ def _refine_coords_with_uia(
         "matched_name": str(chosen.get("name") or "").strip(),
         "matched_role": str(chosen.get("role") or chosen.get("type") or "Control").strip(),
         "distance": round(float(chosen["_dist"]), 2),
+    }
+
+
+_OCR_GUIDANCE_NOISE_WORDS = frozenset(
+    {
+        "boton",
+        "botón",
+        "opcion",
+        "opción",
+        "menu",
+        "menú",
+        "lateral",
+        "izquierda",
+        "derecha",
+        "arriba",
+        "abajo",
+        "icono",
+        "ícono",
+        "enlace",
+        "pestana",
+        "pestaña",
+        "seccion",
+        "sección",
+        "campo",
+        "muestrame",
+        "muéstrame",
+        "senala",
+        "señala",
+        "donde",
+        "dónde",
+        "esta",
+        "está",
+        "haz",
+        "clic",
+        "click",
+        "selecciona",
+        "abre",
+        "en",
+        "el",
+        "la",
+        "los",
+        "las",
+        "de",
+        "del",
+        "al",
+        "un",
+        "una",
+        "por",
+        "favor",
+        "pantalla",
+        "pizarra",
+    }
+)
+_OCR_OWN_HUD_TOKENS = ("skydive", "nova ·", "nova -", "escribiendo", "botón ", "boton ", "opción en el menú")
+
+
+def _extract_guidance_query_candidates(label: str, goal: str) -> list[str]:
+    """Extracts clean target phrases from Vision label and user goal for pixel-exact OCR snapping."""
+    cands: list[str] = []
+    for raw in (label, goal):
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        if txt not in cands:
+            cands.append(txt)
+        norm, _ = _normalize_uia_text(txt)
+        core_toks = [t for t in norm.split() if t not in _OCR_GUIDANCE_NOISE_WORDS and len(t) >= 2]
+        if core_toks:
+            core = " ".join(core_toks)
+            if core not in cands:
+                cands.append(core)
+            if len(core_toks) == 1 and core_toks[0] not in cands:
+                cands.append(core_toks[0])
+    return cands
+
+
+def _is_own_overlay_ocr_text(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return True
+    return any(tok in low for tok in _OCR_OWN_HUD_TOKENS)
+
+
+def _refine_coords_with_ocr(
+    x_norm: int | float,
+    y_norm: int | float,
+    label: str,
+    goal: str,
+    ocr_boxes: dict[str, Any] | None,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    """Snaps Vision guidance coordinates to exact local Windows OCR text + icon bounding boxes."""
+    base_x = max(0, min(1000, int(round(float(x_norm)))))
+    base_y = max(0, min(1000, int(round(float(y_norm)))))
+    no_snap: dict[str, Any] = {
+        "snapped": False,
+        "x_norm": base_x,
+        "y_norm": base_y,
+        "px": None,
+        "py": None,
+        "width": None,
+        "height": None,
+        "matched_text": "",
+        "source": "",
+    }
+    if not isinstance(ocr_boxes, dict) or not ocr_boxes.get("ok"):
+        return no_snap
+
+    queries = _extract_guidance_query_candidates(label, goal)
+    if not queries:
+        return no_snap
+
+    img_w = max(10, int(ocr_boxes.get("width") or width or 1920))
+    img_h = max(10, int(ocr_boxes.get("height") or height or 1080))
+    target_w = max(10, int(width or img_w))
+    target_h = max(10, int(height or img_h))
+    sx = target_w / float(img_w)
+    sy = target_h / float(img_h)
+
+    pool: list[tuple[str, dict[str, Any]]] = []
+    for item in ocr_boxes.get("lines") or []:
+        if isinstance(item, dict):
+            pool.append(("line", item))
+    for item in ocr_boxes.get("words") or []:
+        if isinstance(item, dict):
+            pool.append(("word", item))
+    if not pool:
+        return no_snap
+
+    best: tuple[float, int, float, dict[str, Any]] | None = None
+    for kind_tag, box in pool:
+        txt = str(box.get("text") or "").strip()
+        if not txt or _is_own_overlay_ocr_text(txt):
+            continue
+        bx = float(box.get("x") or 0) * sx
+        by = float(box.get("y") or 0) * sy
+        bw = max(4.0, float(box.get("w") or 1) * sx)
+        bh = max(4.0, float(box.get("h") or 1) * sy)
+        # Skip huge full-paragraph OCR lines when looking for a single button/menu item
+        if bw > target_w * 0.42:
+            continue
+        cx_norm = max(0, min(1000, int(round(((bx + bw * 0.5) / target_w) * 1000.0))))
+        cy_norm = max(0, min(1000, int(round(((by + bh * 0.5) / target_h) * 1000.0))))
+        dist = math.hypot(cx_norm - base_x, cy_norm - base_y)
+
+        top_sim = 0.0
+        for q in queries:
+            s = _uia_label_similarity(q, txt)
+            if s > top_sim:
+                top_sim = s
+        if top_sim < 0.72:
+            continue
+        # Require high confidence for distant snaps (fixes horizontal drift on dark sidebars!)
+        if dist > 160.0 and top_sim < 0.88:
+            continue
+        concise_bonus = 1 if (kind_tag == "line" and len(txt.split()) <= 4) or kind_tag == "word" else 0
+        cand = (
+            top_sim,
+            concise_bonus,
+            -dist,
+            {
+                "bx": bx,
+                "by": by,
+                "bw": bw,
+                "bh": bh,
+                "text": txt,
+                "dist": dist,
+            },
+        )
+        if best is None or (cand[0], cand[1], cand[2]) > (best[0], best[1], best[2]):
+            best = cand
+
+    if best is None:
+        return no_snap
+
+    hit = best[3]
+    bx, by, bw, bh = hit["bx"], hit["by"], hit["bw"], hit["bh"]
+    # Frame the full UI item snugly: include adjacent left icon (sidebar/menu/button) + clean padding
+    left_icon_pad = min(34.0, max(20.0, bh * 2.2)) if (bx < target_w * 0.35 and bh <= 32.0) else max(12.0, bh * 0.85)
+    right_pad = max(14.0, bh * 0.95)
+    vert_pad = max(11.0, bh * 0.85)
+
+    x0 = max(4.0, bx - left_icon_pad)
+    x1 = min(float(target_w - 4), bx + bw + right_pad)
+    y0 = max(4.0, by - vert_pad)
+    y1 = min(float(target_h - 4), by + bh + vert_pad)
+
+    fw = max(42, min(int(target_w * 0.30), int(round(x1 - x0))))
+    fh = max(30, min(int(target_h * 0.14), int(round(y1 - y0))))
+    px = max(4, min(target_w - 4, int(round((x0 + x1) * 0.5))))
+    py = max(4, min(target_h - 4, int(round((y0 + y1) * 0.5))))
+    xn = max(0, min(1000, int(round((px / float(target_w)) * 1000.0))))
+    yn = max(0, min(1000, int(round((py / float(target_h)) * 1000.0))))
+
+    return {
+        "snapped": True,
+        "x_norm": xn,
+        "y_norm": yn,
+        "px": px,
+        "py": py,
+        "width": fw,
+        "height": fh,
+        "matched_text": hit["text"],
+        "distance": round(float(hit["dist"]), 1),
+        "source": "ocr",
     }
 
 
@@ -3218,11 +3439,67 @@ def locate_guidance_targets(
     window_title: str = "",
     target_app: str = "",
     uia_controls: list[dict[str, Any]] | None = None,
+    ocr_boxes: dict[str, Any] | None = None,
     override_result: dict[str, Any] | str | None = None,
 ) -> dict[str, Any]:
-    """Locates 1..4 on-screen guidance targets for Skydive 'Show Me' overlays via Gemini Vision + optional UIA hints."""
+    """Locates 1..4 on-screen guidance targets for Skydive 'Show Me' overlays via Gemini Vision + UIA + local OCR."""
     if override_result is not None:
-        return _parse_guidance_annotations(override_result, width, height)
+        parsed_ov = _parse_guidance_annotations(override_result, width, height)
+        if parsed_ov.get("ok") and (uia_controls or ocr_boxes):
+            w_px = max(10, int(width))
+            h_px = max(10, int(height))
+            max_tight_w = max(24, int(w_px * 0.36))
+            max_tight_h = max(24, int(h_px * 0.18))
+            refined_ov: list[dict[str, Any]] = []
+            for ann in parsed_ov.get("annotations") or []:
+                snapped = False
+                if uia_controls:
+                    ref = _refine_coords_with_uia(
+                        ann["x_norm"],
+                        ann["y_norm"],
+                        str(ann.get("label") or goal),
+                        uia_controls,
+                    )
+                    if ref["snapped"]:
+                        snapped = True
+                        scaled = _scale_norm_coords(ref["x_norm"], ref["y_norm"], w_px, h_px)
+                        if scaled is not None:
+                            xn, yn, px, py = scaled
+                            ann = {**ann, "x_norm": xn, "y_norm": yn, "px": px, "py": py, "x": px, "y": py}
+                        if (
+                            ann.get("kind") in ("circle", "box")
+                            and ref["w_norm"] is not None
+                            and ref["h_norm"] is not None
+                        ):
+                            tight_w = min(max_tight_w, _scale_guidance_size(ref["w_norm"], None, w_px, int(ann["width"])))
+                            tight_h = min(max_tight_h, _scale_guidance_size(ref["h_norm"], None, h_px, int(ann["height"])))
+                            ann = {**ann, "width": tight_w, "height": tight_h, "grounded_by": "uia"}
+                if not snapped and ocr_boxes:
+                    o_ref = _refine_coords_with_ocr(
+                        ann["x_norm"],
+                        ann["y_norm"],
+                        str(ann.get("label") or ""),
+                        goal,
+                        ocr_boxes,
+                        w_px,
+                        h_px,
+                    )
+                    if o_ref["snapped"]:
+                        ann = {
+                            **ann,
+                            "x_norm": o_ref["x_norm"],
+                            "y_norm": o_ref["y_norm"],
+                            "px": o_ref["px"],
+                            "py": o_ref["py"],
+                            "x": o_ref["px"],
+                            "y": o_ref["py"],
+                            "width": o_ref["width"] if ann.get("kind") in ("circle", "box") else ann["width"],
+                            "height": o_ref["height"] if ann.get("kind") in ("circle", "box") else ann["height"],
+                            "grounded_by": "ocr",
+                        }
+                refined_ov.append(ann)
+            parsed_ov["annotations"] = refined_ov
+        return parsed_ov
 
     if not api_key:
         return {
@@ -3257,6 +3534,17 @@ def locate_guidance_targets(
         '"step_number": 1, "color": "#38bdf8"}]}'
     )
     b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes, max_w=1280, max_h=720, quality=72)).decode("ascii")
+    ocr_future: concurrent.futures.Future[dict[str, Any]] | None = None
+    ocr_pool: concurrent.futures.ThreadPoolExecutor | None = None
+    if ocr_boxes is None and os.name == "nt" and jpeg_bytes and len(jpeg_bytes) > 64:
+        try:
+            from jarvis.vision.ocr import recognize_ocr_boxes_windows
+
+            ocr_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            ocr_future = ocr_pool.submit(recognize_ocr_boxes_windows, jpeg_bytes, "es-MX", timeout_s=4.5)
+        except Exception:
+            ocr_future = None
+            ocr_pool = None
     try:
         resp = _VISION_HTTP.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
@@ -3289,32 +3577,64 @@ def locate_guidance_targets(
                     if c.get("type") == "text":
                         txt += c.get("text", "")
         parsed = _parse_guidance_annotations(txt, width, height)
-        if parsed.get("ok") and uia_controls:
+        resolved_ocr = ocr_boxes
+        if resolved_ocr is None and ocr_future is not None:
+            try:
+                resolved_ocr = ocr_future.result(timeout=1.2)
+            except Exception:
+                resolved_ocr = None
+        if parsed.get("ok") and (uia_controls or resolved_ocr):
             w_px = max(10, int(width))
             h_px = max(10, int(height))
             max_tight_w = max(24, int(w_px * 0.36))
             max_tight_h = max(24, int(h_px * 0.18))
             refined_anns: list[dict[str, Any]] = []
             for ann in parsed.get("annotations") or []:
-                ref = _refine_coords_with_uia(
-                    ann["x_norm"],
-                    ann["y_norm"],
-                    str(ann.get("label") or goal),
-                    uia_controls,
-                )
-                if ref["snapped"]:
-                    scaled = _scale_norm_coords(ref["x_norm"], ref["y_norm"], w_px, h_px)
-                    if scaled is not None:
-                        xn, yn, px, py = scaled
-                        ann = {**ann, "x_norm": xn, "y_norm": yn, "px": px, "py": py, "x": px, "y": py}
-                    if (
-                        ann.get("kind") in ("circle", "box")
-                        and ref["w_norm"] is not None
-                        and ref["h_norm"] is not None
-                    ):
-                        tight_w = min(max_tight_w, _scale_guidance_size(ref["w_norm"], None, w_px, int(ann["width"])))
-                        tight_h = min(max_tight_h, _scale_guidance_size(ref["h_norm"], None, h_px, int(ann["height"])))
-                        ann = {**ann, "width": tight_w, "height": tight_h}
+                snapped = False
+                if uia_controls:
+                    ref = _refine_coords_with_uia(
+                        ann["x_norm"],
+                        ann["y_norm"],
+                        str(ann.get("label") or goal),
+                        uia_controls,
+                    )
+                    if ref["snapped"]:
+                        snapped = True
+                        scaled = _scale_norm_coords(ref["x_norm"], ref["y_norm"], w_px, h_px)
+                        if scaled is not None:
+                            xn, yn, px, py = scaled
+                            ann = {**ann, "x_norm": xn, "y_norm": yn, "px": px, "py": py, "x": px, "y": py}
+                        if (
+                            ann.get("kind") in ("circle", "box")
+                            and ref["w_norm"] is not None
+                            and ref["h_norm"] is not None
+                        ):
+                            tight_w = min(max_tight_w, _scale_guidance_size(ref["w_norm"], None, w_px, int(ann["width"])))
+                            tight_h = min(max_tight_h, _scale_guidance_size(ref["h_norm"], None, h_px, int(ann["height"])))
+                            ann = {**ann, "width": tight_w, "height": tight_h, "grounded_by": "uia"}
+                if not snapped and resolved_ocr:
+                    o_ref = _refine_coords_with_ocr(
+                        ann["x_norm"],
+                        ann["y_norm"],
+                        str(ann.get("label") or ""),
+                        goal,
+                        resolved_ocr,
+                        w_px,
+                        h_px,
+                    )
+                    if o_ref["snapped"]:
+                        ann = {
+                            **ann,
+                            "x_norm": o_ref["x_norm"],
+                            "y_norm": o_ref["y_norm"],
+                            "px": o_ref["px"],
+                            "py": o_ref["py"],
+                            "x": o_ref["px"],
+                            "y": o_ref["py"],
+                            "width": o_ref["width"] if ann.get("kind") in ("circle", "box") else ann["width"],
+                            "height": o_ref["height"] if ann.get("kind") in ("circle", "box") else ann["height"],
+                            "grounded_by": "ocr",
+                        }
                 refined_anns.append(ann)
             parsed["annotations"] = refined_anns
         return parsed
@@ -3325,6 +3645,9 @@ def locate_guidance_targets(
             "annotations": [],
             "error": f"Error guía visual: {type(exc).__name__}",
         }
+    finally:
+        if ocr_pool is not None:
+            ocr_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def locate_element_on_screen(
@@ -4181,6 +4504,7 @@ def register_visual_agent_tools(
                     "ttl_seconds": ttl_s,
                     "goal": goal,
                     "summary_es": summary_es,
+                    "source_window_title": win_title,
                 },
             )
             if voice is not None and bool(getattr(voice, "skydive_silent_mode", False)) and summary_es:

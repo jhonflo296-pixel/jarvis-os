@@ -990,6 +990,12 @@ class JarvisMainWindow(QMainWindow):
         self._skydive_hotkey = GlobalSkydiveHotkeyListener(self)
         self._skydive_hotkey.triggered.connect(self._on_global_skydive_hotkey, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.stop_triggered.connect(self._trigger_stop, Qt.ConnectionType.QueuedConnection)
+        self._skydive_hotkey.toggle_input_triggered.connect(
+            self.skydive_bar.toggle_quick_composer, Qt.ConnectionType.QueuedConnection
+        )
+        self._skydive_hotkey.clear_guidance_triggered.connect(
+            self.guidance_overlay.clear_guidance, Qt.ConnectionType.QueuedConnection
+        )
         self._skydive_hotkey.start()
         self._esc_stop_detector = DoubleEscapeStopDetector()
         self.indicator: DesktopIndicatorWidget | None = (
