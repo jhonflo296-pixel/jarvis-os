@@ -261,6 +261,8 @@ def test_operate_screen_silent_status_and_awaiting_user_prompt(tmp_path: Path, m
     monkeypatch.setattr(rt.capture, "capture_screen", lambda **kw: {
         "ok": True, "width": 800, "height": 600, "window_title": "Login", "jpeg_bytes": b"login-fixture"
     })
+    rt.capture.screen_enabled = True
+    rt.screen_consent.grant()
     rt.voice.set_skydive_speed("turbo")
     bar_evs: list[dict[str, Any]] = []
     sub = rt.event_bus.subscribe("agent.skydive_bar", lambda _t, p: bar_evs.append(dict(p)))

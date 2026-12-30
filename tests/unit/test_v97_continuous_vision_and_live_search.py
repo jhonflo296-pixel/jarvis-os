@@ -149,6 +149,7 @@ async def test_v97_spoken_and_typed_visual_cues_trigger_boost_and_force_push(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rt = _make_stub_runtime(tmp_path)
+    rt.voice.set_passive_listening(False, source="test")
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
     try:
         clock = {"now": 300.0}

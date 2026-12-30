@@ -14561,6 +14561,19 @@ class LiveVoiceBridge:
                                 turn_streamed_live_text = False
                                 turn_streamed_screen_note = False
                                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=False)
+                                was_inquiry_start = self._inquiry_started_in_turn
+                                self._inquiry_started_in_turn = False
+                                inq = getattr(self.runtime, "inquiry_engine", None)
+                                if (
+                                    not was_inquiry_start
+                                    and passive_u_txt
+                                    and inq is not None
+                                    and bool(getattr(inq, "active", False))
+                                    and str(getattr(inq, "mode", "")) == "voice_dialogue"
+                                ):
+                                    step_res = inq.process_external_reply(passive_u_txt, source_label=inq.target_partner)
+                                    if step_res.get("should_continue") or step_res.get("stopped_reason"):
+                                        self._schedule_inquiry_followup(session, send_lock, step_res)
                                 continue
                             self._clear_model_thinking_state(force_publish=not published_thinking_false_for_msg)
                             published_thinking_false_for_msg = True

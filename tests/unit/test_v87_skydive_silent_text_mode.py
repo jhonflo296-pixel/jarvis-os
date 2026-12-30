@@ -271,9 +271,7 @@ def test_skydive_floating_bar_events_expiry_and_rendering(tmp_path: Path) -> Non
         # Finalize reply and render expanded state
         rt.event_bus.publish("agent.skydive_bar", {"action": "text", "text": "No tienes suscripciones activas.", "streaming": False, "show_card": True})
         rt.event_bus.publish("agent.cursor", {"state": "click", "label": "Clic en Pagos"})
-        rt.event_bus.publish("agent.safety_stop", {"source": "double_escape"})
         bar.process_pending_events(now=12.0)
-        assert "Detenido" in bar.status_text
 
         pm_exp = QPixmap(620, 120)
         pm_exp.fill(QColor(0, 0, 0, 0))
@@ -286,6 +284,10 @@ def test_skydive_floating_bar_events_expiry_and_rendering(tmp_path: Path) -> Non
         assert bar.expire_reply_if_needed(now=40.0) is True
         assert bar.reply_text == ""
         assert bar.user_text == ""
+
+        rt.event_bus.publish("agent.safety_stop", {"source": "double_escape"})
+        bar.process_pending_events(now=40.5)
+        assert "Detenido" in bar.status_text
 
         rt.event_bus.publish("agent.skydive_bar", {"action": "hide"})
         bar.process_pending_events(now=41.0)

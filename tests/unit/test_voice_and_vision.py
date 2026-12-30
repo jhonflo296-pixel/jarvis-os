@@ -685,6 +685,7 @@ async def test_voice_scheduling_timeout_watchdog_and_1011_recovery(
 @pytest.mark.asyncio
 async def test_watchdog_refreshes_during_active_speech_and_respects_thinking_state(tmp_path: Path) -> None:
     rt = _make_stub_runtime(tmp_path)
+    rt.voice.set_passive_listening(False, source="test")
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
     bridge.running = True
     bridge._stall_timeout_s = 0.08

@@ -390,6 +390,7 @@ def test_nova_agent_cloud_cycles_with_keyboard_draft_and_accessibility(rt):
     app = QApplication.instance() or QApplication([])
     window = JarvisMainWindow(rt)
     try:
+        rt.voice.set_muted(True)
         bar = window.skydive_bar
         window.summon_skydive_bar()
         app.processEvents()
@@ -431,9 +432,9 @@ def test_real_qt_shortcuts_rejection_and_enter_release(rt):
         QTest.keyClick(entry, Qt.Key.Key_G, Qt.KeyboardModifier.ControlModifier)
         assert b.action_mode == "guide" and b.controls.isVisible()
         QTest.keyClick(entry, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
-        assert not b._is_mic_muted()
-        QTest.keyClick(entry, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
         assert b._is_mic_muted()
+        QTest.keyClick(entry, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+        assert not b._is_mic_muted()
 
         def submit(text):
             submitted.append(text)

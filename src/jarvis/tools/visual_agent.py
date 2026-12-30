@@ -4089,6 +4089,18 @@ _FAST_DIRECT_URL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_IN_PLACE_MEDIA_CONTROL_RE = re.compile(
+    r"\b(?:pausa|pausar|pause|reanuda|reanudar|silencia|silenciar|mutea|mutear|desmutear|mute|unmute|"
+    r"volumen|salta(?:r)?\s+(?:el\s+)?anuncio|omite|omitir\s+(?:el\s+)?anuncio|adelanta|retrocede|"
+    r"pantalla\s+completa|centro\s+del\s+reproductor|clic\s+en\s+el\s+(?:centro|reproductor))\b",
+    flags=re.IGNORECASE,
+)
+_FAST_URL_NAV_VERB_RE = re.compile(
+    r"\b(?:abre|abrir|ve\s+a|ir\s+a|entra|entrar|navega|navegar|pon|poner|reproduce|reproducir|busca|buscar|juega|jugar|juguemos)\b",
+    flags=re.IGNORECASE,
+)
+
+
 def _resolve_fast_direct_url(text: str) -> str:
     """Deterministically resolves well-known demo destinations to direct HTTPS URLs for 1-step navigation."""
     raw = str(text or "").strip()
@@ -4102,6 +4114,8 @@ def _resolve_fast_direct_url(text: str) -> str:
             pass
     folded = _fold_ascii_lower(raw)
     if not folded:
+        return ""
+    if _IN_PLACE_MEDIA_CONTROL_RE.search(folded) and not _FAST_URL_NAV_VERB_RE.search(folded):
         return ""
     for pattern, dest_url in _FAST_DIRECT_URL_RULES:
         if pattern.search(folded):
@@ -14593,6 +14607,29 @@ def register_visual_agent_tools(
                             result_out=sub_exec_meta,
                         )
                         _update_expected_xy(sub_xy, sub_pre_phys)
+                        if not sub_exec_meta.get("focus_lost"):
+                            if sub_act in ("type_text", "paste_text", "clear_and_type", "select_option"):
+                                _record_filled_field(sub_lbl)
+                            sub_entry: dict[str, Any] = {
+                                "step": len(steps_log) + 1,
+                                "action": sub_act,
+                                "element_label": sub_lbl,
+                                "target_xy": [sub["px"], sub["py"]] if sub.get("px") is not None else None,
+                                "text_len": len(str(sub.get("text") or "")),
+                                "url": sub.get("url") or "",
+                                "thought": sub.get("thought") or decision.get("thought") or "",
+                                "screen_changed": True,
+                                "window_title": win_title,
+                                "dry_run": dry_run,
+                                "from_batch": True,
+                                "batch_index": sub_idx + 1,
+                            }
+                            if sub_act in ("canvas_stroke", "canvas_shape") and sub_exec_meta:
+                                sub_entry["strokes_drawn"] = int(sub_exec_meta.get("strokes_drawn") or 0)
+                                sub_entry["strokes_total"] = int(sub_exec_meta.get("strokes_total") or 0)
+                                sub_entry["released"] = bool(sub_exec_meta.get("released", True))
+                            steps_log.append(sub_entry)
+                            batch_logged_indices.append(len(steps_log) - 1)
                         if is_visual_pause_set():
                             return _handle_user_pause(win_title)
                         if my_op_gen and _is_visual_op_superseded(my_op_gen):
@@ -14608,28 +14645,6 @@ def register_visual_agent_tools(
                                 _record_visual_action_fingerprint(sub_act, sub_lbl, sub_xy or sub_xy_in, win_title)
                                 if _is_submit_like_label(sub_lbl):
                                     batch_had_submit = True
-                        if sub_act in ("type_text", "paste_text", "clear_and_type", "select_option"):
-                            _record_filled_field(sub_lbl)
-                        sub_entry: dict[str, Any] = {
-                            "step": len(steps_log) + 1,
-                            "action": sub_act,
-                            "element_label": sub_lbl,
-                            "target_xy": [sub["px"], sub["py"]] if sub.get("px") is not None else None,
-                            "text_len": len(str(sub.get("text") or "")),
-                            "url": sub.get("url") or "",
-                            "thought": sub.get("thought") or decision.get("thought") or "",
-                            "screen_changed": True,
-                            "window_title": win_title,
-                            "dry_run": dry_run,
-                            "from_batch": True,
-                            "batch_index": sub_idx + 1,
-                        }
-                        if sub_act in ("canvas_stroke", "canvas_shape") and sub_exec_meta:
-                            sub_entry["strokes_drawn"] = int(sub_exec_meta.get("strokes_drawn") or 0)
-                            sub_entry["strokes_total"] = int(sub_exec_meta.get("strokes_total") or 0)
-                            sub_entry["released"] = bool(sub_exec_meta.get("released", True))
-                        steps_log.append(sub_entry)
-                        batch_logged_indices.append(len(steps_log) - 1)
                         if not dry_run and sub_idx + 1 < len(sub_actions):
                             time.sleep(0.05 if speed == "turbo" else 0.09)
 
