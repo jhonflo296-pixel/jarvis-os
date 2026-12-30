@@ -12431,6 +12431,12 @@ def register_visual_agent_tools(
             return out
 
         # (a) Full pre-action safety, stop/pause, permission, and privacy guards
+        if not _is_cancel_tok() and is_visual_safety_stop_set():
+            stop_age = (time.perf_counter() - _VISUAL_SAFETY_STOP_TS) if _VISUAL_SAFETY_STOP_TS > 0.0 else 0.0
+            if bool(args.get("clear_stale_stop")) or (
+                _VISUAL_SAFETY_STOP_TS > 0.0 and stop_age >= _VISUAL_STALE_STOP_AGE_S
+            ):
+                clear_visual_safety_stop()
         if is_visual_safety_stop_set() or _is_cancel_tok():
             release_all_held_inputs()
             return _canvas_fail(
@@ -18113,6 +18119,13 @@ def register_visual_agent_tools(
             for passthrough_k in ("strokes", "time_hint", "hour", "minute", "seconds", "style", "monitor_index", "window_rect", "uia_controls"):
                 if args.get(passthrough_k) is not None:
                     draw_payload[passthrough_k] = args[passthrough_k]
+            if not _is_cancel_token_set() and is_visual_safety_stop_set():
+                stop_age = (time.perf_counter() - _VISUAL_SAFETY_STOP_TS) if _VISUAL_SAFETY_STOP_TS > 0.0 else 0.0
+                if bool(args.get("clear_stale_stop")) or (
+                    _VISUAL_SAFETY_STOP_TS > 0.0 and stop_age >= _VISUAL_STALE_STOP_AGE_S
+                ):
+                    clear_visual_safety_stop()
+            draw_payload["clear_stale_stop"] = bool(args.get("clear_stale_stop", False))
             draw_res = draw_on_canvas(draw_payload)
             return {
                 **draw_res,

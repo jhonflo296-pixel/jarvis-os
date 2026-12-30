@@ -707,6 +707,20 @@ class SkydiveFloatingBarWidget(QWidget):
     MIN_LIVE_PILL_HEIGHT = 96
     MAX_EXPANDED_HEIGHT = 188
     TOP_MARGIN = 14
+    _VALID_MOUSE_SPEED_PRESETS: tuple[str, ...] = ("deliberate", "balanced", "fast")
+
+    def set_keep_focus_in_bar(self, enabled: bool) -> None:
+        """Keep text composer focus inside the bar while NOVA operates other apps."""
+        self.keep_focus_in_bar = bool(enabled)
+
+    def set_mouse_speed_preset(self, preset: str) -> str:
+        """Set visual cursor/interaction speed preset ('deliberate', 'balanced', 'fast')."""
+        norm = str(preset or "").strip().lower()
+        if norm not in self._VALID_MOUSE_SPEED_PRESETS:
+            norm = "fast"
+        self.mouse_speed_preset = norm
+        return self.mouse_speed_preset
+
     STREAMING_CURSOR_DOT = "●"
 
     _wake_signal = Signal()
@@ -808,6 +822,8 @@ class SkydiveFloatingBarWidget(QWidget):
         self._active_annotations_count = 0
         self._task_pill_visible: bool = False
         self._task_pill_text: str = ""
+        self.keep_focus_in_bar: bool = False
+        self.mouse_speed_preset: str = "fast"
         self._task_pill_state: str = "idle"
         self._task_pill_kind: str = ""
         self._task_pill_verified: bool | None = None

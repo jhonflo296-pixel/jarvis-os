@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QPointF, QRectF
 
 DETAIL_FRESHNESS_SECONDS = 5.0
 FLAT_REGION_THRESHOLD = 1.6
@@ -118,6 +118,7 @@ def choose_note_rect(
     window: QRectF | None = None,
     detail: np.ndarray | None = None,
     anchor_side: str | None = None,
+    prefer_near: QPointF | QRectF | None = None,
 ) -> QRectF | None:
     """Prefer no overlap, then quiet pixels away from the work area. Never stack two notes."""
     w, h = size
@@ -162,6 +163,12 @@ def choose_note_rect(
     else:
         # Prefer side margins below the toolbar. Avoid the center and the bottom status strip.
         cost = 0.16 * np.minimum(cx, 1 - cx) + 0.04 * np.abs(cy - 0.23)
+    if isinstance(prefer_near, QRectF) and not prefer_near.isEmpty():
+        px, py = float(prefer_near.center().x()), float(prefer_near.center().y())
+        cost = cost + 0.08 * np.hypot((x + w / 2.0 - px) / vw, (y + h / 2.0 - py) / vh)
+    elif isinstance(prefer_near, QPointF):
+        px, py = float(prefer_near.x()), float(prefer_near.y())
+        cost = cost + 0.08 * np.hypot((x + w / 2.0 - px) / vw, (y + h / 2.0 - py) / vh)
     cost += 0.22 * ((y < min(vh * 0.13, 110)) | (y + h > vh - 54))
     if window and not window.isEmpty():
         cost += 0.12 * _overlap(x, y, w, h, window) / (w * h)

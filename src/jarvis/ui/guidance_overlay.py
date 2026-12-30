@@ -27,10 +27,19 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from jarvis.core.desktop_turn import current_turn
-from jarvis.ui.note_placement import choose_note_rect, is_region_flat, recent_detail_map
+from jarvis.ui.note_placement import choose_note_rect, is_region_flat, recent_detail_map, region_edge_density
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
 DEFAULT_TTL_SECONDS = 12.0
+ENTRANCE_ANIM_SECONDS = 0.16
+GLIDE_ANIM_SECONDS = 0.18
+REPOSITION_CHECK_INTERVAL_S = 0.8
+OBSTRUCTED_EDGE_DENSITY_THRESHOLD = 5.5
+
+
+def _ease_out_cubic(t: float) -> float:
+    clamped = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else float(t))
+    return 1.0 - (1.0 - clamped) ** 3
 _BACKDROP_LUMINANCE_THRESHOLD = 140.0
 _VALID_KINDS = frozenset({"circle", "box", "arrow", "label", "note", "highlight", "underline"})
 _VALID_NOTE_KINDS = frozenset({"note", "handoff", "confirm", "reply"})
@@ -538,6 +547,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._pressed_step: int | None = None
         self._hovered_step: int | None = None
         self._completed_hold_s = 0.65
+        self._last_reposition_check_ts = 0.0
 
         self.setWindowTitle("Nova Agent — Guía visual")
         self.setWindowFlags(
@@ -1265,6 +1275,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         raw_x = item.get("x") if item.get("x") is not None else item.get("px")
         raw_y = item.get("y") if item.get("y") is not None else item.get("py")
+        has_explicit_coords = bool(raw_x is not None and raw_y is not None)
         raw_w = item.get("width") if item.get("width") is not None else item.get("w")
         raw_h = item.get("height") if item.get("height") is not None else item.get("h")
         raw_tx = (
@@ -1466,6 +1477,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
         raw_side = str(item.get("anchor_side") or "").strip().lower()
         anchor_side = raw_side if raw_side in _VALID_ANCHOR_SIDES else ""
         raw_title = str(item.get("title") or "").strip()[:60]
+        raw_source_label = str(item.get("source_label") or "").strip()[:48]
+        caption_mode = bool(item.get("caption_mode", False))
         raw_bg_str = str(item.get("bg_color") if item.get("bg_color") is not None else (item.get("background_color") or "")).strip()
         bg_col_obj = _resolve_optional_color(raw_bg_str) if raw_bg_str else None
         raw_fg_str = str(item.get("text_color") if item.get("text_color") is not None else (item.get("fg_color") or "")).strip()
@@ -1515,8 +1528,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "text_color": fg_col_obj.name() if fg_col_obj is not None else None,
             "font_size": eff_fs,
             "title": raw_title,
+            "source_label": raw_source_label,
+            "caption_mode": caption_mode,
             "keep_visible": keep_visible,
             "is_live_reply": is_live_reply_val,
+            "show_connector": bool(item.get("show_connector", False)),
+            "prefer_near": item.get("prefer_near"),
+            "explicit_coords": has_explicit_coords,
             "avoid_rect": item_avoid_rect,
             "anchor_rect": item_anchor_rect,
             "x": x,
@@ -1634,6 +1652,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
             if sr.top() < prev_bottom + gap - 0.5:
                 new_top = min(prev_bottom + gap, max(margin, safe_bottom - sr.height()))
                 new_rect = QRectF(sr.left(), new_top, sr.width(), sr.height())
+                if math.hypot(new_rect.left() - sr.left(), new_rect.top() - sr.top()) > 2.0:
+                    sib["_anim_from_rect"] = QRectF(sr)
+                    sib["_anim_start_ts"] = float(changed_note.get("_last_update_ts") or time.monotonic())
+                    sib["_anim_synthetic_clock"] = bool(sib.get("_synthetic_clock", False))
                 sib["layout_rect"] = new_rect
                 sib["x"] = origin.get("left", self.x() * scale) + new_rect.center().x() * scale
                 sib["y"] = origin.get("top", self.y() * scale) + new_rect.center().y() * scale
@@ -1691,6 +1713,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
             existing["surface"] = incoming["surface"]
         if incoming.get("title"):
             existing["title"] = incoming["title"]
+        if "source_label" in incoming:
+            existing["source_label"] = str(incoming.get("source_label") or "").strip()[:48]
+        if "caption_mode" in incoming:
+            existing["caption_mode"] = bool(incoming.get("caption_mode", False))
         ttl_s = _clamp(
             _safe_float(
                 incoming.get("ttl_seconds", existing.get("ttl_seconds", self.DEFAULT_TTL_SECONDS)),
@@ -1718,7 +1744,30 @@ class ScreenGuidanceOverlayWidget(QWidget):
         if incoming.get("anchor_side"):
             existing["anchor_side"] = incoming["anchor_side"]
             existing["anchor_mode"] = "center_x" if incoming["anchor_side"] == "center" else "top_left"
+        existing["_last_update_ts"] = now
         self._reflow_note_in_place(existing)
+
+    def _parse_prefer_near(self, ann: dict[str, Any]) -> QPointF | QRectF | None:
+        raw_pn = ann.get("prefer_near")
+        if isinstance(raw_pn, (QPointF, QRectF)):
+            return raw_pn
+        if isinstance(raw_pn, dict):
+            rect_dict = _parse_rect_any(raw_pn)
+            if rect_dict is not None:
+                return self._physical_rect_to_logical(rect_dict)
+            if raw_pn.get("x") is not None and raw_pn.get("y") is not None:
+                scale = self._dpi_scale or self._get_dpr()
+                origin = self._monitor_bounds or {}
+                px = (_safe_float(raw_pn["x"], 0.0) - origin.get("left", self.x() * scale)) / max(0.25, scale)
+                py = (_safe_float(raw_pn["y"], 0.0) - origin.get("top", self.y() * scale)) / max(0.25, scale)
+                return QPointF(px, py)
+        if isinstance(raw_pn, (tuple, list)) and len(raw_pn) == 2:
+            return QPointF(_safe_float(raw_pn[0], 0.0), _safe_float(raw_pn[1], 0.0))
+        if ann.get("anchor_rect"):
+            return self._physical_rect_to_logical(ann["anchor_rect"])
+        if self._anchor_rect:
+            return self._physical_rect_to_logical(self._anchor_rect)
+        return None
 
     def _place_screen_notes(self, previous: list[dict[str, Any]]) -> None:
         """Choose positions once on arrival, never by recapturing or rescoring every paint."""
@@ -1746,19 +1795,26 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 available = work
             w, h = min(w, available.width()), min(h, available.height())
             side = str(ann.get("anchor_side") or "") or None
-            while True:
-                rect = choose_note_rect(
-                    viewport, available, (w, h), obstacles=obstacles,
-                    occupied=[old["layout_rect"] for old in placed], window=window, detail=detail,
-                    anchor_side=side,
-                )
-                if rect is not None:
-                    break
-                # If the monitor is full, retire the oldest note instead of covering it.
-                if not placed:
-                    rect = QRectF(available.left(), available.top(), w, h)
-                    break
-                placed.pop(0)
+            if bool(ann.get("caption_mode", False)) and not side:
+                cx = available.left() + (available.width() - w) * 0.5
+                cy = max(available.top(), available.bottom() - h - 18.0)
+                rect = QRectF(cx, cy, w, h)
+                ann["anchor_mode"] = "center_x"
+            else:
+                prefer_near = self._parse_prefer_near(ann)
+                while True:
+                    rect = choose_note_rect(
+                        viewport, available, (w, h), obstacles=obstacles,
+                        occupied=[old["layout_rect"] for old in placed], window=window, detail=detail,
+                        anchor_side=side, prefer_near=prefer_near,
+                    )
+                    if rect is not None:
+                        break
+                    # If the monitor is full, retire the oldest note instead of covering it.
+                    if not placed:
+                        rect = QRectF(available.left(), available.top(), w, h)
+                        break
+                    placed.pop(0)
             ann["layout_rect"] = rect
             ann["locked_left"] = float(rect.left())
             ann["locked_top"] = float(rect.top())
@@ -1778,6 +1834,93 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._annotations = placed[-self.MAX_ANNOTATIONS:]
         for index, note in enumerate(self._annotations, 1):
             note["step_number"] = index
+
+    def reposition_obstructed_notes(self, *, now: float | None = None, force: bool = False) -> int:
+        """Dynamically glide active auto-placed notes away from newly obstructed or busy areas (0 captures)."""
+        if self._closed or self._paused_suppressed or not self._annotations:
+            return 0
+        ctx = getattr(getattr(self.runtime, "perception", None), "context_store", None)
+        if ctx is not None and bool(getattr(ctx, "paused", False)):
+            return 0
+        eff_now = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        if not force and (eff_now - self._last_reposition_check_ts) < REPOSITION_CHECK_INTERVAL_S:
+            return 0
+        self._last_reposition_check_ts = eff_now
+
+        candidates = [
+            ann for ann in self._annotations
+            if ann.get("auto_note")
+            and not ann.get("streaming")
+            and not ann.get("explicit_coords")
+            and isinstance(ann.get("layout_rect"), QRectF)
+            and not ann["layout_rect"].isEmpty()
+        ]
+        if not candidates:
+            return 0
+
+        viewport, work = self._overlay_work_area()
+        window = self._physical_rect_to_logical(self._anchor_rect) if self._anchor_rect else None
+        obstacles = self._note_obstacles()
+        detail = recent_detail_map(self.runtime, self._monitor_index, self._source_window_title)
+        moved = 0
+        scale = self._dpi_scale or self._get_dpr()
+        origin = self._monitor_bounds or {}
+        for ann in candidates:
+            old_rect = ann["layout_rect"]
+            hits_obstacle = any(
+                not ob.isEmpty() and ob.intersects(old_rect) for ob in obstacles
+            )
+            old_density = region_edge_density(detail, old_rect, viewport=viewport)
+            is_busy = old_density is not None and old_density > OBSTRUCTED_EDGE_DENSITY_THRESHOLD
+            if not hits_obstacle and not is_busy:
+                continue
+            w, h, margin = self._measure_note_size(ann, view_w=work.width(), view_h=work.height())
+            available = work.adjusted(margin, margin, -margin, -margin)
+            if available.isEmpty():
+                available = work
+            w, h = min(w, available.width()), min(h, available.height())
+            occupied = [
+                other["layout_rect"] for other in self._annotations
+                if other is not ann and isinstance(other.get("layout_rect"), QRectF) and not other["layout_rect"].isEmpty()
+            ]
+            side = str(ann.get("anchor_side") or "") or None
+            new_rect = choose_note_rect(
+                viewport, available, (w, h), obstacles=obstacles,
+                occupied=occupied, window=window, detail=detail,
+                anchor_side=side, prefer_near=old_rect.center(),
+            )
+            if new_rect is None:
+                continue
+            if math.hypot(new_rect.left() - old_rect.left(), new_rect.top() - old_rect.top()) <= 2.0:
+                if is_busy:
+                    ann["_region_flat"] = False
+                continue
+            new_hits = any(not ob.isEmpty() and ob.intersects(new_rect) for ob in obstacles)
+            new_density = region_edge_density(detail, new_rect, viewport=viewport)
+            improved = (hits_obstacle and not new_hits) or (
+                is_busy
+                and not new_hits
+                and old_density is not None
+                and new_density is not None
+                and new_density < old_density * 0.4
+            )
+            if not improved:
+                continue
+            ann["_anim_from_rect"] = QRectF(old_rect)
+            ann["_anim_start_ts"] = eff_now
+            ann["_anim_synthetic_clock"] = (now is not None) or bool(ann.get("_synthetic_clock", False))
+            ann["layout_rect"] = new_rect
+            ann["locked_left"] = float(new_rect.left())
+            ann["locked_top"] = float(new_rect.top())
+            ann["locked_center_x"] = float(new_rect.center().x())
+            ann["x"] = origin.get("left", self.x() * scale) + new_rect.center().x() * scale
+            ann["y"] = origin.get("top", self.y() * scale) + new_rect.center().y() * scale
+            ann["_region_flat"] = is_region_flat(detail, new_rect, viewport=viewport)
+            self._resolve_note_theme(ann, refresh=True)
+            moved += 1
+        if moved > 0:
+            self.update()
+        return moved
 
     def show_annotations(
         self,
@@ -4629,6 +4772,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     complete_on_release=True,
                 )
             self.prune_expired()
+            if self._annotations:
+                self.reposition_obstructed_notes()
         elif self._walkthrough_steps:
             self.prune_expired()
         if self.isVisible() and self._has_any_visual_content():
@@ -4685,6 +4830,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 self.height(),
                 dpr=None,
                 phase=None,
+                now=time.monotonic(),
             )
         finally:
             p.end()
@@ -5843,6 +5989,36 @@ class ScreenGuidanceOverlayWidget(QWidget):
         theme = self._resolve_note_theme(ann, refresh=False)
         is_dark_backdrop = theme == "dark"
         fade_scale = 1.0
+        entrance_scale = 1.0
+        entrance_dy = 0.0
+        draw_rect = QRectF(rect)
+        anim_from = ann.get("_anim_from_rect")
+        anim_start = _safe_float(ann.get("_anim_start_ts"), -1.0)
+        can_animate_glide = isinstance(anim_from, QRectF) and not anim_from.isEmpty() and anim_start >= 0.0
+        if can_animate_glide and now is not None:
+            t_now = _safe_float(now, time.monotonic())
+            g_prog = (t_now - anim_start) / GLIDE_ANIM_SECONDS
+            if g_prog >= 1.0:
+                ann.pop("_anim_from_rect", None)
+                ann.pop("_anim_start_ts", None)
+            elif g_prog >= 0.0:
+                ge = _ease_out_cubic(g_prog)
+                draw_rect = QRectF(
+                    anim_from.left() + (rect.left() - anim_from.left()) * ge,
+                    anim_from.top() + (rect.top() - anim_from.top()) * ge,
+                    anim_from.width() + (rect.width() - anim_from.width()) * ge,
+                    anim_from.height() + (rect.height() - anim_from.height()) * ge,
+                )
+        created_at = _safe_float(ann.get("created_at"), -1.0)
+        if created_at >= 0.0 and now is not None:
+            t_now = _safe_float(now, time.monotonic())
+            age = t_now - created_at
+            if 0.0 <= age < ENTRANCE_ANIM_SECONDS:
+                ee = _ease_out_cubic(age / ENTRANCE_ANIM_SECONDS)
+                entrance_scale = 0.25 + 0.75 * ee
+                entrance_dy = (1.0 - ee) * 6.0
+        if abs(entrance_dy) > 0.01:
+            draw_rect.translate(0.0, entrance_dy)
         exp_at = float(ann.get("expires_at", math.inf))
         if math.isfinite(exp_at) and not bool(ann.get("streaming", False)):
             if now is not None:
@@ -5853,7 +6029,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 remaining = exp_at - time.monotonic()
                 if remaining < 0.6:
                     fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
-        opacity = _clamp(progress / 0.65, 0.30, 1.0) * fade_scale
+        opacity = _clamp(progress / 0.65, 0.30, 1.0) * entrance_scale * fade_scale
         is_plain_note = bool(ann.get("auto_note") or ann.get("direct_note"))
         if is_plain_note:
             multi_step = False
@@ -5881,9 +6057,35 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         p.save()
         p.setOpacity(opacity)
+        if bool(ann.get("show_connector", False)):
+            conn_pt: QPointF | None = None
+            if ann.get("target_x") is not None and ann.get("target_y") is not None:
+                sc = self._dpi_scale or self._get_dpr()
+                orig = self._monitor_bounds or {}
+                conn_pt = QPointF(
+                    (_safe_float(ann["target_x"], 0.0) - orig.get("left", self.x() * sc)) / max(0.25, sc),
+                    (_safe_float(ann["target_y"], 0.0) - orig.get("top", self.y() * sc)) / max(0.25, sc),
+                )
+            elif ann.get("anchor_rect"):
+                conn_pt = self._physical_rect_to_logical(ann["anchor_rect"]).center()
+            if conn_pt is not None and not draw_rect.contains(conn_pt):
+                if conn_pt.x() < draw_rect.left():
+                    start_pt = QPointF(draw_rect.left(), draw_rect.center().y())
+                elif conn_pt.x() > draw_rect.right():
+                    start_pt = QPointF(draw_rect.right(), draw_rect.center().y())
+                elif conn_pt.y() < draw_rect.top():
+                    start_pt = QPointF(draw_rect.center().x(), draw_rect.top())
+                else:
+                    start_pt = QPointF(draw_rect.center().x(), draw_rect.bottom())
+                mid_x = (start_pt.x() + conn_pt.x()) * 0.5
+                c_path = QPainterPath(start_pt)
+                c_path.cubicTo(QPointF(mid_x, start_pt.y()), QPointF(mid_x, conn_pt.y()), conn_pt)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(_CYAN_HEADER_COLOR), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawPath(c_path)
         rendered_mode = self._paint_skydive_text_surface(
             p,
-            rect,
+            draw_rect,
             obj=ann,
             raw_body=raw_body,
             body_font=body_font,
@@ -5896,6 +6098,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
             backdrop_theme=theme,
             is_panel=False,
         )
+        source_label = str(ann.get("source_label") or "").strip()[:48]
+        if source_label:
+            src_font = self._cached_font("Segoe UI", max(8, eff_fs - 4), QFont.Weight.DemiBold)
+            p.setFont(src_font)
+            p.setPen(QColor(_CYAN_HEADER_COLOR))
+            src_rect = QRectF(draw_rect.left() + 10.0, draw_rect.bottom() - 16.0, max(20.0, draw_rect.width() - 20.0), 14.0)
+            p.drawText(src_rect, _ALIGN_LEFT_VCENTER, source_label)
         p.restore()
         ann["rendered_surface"] = rendered_mode
         self._last_note_surface = rendered_mode

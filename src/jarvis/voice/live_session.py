@@ -4817,6 +4817,17 @@ class LiveVoiceBridge:
                 "summary_es": "Detenido (STOP).",
             }
         screen_reactivated = False
+        try:
+            self._turns.resume()
+        except Exception:
+            pass
+        if cur_state == "stopped" and not is_voice_source:
+            try:
+                from jarvis.tools.visual_agent import clear_visual_safety_stop
+
+                clear_visual_safety_stop()
+            except Exception:
+                pass
         res = self._resume_paused_visual_op(source=source)
         if reactivate_screen:
             screen_reactivated = self._maybe_re_enable_screen_ai_explicit()
@@ -11673,6 +11684,24 @@ class LiveVoiceBridge:
                 return out
             return res
 
+        blocker_low = str(res.get("blocker_type") or "").strip().lower()
+        if blocker_low == "verification_required":
+            out = dict(res)
+            out["ok"] = False
+            out["verified"] = False
+            msg = (
+                "Llegué a la página pero no pude confirmar el resultado con suficiente certeza; "
+                "dime si quieres que revise una sección concreta."
+            )
+            out["summary_es"] = msg
+            out["verification_directive"] = (
+                "Informa con honestidad que llegaste a la página pero faltó certeza visual para verificar el resultado. "
+                "PROHIBIDO describirlo como una pausa o bloqueo de seguridad."
+            )
+            out["must_report_failure_honestly"] = True
+            out["already_done_do_not_repeat"] = False
+            return out
+
         if status_low in cls._TRUTHFUL_NON_TERMINAL_STATUSES:
             return res
 
@@ -12191,8 +12220,13 @@ class LiveVoiceBridge:
             ok=None,
         )
         res: dict[str, Any] | None = None
+        owner = current_turn()
+        draw_args = dict(args)
+        if owner is None or not owner.cancelled():
+            draw_args.setdefault("clear_stale_stop", True)
         try:
-            res = await self._dispatch_delegated_tool("draw_on_canvas", args)
+            with bind_turn(owner):
+                res = await self._dispatch_delegated_tool("draw_on_canvas", draw_args)
             gated = self._apply_truthful_verification_gate("draw_on_canvas", res)
             res = gated if isinstance(gated, dict) else res
             if (
