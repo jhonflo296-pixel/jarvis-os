@@ -717,6 +717,7 @@ class SkydiveFloatingBarWidget(QWidget):
         *,
         minimal_dock: bool = False,
         auto_show_reply_card: bool = False,
+        suppress_live_stream_card: bool = False,
         on_exit_silent: Callable[[], None] | None = None,
         on_submit_text: Callable[[str], None] | None = None,
         on_new_note: Callable[[], None] | None = None,
@@ -734,6 +735,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self.runtime = runtime
         self._minimal_dock = bool(minimal_dock)
         self.auto_show_reply_card = bool(auto_show_reply_card)
+        self.suppress_live_stream_card = bool(suppress_live_stream_card)
         self._expanded = not self._minimal_dock
         self._cloud_mode: bool = False
         self._auto_collapse_on_work: bool = False
@@ -2559,8 +2561,14 @@ class SkydiveFloatingBarWidget(QWidget):
                                 self._state in ("stopped", "paused") or lv_stopped or lv_paused
                             ):
                                 continue
+                            suppress_card = bool(
+                                ev.get("suppress_card", False)
+                                or ev.get("mirrored_to_overlay", False)
+                                or (live_stream and self.suppress_live_stream_card)
+                            )
                             show_card = bool(
-                                (self.auto_show_reply_card or ev.get("show_card", False) or live_stream)
+                                not suppress_card
+                                and (self.auto_show_reply_card or ev.get("show_card", False) or live_stream)
                                 and not self._composing
                             )
                             if show_card:
@@ -2585,14 +2593,22 @@ class SkydiveFloatingBarWidget(QWidget):
                                 ttl_s = self.STREAMING_RESPONSE_TTL_S if live_stream else self.RESPONSE_TTL_S
                                 self._reply_expires_at = 0.0 if streaming else (ts + ttl_s)
                                 self._sync_geometry_and_visibility(should_show=True)
-                            elif self._active:
+                            elif self._active or suppress_card:
+                                was_card_open = self._reply_card_open or self._live_stream_card
+                                if suppress_card and was_card_open:
+                                    self._reply_card_open = False
+                                    self._live_stream_card = False
+                                    self._reply_expires_at = 0.0
                                 self._thinking_since = 0.0
                                 self._streaming = streaming
                                 self._streaming_last_chunk_ts = ts if streaming else 0.0
                                 if self._state not in ("stopped", "paused"):
                                     self._state = "writing" if streaming else "listening"
                                     self._status = "Escribiendo" if streaming else "Escuchando"
-                                self.update()
+                                if suppress_card and was_card_open:
+                                    self._sync_geometry_and_visibility(should_show=self._active)
+                                else:
+                                    self.update()
                     elif action == "sources":
                         clean_sources = self._normalize_sources(ev.get("sources"))
                         summary = str(ev.get("summary") or ev.get("text") or "").strip()[:420]

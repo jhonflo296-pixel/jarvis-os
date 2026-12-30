@@ -1025,6 +1025,7 @@ class JarvisMainWindow(QMainWindow):
         self.skydive_bar = SkydiveFloatingBarWidget(
             runtime,
             minimal_dock=bool(getattr(runtime.voice, "skydive_minimal_icon", True)),
+            suppress_live_stream_card=True,
             on_exit_silent=lambda: self._set_skydive_silent_mode(False),
             on_submit_text=self._submit_skydive_bar_text,
             on_new_note=self._new_screen_note,
@@ -1373,16 +1374,24 @@ class JarvisMainWindow(QMainWindow):
         clean = str(text or "").strip()
         if not clean:
             return {"ok": False}
+        command = clean.casefold().strip(" .!?¡¿")
         lv = getattr(self.runtime, "live_voice", None)
+        bar = self.skydive_bar
         if lv is not None and hasattr(lv, "submit_text_command"):
+            if (
+                command not in ("stop", "para", "detente", "cancela", "cancelar", "pausa", "pausar", "espera")
+                and not bar.is_paused
+                and bar.live_state != "stopped"
+            ):
+                overlay = getattr(self, "guidance_overlay", None)
+                if overlay is not None and hasattr(overlay, "clear_live_reply_notes"):
+                    overlay.clear_live_reply_notes(reason="new_query")
             result = lv.submit_text_command(clean)
             if isinstance(result, dict) and not result.get("ok"):
                 return result
             self.chat_log.append(f"<b>Tú</b> {html.escape(clean)}")
             return result
 
-        bar = self.skydive_bar
-        command = clean.casefold().strip(" .!?¡¿")
         if command in ("stop", "para", "detente", "cancela", "cancelar"):
             bar._trigger_stop_action()
             return {"ok": True}
@@ -1395,6 +1404,9 @@ class JarvisMainWindow(QMainWindow):
                 bar._toggle_pause_task_action()
                 return {"ok": True}
             return {"ok": False, "paused": True}
+        overlay = getattr(self, "guidance_overlay", None)
+        if overlay is not None and hasattr(overlay, "clear_live_reply_notes"):
+            overlay.clear_live_reply_notes(reason="new_query")
         self.chat_log.append(f"<b>Tú</b> {html.escape(clean)}")
         self._clear_stale_visual_stop_for_fresh_prompt(clean)
         turn = self.runtime.desktop_turns.begin(guide_only(self.runtime.voice))
@@ -2243,11 +2255,42 @@ class JarvisMainWindow(QMainWindow):
             self.runtime.live_voice.say_text(resp_text)
         elif (getattr(task, "source", "") == "skydive_bar" or
                 bool(getattr(self.runtime.voice, "skydive_silent_mode", False))) and resp_text.strip():
+            clean = resp_text.strip()[:420]
+            ttl_s = max(5.5, min(12.0, 4.5 + 0.04 * len(clean)))
+            note_id = f"skydive_reply_typed_{int(time.monotonic() * 1000)}"
+            self.runtime.event_bus.publish(
+                "agent.guidance",
+                {
+                    "action": "show",
+                    "note_id": note_id,
+                    "localization_source": "skydive_live_reply",
+                    "is_live_reply": True,
+                    "keep_visible": False,
+                    "ttl_seconds": ttl_s,
+                    "replace_live_replies": True,
+                    "annotations": [
+                        {
+                            "shape": "note",
+                            "note_id": note_id,
+                            "text": clean,
+                            "streaming": False,
+                            "keep_visible": False,
+                            "ttl_seconds": ttl_s,
+                            "localization_source": "skydive_live_reply",
+                            "is_live_reply": True,
+                        }
+                    ],
+                },
+            )
             self.runtime.event_bus.publish(
                 "agent.skydive_bar",
-                {"action": "text", "text": resp_text.strip()[:420], "streaming": False,
-                 "show_card": getattr(task, "source", "") == "skydive_bar" and
-                 (status_val != "succeeded" or self.runtime.live_voice is None)},
+                {
+                    "action": "text",
+                    "text": clean,
+                    "streaming": False,
+                    "show_card": False,
+                    "suppress_card": True,
+                },
             )
         self._render_task_evidence(task)
         self._refresh_approvals()

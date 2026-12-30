@@ -10,8 +10,18 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QRectF
 
+DETAIL_FRESHNESS_SECONDS = 5.0
+FLAT_REGION_THRESHOLD = 1.6
+_VALID_ANCHOR_SIDES = frozenset({"left", "right", "center"})
 
-def recent_detail_map(runtime: Any, monitor: int | None, title: str) -> np.ndarray | None:
+
+def recent_detail_map(
+    runtime: Any,
+    monitor: int | None,
+    title: str,
+    *,
+    max_age_seconds: float = DETAIL_FRESHNESS_SECONDS,
+) -> np.ndarray | None:
     """Reduce an existing, permitted frame to an integral edge map. Never request a capture."""
     perception = getattr(runtime, "perception", None)
     read = getattr(getattr(perception, "vision_service", None), "get_latest_jpeg", None)
@@ -25,7 +35,8 @@ def recent_detail_map(runtime: Any, monitor: int | None, title: str) -> np.ndarr
     if (
         not jpeg or not isinstance(meta, dict) or not meta.get("ok") or meta.get("blocked") or meta.get("is_stale")
         or monitor is None or meta.get("monitor_index") != monitor
-        or not isinstance(meta.get("timestamp"), (int, float)) or not 0 <= time.time() - meta["timestamp"] <= 2.0
+        or not isinstance(meta.get("timestamp"), (int, float))
+        or not 0 <= time.time() - meta["timestamp"] <= max_age_seconds
         or (title and meta.get("window_title") and meta["window_title"] != title)
     ):
         return None
@@ -45,6 +56,52 @@ def recent_detail_map(runtime: Any, monitor: int | None, title: str) -> np.ndarr
     return np.pad(weights.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
 
 
+def region_edge_density(
+    detail: np.ndarray | None,
+    rect: QRectF,
+    viewport: QRectF | None = None,
+    *,
+    pad: float = 4.0,
+) -> float | None:
+    """Average clipped edge energy per pixel inside ``rect`` (None when no detail map exists)."""
+    if detail is None or detail.ndim != 2 or rect.isEmpty():
+        return None
+    rows, cols = detail.shape[0] - 1, detail.shape[1] - 1
+    if rows <= 0 or cols <= 0:
+        return None
+    if viewport is not None and not viewport.isEmpty():
+        vw, vh = float(viewport.width()), float(viewport.height())
+        rx0 = float(rect.left() - viewport.left())
+        ry0 = float(rect.top() - viewport.top())
+        rx1 = float(rect.right() - viewport.left())
+        ry1 = float(rect.bottom() - viewport.top())
+    else:
+        vw, vh = float(cols), float(rows)
+        rx0, ry0, rx1, ry1 = float(rect.left()), float(rect.top()), float(rect.right()), float(rect.bottom())
+    x0 = max(0, min(cols - 1, int(np.floor((rx0 - pad) * cols / vw))))
+    y0 = max(0, min(rows - 1, int(np.floor((ry0 - pad) * rows / vh))))
+    x1 = max(x0 + 1, min(cols, int(np.ceil((rx1 + pad) * cols / vw))))
+    y1 = max(y0 + 1, min(rows, int(np.ceil((ry1 + pad) * rows / vh))))
+    energy = float(detail[y1, x1] - detail[y0, x1] - detail[y1, x0] + detail[y0, x0])
+    area = max(1, (x1 - x0) * (y1 - y0))
+    return energy / float(area)
+
+
+def is_region_flat(
+    detail: np.ndarray | None,
+    rect: QRectF,
+    threshold: float = FLAT_REGION_THRESHOLD,
+    *,
+    viewport: QRectF | None = None,
+    pad: float = 4.0,
+) -> bool:
+    """Return True only when a recent detail map proves ``rect`` is flat/clean enough for bare text."""
+    density = region_edge_density(detail, rect, viewport, pad=pad)
+    if density is None:
+        return False
+    return density <= float(threshold)
+
+
 def _overlap(x, y, w: float, h: float, rect: QRectF) -> np.ndarray:
     dx = np.minimum(x + w, rect.right()) - np.maximum(x, rect.left())
     dy = np.minimum(y + h, rect.bottom()) - np.maximum(y, rect.top())
@@ -60,6 +117,7 @@ def choose_note_rect(
     occupied: list[QRectF],
     window: QRectF | None = None,
     detail: np.ndarray | None = None,
+    anchor_side: str | None = None,
 ) -> QRectF | None:
     """Prefer no overlap, then quiet pixels away from the work area. Never stack two notes."""
     w, h = size
@@ -92,8 +150,18 @@ def choose_note_rect(
 
     vw, vh = viewport.width(), viewport.height()
     cx, cy = (x + w / 2) / vw, (y + h / 2) / vh
-    # Prefer side margins below the toolbar. Avoid the center and the bottom status strip.
-    cost = 0.16 * np.minimum(cx, 1 - cx) + 0.04 * np.abs(cy - 0.23)
+    side = str(anchor_side or "").strip().lower()
+    if side not in _VALID_ANCHOR_SIDES:
+        side = ""
+    if side == "left":
+        cost = 0.16 * cx + 0.04 * np.abs(cy - 0.23)
+    elif side == "right":
+        cost = 0.16 * (1.0 - cx) + 0.04 * np.abs(cy - 0.23)
+    elif side == "center":
+        cost = 0.14 * np.abs(cx - 0.5) + 0.04 * np.abs(cy - 0.20)
+    else:
+        # Prefer side margins below the toolbar. Avoid the center and the bottom status strip.
+        cost = 0.16 * np.minimum(cx, 1 - cx) + 0.04 * np.abs(cy - 0.23)
     cost += 0.22 * ((y < min(vh * 0.13, 110)) | (y + h > vh - 54))
     if window and not window.isEmpty():
         cost += 0.12 * _overlap(x, y, w, h, window) / (w * h)

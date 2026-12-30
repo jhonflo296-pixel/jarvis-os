@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import math
 import os
 import queue
@@ -20,11 +21,13 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTextLayout,
+    QTextOption,
 )
 from PySide6.QtWidgets import QWidget
 
 from jarvis.core.desktop_turn import current_turn
-from jarvis.ui.note_placement import choose_note_rect, recent_detail_map
+from jarvis.ui.note_placement import choose_note_rect, is_region_flat, recent_detail_map
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
 DEFAULT_TTL_SECONDS = 12.0
@@ -32,6 +35,9 @@ _BACKDROP_LUMINANCE_THRESHOLD = 140.0
 _VALID_KINDS = frozenset({"circle", "box", "arrow", "label", "note", "highlight", "underline"})
 _VALID_NOTE_KINDS = frozenset({"note", "handoff", "confirm", "reply"})
 _VALID_NOTE_PLACEMENTS = frozenset({"below_anchor", "above_anchor", "clear_space", "auto"})
+_VALID_NOTE_SURFACES = frozenset({"auto", "pill", "bare", "bubbles"})
+_VALID_ANCHOR_SIDES = frozenset({"left", "right", "center"})
+_CYAN_HEADER_COLOR = "#38BDF8"
 _KIND_ALIASES: dict[str, str] = {
     "oval": "circle",
     "ellipse": "circle",
@@ -93,7 +99,7 @@ _COLOR_NAME_MAP: dict[str, str] = {
 }
 _RESET_COLOR_TOKENS = frozenset({"auto", "default", "reset", "none"})
 _PANEL_FONT_MIN = 10
-_PANEL_FONT_MAX = 28
+_PANEL_FONT_MAX = 64
 _PANEL_DEFAULT_FONT_SIZE = 12
 _PANEL_STACK_GAP_PX = 8.0
 _MAX_NAMED_PANELS = 8
@@ -166,6 +172,17 @@ def _fold_lookup_text(value: Any) -> str:
     decomposed = unicodedata.normalize("NFKD", raw)
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return " ".join(stripped.split())
+
+
+def _is_live_reply_note(ann: dict[str, Any]) -> bool:
+    """Returns True if an annotation is an ephemeral Skydive live conversational reply."""
+    if not isinstance(ann, dict):
+        return False
+    return bool(
+        ann.get("is_live_reply")
+        or str(ann.get("localization_source") or "").strip() == "skydive_live_reply"
+        or str(ann.get("note_id") or "").strip().startswith("skydive_reply_")
+    )
 
 
 def _safe_color(raw: Any, default: str = DEFAULT_GUIDE_COLOR) -> QColor:
@@ -444,6 +461,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
     PANEL_FONT_MAX = _PANEL_FONT_MAX
     PANEL_DEFAULT_FONT_SIZE = _PANEL_DEFAULT_FONT_SIZE
     STREAMING_CURSOR_DOT = "●"
+    STREAMING_RING = "○"
     BACKDROP_LUMINANCE_THRESHOLD = _BACKDROP_LUMINANCE_THRESHOLD
     DEFAULT_TTL_SECONDS = DEFAULT_TTL_SECONDS
     ANCHOR_MOVE_TOLERANCE_PX = 12
@@ -462,6 +480,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self.runtime = runtime
+        if runtime is not None:
+            try:
+                runtime._guidance_overlay_active = True
+            except Exception:
+                pass
         self._q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._annotations: list[dict[str, Any]] = []
         self._goal = ""
@@ -483,6 +506,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._last_note_display_text = ""
         self._last_note_streaming = False
         self._last_note_kind = "note"
+        self._last_note_surface = "pill"
+        self._backdrop_probe_accepts_rect = self._probe_accepts_rect(backdrop_luminance_probe)
         self._preferred_anchor_pos: tuple[int, int] | None = None
         self._preferred_anchor_monitor_bounds: dict[str, int] | None = None
         self._preferred_anchor_dpi_scale: float | None = None
@@ -615,6 +640,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
         return self._last_note_kind
 
     @property
+    def last_note_surface(self) -> str:
+        return self._last_note_surface
+
+    @property
     def preferred_anchor_pos(self) -> tuple[int, int] | None:
         return self._preferred_anchor_pos
 
@@ -691,10 +720,61 @@ class ScreenGuidanceOverlayWidget(QWidget):
     def format_timer_elapsed(elapsed_s: float) -> str:
         return _format_stopwatch_elapsed(elapsed_s)
 
+    @staticmethod
+    def _probe_accepts_rect(probe: Callable[..., float | None] | None) -> bool:
+        if probe is None:
+            return False
+        try:
+            sig = inspect.signature(probe)
+            params = list(sig.parameters.values())
+            if not params:
+                return False
+            return any(
+                param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for param in params
+            )
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _resolve_size_delta(raw_delta: Any = None, raw_action: Any = None) -> float | None:
+        if raw_delta is not None and not isinstance(raw_delta, str):
+            val = _safe_float(raw_delta, float("nan"))
+            return val if math.isfinite(val) else None
+        token = str(raw_delta if isinstance(raw_delta, str) else (raw_action or "")).strip().lower()
+        if not token:
+            return None
+        try:
+            val = float(token)
+            if math.isfinite(val):
+                return val
+        except ValueError:
+            pass
+        if token in (
+            "way_larger", "way_bigger", "much_larger", "much_bigger", "huge",
+            "enorme", "gigante", "bien_grande", "bien grande", "mucho mas grande", "mucho más grande",
+        ):
+            return 14.0
+        if token in ("larger", "bigger", "grande", "increase", "up", "mas grande", "más grande"):
+            return 4.0
+        if token in ("way_smaller", "much_smaller", "tiny", "diminuto", "mucho mas pequeno", "mucho más pequeño"):
+            return -10.0
+        if token in ("smaller", "pequeno", "pequeño", "decrease", "down", "mas pequeno", "más pequeño"):
+            return -3.0
+        return None
+
+    @staticmethod
+    def _panel_raw_body(panel: dict[str, Any]) -> str:
+        return str(panel.get("text") if panel.get("text") is not None else "").strip()[:400]
+
     def panel_display_text(self, panel: dict[str, Any]) -> str:
-        body = str(panel.get("text") or "").strip()[:400]
+        body = self._panel_raw_body(panel)
         if bool(panel.get("streaming", False)):
-            return f"{body} {self.STREAMING_CURSOR_DOT}" if body else self.STREAMING_CURSOR_DOT
+            return f"{body} {self.STREAMING_CURSOR_DOT}" if body else self.STREAMING_RING
         return body
 
     def floating_panels_snapshot(self) -> dict[str, dict[str, Any]]:
@@ -705,10 +785,19 @@ class ScreenGuidanceOverlayWidget(QWidget):
             out[pid] = snap
         return out
 
+    def _note_raw_body(self, ann: dict[str, Any]) -> str:
+        raw = ann.get("text")
+        if raw is None:
+            raw = ann.get("note") or ann.get("label") or ""
+        body = str(raw).strip()[:220]
+        if not body and not bool(ann.get("streaming", False)) and not ann.get("note_id"):
+            body = str(ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
+        return body
+
     def note_display_text(self, ann: dict[str, Any]) -> str:
-        body_text = str(ann.get("text") or ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
-        if bool(ann.get("streaming", False)) and body_text:
-            return f"{body_text} {self.STREAMING_CURSOR_DOT}"
+        body_text = self._note_raw_body(ann)
+        if bool(ann.get("streaming", False)):
+            return f"{body_text} {self.STREAMING_CURSOR_DOT}" if body_text else self.STREAMING_RING
         return body_text
 
     def _invalidate_widget_layer_caches(self) -> None:
@@ -719,8 +808,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._sb_layer_cache = None
         self._timer_layer_cache = None
 
-    def set_backdrop_luminance_probe(self, probe: Callable[[], float | None] | None) -> None:
+    def set_backdrop_luminance_probe(self, probe: Callable[..., float | None] | None) -> None:
         self._backdrop_luminance_probe = probe
+        self._backdrop_probe_accepts_rect = self._probe_accepts_rect(probe)
         self._invalidate_widget_layer_caches()
         for ann in self._annotations:
             if ann.get("kind") == "note":
@@ -741,9 +831,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
             val = _safe_float(ann.get("backdrop_luminance"), float("nan"))
             if math.isfinite(val):
                 return _clamp(val, 0.0, 255.0)
+        layout_rect = ann.get("layout_rect") if isinstance(ann, dict) else None
+        has_layout = isinstance(layout_rect, QRectF) and not layout_rect.isEmpty()
         if self._backdrop_luminance_probe is not None:
             try:
-                raw = self._backdrop_luminance_probe()
+                if self._backdrop_probe_accepts_rect:
+                    raw = self._backdrop_luminance_probe(QRectF(layout_rect) if has_layout else None)
+                else:
+                    raw = self._backdrop_luminance_probe()
             except Exception:
                 return None
             if raw is None:
@@ -752,6 +847,24 @@ class ScreenGuidanceOverlayWidget(QWidget):
             return _clamp(val, 0.0, 255.0) if math.isfinite(val) else None
         if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return None
+        if has_layout:
+            scale = _safe_float(self._dpi_scale, self._get_dpr())
+            origin_left = float(self._monitor_bounds["left"]) if self._monitor_bounds else float(self.x()) * scale
+            origin_top = float(self._monitor_bounds["top"]) if self._monitor_bounds else float(self.y()) * scale
+            l_px = origin_left + layout_rect.left() * scale
+            t_px = origin_top + layout_rect.top() * scale
+            r_px = origin_left + layout_rect.right() * scale
+            b_px = origin_top + layout_rect.bottom() * scale
+            inset_x = min(12.0 * scale, max(2.0, (r_px - l_px) * 0.2))
+            inset_y = min(8.0 * scale, max(2.0, (b_px - t_px) * 0.25))
+            pts = [
+                (int(round((l_px + r_px) * 0.5)), int(round((t_px + b_px) * 0.5))),
+                (int(round(l_px + inset_x)), int(round(t_px + inset_y))),
+                (int(round(r_px - inset_x)), int(round(t_px + inset_y))),
+                (int(round(l_px + inset_x)), int(round(b_px - inset_y))),
+                (int(round(r_px - inset_x)), int(round(b_px - inset_y))),
+            ]
+            return _sample_win32_backdrop_luminance(pts)
         if isinstance(ann, dict):
             px = int(round(_safe_float(ann.get("x"), 960.0)))
             py = int(round(_safe_float(ann.get("y"), 280.0)))
@@ -1096,6 +1209,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         monitor_bounds: dict[str, int] | None = None,
         dpi_scale: float | None = None,
         anchor_rect: dict[str, int] | None = None,
+        localization_source: str = "",
+        is_live_reply: bool = False,
+        synthetic_clock: bool = False,
     ) -> dict[str, Any] | None:
         if not isinstance(item, dict):
             return None
@@ -1295,10 +1411,16 @@ class ScreenGuidanceOverlayWidget(QWidget):
             height *= eff_scale
 
         label = str(item.get("label") or "").strip()[:80]
-        raw_text = str(item.get("text") or "").strip()[:220]
+        raw_text_val = item.get("text")
+        if raw_text_val is not None:
+            raw_text = str(raw_text_val).strip()[:220]
+        elif streaming and item.get("note_id"):
+            raw_text = ""
+        else:
+            raw_text = ""
         note = str(item.get("note") or raw_text or "").strip()[:220]
         if kind == "note":
-            if not raw_text:
+            if not raw_text and not (streaming and item.get("note_id")):
                 raw_text = note or label
             if not label and raw_text:
                 label = raw_text[:80]
@@ -1321,28 +1443,80 @@ class ScreenGuidanceOverlayWidget(QWidget):
         ttl_s = default_ttl if ttl_raw is None else _safe_float(ttl_raw, default_ttl)
         ttl_s = _clamp(ttl_s, 0.01, 300.0)
         conf_val = _safe_float(item.get("confidence"), float("nan"))
-        loc_src = str(item.get("localization_source") or "").strip()[:48]
+        loc_src = str(item.get("localization_source") or localization_source or "").strip()[:48]
         raw_contrast = str(item.get("contrast_theme") or "").strip().lower()
         contrast_theme = raw_contrast if raw_contrast in ("dark", "light") else ""
         raw_bl = item.get("backdrop_luminance")
         bl_val = _safe_float(raw_bl, float("nan")) if raw_bl is not None else float("nan")
+        note_id = str(item.get("note_id") or item.get("id") or "").strip()[:48]
+        is_live_reply_val = bool(
+            is_live_reply
+            or item.get("is_live_reply")
+            or loc_src == "skydive_live_reply"
+            or note_id.startswith("skydive_reply_")
+        )
         is_direct_note = bool(
             item.get("direct_note", False)
-            or loc_src == "direct_screen_note"
+            or loc_src in ("direct_screen_note", "skydive_live_reply")
+            or is_live_reply_val
             or (kind == "note" and note_kind in ("handoff", "confirm", "reply"))
         )
+        raw_surface = str(item.get("surface") or "").strip().lower()
+        surface = raw_surface if raw_surface in _VALID_NOTE_SURFACES else "auto"
+        raw_side = str(item.get("anchor_side") or "").strip().lower()
+        anchor_side = raw_side if raw_side in _VALID_ANCHOR_SIDES else ""
+        raw_title = str(item.get("title") or "").strip()[:60]
+        raw_bg_str = str(item.get("bg_color") if item.get("bg_color") is not None else (item.get("background_color") or "")).strip()
+        bg_col_obj = _resolve_optional_color(raw_bg_str) if raw_bg_str else None
+        raw_fg_str = str(item.get("text_color") if item.get("text_color") is not None else (item.get("fg_color") or "")).strip()
+        fg_col_obj = _resolve_optional_color(raw_fg_str) if raw_fg_str else None
+        raw_fs = item.get("font_size")
+        eff_fs: int | None = None
+        if raw_fs is not None:
+            eff_fs = self._clamp_panel_font_size(raw_fs, 13)
+        prefer_bare = bool(item.get("prefer_bare", False))
+        keep_visible = bool(item.get("keep_visible", False))
+        raw_anchor_mode = str(item.get("anchor_mode") or "").strip().lower()
+        if raw_anchor_mode not in ("top_left", "center_x"):
+            raw_anchor_mode = "center_x" if anchor_side == "center" else "top_left"
 
         auto_note = (
-            kind == "note" and note_kind == "note" and placement == "clear_space"
+            kind == "note" and note_kind == "note" and placement in ("clear_space", "auto")
             and not use_preferred_zone and not item_avoid_rect and not item_anchor_rect
+            and (
+                placement == "clear_space"
+                or bool(note_id)
+                or loc_src == "skydive_live_reply"
+                or is_live_reply_val
+                or raw_bg_str
+                or raw_fg_str
+                or raw_surface in ("pill", "bare", "bubbles")
+            )
         )
+        if keep_visible:
+            expires_at = math.inf
+        elif streaming:
+            expires_at = now + max(15.0, ttl_s)
+        else:
+            expires_at = now + ttl_s
         return {
             "kind": kind,
             "shape": kind,
             "auto_note": auto_note,
+            "note_id": note_id,
             "note_kind": note_kind,
             "placement": placement,
             "streaming": streaming,
+            "surface": surface,
+            "prefer_bare": prefer_bare,
+            "anchor_side": anchor_side,
+            "anchor_mode": raw_anchor_mode,
+            "bg_color": bg_col_obj.name() if bg_col_obj is not None else None,
+            "text_color": fg_col_obj.name() if fg_col_obj is not None else None,
+            "font_size": eff_fs,
+            "title": raw_title,
+            "keep_visible": keep_visible,
+            "is_live_reply": is_live_reply_val,
             "avoid_rect": item_avoid_rect,
             "anchor_rect": item_anchor_rect,
             "x": x,
@@ -1359,6 +1533,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "contrast_theme": contrast_theme,
             "backdrop_luminance": _clamp(bl_val, 0.0, 255.0) if math.isfinite(bl_val) else None,
             "resolved_theme": None,
+            "_region_flat": None,
             "step_number": step_num,
             "explicit_step_number": explicit_step_num,
             "color": col_hex,
@@ -1366,7 +1541,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "confidence": conf_val if math.isfinite(conf_val) else None,
             "localization_source": loc_src,
             "created_at": now,
-            "expires_at": math.inf if auto_note and item.get("keep_visible") and ttl_raw is None else now + ttl_s,
+            "expires_at": expires_at,
+            "_synthetic_clock": bool(synthetic_clock),
             "hovered": False,
             "completed": False,
             "completed_at": 0.0,
@@ -1383,23 +1559,33 @@ class ScreenGuidanceOverlayWidget(QWidget):
         cursor = self._poll_physical_cursor_logical()
         if cursor is not None:
             rects.append(QRectF(cursor[0] - 65, cursor[1] - 45, 130, 90))
-        for window in QGuiApplication.topLevelWindows():
+        if QGuiApplication.instance() is not None and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             try:
-                if window is self.windowHandle() or not window.isVisible():
-                    continue
-                box = window.geometry().translated(-self.geometry().topLeft())
+                own_handle = self.windowHandle()
+                own_top_left = self.geometry().topLeft()
+                windows = list(QGuiApplication.topLevelWindows())
             except RuntimeError:
-                # A transient Qt menu or dialog may have been destroyed since enumeration.
-                continue
-            if box.width() * box.height() < self.width() * self.height() * 0.5:
-                rects.append(QRectF(box))
+                own_handle = None
+                own_top_left = None
+                windows = []
+            for window in windows:
+                try:
+                    if window is None or window is own_handle or not window.isVisible():
+                        continue
+                    box = window.geometry().translated(-own_top_left)
+                except (RuntimeError, AttributeError):
+                    # A transient Qt menu or dialog may have been destroyed since enumeration.
+                    continue
+                if box.width() * box.height() < self.width() * self.height() * 0.5:
+                    rects.append(QRectF(box))
         for rect in cached_control_bounds(self._anchor_hwnd):
             rects.append(self._physical_rect_to_logical(rect))
         return rects
 
-    def _place_screen_notes(self, previous: list[dict[str, Any]]) -> None:
-        """Choose positions once on arrival, never by recapturing or rescoring every paint."""
+    def _overlay_work_area(self) -> tuple[QRectF, QRectF]:
         viewport = QRectF(self.rect())
+        if viewport.isEmpty():
+            viewport = QRectF(0.0, 0.0, float(max(1, self.width())), float(max(1, self.height())))
         work = QRectF(viewport)
         if self._monitor_bounds:
             screen = self._find_matching_screen(
@@ -1409,34 +1595,186 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 area = screen.availableGeometry().translated(-screen.geometry().topLeft())
                 work = work.intersected(QRectF(area))
         if work.isEmpty():
-            work = viewport
+            work = QRectF(viewport)
+        return viewport, work
+
+    def _apply_note_stack_push_down(
+        self,
+        changed_note: dict[str, Any],
+        *,
+        view_w: float,
+        view_h: float,
+    ) -> None:
+        """Keep sibling notes aligned on the same left rail cleanly stacked with constant gap."""
+        base_rect = changed_note.get("layout_rect")
+        if not isinstance(base_rect, QRectF) or base_rect.isEmpty():
+            return
+        margin = min(self.NOTE_GAP_PX, view_w * 0.1, view_h * 0.1)
+        safe_bottom = max(margin, view_h - margin)
+        gap = self.PANEL_STACK_GAP_PX
+        siblings = [
+            ann for ann in self._annotations
+            if ann.get("kind") == "note"
+            and isinstance(ann.get("layout_rect"), QRectF)
+            and not ann["layout_rect"].isEmpty()
+            and abs(ann["layout_rect"].left() - base_rect.left()) <= 24.0
+        ]
+        siblings.sort(key=lambda a: (a["layout_rect"].top(), int(a.get("step_number", 0))))
+        if len(siblings) < 2:
+            return
+        try:
+            start_idx = siblings.index(changed_note)
+        except ValueError:
+            return
+        prev_bottom = siblings[start_idx]["layout_rect"].bottom()
+        scale = self._dpi_scale or self._get_dpr()
+        origin = self._monitor_bounds or {}
+        for sib in siblings[start_idx + 1:]:
+            sr = sib["layout_rect"]
+            if sr.top() < prev_bottom + gap - 0.5:
+                new_top = min(prev_bottom + gap, max(margin, safe_bottom - sr.height()))
+                new_rect = QRectF(sr.left(), new_top, sr.width(), sr.height())
+                sib["layout_rect"] = new_rect
+                sib["x"] = origin.get("left", self.x() * scale) + new_rect.center().x() * scale
+                sib["y"] = origin.get("top", self.y() * scale) + new_rect.center().y() * scale
+            prev_bottom = sib["layout_rect"].bottom()
+
+    def _reflow_note_in_place(self, ann: dict[str, Any]) -> None:
+        """Re-measures an existing note while keeping its locked anchor (top-left or center-x)."""
+        prev_rect = ann.get("layout_rect")
+        if not isinstance(prev_rect, QRectF) or prev_rect.isEmpty():
+            return
+        _viewport, work = self._overlay_work_area()
+        w, h, margin = self._measure_note_size(ann, view_w=work.width(), view_h=work.height())
+        available = work.adjusted(margin, margin, -margin, -margin)
+        if available.isEmpty():
+            available = work
+        w, h = min(w, available.width()), min(h, available.height())
+        mode = str(ann.get("anchor_mode") or "top_left")
+        if mode == "center_x":
+            cx = float(ann.get("locked_center_x", prev_rect.center().x()))
+            top = float(ann.get("locked_top", prev_rect.top()))
+            left = _clamp(cx - w * 0.5, available.left(), max(available.left(), available.right() - w))
+            top = _clamp(top, available.top(), max(available.top(), available.bottom() - h))
+        else:
+            left = float(ann.get("locked_left", prev_rect.left()))
+            top = float(ann.get("locked_top", prev_rect.top()))
+            left = _clamp(left, available.left(), max(available.left(), available.right() - w))
+            top = _clamp(top, available.top(), max(available.top(), available.bottom() - h))
+        new_rect = QRectF(left, top, w, h)
+        ann["layout_rect"] = new_rect
+        scale = self._dpi_scale or self._get_dpr()
+        origin = self._monitor_bounds or {}
+        ann["x"] = origin.get("left", self.x() * scale) + new_rect.center().x() * scale
+        ann["y"] = origin.get("top", self.y() * scale) + new_rect.center().y() * scale
+        self._apply_note_stack_push_down(ann, view_w=work.width(), view_h=work.height())
+
+    def _merge_note_in_place(self, existing: dict[str, Any], incoming: dict[str, Any], *, now: float) -> None:
+        """Updates an active note matched by ``note_id`` without re-running placement."""
+        existing["text"] = incoming["text"]
+        existing["note"] = incoming["note"]
+        if incoming.get("label"):
+            existing["label"] = incoming["label"]
+        is_streaming = bool(incoming.get("streaming", False))
+        existing["streaming"] = is_streaming
+        if incoming.get("is_live_reply"):
+            existing["is_live_reply"] = True
+        if incoming.get("localization_source"):
+            existing["localization_source"] = incoming["localization_source"]
+        if incoming.get("bg_color") is not None:
+            existing["bg_color"] = incoming["bg_color"]
+        if incoming.get("text_color") is not None:
+            existing["text_color"] = incoming["text_color"]
+        if incoming.get("font_size") is not None:
+            existing["font_size"] = incoming["font_size"]
+        if incoming.get("surface") and incoming.get("surface") != "auto":
+            existing["surface"] = incoming["surface"]
+        if incoming.get("title"):
+            existing["title"] = incoming["title"]
+        ttl_s = _clamp(
+            _safe_float(
+                incoming.get("ttl_seconds", existing.get("ttl_seconds", self.DEFAULT_TTL_SECONDS)),
+                self.DEFAULT_TTL_SECONDS,
+            ),
+            0.01,
+            300.0,
+        )
+        existing["ttl_seconds"] = ttl_s
+        if incoming.get("keep_visible"):
+            existing["keep_visible"] = True
+            existing["expires_at"] = math.inf
+            existing["_synthetic_clock"] = bool(incoming.get("_synthetic_clock", False))
+        elif is_streaming:
+            existing["keep_visible"] = False
+            prev_exp = float(existing.get("expires_at", 0.0))
+            same_clock = bool(existing.get("_synthetic_clock", False)) == bool(incoming.get("_synthetic_clock", False))
+            base_exp = prev_exp if (math.isfinite(prev_exp) and same_clock) else 0.0
+            existing["expires_at"] = max(base_exp, now + max(15.0, ttl_s))
+            existing["_synthetic_clock"] = bool(incoming.get("_synthetic_clock", False))
+        else:
+            existing["keep_visible"] = False
+            existing["expires_at"] = now + ttl_s
+            existing["_synthetic_clock"] = bool(incoming.get("_synthetic_clock", False))
+        if incoming.get("anchor_side"):
+            existing["anchor_side"] = incoming["anchor_side"]
+            existing["anchor_mode"] = "center_x" if incoming["anchor_side"] == "center" else "top_left"
+        self._reflow_note_in_place(existing)
+
+    def _place_screen_notes(self, previous: list[dict[str, Any]]) -> None:
+        """Choose positions once on arrival, never by recapturing or rescoring every paint."""
+        viewport, work = self._overlay_work_area()
         window = self._physical_rect_to_logical(self._anchor_rect) if self._anchor_rect else None
         obstacles = self._note_obstacles()
-        detail = recent_detail_map(self.runtime, self._monitor_index, self._source_window_title)
+        detail = None
+        detail_loaded = False
         placed = previous[:]
+        existing_by_id = {str(old.get("note_id")): old for old in placed if old.get("note_id")}
         for ann in self._annotations:
-            # A repeated voice transcript refreshes a note, it does not create copies.
-            placed = [old for old in placed if old["text"] != ann["text"]]
+            nid = str(ann.get("note_id") or "")
+            if nid and nid in existing_by_id:
+                self._merge_note_in_place(existing_by_id[nid], ann, now=float(ann.get("created_at", time.monotonic())))
+                continue
+            if not detail_loaded:
+                detail = recent_detail_map(self.runtime, self._monitor_index, self._source_window_title)
+                detail_loaded = True
+            # A repeated voice transcript without a distinct note_id refreshes a note instead of duplicating.
+            if not nid and ann["text"]:
+                placed = [old for old in placed if old.get("note_id") or old["text"] != ann["text"]]
             w, h, margin = self._measure_note_size(ann, view_w=work.width(), view_h=work.height())
             available = work.adjusted(margin, margin, -margin, -margin)
             if available.isEmpty():
                 available = work
             w, h = min(w, available.width()), min(h, available.height())
+            side = str(ann.get("anchor_side") or "") or None
             while True:
                 rect = choose_note_rect(
                     viewport, available, (w, h), obstacles=obstacles,
                     occupied=[old["layout_rect"] for old in placed], window=window, detail=detail,
+                    anchor_side=side,
                 )
                 if rect is not None:
                     break
                 # If the monitor is full, retire the oldest note instead of covering it.
+                if not placed:
+                    rect = QRectF(available.left(), available.top(), w, h)
+                    break
                 placed.pop(0)
             ann["layout_rect"] = rect
+            ann["locked_left"] = float(rect.left())
+            ann["locked_top"] = float(rect.top())
+            ann["locked_center_x"] = float(rect.center().x())
+            if not ann.get("anchor_mode"):
+                ann["anchor_mode"] = "center_x" if side == "center" else "top_left"
             scale = self._dpi_scale or self._get_dpr()
             origin = self._monitor_bounds or {}
             ann["x"] = origin.get("left", self.x() * scale) + rect.center().x() * scale
             ann["y"] = origin.get("top", self.y() * scale) + rect.center().y() * scale
+            ann["_region_flat"] = is_region_flat(detail, rect, viewport=viewport)
+            # Re-sample local luminance at the exact chosen free-zone rect.
+            self._resolve_note_theme(ann, refresh=True)
             placed.append(ann)
+            if nid:
+                existing_by_id[nid] = ann
         self._annotations = placed[-self.MAX_ANNOTATIONS:]
         for index, note in enumerate(self._annotations, 1):
             note["step_number"] = index
@@ -1455,6 +1793,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         monitor_bounds: dict[str, Any] | None = None,
         dpi_scale: float | None = None,
         timing_ms: dict[str, Any] | None = None,
+        localization_source: str = "",
+        replace_live_replies: bool = False,
+        is_live_reply: bool = False,
         now: float | None = None,
     ) -> int:
         if self._closed:
@@ -1511,6 +1852,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 monitor_bounds=parsed_mb,
                 dpi_scale=parsed_scale,
                 anchor_rect=parsed_rect,
+                localization_source=localization_source,
+                is_live_reply=is_live_reply,
+                synthetic_clock=now is not None,
             )
             if ann is not None:
                 normalized.append(ann)
@@ -1521,25 +1865,58 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         previous = []
         automatic = all(ann["auto_note"] for ann in normalized)
+        has_live_replies = bool(
+            replace_live_replies or any(_is_live_reply_note(ann) for ann in normalized)
+        )
+        incoming_ids = {str(ann["note_id"]) for ann in normalized if ann.get("note_id")}
+        if automatic:
+            if parsed_mon_idx is None:
+                parsed_mon_idx = self._monitor_index if self._monitor_index is not None else 1
+            if parsed_mb is None and self._monitor_bounds is not None:
+                parsed_mb = dict(self._monitor_bounds)
+            if parsed_scale is None and self._dpi_scale is not None:
+                parsed_scale = self._dpi_scale
+        all_existing_ids = {str(a.get("note_id")) for a in self._annotations if a.get("note_id") and a.get("layout_rect") and a["expires_at"] > ts}
+        is_pure_inplace_update = (
+            automatic
+            and bool(normalized)
+            and all(bool(ann.get("note_id")) and str(ann["note_id"]) in all_existing_ids for ann in normalized)
+        )
         if (automatic and parsed_mb == self._monitor_bounds and parsed_mon_idx == self._monitor_index
                 and parsed_hwnd == self._anchor_hwnd and parsed_scale == self._dpi_scale):
             previous = [a for a in self._annotations if a.get("layout_rect") and a["expires_at"] > ts]
+        elif is_pure_inplace_update:
+            previous = [a for a in self._annotations if a.get("layout_rect") and a["expires_at"] > ts]
+        if has_live_replies and previous:
+            previous = [
+                a for a in previous
+                if not _is_live_reply_note(a) or str(a.get("note_id") or "") in incoming_ids
+            ]
         self._paused_suppressed = False
-        self._annotations = normalized
-        self._goal = str(goal or "").strip()[:120]
-        eff_title = str(anchor_title or source_window_title or "").strip()
-        self._source_window_title = eff_title
-        self._anchor_hwnd = parsed_hwnd
-        self._anchor_rect = parsed_rect
-        self._monitor_index = parsed_mon_idx
-        self._monitor_bounds = parsed_mb
-        self._dpi_scale = parsed_scale
-        self._sync_screen_geometry()
-        if automatic:
-            self._place_screen_notes(previous)
-        for ann in self._annotations:
-            if ann.get("kind") == "note":
-                self._resolve_note_theme(ann, refresh=True)
+        if is_pure_inplace_update:
+            existing_map = {str(a["note_id"]): a for a in previous if a.get("note_id")}
+            for ann in normalized:
+                self._merge_note_in_place(existing_map[str(ann["note_id"])], ann, now=ts)
+            self._annotations = previous[-self.MAX_ANNOTATIONS:]
+            for index, note in enumerate(self._annotations, 1):
+                note["step_number"] = index
+        else:
+            self._annotations = normalized
+            self._goal = str(goal or "").strip()[:120]
+            eff_title = str(anchor_title or source_window_title or "").strip()
+            self._source_window_title = eff_title
+            self._anchor_hwnd = parsed_hwnd
+            self._anchor_rect = parsed_rect
+            self._monitor_index = parsed_mon_idx
+            self._monitor_bounds = parsed_mb
+            self._dpi_scale = parsed_scale
+            self._sync_screen_geometry()
+            if automatic:
+                self._place_screen_notes(previous)
+            else:
+                for ann in self._annotations:
+                    if ann.get("kind") == "note":
+                        self._resolve_note_theme(ann, refresh=True)
         self._timing_ms = dict(timing_ms) if isinstance(timing_ms, dict) else {}
         self._last_clear_reason = ""
         self._hovered_step = None
@@ -1568,6 +1945,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         monitor_bounds: dict[str, Any] | None = None,
         dpi_scale: float | None = None,
         timing_ms: dict[str, Any] | None = None,
+        localization_source: str = "",
+        replace_live_replies: bool = False,
+        is_live_reply: bool = False,
         now: float | None = None,
     ) -> int:
         """Alias for show_annotations supporting full v104 whiteboard anchor & monitor metadata."""
@@ -1583,6 +1963,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
             monitor_bounds=monitor_bounds,
             dpi_scale=dpi_scale,
             timing_ms=timing_ms,
+            localization_source=localization_source,
+            replace_live_replies=replace_live_replies,
+            is_live_reply=is_live_reply,
             now=now,
         )
 
@@ -1676,6 +2059,208 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self.update()
         return True
 
+    def restyle_annotations(
+        self,
+        target: str | int | None = None,
+        *,
+        bg_color: str | None = None,
+        text_color: str | None = None,
+        font_size: int | float | None = None,
+        font_size_delta: int | float | None = None,
+        surface: str | None = None,
+        title: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        move_to_cursor: bool = False,
+        anchor_side: str | None = None,
+        coord_space: str = "physical",
+        now: float | None = None,
+    ) -> int:
+        """Restyle, resize, or move active auto_note/direct_note annotations without erasing text."""
+        if self._closed or not self._annotations:
+            return 0
+        ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        targets: list[dict[str, Any]] = []
+        if isinstance(target, int):
+            targets = [a for a in self._annotations if int(a.get("step_number", -1)) == target]
+        else:
+            t_str = str(target or "").strip()
+            t_low = t_str.lower()
+            if t_str and t_low not in ("all", "*", "default"):
+                targets = [a for a in self._annotations if str(a.get("note_id") or "") == t_str]
+                if not targets and t_str.isdigit():
+                    step_i = int(t_str)
+                    targets = [a for a in self._annotations if int(a.get("step_number", -1)) == step_i]
+            else:
+                targets = [
+                    a for a in self._annotations
+                    if a.get("kind") == "note" and (a.get("auto_note") or a.get("direct_note"))
+                ]
+                if not targets:
+                    targets = [a for a in self._annotations if a.get("kind") == "note"]
+        if not targets:
+            return 0
+
+        if move_to_cursor and x is None and y is None:
+            cx, cy = self._get_cursor_pos()
+            x, y = float(cx), float(cy)
+
+        _viewport, work = self._overlay_work_area()
+        updated = 0
+        for ann in targets:
+            if bg_color is not None:
+                raw_bg = str(bg_color).strip()
+                if raw_bg.lower() in _RESET_COLOR_TOKENS:
+                    ann["bg_color"] = None
+                    ann["resolved_theme"] = None
+                else:
+                    col_bg = _resolve_optional_color(raw_bg)
+                    if col_bg is not None:
+                        ann["bg_color"] = col_bg.name()
+            if text_color is not None:
+                raw_fg = str(text_color).strip()
+                if raw_fg.lower() in _RESET_COLOR_TOKENS:
+                    ann["text_color"] = None
+                    ann["resolved_theme"] = None
+                else:
+                    col_fg = _resolve_optional_color(raw_fg)
+                    if col_fg is not None:
+                        ann["text_color"] = col_fg.name()
+            if font_size is not None:
+                ann["font_size"] = self._clamp_panel_font_size(font_size, 13)
+            elif font_size_delta is not None:
+                cur_sz = int(ann.get("font_size") or (13 if ann.get("auto_note") else 11))
+                ann["font_size"] = self._clamp_panel_font_size(float(cur_sz) + _safe_float(font_size_delta, 0.0), 13)
+            if surface is not None:
+                s_clean = str(surface).strip().lower()
+                if s_clean in _VALID_NOTE_SURFACES:
+                    ann["surface"] = s_clean
+            if title is not None:
+                ann["title"] = str(title).strip()[:60]
+            if anchor_side is not None:
+                side_clean = str(anchor_side).strip().lower()
+                if side_clean in _VALID_ANCHOR_SIDES:
+                    ann["anchor_side"] = side_clean
+                    ann["anchor_mode"] = "center_x" if side_clean == "center" else "top_left"
+            if x is not None or y is not None:
+                nx, ny = self._resolve_physical_point(
+                    x,
+                    y,
+                    fallback_pos=(float(ann["x"]), float(ann["y"])),
+                    coord_space=coord_space,
+                    monitor_bounds=self._monitor_bounds,
+                    dpi_scale=self._dpi_scale,
+                )
+                ann["x"] = nx
+                ann["y"] = ny
+                lx, ly = self._point_to_logical(nx, ny, view_w=work.width(), view_h=work.height(), dpr=self._dpi_scale)
+                w, h, margin = self._measure_note_size(ann, view_w=work.width(), view_h=work.height())
+                avail = work.adjusted(margin, margin, -margin, -margin)
+                if avail.isEmpty():
+                    avail = work
+                new_left = _clamp(lx, avail.left(), max(avail.left(), avail.right() - min(w, avail.width())))
+                new_top = _clamp(ly, avail.top(), max(avail.top(), avail.bottom() - min(h, avail.height())))
+                ann["locked_left"] = new_left
+                ann["locked_top"] = new_top
+                ann["locked_center_x"] = new_left + min(w, avail.width()) * 0.5
+                ann["layout_rect"] = QRectF(new_left, new_top, min(w, avail.width()), min(h, avail.height()))
+                ann.pop("reveal_underneath", None)
+            elif isinstance(ann.get("layout_rect"), QRectF) and not ann["layout_rect"].isEmpty():
+                self._reflow_note_in_place(ann)
+            if not math.isinf(float(ann.get("expires_at", 0.0))):
+                ttl_s = _safe_float(ann.get("ttl_seconds"), self.DEFAULT_TTL_SECONDS)
+                ann["expires_at"] = max(float(ann["expires_at"]), ts + ttl_s)
+            updated += 1
+        if updated:
+            self.update()
+        return updated
+
+    def clear_live_reply_notes(self, *, reason: str = "new_query") -> int:
+        """Removes only ephemeral Skydive live reply notes, leaving manual/pinned notes intact."""
+        if not self._annotations:
+            return 0
+        kept = [a for a in self._annotations if not _is_live_reply_note(a)]
+        removed = len(self._annotations) - len(kept)
+        if not removed:
+            return 0
+        self._annotations = kept
+        if reason:
+            self._last_clear_reason = str(reason).strip()
+        if not self._annotations:
+            self._last_note_rect = QRectF()
+            self._last_note_display_text = ""
+            self._last_note_streaming = False
+            self._last_note_kind = "note"
+            bus = getattr(self.runtime, "event_bus", None)
+            if not self.has_active_floating_widgets and bus is not None and hasattr(bus, "publish"):
+                bus.publish(
+                    "agent.guidance",
+                    {
+                        "action": "clear",
+                        "reason": self._last_clear_reason or "new_query",
+                        "source": "guidance_overlay",
+                    },
+                )
+            if not self._has_any_visual_content():
+                self._timer.stop()
+                if self.isVisible():
+                    self.hide()
+                else:
+                    self.update()
+            else:
+                self.update()
+        else:
+            for index, note in enumerate(self._annotations, 1):
+                note["step_number"] = index
+            self.update()
+        return removed
+
+    def clear_screen_notes(
+        self,
+        target: str | int | None = None,
+        *,
+        reason: str = "cleared",
+    ) -> int:
+        """Removes matching note_id/step_number or all auto_note/direct_note notes."""
+        if not self._annotations:
+            return 0
+        if isinstance(target, int):
+            kept = [a for a in self._annotations if int(a.get("step_number", -1)) != target]
+        else:
+            t_str = str(target or "").strip()
+            t_low = t_str.lower()
+            if not t_str or t_low in ("all", "*", "default"):
+                kept = [
+                    a for a in self._annotations
+                    if not (a.get("kind") == "note" and (a.get("auto_note") or a.get("direct_note")))
+                ]
+                if len(kept) == len(self._annotations):
+                    kept = [a for a in self._annotations if a.get("kind") != "note"]
+            else:
+                kept = [a for a in self._annotations if str(a.get("note_id") or "") != t_str]
+        removed = len(self._annotations) - len(kept)
+        if not removed:
+            return 0
+        self._annotations = kept
+        if reason:
+            self._last_clear_reason = str(reason).strip()
+        if not self._annotations:
+            self._last_note_rect = QRectF()
+            self._last_note_display_text = ""
+            self._last_note_streaming = False
+            self._last_note_kind = "note"
+            if not self._has_any_visual_content():
+                self._timer.stop()
+                if self.isVisible():
+                    self.hide()
+                else:
+                    self.update()
+            else:
+                self.update()
+        else:
+            self.update()
+        return removed
+
     def clear_guidance(
         self,
         reason: str = "",
@@ -1697,6 +2282,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._last_note_display_text = ""
         self._last_note_streaming = False
         self._last_note_kind = "note"
+        self._last_note_surface = "pill"
         reason_clean = str(reason or "").strip()
         if reason_clean:
             self._last_clear_reason = reason_clean
@@ -2059,7 +2645,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
         font_size: int | float | None = None,
         title: str = "",
         stack_order: int | None = None,
+        surface: str | None = None,
+        anchor_side: str | None = None,
+        anchor_mode: str | None = None,
         use_preferred_zone: bool = False,
+        auto_place: bool = False,
         monitor_bounds: dict[str, Any] | None = None,
         dpi_scale: float | None = None,
         monitor_index: int | None = None,
@@ -2089,6 +2679,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self._last_panel_rects.pop(oldest_key, None)
 
         used_pref_zone = False
+        used_free_zone = False
         if x is not None or y is not None:
             fallback = (float(existing["x"]), float(existing["y"])) if existing is not None else (
                 (float(self._preferred_anchor_pos[0]), float(self._preferred_anchor_pos[1]))
@@ -2114,6 +2705,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         else:
             cx, cy = self._get_cursor_pos()
             px, py = float(cx), float(cy)
+            used_free_zone = bool(auto_place) or (cx, cy) == (640, 360)
 
         if parsed_mb is None and used_pref_zone and self._preferred_anchor_monitor_bounds is not None:
             parsed_mb = dict(self._preferred_anchor_monitor_bounds)
@@ -2169,6 +2761,16 @@ class ScreenGuidanceOverlayWidget(QWidget):
         else:
             eff_order = 0
 
+        eff_surface = str(surface or (existing.get("surface") if existing is not None else "auto")).strip().lower()
+        if eff_surface not in _VALID_NOTE_SURFACES:
+            eff_surface = "auto"
+        eff_side = str(anchor_side or (existing.get("anchor_side") if existing is not None else "")).strip().lower()
+        if eff_side not in _VALID_ANCHOR_SIDES:
+            eff_side = ""
+        eff_mode = str(anchor_mode or (existing.get("anchor_mode") if existing is not None else "")).strip().lower()
+        if eff_mode not in ("top_left", "center_x"):
+            eff_mode = "center_x" if eff_side == "center" else "top_left"
+
         if existing is None:
             self._panel_seq += 1
             seq = self._panel_seq
@@ -2185,16 +2787,56 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "text_color": resolved_fg,
             "font_size": eff_font_size,
             "title": clean_title,
+            "surface": eff_surface,
+            "anchor_side": eff_side,
+            "anchor_mode": eff_mode,
             "stack_order": eff_order,
             "seq": seq,
             "updated_at": ts,
             "monitor_bounds": dict(eff_mb) if isinstance(eff_mb, dict) else None,
             "dpi_scale": eff_scale,
             "resolved_theme": None,
+            "_region_flat": existing.get("_region_flat") if existing is not None else None,
         }
+
+        if used_free_zone:
+            viewport, work = self._overlay_work_area()
+            pw, ph, margin = self._measure_floating_panel_size(panel, view_w=work.width(), view_h=work.height())
+            available = work.adjusted(margin, margin, -margin, -margin)
+            if available.isEmpty():
+                available = work
+            occupied = [
+                r for r in (
+                    *[a.get("layout_rect") for a in self._annotations if isinstance(a.get("layout_rect"), QRectF)],
+                    *self._last_panel_rects.values(),
+                )
+                if isinstance(r, QRectF) and not r.isEmpty()
+            ]
+            obstacles = self._note_obstacles()
+            window = self._physical_rect_to_logical(self._anchor_rect) if self._anchor_rect else None
+            detail = recent_detail_map(self.runtime, parsed_mon_idx if parsed_mon_idx is not None else self._monitor_index, self._source_window_title)
+            chosen = choose_note_rect(
+                viewport,
+                available,
+                (min(pw, available.width()), min(ph, available.height())),
+                obstacles=obstacles,
+                occupied=occupied,
+                window=window,
+                detail=detail,
+                anchor_side=eff_side or None,
+            )
+            if chosen is not None:
+                scale = eff_scale if eff_scale is not None else self._get_dpr()
+                origin = eff_mb if isinstance(eff_mb, dict) else {}
+                panel["x"] = float(origin.get("left", self.x() * scale)) + chosen.left() * scale
+                panel["y"] = float(origin.get("top", self.y() * scale)) + chosen.top() * scale
+                panel["layout_rect"] = chosen
+                panel["_region_flat"] = is_region_flat(detail, chosen, viewport=viewport)
+
         self._resolve_note_theme(panel, refresh=True)
         self._named_panels[pid] = panel
         self._last_clear_reason = ""
+        self._invalidate_widget_layer_caches()
         self._ensure_overlay_visible_for_widgets(
             monitor_bounds=parsed_mb,
             dpi_scale=parsed_scale,
@@ -2214,22 +2856,35 @@ class ScreenGuidanceOverlayWidget(QWidget):
         font_size_delta: int | float | None = None,
         x: float | None = None,
         y: float | None = None,
+        move_to_cursor: bool = False,
         title: str | None = None,
+        surface: str | None = None,
+        anchor_side: str | None = None,
         stack_order: int | None = None,
         monitor_bounds: dict[str, Any] | None = None,
         dpi_scale: float | None = None,
         coord_space: str = "physical",
     ) -> dict[str, Any] | None:
-        """Restyles/moves an existing floating panel (or all active panels for 'default'/'all') without erasing text."""
-        if self._closed or not self._named_panels:
+        """Restyles/moves an existing floating panel (or all active panels & screen notes for 'default'/'all') without erasing text."""
+        if self._closed:
             return None
         pid = str(panel_id or "default").strip()[:48] or "default"
+        is_broadcast = pid.lower() in ("all", "*") or (pid == "default" and "default" not in self._named_panels)
+        if not self._named_panels and not self._annotations:
+            return None
         if pid in self._named_panels:
             targets = [self._named_panels[pid]]
-        elif pid.lower() in ("all", "*") or (pid == "default" and "default" not in self._named_panels):
+            note_targets: list[str | int | None] = []
+        elif is_broadcast:
             targets = list(self._named_panels.values())
+            note_targets = ["all"]
         else:
-            return None
+            targets = []
+            note_targets = [pid]
+
+        if move_to_cursor and x is None and y is None:
+            cx, cy = self._get_cursor_pos()
+            x, y = float(cx), float(cy)
 
         parsed_mb = _parse_monitor_bounds(monitor_bounds)
         parsed_scale = self._optional_dpi_scale(dpi_scale)
@@ -2239,6 +2894,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 raw_bg = str(bg_color).strip()
                 if raw_bg.lower() in _RESET_COLOR_TOKENS:
                     panel["bg_color"] = None
+                    panel["resolved_theme"] = None
                 else:
                     col_bg = _resolve_optional_color(raw_bg)
                     if col_bg is not None:
@@ -2247,6 +2903,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 raw_fg = str(text_color).strip()
                 if raw_fg.lower() in _RESET_COLOR_TOKENS:
                     panel["text_color"] = None
+                    panel["resolved_theme"] = None
                 else:
                     col_fg = _resolve_optional_color(raw_fg)
                     if col_fg is not None:
@@ -2270,6 +2927,15 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 panel["y"] = ny
             if title is not None:
                 panel["title"] = str(title).strip()[:60]
+            if surface is not None:
+                s_clean = str(surface).strip().lower()
+                if s_clean in _VALID_NOTE_SURFACES:
+                    panel["surface"] = s_clean
+            if anchor_side is not None:
+                side_clean = str(anchor_side).strip().lower()
+                if side_clean in _VALID_ANCHOR_SIDES:
+                    panel["anchor_side"] = side_clean
+                    panel["anchor_mode"] = "center_x" if side_clean == "center" else "top_left"
             if stack_order is not None:
                 try:
                     panel["stack_order"] = int(stack_order)
@@ -2283,22 +2949,47 @@ class ScreenGuidanceOverlayWidget(QWidget):
             snap["display_text"] = self.panel_display_text(panel)
             last_snap = snap
 
-        self._ensure_overlay_visible_for_widgets(
-            monitor_bounds=parsed_mb,
-            dpi_scale=parsed_scale,
-        )
+        notes_updated = 0
+        for nt in note_targets:
+            notes_updated += self.restyle_annotations(
+                nt,
+                bg_color=bg_color,
+                text_color=text_color,
+                font_size=font_size,
+                font_size_delta=font_size_delta,
+                surface=surface,
+                title=title,
+                x=x,
+                y=y,
+                anchor_side=anchor_side,
+                coord_space=coord_space,
+            )
+
+        if not targets and not notes_updated:
+            return None
+
+        if targets:
+            self._invalidate_widget_layer_caches()
+            self._ensure_overlay_visible_for_widgets(
+                monitor_bounds=parsed_mb,
+                dpi_scale=parsed_scale,
+            )
+        if last_snap is None and notes_updated:
+            return {"notes_updated": notes_updated, "target": pid}
         return last_snap
 
     def clear_floating_panels(self, panel_id: str | None = None) -> int:
-        """Removes one named floating panel or all panels, hiding overlay if nothing else is active."""
-        if panel_id is None or str(panel_id).strip().lower() in ("", "all", "*"):
+        """Removes one named floating panel (or matching note_id) or all panels + screen notes."""
+        pid_clean = "" if panel_id is None else str(panel_id).strip()[:48]
+        if not pid_clean or pid_clean.lower() in ("all", "*"):
             removed = len(self._named_panels)
             self._named_panels.clear()
             self._last_panel_rects.clear()
+            removed += self.clear_screen_notes("all", reason="panel_clear")
         else:
-            pid = str(panel_id).strip()[:48]
-            removed = 1 if self._named_panels.pop(pid, None) is not None else 0
-            self._last_panel_rects.pop(pid, None)
+            removed = 1 if self._named_panels.pop(pid_clean, None) is not None else 0
+            self._last_panel_rects.pop(pid_clean, None)
+            removed += self.clear_screen_notes(pid_clean, reason="panel_clear")
         self._invalidate_widget_layer_caches()
         if not self._has_any_visual_content():
             self._timer.stop()
@@ -3155,8 +3846,12 @@ class ScreenGuidanceOverlayWidget(QWidget):
                         text_color=item.get("text_color") if item.get("text_color") is not None else item.get("fg_color"),
                         font_size=item.get("font_size"),
                         title=str(item.get("title") or item.get("label") or ""),
+                        surface=item.get("surface"),
+                        anchor_side=item.get("anchor_side"),
+                        anchor_mode=item.get("anchor_mode"),
                         stack_order=item.get("stack_order") if item.get("stack_order") is not None else idx,
                         use_preferred_zone=bool(item.get("use_preferred_zone", ev.get("use_preferred_zone", False))),
+                        auto_place=bool(item.get("auto_place", ev.get("auto_place", False))),
                         monitor_bounds=item.get("monitor_bounds") or mb,
                         dpi_scale=item.get("dpi_scale") if item.get("dpi_scale") is not None else scale,
                         monitor_index=item.get("monitor_index") if item.get("monitor_index") is not None else mon_idx,
@@ -3174,31 +3869,40 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     text_color=ev.get("text_color") if ev.get("text_color") is not None else ev.get("fg_color"),
                     font_size=ev.get("font_size"),
                     title=str(ev.get("title") or ev.get("label") or ""),
+                    surface=ev.get("surface"),
+                    anchor_side=ev.get("anchor_side"),
+                    anchor_mode=ev.get("anchor_mode"),
                     stack_order=ev.get("stack_order"),
                     use_preferred_zone=bool(ev.get("use_preferred_zone", False)),
+                    auto_place=bool(ev.get("auto_place", False)),
                     monitor_bounds=mb,
                     dpi_scale=scale,
                     monitor_index=mon_idx,
                     coord_space=cspace,
                     now=eff_now,
                 )
-        elif action in ("panel_style", "restyle_panel", "style_panel"):
-            delta = ev.get("font_size_delta") if ev.get("font_size_delta") is not None else ev.get("size_delta")
-            if delta is None and isinstance(ev.get("size_action"), str):
-                sa = ev["size_action"].strip().lower()
-                if sa in ("larger", "bigger", "grande", "increase", "up"):
-                    delta = 3
-                elif sa in ("smaller", "pequeno", "pequeño", "decrease", "down"):
-                    delta = -2
+        elif action in (
+            "panel_style", "restyle_panel", "style_panel",
+            "panel_resize", "resize_panel",
+            "panel_move", "move_panel",
+        ):
+            delta = self._resolve_size_delta(
+                ev.get("font_size_delta") if ev.get("font_size_delta") is not None else ev.get("size_delta"),
+                ev.get("size_action"),
+            )
+            target_id = str(ev.get("target") or ev.get("panel_id") or ev.get("id") or "default")
             self.restyle_floating_panel(
-                str(ev.get("panel_id") or ev.get("id") or "default"),
+                target_id,
                 bg_color=ev.get("bg_color") if ev.get("bg_color") is not None else ev.get("background_color"),
                 text_color=ev.get("text_color") if ev.get("text_color") is not None else ev.get("fg_color"),
                 font_size=ev.get("font_size"),
                 font_size_delta=delta,
                 x=raw_x,
                 y=raw_y,
+                move_to_cursor=bool(ev.get("move_to_cursor", False)),
                 title=ev.get("title"),
+                surface=ev.get("surface"),
+                anchor_side=ev.get("anchor_side"),
                 stack_order=ev.get("stack_order"),
                 monitor_bounds=mb,
                 dpi_scale=scale,
@@ -3669,10 +4373,15 @@ class ScreenGuidanceOverlayWidget(QWidget):
             kept = [ann for ann in self._annotations if ts < ann["expires_at"]]
             if len(kept) != len(self._annotations):
                 expired_any = True
-            self._annotations = kept
-            if not self._annotations:
-                self.clear_guidance(reason="expired", notify_bus=True)
+            if not kept:
+                # Keep self._annotations non-empty until clear_guidance() runs so
+                # notify_bus=True sees had_marks=True and emits ttl_expired.
+                self.clear_guidance(
+                    reason="ttl_expired",
+                    notify_bus=not self.has_active_floating_widgets,
+                )
                 return True
+            self._annotations = kept
         if expired_any and not self._has_any_visual_content():
             self._timer.stop()
             if self.isVisible():
@@ -3763,14 +4472,51 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     continue
                 action = act_low or "show"
                 if action in ("clear", "hide", "stop"):
-                    self.clear_guidance(reason=str(ev.get("reason") or "cleared"))
-                elif action == "show":
+                    clear_id = ev.get("note_id") if ev.get("note_id") is not None else ev.get("id")
+                    if clear_id is not None and str(clear_id).strip():
+                        self.clear_screen_notes(str(clear_id).strip(), reason=str(ev.get("reason") or "cleared"))
+                    else:
+                        self.clear_guidance(reason=str(ev.get("reason") or "cleared"))
+                elif action in ("show", "upsert", "note_upsert", "note_update"):
                     raw_anns = ev.get("annotations")
                     if not isinstance(raw_anns, list):
-                        self.clear_guidance(reason="empty_annotations")
-                        continue
+                        if action in ("upsert", "note_upsert", "note_update") or ev.get("note_id") is not None:
+                            raw_anns = [
+                                {
+                                    "shape": "note",
+                                    "note_id": ev.get("note_id") or ev.get("id"),
+                                    "text": ev.get("text") if ev.get("text") is not None else "",
+                                    "streaming": bool(ev.get("streaming", False)),
+                                    "keep_visible": bool(ev.get("keep_visible", False)),
+                                    "surface": ev.get("surface"),
+                                    "anchor_side": ev.get("anchor_side"),
+                                    "bg_color": ev.get("bg_color") if ev.get("bg_color") is not None else ev.get("background_color"),
+                                    "text_color": ev.get("text_color") if ev.get("text_color") is not None else ev.get("fg_color"),
+                                    "font_size": ev.get("font_size"),
+                                    "title": ev.get("title"),
+                                    "prefer_bare": bool(ev.get("prefer_bare", False)),
+                                    "localization_source": ev.get("localization_source") or "",
+                                    "is_live_reply": bool(ev.get("is_live_reply", False)),
+                                }
+                            ]
+                        else:
+                            self.clear_guidance(reason="empty_annotations")
+                            continue
+                    enriched_anns: list[dict[str, Any]] = []
+                    for item in raw_anns:
+                        if not isinstance(item, dict):
+                            continue
+                        copied = dict(item)
+                        for shared_key in (
+                            "note_id", "streaming", "keep_visible", "localization_source",
+                            "is_live_reply", "surface", "anchor_side", "bg_color",
+                            "text_color", "font_size", "title", "prefer_bare",
+                        ):
+                            if copied.get(shared_key) is None and ev.get(shared_key) is not None:
+                                copied[shared_key] = ev[shared_key]
+                        enriched_anns.append(copied)
                     self.show_annotations(
-                        raw_anns,
+                        enriched_anns,
                         ttl_seconds=ev.get("ttl_seconds"),
                         goal=str(ev.get("goal") or ""),
                         source_window_title=str(ev.get("source_window_title") or ""),
@@ -3781,6 +4527,34 @@ class ScreenGuidanceOverlayWidget(QWidget):
                         monitor_bounds=ev.get("monitor_bounds"),
                         dpi_scale=ev.get("dpi_scale"),
                         timing_ms=ev.get("timing_ms"),
+                        localization_source=str(ev.get("localization_source") or ""),
+                        replace_live_replies=bool(ev.get("replace_live_replies", False)),
+                        is_live_reply=bool(ev.get("is_live_reply", False)),
+                        now=now,
+                    )
+                elif action in ("note_restyle", "restyle", "style", "note_style"):
+                    delta = self._resolve_size_delta(
+                        ev.get("font_size_delta") if ev.get("font_size_delta") is not None else ev.get("size_delta"),
+                        ev.get("size_action"),
+                    )
+                    target = ev.get("note_id") if ev.get("note_id") is not None else (
+                        ev.get("step_number") if ev.get("step_number") is not None else ev.get("id")
+                    )
+                    raw_x = ev.get("x") if ev.get("x") is not None else ev.get("px")
+                    raw_y = ev.get("y") if ev.get("y") is not None else ev.get("py")
+                    self.restyle_annotations(
+                        target,
+                        bg_color=ev.get("bg_color") if ev.get("bg_color") is not None else ev.get("background_color"),
+                        text_color=ev.get("text_color") if ev.get("text_color") is not None else ev.get("fg_color"),
+                        font_size=ev.get("font_size"),
+                        font_size_delta=delta,
+                        surface=ev.get("surface"),
+                        title=ev.get("title"),
+                        x=raw_x,
+                        y=raw_y,
+                        move_to_cursor=bool(ev.get("move_to_cursor", False)),
+                        anchor_side=ev.get("anchor_side"),
+                        coord_space=str(ev.get("coord_space") or "physical"),
                         now=now,
                     )
                 elif action == "move":
@@ -3788,14 +4562,35 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     raw_y = ev.get("y") if ev.get("y") is not None else ev.get("py")
                     if ev.get("step_number") is not None and raw_x is not None and raw_y is not None:
                         self.move_annotation(ev["step_number"], raw_x, raw_y, now=now)
+                    elif raw_x is not None or raw_y is not None or ev.get("move_to_cursor"):
+                        self.restyle_annotations(
+                            ev.get("note_id") or ev.get("id"),
+                            x=raw_x,
+                            y=raw_y,
+                            move_to_cursor=bool(ev.get("move_to_cursor", False)),
+                            now=now,
+                        )
                 elif action == "resize":
                     raw_w = ev.get("width") if ev.get("width") is not None else ev.get("w")
                     raw_h = ev.get("height") if ev.get("height") is not None else ev.get("h")
                     if ev.get("step_number") is not None and raw_w is not None and raw_h is not None:
                         self.resize_annotation(ev["step_number"], raw_w, raw_h, now=now)
+                    else:
+                        delta = self._resolve_size_delta(
+                            ev.get("font_size_delta") if ev.get("font_size_delta") is not None else ev.get("size_delta"),
+                            ev.get("size_action"),
+                        )
+                        self.restyle_annotations(
+                            ev.get("note_id") or ev.get("id"),
+                            font_size=ev.get("font_size"),
+                            font_size_delta=delta,
+                            now=now,
+                        )
                 elif action in ("delete", "remove"):
                     if ev.get("step_number") is not None:
                         self.delete_annotation(ev["step_number"])
+                    elif ev.get("note_id") is not None:
+                        self.clear_screen_notes(str(ev["note_id"]), reason="deleted")
         except queue.Empty:
             pass
         return changed
@@ -3842,6 +4637,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         if not self._closed:
             self._closed = True
+            if self.runtime is not None:
+                try:
+                    self.runtime._guidance_overlay_active = False
+                except Exception:
+                    pass
             self._annotations.clear()
             self._cursor_timer = None
             self._named_panels.clear()
@@ -3943,6 +4743,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     progress=prog,
                     multi_step=multi_step,
                     placed_walkthrough_pills=placed_walkthrough_pills,
+                    now=now,
                 )
 
         if self._walkthrough_steps:
@@ -4026,6 +4827,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         progress: float,
         multi_step: bool,
         placed_walkthrough_pills: list[QRectF] | None = None,
+        now: float | None = None,
     ) -> None:
         kind = ann["kind"]
         if (
@@ -4076,7 +4878,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
         seed = int(ann["step_number"]) * 73 + int(round(lx)) * 13 + int(round(ly)) * 29
 
         if kind == "note":
-            if ann.get("auto_note"):
+            is_plain_note = bool(ann.get("auto_note") or ann.get("direct_note"))
+            if is_plain_note:
                 multi_step = False
             note_rect = ann.get("layout_rect") or self._compute_contextual_note_rect(
                 ann,
@@ -4103,6 +4906,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 progress=progress,
                 pulse=pulse,
                 multi_step=multi_step,
+                now=now,
             )
             return
 
@@ -4477,6 +5281,170 @@ class ScreenGuidanceOverlayWidget(QWidget):
             return 0.0
         return float(max(0.0, inter.width()) * max(0.0, inter.height()))
 
+    @classmethod
+    def _layout_wrapped_lines(
+        cls,
+        font: QFont,
+        text: str,
+        max_w: float,
+    ) -> list[tuple[str, float, float]]:
+        """Returns exact ``[(line_text, line_width, line_height), ...]`` via QTextLayout."""
+        if not text:
+            return []
+        fm = QFontMetricsF(font)
+        line_h = max(14.0, float(fm.height()))
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        eff_max_w = max(24.0, float(max_w))
+        lines: list[tuple[str, float, float]] = []
+        for para in str(text).split("\n"):
+            if not para:
+                lines.append(("", 0.0, line_h))
+                continue
+            layout = QTextLayout(para, font)
+            layout.setTextOption(opt)
+            layout.beginLayout()
+            while True:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(eff_max_w)
+                start = line.textStart()
+                length = line.textLength()
+                seg = para[start : start + length].rstrip()
+                seg_w = max(float(line.naturalTextWidth()), float(fm.horizontalAdvance(seg))) if seg else 0.0
+                lines.append((seg, min(seg_w, eff_max_w + 4.0), max(line_h, float(line.height()))))
+            layout.endLayout()
+        return lines
+
+    @staticmethod
+    def _build_fused_per_line_path(
+        line_rects: list[QRectF],
+        *,
+        outer_r: float = 12.0,
+        inner_r: float = 9.0,
+    ) -> QPainterPath:
+        """Builds a single Skydive fused per-line hugging bubble path (flat left rail, stepped right edge)."""
+        path = QPainterPath()
+        valid = [r for r in line_rects if not r.isEmpty() and r.width() > 0.0 and r.height() > 0.0]
+        if not valid:
+            return path
+        if len(valid) == 1:
+            r = valid[0]
+            rad = r.height() * 0.5
+            path.addRoundedRect(r, rad, rad)
+            return path
+
+        # Build contiguous bands aligned to the flat left rail & merge near-equal right edges.
+        left = min(r.left() for r in valid)
+        bands: list[list[float]] = []  # [top, bottom, right]
+        for idx, r in enumerate(valid):
+            top = r.top() if idx == 0 else bands[-1][1]
+            bot = r.bottom() if idx == len(valid) - 1 else (r.bottom() + valid[idx + 1].top()) * 0.5
+            right = r.right()
+            if bands and abs(bands[-1][2] - right) < 5.0:
+                bands[-1][1] = bot
+                bands[-1][2] = max(bands[-1][2], right)
+            else:
+                bands.append([top, bot, right])
+
+        if len(bands) == 1:
+            top, bot, right = bands[0]
+            r = QRectF(left, top, right - left, bot - top)
+            rad = min(outer_r, r.height() * 0.48)
+            path.addRoundedRect(r, rad, rad)
+            return path
+
+        # Orthogonal clockwise vertices around the fused shape.
+        verts: list[tuple[float, float, float]] = []  # (x, y, corner_radius)
+        verts.append((left, bands[0][0], outer_r))
+        verts.append((bands[0][2], bands[0][0], outer_r))
+        for idx in range(len(bands) - 1):
+            cur_r = bands[idx][2]
+            nxt_r = bands[idx + 1][2]
+            seam_y = bands[idx][1]
+            if nxt_r > cur_r:
+                # Step outward: concave fillet at top-inside, convex outer at bottom-step
+                verts.append((cur_r, seam_y, inner_r))
+                verts.append((nxt_r, seam_y, outer_r))
+            else:
+                # Step inward: convex outer at top-step, concave fillet at bottom-inside
+                verts.append((cur_r, seam_y, outer_r))
+                verts.append((nxt_r, seam_y, inner_r))
+        verts.append((bands[-1][2], bands[-1][1], outer_r))
+        verts.append((left, bands[-1][1], outer_r))
+
+        n = len(verts)
+        started = False
+        for i in range(n):
+            px, py = verts[(i - 1) % n][0], verts[(i - 1) % n][1]
+            vx, vy, req_r = verts[i]
+            nx, ny = verts[(i + 1) % n][0], verts[(i + 1) % n][1]
+            in_dx, in_dy = vx - px, vy - py
+            out_dx, out_dy = nx - vx, ny - vy
+            in_len = math.hypot(in_dx, in_dy)
+            out_len = math.hypot(out_dx, out_dy)
+            if in_len < 1e-3 or out_len < 1e-3:
+                continue
+            r_eff = min(float(req_r), in_len * 0.48, out_len * 0.48)
+            sx = vx - (in_dx / in_len) * r_eff
+            sy = vy - (in_dy / in_len) * r_eff
+            ex = vx + (out_dx / out_len) * r_eff
+            ey = vy + (out_dy / out_len) * r_eff
+            if not started:
+                path.moveTo(sx, sy)
+                started = True
+            else:
+                path.lineTo(sx, sy)
+            path.quadTo(vx, vy, ex, ey)
+        path.closeSubpath()
+        return path
+
+    @staticmethod
+    def _resolve_note_surface_mode(
+        obj: dict[str, Any],
+        line_count: int,
+        *,
+        has_header: bool = False,
+    ) -> str:
+        """Selects ``bare`` / ``pill`` / ``bubbles`` with automatic busy-region fallback to opaque pill/bubbles."""
+        requested = str(obj.get("surface") or "auto").strip().lower()
+        if requested not in _VALID_NOTE_SURFACES:
+            requested = "auto"
+        region_flat = obj.get("_region_flat")
+        has_custom_bg = _resolve_optional_color(obj.get("bg_color")) is not None
+        is_multi = line_count > 1 or has_header
+
+        if requested == "bare":
+            if region_flat is True and not has_custom_bg:
+                return "bare"
+            # Automatic fallback to opaque surface when underlying edge energy is busy/unknown.
+            return "bubbles" if is_multi else "pill"
+        if requested == "bubbles":
+            return "bubbles" if is_multi else "pill"
+        if requested == "pill":
+            return "bubbles" if is_multi else "pill"
+        # "auto": clean flat margin bare text only when caller opted in; else crisp Skydive pill / fused bubbles.
+        if obj.get("prefer_bare") and region_flat is True and not has_custom_bg:
+            return "bare"
+        return "bubbles" if is_multi else "pill"
+
+    @staticmethod
+    def _draw_streaming_ring(p: QPainter, center: QPointF, color: QColor, *, radius: float = 6.5) -> None:
+        p.save()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(color, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawEllipse(center, radius, radius)
+        p.restore()
+
+    @staticmethod
+    def _draw_streaming_dot(p: QPainter, center: QPointF, color: QColor, *, radius: float = 4.6) -> None:
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(center, radius, radius)
+        p.restore()
+
     def _measure_note_size(
         self,
         ann: dict[str, Any],
@@ -4485,11 +5453,20 @@ class ScreenGuidanceOverlayWidget(QWidget):
         view_h: float,
         multi_step: bool = False,
     ) -> tuple[float, float, float]:
-        """Returns cached (note_w, note_h, margin) for a contextual Skydive note pill."""
-        display_text = self.note_display_text(ann)
-        raw_body = str(ann.get("text") or ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
+        """Returns cached (note_w, note_h, margin) for a contextual Skydive note pill/bubbles/bare note."""
+        raw_body = self._note_raw_body(ann)
+        streaming = bool(ann.get("streaming", False))
+        if streaming and not raw_body:
+            margin = min(self.NOTE_GAP_PX, view_w * 0.1, view_h * 0.1)
+            return 28.0, 28.0, margin
+
+        is_plain_note = bool(ann.get("auto_note") or ann.get("direct_note"))
+        if is_plain_note:
+            multi_step = False
         label_text = str(ann.get("label") or "").strip()[:80]
-        show_subtitle = bool(not ann.get("auto_note") and label_text and raw_body and label_text.lower() != raw_body.lower())
+        title_text = str(ann.get("title") or "").strip()[:60]
+        show_subtitle = bool(not is_plain_note and label_text and raw_body and label_text.lower() != raw_body.lower())
+        show_title = bool(title_text and title_text.lower() != raw_body.lower())
         show_eyebrow = bool(multi_step or show_subtitle)
         eye_text = (
             (f"{int(ann.get('step_number', 1))}. {label_text}" if show_subtitle else f"Paso {int(ann.get('step_number', 1))}")
@@ -4497,35 +5474,46 @@ class ScreenGuidanceOverlayWidget(QWidget):
             else (label_text if show_subtitle else "")
         )
 
+        explicit_fs = ann.get("font_size")
+        eff_fs = self._clamp_panel_font_size(explicit_fs, 13 if ann.get("auto_note") else 11) if explicit_fs is not None else (13 if ann.get("auto_note") else 11)
+        pad_x = max(16.0, float(eff_fs) * 0.72)
+        pad_y = max(8.0, float(eff_fs) * 0.42)
         margin = min(self.NOTE_GAP_PX, view_w * 0.1, view_h * 0.1)
-        max_w = min(460.0, max(140.0, view_w - 2.0 * margin))
-        max_h = min(220.0, max(44.0, view_h - 2.0 * margin))
-        pad_x = 16.0
+        base_max_w = 460.0 if eff_fs <= 18 else max(460.0, float(eff_fs) * 20.0)
+        max_w = min(base_max_w, max(140.0, view_w - 2.0 * margin - 18.0))
+        base_max_h = 240.0 if eff_fs <= 18 else max(240.0, float(eff_fs) * 6.0)
+        max_h = min(base_max_h, max(44.0, view_h - 2.0 * margin))
         inner_max_w = max(84.0, max_w - pad_x * 2.0)
 
-        annotation = bool(ann.get("auto_note"))
-        m_key = (display_text, eye_text, int(round(inner_max_w)), annotation)
+        m_key = (raw_body, eye_text + "|" + title_text, int(round(inner_max_w)), bool(ann.get("auto_note")), eff_fs)
         cached = self._NOTE_METRICS_CACHE.get(m_key)
         if cached is not None:
             body_w, body_h, eye_w = cached
         else:
-            body_font, eye_font = self._note_fonts(annotation=annotation)
-            body_br = QFontMetricsF(body_font).boundingRect(
-                QRectF(0.0, 0.0, inner_max_w, max_h),
-                int(Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere),
-                display_text,
-            )
-            body_w = float(body_br.width())
-            body_h = float(body_br.height())
-            eye_w = (float(QFontMetricsF(eye_font).horizontalAdvance(eye_text)) + 14.0) if eye_text else 0.0
+            if explicit_fs is not None:
+                body_font = self._cached_font("Segoe UI", eff_fs, QFont.Weight.DemiBold if ann.get("auto_note") else QFont.Weight.Medium)
+            else:
+                body_font, _ = self._note_fonts(annotation=bool(ann.get("auto_note")))
+            _b, eye_font = self._note_fonts(annotation=bool(ann.get("auto_note")))
+            lines = self._layout_wrapped_lines(body_font, raw_body, inner_max_w)
+            body_w = max((lw for _t, lw, _lh in lines), default=40.0)
+            body_h = sum(lh for _t, _lw, lh in lines) if lines else float(QFontMetricsF(body_font).height())
+            header_w = 0.0
+            if eye_text:
+                header_w = max(header_w, float(QFontMetricsF(eye_font).horizontalAdvance(eye_text)) + 14.0)
+            if show_title:
+                title_font = self._cached_font("Segoe UI", max(9, min(20, eff_fs)), QFont.Weight.DemiBold)
+                header_w = max(header_w, float(QFontMetricsF(title_font).horizontalAdvance(title_text)))
+            eye_w = header_w
             if len(self._NOTE_METRICS_CACHE) >= self._NOTE_METRICS_CACHE_MAX:
                 self._NOTE_METRICS_CACHE.clear()
             self._NOTE_METRICS_CACHE[m_key] = (body_w, body_h, eye_w)
 
         content_w = max(body_w, eye_w)
-        note_w = _clamp(content_w + pad_x * 2.0 + 6.0, min(140.0, max_w), max_w)
-        eyebrow_extra = 18.0 if show_eyebrow else 0.0
-        note_h = _clamp(12.0 + eyebrow_extra + body_h + 12.0, min(44.0, max_h), max_h)
+        # Reserve tiny inline dot clearance on multi-line cards only when needed, without wrapping body text.
+        note_w = _clamp(content_w + pad_x * 2.0 + 4.0, min(64.0, max_w), max_w)
+        header_extra = (18.0 if show_eyebrow else 0.0) + ((max(16.0, eff_fs * 1.15) + 4.0) if show_title else 0.0)
+        note_h = _clamp(pad_y * 2.0 + header_extra + body_h, min(36.0, max_h), max_h)
         return note_w, note_h, margin
 
     def _compute_contextual_note_rect(
@@ -4661,6 +5649,183 @@ class ScreenGuidanceOverlayWidget(QWidget):
             view_h=view_h,
         )
 
+    def _paint_skydive_text_surface(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        *,
+        obj: dict[str, Any],
+        raw_body: str,
+        body_font: QFont,
+        eff_fs: int,
+        title_text: str,
+        eyebrow_text: str,
+        eye_color: QColor,
+        dot_accent: QColor,
+        streaming: bool,
+        backdrop_theme: str,
+        is_panel: bool = False,
+    ) -> str:
+        """Shared Skydive borderless renderer: stadium pill, fused per-line bubbles, bare text, hollow ○ & ● dot."""
+        is_dark_backdrop = backdrop_theme == "dark"  # True => light desktop behind note
+        custom_bg = _resolve_optional_color(obj.get("bg_color"))
+        custom_fg = _resolve_optional_color(obj.get("text_color"))
+
+        # Pre-stream hollow ring ○ (no placeholder text box)
+        if streaming and not raw_body:
+            ring_col = custom_fg if custom_fg is not None else (QColor("#0A0A0C") if is_dark_backdrop else QColor("#FFFFFF"))
+            ring_r = _clamp(float(eff_fs) * 0.42, 5.5, 9.0)
+            self._draw_streaming_ring(p, QPointF(rect.left() + ring_r + 2.0, rect.center().y()), ring_col, radius=ring_r)
+            return "ring"
+
+        pad_x = max(16.0, float(eff_fs) * 0.72)
+        pad_y = max(8.0, float(eff_fs) * 0.42)
+        inner_max_w = max(48.0, rect.width() - pad_x * 2.0)
+        lines = self._layout_wrapped_lines(body_font, raw_body, inner_max_w)
+        if not lines:
+            lines = [(raw_body, inner_max_w, float(QFontMetricsF(body_font).height()))]
+
+        has_title = bool(title_text and title_text.lower() != raw_body.lower())
+        has_eyebrow = bool(eyebrow_text)
+        surface_mode = self._resolve_note_surface_mode(obj, len(lines), has_header=(has_title or has_eyebrow))
+
+        if custom_bg is not None:
+            bg_col = QColor(custom_bg.red(), custom_bg.green(), custom_bg.blue(), 252)
+            dark_surface = _color_luminance(custom_bg) < 145.0
+        elif surface_mode == "bare":
+            bg_col = QColor(0, 0, 0, 0)
+            dark_surface = not is_dark_backdrop  # dark desktop -> light ink
+        elif is_dark_backdrop:
+            # Light screen -> pure near-black #0A0A0C pill with white ink
+            bg_col = QColor(10, 10, 12, 252)
+            dark_surface = True
+        else:
+            # Dark screen -> pure white #FFFFFF pill with dark ink
+            bg_col = QColor(255, 255, 255, 252)
+            dark_surface = False
+
+        if custom_fg is not None:
+            fg_col = custom_fg
+        elif surface_mode == "bare":
+            fg_col = QColor("#0A0A0C") if is_dark_backdrop else QColor("#FFFFFF")
+        else:
+            fg_col = QColor("#FFFFFF") if dark_surface else QColor("#0F172A")
+
+        title_col = (
+            custom_fg
+            if (custom_fg is not None and custom_bg is not None)
+            else QColor(_CYAN_HEADER_COLOR)
+        )
+
+        # Build visual line rects (flat left rail, right edge hugging each line's advance width)
+        text_x = rect.left() + pad_x
+        cur_y = rect.top() + pad_y
+        eye_font = self._cached_font("Segoe UI", 8, QFont.Weight.DemiBold)
+        title_font = self._cached_font("Segoe UI", max(9, min(20, eff_fs)), QFont.Weight.DemiBold)
+        title_h = max(16.0, float(QFontMetricsF(title_font).height())) if has_title else 0.0
+
+        line_entries: list[tuple[str, float, float, QRectF]] = []
+        if has_eyebrow:
+            ew = min(inner_max_w, float(QFontMetricsF(eye_font).horizontalAdvance(eyebrow_text)) + 14.0)
+            line_entries.append(("__eyebrow__", ew, 15.0, QRectF(rect.left(), cur_y - 2.0, min(rect.width(), ew + pad_x * 2.0), 18.0)))
+            cur_y += 18.0
+        if has_title:
+            tw = min(inner_max_w, float(QFontMetricsF(title_font).horizontalAdvance(title_text)))
+            line_entries.append(("__title__", tw, title_h, QRectF(rect.left(), cur_y - 2.0, min(rect.width(), tw + pad_x * 2.0), title_h + 4.0)))
+            cur_y += title_h + 3.0
+
+        total_body_h = sum(lh for _t, _lw, lh in lines)
+        if not has_eyebrow and not has_title and len(lines) == 1:
+            # Vertically center single line inside stadium capsule
+            ly = rect.top() + (rect.height() - lines[0][2]) * 0.5
+            seg, lw, lh = lines[0]
+            line_entries.append((seg, lw, lh, QRectF(rect.left(), rect.top(), rect.width(), rect.height())))
+            single_text_y = ly
+        else:
+            single_text_y = cur_y
+            extra_pad = max(0.0, (rect.bottom() - pad_y - (cur_y + total_body_h)) * 0.5)
+            cur_y += extra_pad
+            for idx, (seg, lw, lh) in enumerate(lines):
+                band_top = rect.top() if (idx == 0 and not has_eyebrow and not has_title) else (cur_y - pad_y * 0.35)
+                band_bot = rect.bottom() if idx == len(lines) - 1 else (cur_y + lh + pad_y * 0.35)
+                band_w = _clamp(lw + pad_x * 2.0 + 4.0, min(42.0, rect.width()), rect.width())
+                line_entries.append((seg, lw, lh, QRectF(rect.left(), band_top, band_w, max(16.0, band_bot - band_top))))
+                cur_y += lh
+
+        # Draw borderless surface (zero border, minimal/no shadow!)
+        if surface_mode == "pill":
+            rad = rect.height() * 0.5
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg_col)
+            p.drawRoundedRect(rect, rad, rad)
+        elif surface_mode == "bubbles":
+            bands = [entry[3] for entry in line_entries]
+            outer_r = min(16.0, max(10.0, float(eff_fs) * 0.72))
+            inner_r = min(10.0, outer_r * 0.68)
+            bubble_path = self._build_fused_per_line_path(bands, outer_r=outer_r, inner_r=inner_r)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg_col)
+            p.drawPath(bubble_path)
+        # else "bare": zero background fill, zero border, zero shadow!
+
+        # Draw text lines
+        body_y_cursor = single_text_y
+        last_body_right = text_x
+        last_body_cy = rect.center().y()
+        body_line_idx = 0
+        for tag, lw, lh, band_r in line_entries:
+            if tag == "__eyebrow__":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(dot_accent.red(), dot_accent.green(), dot_accent.blue(), 245))
+                p.drawEllipse(QPointF(text_x + 3.0, band_r.center().y()), 2.8, 2.8)
+                p.setFont(eye_font)
+                p.setPen(eye_color)
+                p.drawText(
+                    QRectF(text_x + 10.0, band_r.top(), max(32.0, inner_max_w - 10.0), band_r.height()),
+                    _ALIGN_LEFT_VCENTER,
+                    QFontMetricsF(eye_font).elidedText(eyebrow_text, Qt.TextElideMode.ElideRight, max(32.0, inner_max_w - 10.0)),
+                )
+            elif tag == "__title__":
+                p.setFont(title_font)
+                p.setPen(title_col)
+                p.drawText(
+                    QRectF(text_x, band_r.top(), max(32.0, inner_max_w), band_r.height()),
+                    _ALIGN_LEFT_VCENTER,
+                    QFontMetricsF(title_font).elidedText(title_text, Qt.TextElideMode.ElideRight, max(32.0, inner_max_w)),
+                )
+                body_y_cursor = band_r.bottom() + 1.0
+            else:
+                draw_y = single_text_y if (len(lines) == 1 and not has_eyebrow and not has_title) else (
+                    band_r.top() + (band_r.height() - lh) * 0.5
+                )
+                p.setFont(body_font)
+                p.setPen(fg_col)
+                p.drawText(QRectF(text_x, draw_y, max(24.0, inner_max_w + 4.0), lh + 2.0), _ALIGN_LEFT_VCENTER, tag)
+                last_body_right = min(rect.right() - 6.0, text_x + lw)
+                last_body_cy = draw_y + lh * 0.5
+                body_y_cursor = draw_y + lh
+                body_line_idx += 1
+
+        _ = (body_y_cursor, is_panel)
+        if streaming:
+            dot_r = _clamp(float(eff_fs) * 0.27, 3.8, 7.2)
+            if len(lines) == 1 and not has_eyebrow and not has_title:
+                # Single-line stadium pill OR bare text -> dot sits cleanly OUTSIDE the right edge!
+                if custom_fg is not None:
+                    dot_col = custom_fg
+                else:
+                    # Contrast with the actual desktop pixels behind the external dot.
+                    dot_col = QColor("#0A0A0C") if is_dark_backdrop else QColor("#FFFFFF")
+                dot_cx = rect.right() + dot_r + 7.0
+                self._draw_streaming_dot(p, QPointF(dot_cx, rect.center().y()), dot_col, radius=dot_r)
+            else:
+                # Multi-line card / fused bubbles -> dot inline at end of final line (zero wrap jitter!).
+                dot_col = fg_col
+                dot_cx = min(rect.right() - dot_r - 4.0, last_body_right + dot_r + 4.0)
+                self._draw_streaming_dot(p, QPointF(dot_cx, last_body_cy), dot_col, radius=dot_r)
+
+        return surface_mode
+
     def _draw_whiteboard_note(
         self,
         p: QPainter,
@@ -4671,75 +5836,69 @@ class ScreenGuidanceOverlayWidget(QWidget):
         progress: float,
         pulse: float,
         multi_step: bool,
+        now: float | None = None,
     ) -> None:
-        """Draws an ultra-clean Skydive adaptive-contrast floating pill (#0A0A0C dark vs #FFFFFF white)."""
+        """Draws a crisp Skydive borderless stadium pill, fused per-line bubbles, or bare text note."""
         _ = pulse
         theme = self._resolve_note_theme(ann, refresh=False)
-        is_dark = theme == "dark"
-        rad = min(18.0, rect.height() * 0.42)
-        opacity = _clamp(progress / 0.65, 0.30, 1.0)
+        is_dark_backdrop = theme == "dark"
+        fade_scale = 1.0
+        exp_at = float(ann.get("expires_at", math.inf))
+        if math.isfinite(exp_at) and not bool(ann.get("streaming", False)):
+            if now is not None:
+                remaining = exp_at - _safe_float(now, exp_at)
+                if remaining < 0.6:
+                    fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
+            elif not bool(ann.get("_synthetic_clock", False)):
+                remaining = exp_at - time.monotonic()
+                if remaining < 0.6:
+                    fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
+        opacity = _clamp(progress / 0.65, 0.30, 1.0) * fade_scale
+        is_plain_note = bool(ann.get("auto_note") or ann.get("direct_note"))
+        if is_plain_note:
+            multi_step = False
+        raw_body = self._note_raw_body(ann)
+        label_text = str(ann.get("label") or "").strip()[:80]
+        title_text = str(ann.get("title") or "").strip()[:60]
+        show_subtitle = bool(not is_plain_note and label_text and raw_body and label_text.lower() != raw_body.lower())
+        show_eyebrow = bool(multi_step or show_subtitle)
+        eyebrow = (
+            (f"{int(ann['step_number'])}. {label_text}" if show_subtitle else f"Paso {int(ann['step_number'])}")
+            if multi_step
+            else (label_text if show_subtitle else "")
+        ) if show_eyebrow else ""
+        explicit_fs = ann.get("font_size")
+        eff_fs = (
+            self._clamp_panel_font_size(explicit_fs, 13 if ann.get("auto_note") else 11)
+            if explicit_fs is not None
+            else (13 if ann.get("auto_note") else 11)
+        )
+        if explicit_fs is not None:
+            body_font = self._cached_font("Segoe UI", eff_fs, QFont.Weight.DemiBold if ann.get("auto_note") else QFont.Weight.Medium)
+        else:
+            body_font, _ = self._note_fonts(annotation=bool(ann.get("auto_note")))
+        eye_col = QColor("#cbd5e1") if is_dark_backdrop else QColor("#475569")
 
         p.save()
         p.setOpacity(opacity)
-
-        # Soft floating shadow
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 52 if is_dark else 28))
-        p.drawRoundedRect(rect.adjusted(-1.0, 2.0, 1.0, 4.5), rad, rad)
-
-        # Adaptive high-contrast surface: solid near-black (#0A0A0C) on bright screens,
-        # solid pure white (#FFFFFF) on dark screens.
-        if is_dark:
-            p.setBrush(QColor(10, 10, 12, 250))
-            p.setPen(Qt.PenStyle.NoPen)
-            eye_col = QColor("#cbd5e1")
-            text_col = QColor("#FFFFFF")
-        else:
-            p.setBrush(QColor(255, 255, 255, 252))
-            p.setPen(QPen(QColor(15, 23, 42, 26), 0.9))
-            eye_col = QColor("#475569")
-            text_col = QColor("#0F172A")
-        p.drawRoundedRect(rect, rad, rad)
-
-        raw_body = str(ann.get("text") or ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
-        display_text = self.note_display_text(ann)
-        label_text = str(ann.get("label") or "").strip()[:80]
-        show_subtitle = bool(not ann.get("auto_note") and label_text and raw_body and label_text.lower() != raw_body.lower())
-        show_eyebrow = bool(multi_step or show_subtitle)
-        body_font, eye_font = self._note_fonts(annotation=bool(ann.get("auto_note")))
-
-        text_x = rect.left() + 16.0
-        text_w = max(60.0, rect.width() - 32.0)
-
-        if show_eyebrow:
-            eye_y = rect.top() + 9.0
-            eyebrow = (
-                (f"{int(ann['step_number'])}. {label_text}" if show_subtitle else f"Paso {int(ann['step_number'])}")
-                if multi_step
-                else label_text
-            )
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(color.red(), color.green(), color.blue(), 245))
-            p.drawEllipse(QPointF(text_x + 3.0, eye_y + 6.5), 2.8, 2.8)
-            p.setFont(eye_font)
-            p.setPen(eye_col)
-            p.drawText(
-                QRectF(text_x + 10.0, eye_y, max(40.0, text_w - 10.0), 14.0),
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                QFontMetricsF(eye_font).elidedText(eyebrow, Qt.TextElideMode.ElideRight, max(40.0, text_w - 10.0)),
-            )
-            body_y = eye_y + 17.0
-            body_h = max(18.0, rect.bottom() - body_y - 10.0)
-            align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap)
-        else:
-            body_y = rect.top() + 9.0
-            body_h = max(18.0, rect.height() - 18.0)
-            align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
-
-        p.setFont(body_font)
-        p.setPen(text_col)
-        p.drawText(QRectF(text_x, body_y, text_w, body_h), align | int(Qt.TextFlag.TextWrapAnywhere), display_text)
+        rendered_mode = self._paint_skydive_text_surface(
+            p,
+            rect,
+            obj=ann,
+            raw_body=raw_body,
+            body_font=body_font,
+            eff_fs=eff_fs,
+            title_text=title_text,
+            eyebrow_text=eyebrow,
+            eye_color=eye_col,
+            dot_accent=color,
+            streaming=bool(ann.get("streaming", False)),
+            backdrop_theme=theme,
+            is_panel=False,
+        )
         p.restore()
+        ann["rendered_surface"] = rendered_mode
+        self._last_note_surface = rendered_mode
 
     @classmethod
     def _pill_fonts(cls) -> tuple[QFont, QFont]:
@@ -5575,7 +6734,17 @@ class ScreenGuidanceOverlayWidget(QWidget):
         )
 
         def _paint_timer_surface(sp: QPainter) -> None:
-            if bright_screen:
+            force_pill = bool(t.get("force_pill")) or (str(t.get("surface") or "").lower() == "pill") or (t.get("_region_flat") is False)
+            if force_pill:
+                pill_bg = QColor(10, 10, 12, 250) if bright_screen else QColor(255, 255, 255, 252)
+                text_col = QColor("#FFFFFF") if bright_screen else QColor("#0A0A0C")
+                label_col = QColor("#cbd5e1") if bright_screen else QColor("#475569")
+                sp.setPen(Qt.PenStyle.NoPen)
+                sp.setBrush(pill_bg)
+                sp.drawRoundedRect(QRectF(0.0, 0.0, box_w, box_h), box_h * 0.5, box_h * 0.5)
+                shadow_col = None
+                shadow_dy = 0.0
+            elif bright_screen:
                 text_col = QColor("#0A0A0C")
                 label_col = QColor("#334155")
                 shadow_col = QColor(255, 255, 255, 185)
@@ -5592,16 +6761,18 @@ class ScreenGuidanceOverlayWidget(QWidget):
             if label:
                 lbl_r = QRectF(text_x, pad_y, text_w, 12.0)
                 sp.setFont(label_font)
-                sp.setPen(shadow_col)
-                sp.drawText(lbl_r.translated(0.0, shadow_dy), _ALIGN_CENTER, label)
+                if shadow_col is not None:
+                    sp.setPen(shadow_col)
+                    sp.drawText(lbl_r.translated(0.0, shadow_dy), _ALIGN_CENTER, label)
                 sp.setPen(label_col)
                 sp.drawText(lbl_r, _ALIGN_CENTER, label)
                 time_r = QRectF(text_x, pad_y + 12.0, text_w, max(18.0, box_h - pad_y * 2.0 - 12.0))
             else:
                 time_r = QRectF(text_x, pad_y, text_w, max(18.0, box_h - pad_y * 2.0))
             sp.setFont(time_font)
-            sp.setPen(shadow_col)
-            sp.drawText(time_r.translated(0.0, shadow_dy), _ALIGN_CENTER, formatted)
+            if shadow_col is not None:
+                sp.setPen(shadow_col)
+                sp.drawText(time_r.translated(0.0, shadow_dy), _ALIGN_CENTER, formatted)
             sp.setPen(text_col)
             sp.drawText(time_r, _ALIGN_CENTER, formatted)
 
@@ -5624,37 +6795,40 @@ class ScreenGuidanceOverlayWidget(QWidget):
         view_w: float,
         view_h: float,
     ) -> tuple[float, float, float]:
-        """Returns cached (panel_w, panel_h, margin) for a customizable floating panel."""
-        display_text = self.panel_display_text(panel)
+        """Returns cached (panel_w, panel_h, margin) for a customizable Skydive floating panel."""
+        raw_body = self._panel_raw_body(panel)
+        streaming = bool(panel.get("streaming", False))
         title = str(panel.get("title") or "").strip()[:60]
         font_size = self._clamp_panel_font_size(panel.get("font_size"), _PANEL_DEFAULT_FONT_SIZE)
+        if streaming and not raw_body and not title:
+            margin = min(self.NOTE_GAP_PX, view_w * 0.1, view_h * 0.1)
+            return 28.0, 28.0, margin
 
+        pad_x = max(16.0, float(font_size) * 0.72)
+        pad_y = max(8.0, float(font_size) * 0.42)
         margin = min(self.NOTE_GAP_PX, view_w * 0.1, view_h * 0.1)
-        max_w = min(520.0, max(150.0, view_w - 2.0 * margin))
-        max_h = min(280.0, max(44.0, view_h - 2.0 * margin))
-        pad_x = 16.0
+        base_max_w = 520.0 if font_size <= 18 else max(520.0, float(font_size) * 20.0)
+        max_w = min(base_max_w, max(150.0, view_w - 2.0 * margin - 18.0))
+        base_max_h = 340.0 if font_size <= 18 else max(340.0, float(font_size) * 7.0)
+        max_h = min(base_max_h, max(44.0, view_h - 2.0 * margin))
         inner_max_w = max(84.0, max_w - pad_x * 2.0)
 
-        m_key = (display_text, title, font_size, int(round(inner_max_w)))
+        m_key = (raw_body, title, font_size, int(round(inner_max_w)))
         cached = self._PANEL_METRICS_CACHE.get(m_key)
         if cached is not None:
             body_w, body_h, title_w = cached
         else:
             body_font = self._cached_font("Segoe UI", font_size, QFont.Weight.Medium)
-            if display_text:
-                br = QFontMetricsF(body_font).boundingRect(
-                    QRectF(0.0, 0.0, inner_max_w, max_h),
-                    int(Qt.TextFlag.TextWordWrap),
-                    display_text,
-                )
-                body_w = float(br.width())
-                body_h = float(br.height())
+            if raw_body:
+                lines = self._layout_wrapped_lines(body_font, raw_body, inner_max_w)
+                body_w = max((lw for _t, lw, _lh in lines), default=48.0)
+                body_h = sum(lh for _t, _lw, lh in lines) if lines else float(QFontMetricsF(body_font).height())
             else:
-                body_w = 60.0
+                body_w = 48.0
                 body_h = float(QFontMetricsF(body_font).height())
             if title:
-                title_font = self._cached_font("Segoe UI", max(8, min(11, font_size - 2)), QFont.Weight.DemiBold)
-                title_w = float(QFontMetricsF(title_font).horizontalAdvance(title)) + 8.0
+                title_font = self._cached_font("Segoe UI", max(9, min(20, font_size)), QFont.Weight.DemiBold)
+                title_w = float(QFontMetricsF(title_font).horizontalAdvance(title)) + 6.0
             else:
                 title_w = 0.0
             if len(self._PANEL_METRICS_CACHE) >= self._PANEL_METRICS_CACHE_MAX:
@@ -5662,9 +6836,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self._PANEL_METRICS_CACHE[m_key] = (body_w, body_h, title_w)
 
         content_w = max(body_w, title_w)
-        panel_w = _clamp(content_w + pad_x * 2.0 + 8.0, min(140.0, max_w), max_w)
-        title_extra = 18.0 if title else 0.0
-        panel_h = _clamp(12.0 + title_extra + body_h + 12.0, min(42.0, max_h), max_h)
+        panel_w = _clamp(content_w + pad_x * 2.0 + 4.0, min(90.0, max_w), max_w)
+        title_extra = (max(16.0, float(font_size) * 1.15) + 4.0) if title else 0.0
+        panel_h = _clamp(pad_y * 2.0 + title_extra + body_h, min(38.0, max_h), max_h)
         return panel_w, panel_h, margin
 
     def _compute_floating_panel_rects(
@@ -5675,7 +6849,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         view_h: float,
         dpr: float | None,
     ) -> dict[str, QRectF]:
-        """Computes clamped, non-overlapping stacked rects for all active floating panels."""
+        """Top-left anchor locked stacked rects: EN expands down and pushes ZH down on same left rail."""
         ordered = sorted(panels, key=lambda item: (int(item.get("stack_order", 0)), int(item.get("seq", 0))))
         if not ordered:
             return {}
@@ -5727,12 +6901,17 @@ class ScreenGuidanceOverlayWidget(QWidget):
             if n > 1 and sum_h + eff_gap * (n - 1) > avail_h:
                 eff_gap = max(2.0, (avail_h - sum_h) / float(n - 1)) if avail_h > sum_h else 2.0
             total_h = sum_h + eff_gap * max(0, n - 1)
+            base_lx = grp[0][1]
             base_ly = grp[0][2]
-            first_h = grp[0][4]
-            cur_top = _clamp(base_ly - first_h * 0.5, safe_top, max(safe_top, safe_bottom - total_h))
+            group_left = _clamp(base_lx, safe_left, max(safe_left, safe_right - grp[0][3]))
+            cur_top = _clamp(base_ly, safe_top, max(safe_top, safe_bottom - total_h))
 
             for panel, lx, _ly, pw, ph in grp:
-                left = _clamp(lx - pw * 0.5, safe_left, max(safe_left, safe_right - pw))
+                mode = str(panel.get("anchor_mode") or "top_left")
+                if mode == "center_x" and len(grp) == 1:
+                    left = _clamp(lx - pw * 0.5, safe_left, max(safe_left, safe_right - pw))
+                else:
+                    left = _clamp(group_left, safe_left, max(safe_left, safe_right - pw))
                 cand = QRectF(left, cur_top, pw, ph)
                 # Guard against accidental overlap with previously placed independent groups
                 for prev_r in placed_rects:
@@ -5760,7 +6939,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         dev_dpr: float | None = None,
         frame_theme: str | None = None,
     ) -> None:
-        """Draws all active customizable multi-panel overlays with adaptive or custom colors."""
+        """Draws all active customizable multi-panel overlays with Skydive borderless stadium/bubble styling."""
         _ = pulse
         if not self._named_panels:
             self._last_panel_rects.clear()
@@ -5795,46 +6974,31 @@ class ScreenGuidanceOverlayWidget(QWidget):
             rect = rects.get(pid)
             if rect is None or rect.isEmpty():
                 continue
-
-            custom_bg = _resolve_optional_color(panel.get("bg_color"))
-            custom_fg = _resolve_optional_color(panel.get("text_color"))
-            if custom_bg is not None:
-                bg_col = QColor(custom_bg.red(), custom_bg.green(), custom_bg.blue(), 248)
-                is_dark_surface = _color_luminance(custom_bg) < 145.0
-                border_col = QColor(255, 255, 255, 42) if is_dark_surface else QColor(15, 23, 42, 34)
-            else:
-                theme = frame_theme if frame_theme is not None else self._resolve_note_theme(panel, refresh=False)
-                is_dark_surface = theme == "dark"
-                if is_dark_surface:
-                    bg_col = QColor(10, 10, 12, 250)
-                    border_col = QColor(255, 255, 255, 24)
-                else:
-                    bg_col = QColor(255, 255, 255, 252)
-                    border_col = QColor(15, 23, 42, 28)
-
-            if custom_fg is not None:
-                fg_col = custom_fg
-                title_col = QColor(custom_fg.red(), custom_fg.green(), custom_fg.blue(), 210)
-            else:
-                fg_col = QColor("#FFFFFF") if is_dark_surface else QColor("#0F172A")
-                title_col = QColor("#cbd5e1") if is_dark_surface else QColor("#475569")
-
+            theme = frame_theme if frame_theme is not None else self._resolve_note_theme(panel, refresh=False)
             font_size = self._clamp_panel_font_size(panel.get("font_size"), _PANEL_DEFAULT_FONT_SIZE)
-            display_text = self.panel_display_text(panel)
+            raw_body = self._panel_raw_body(panel)
+            streaming = bool(panel.get("streaming", False))
             title = str(panel.get("title") or "").strip()[:60]
+            body_font = self._cached_font("Segoe UI", font_size, QFont.Weight.Medium)
+            dot_reserve = 22.0 if streaming else 4.0
             pad_l = 2.0
             pad_t = 2.0
-            pad_b = 6.0
+            pad_b = 4.0
+            surf_w = rect.width() + pad_l + dot_reserve
+            surf_h = rect.height() + pad_t + pad_b
             p_key = (
-                "panel",
+                "panel_v117",
                 int(round(rect.width() * 2.0)),
                 int(round(rect.height() * 2.0)),
                 title,
-                display_text,
+                raw_body,
+                streaming,
+                str(panel.get("surface") or "auto"),
+                bool(panel.get("_region_flat")),
                 font_size,
-                bg_col.rgba(),
-                fg_col.rgba(),
-                is_dark_surface,
+                str(panel.get("bg_color") or ""),
+                str(panel.get("text_color") or ""),
+                theme,
                 int(round(eff_dev_dpr * 100.0)),
             )
 
@@ -5842,48 +7006,36 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 sp: QPainter,
                 _w: float = rect.width(),
                 _h: float = rect.height(),
-                _bg: QColor = bg_col,
-                _bd: QColor = border_col,
-                _fg: QColor = fg_col,
-                _tc: QColor = title_col,
-                _dark: bool = is_dark_surface,
+                _panel: dict[str, Any] = panel,
+                _rb: str = raw_body,
+                _bf: QFont = body_font,
                 _fs: int = font_size,
-                _dt: str = display_text,
                 _ti: str = title,
+                _st: bool = streaming,
+                _th: str = theme,
             ) -> None:
                 local_r = QRectF(pad_l, pad_t, _w, _h)
-                rad = min(16.0, _h * 0.40)
-                sp.setPen(Qt.PenStyle.NoPen)
-                sp.setBrush(QColor(0, 0, 0, 50 if _dark else 28))
-                sp.drawRoundedRect(local_r.adjusted(-1.0, 2.0, 1.0, 4.5), rad, rad)
-                sp.setBrush(_bg)
-                sp.setPen(QPen(_bd, 0.95))
-                sp.drawRoundedRect(local_r, rad, rad)
-
-                body_font = self._cached_font("Segoe UI", _fs, QFont.Weight.Medium)
-                text_x = local_r.left() + 16.0
-                text_w = max(60.0, _w - 32.0)
-                if _ti:
-                    title_font = self._cached_font("Segoe UI", max(8, min(11, _fs - 2)), QFont.Weight.DemiBold)
-                    title_y = local_r.top() + 8.0
-                    sp.setFont(title_font)
-                    sp.setPen(_tc)
-                    sp.drawText(QRectF(text_x, title_y, text_w, 15.0), _ALIGN_LEFT_VCENTER, _ti)
-                    body_y = title_y + 17.0
-                    body_h = max(18.0, local_r.bottom() - body_y - 9.0)
-                    align = _ALIGN_LEFT_TOP_WRAP
-                else:
-                    body_y = local_r.top() + 8.0
-                    body_h = max(18.0, _h - 16.0)
-                    align = _ALIGN_LEFT_VCENTER_WRAP
-                sp.setFont(body_font)
-                sp.setPen(_fg)
-                sp.drawText(QRectF(text_x, body_y, text_w, body_h), align, _dt)
+                mode = self._paint_skydive_text_surface(
+                    sp,
+                    local_r,
+                    obj=_panel,
+                    raw_body=_rb,
+                    body_font=_bf,
+                    eff_fs=_fs,
+                    title_text=_ti,
+                    eyebrow_text="",
+                    eye_color=QColor("#cbd5e1") if _th == "dark" else QColor("#475569"),
+                    dot_accent=QColor(_CYAN_HEADER_COLOR),
+                    streaming=_st,
+                    backdrop_theme=_th,
+                    is_panel=True,
+                )
+                _panel["rendered_surface"] = mode
 
             pm, ox, oy = self._get_or_render_surface(
                 p_key,
-                rect.width() + pad_l * 2.0,
-                rect.height() + pad_t + pad_b,
+                surf_w,
+                surf_h,
                 eff_dev_dpr,
                 _paint_panel_surface,
                 offset_x=pad_l,

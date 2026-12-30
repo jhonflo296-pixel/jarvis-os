@@ -474,41 +474,68 @@ _WIDGET_PANEL_CLEAR_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _WIDGET_EPHEMERAL_CLEAR_RE = re.compile(
-    r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor|ok|bueno)[,\s]+)*"
-    r"(?:quita|quitar|borra|borrar|elimina|eliminar|oculta|ocultar|limpia|limpiar|cierra|cerrar)\s+"
-    r"(?:eso|esto|ese\s+texto|esa\s+nota|ese\s+mensaje|el\s+texto)"
+    r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor|ok|bueno|please)[,\s]+)*"
+    r"(?:"
+    r"(?:quita(?:lo|la|los|las)?|borra(?:lo|la|los|las)?|elimina(?:lo|la|los|las)?|"
+    r"oculta(?:lo|la|los|las)?|limpia(?:lo|la|los|las)?|cierra(?:lo|la|los|las)?)"
+    r"(?:\s+(?:eso|esto|ese\s+texto|esa\s+nota|ese\s+mensaje|el\s+texto(?:\s+flotante)?|"
+    r"(?:la|las|esta|estas)\s+anotaci[oó]n(?:es)?|(?:la|las|esta|estas)\s+notas?|la\s+pantalla))?"
     r"(?:\s+de\s+(?:la\s+)?pantalla)?"
-    r"(?:[,\s]+(?:por\s+favor|ahora|ya|nova|jarvis))?[.!?,;\s]*$",
+    r"|"
+    r"(?:quita|quitar|borra|borrar|elimina|eliminar|oculta|ocultar|limpia|limpiar|cierra|cerrar)\s+"
+    r"(?:eso|esto|ese\s+texto|esa\s+nota|ese\s+mensaje|el\s+texto(?:\s+flotante)?|"
+    r"(?:la|las|esta|estas)\s+anotaci[oó]n(?:es)?|(?:la|las|esta|estas)\s+notas?|la\s+pantalla)"
+    r"(?:\s+de\s+(?:la\s+)?pantalla)?"
+    r"|"
+    r"(?:get\s+rid\s+of|remove|clear|delete|hide|dismiss)\s+"
+    r"(?:that|it|this|the\s+note|the\s+notes|notes?|the\s+annotation|the\s+annotations|annotations?|"
+    r"the\s+text|on[\s-]screen\s+text)(?:\s+(?:on|from)\s+(?:the\s+)?screen)?"
+    r")"
+    r"(?:[,\s]+(?:por\s+favor|ahora|ya|nova|jarvis|please|now))?[.!?,;\s]*$",
     flags=re.IGNORECASE,
 )
 _WIDGET_BG_COLOR_RE = re.compile(
-    rf"\b(?:fondo|background|color\s+de\s+fondo)\s+(?:de\s+color\s+|en\s+|a\s+|color\s+)?({_WIDGET_COLOR_TOKEN_PATTERN})\b",
+    rf"\b(?:(?:fondo|background|color\s+de\s+fondo)\s+(?:de\s+color\s+|en\s+|a\s+|color\s+|to\s+)?({_WIDGET_COLOR_TOKEN_PATTERN})|({_WIDGET_COLOR_TOKEN_PATTERN})\s+(?:background|bg))\b",
     flags=re.IGNORECASE,
 )
 _WIDGET_TEXT_COLOR_RE = re.compile(
-    rf"\b(?:letra|letras|texto|fuente|text|font)\s+(?:de\s+color\s+|en\s+|a\s+|color\s+)?({_WIDGET_COLOR_TOKEN_PATTERN})\b",
+    rf"\b(?:(?:letra|letras|texto|fuente|text|font)\s+(?:de\s+color\s+|en\s+|a\s+|color\s+|to\s+)?({_WIDGET_COLOR_TOKEN_PATTERN})|({_WIDGET_COLOR_TOKEN_PATTERN})\s+(?:text|font))\b",
     flags=re.IGNORECASE,
 )
 _WIDGET_EPHEMERAL_COLOR_RE = re.compile(
-    rf"\b(?:escribe|escribir|pon|poner|ponlo|ponla|cambia|cambiar|cambialo|cambiala|hazlo|hazla|pinta|pintalo|deja|dejalo)"
-    rf"(?:\s+(?:eso|esto|lo|ese\s+texto|esa\s+nota|el\s+texto|la\s+letra))?\s+"
-    rf"(?:en\s+(?:color\s+)?|de\s+color\s+|a\s+(?:color\s+)?|color\s+)({_WIDGET_COLOR_TOKEN_PATTERN})\b",
+    rf"\b(?:(?:"
+    rf"escribe|escribir|escribelo|escribela|pon|poner|ponlo|ponla|ponlos|ponlas|"
+    rf"cambia|cambiar|cambialo|cambiala|cambialos|cambialas|"
+    rf"hazlo|hazla|hazlos|hazlas|pinta|pintalo|pintala|pintalos|pintalas|"
+    rf"deja|dejalo|dejala|dejalos|dejalas|"
+    rf"write|make|change|turn|set)"
+    rf"(?:\s+(?:eso|esto|lo|ese\s+texto|esa\s+nota|esa\s+anotacion|el\s+texto|la\s+letra|it|that|this|the\s+text|the\s+note|the\s+annotation))?\s+"
+    rf"(?:en\s+(?:color\s+)?|de\s+color\s+|a\s+(?:color\s+)?|color\s+|in\s+|to\s+)({_WIDGET_COLOR_TOKEN_PATTERN})"
+    rf"|(?:make|turn|set)\s+(?:it|that|this|the\s+text|the\s+note|the\s+annotation)\s+({_WIDGET_COLOR_TOKEN_PATTERN}))\b",
+    flags=re.IGNORECASE,
+)
+_WIDGET_SIZE_WAY_LARGER_RE = re.compile(
+    r"\b(?:enormes?|gigantes?|gigantescos?|gigantescas?|bien\s+grandes?|super\s+grandes?|supergrandes?|"
+    r"muchisimo\s+mas\s+grandes?|way\s+bigger|way\s+larger|much\s+bigger|much\s+larger|"
+    r"super\s+big|huge|enormous|giant)\b",
     flags=re.IGNORECASE,
 )
 _WIDGET_SIZE_LARGER_RE = re.compile(
-    r"\b(?:mas\s+grandes?|agranda(?:lo|r)?|aumenta(?:r)?\s+el\s+tamano|sube\s+el\s+tamano|bigger|larger)\b",
+    r"\b(?:mas\s+grandes?|agranda(?:lo|la|los|las|r)?|aumenta(?:r)?\s+el\s+tamano|sube\s+el\s+tamano|bigger|larger)\b",
     flags=re.IGNORECASE,
 )
 _WIDGET_SIZE_SMALLER_RE = re.compile(
-    r"\b(?:mas\s+pequenos?|mas\s+chicos?|achica(?:lo|r)?|reduce\s+el\s+tamano|baja\s+el\s+tamano|smaller)\b",
+    r"\b(?:mas\s+pequenos?|mas\s+chicos?|achica(?:lo|la|los|las|r)?|reduce\s+el\s+tamano|baja\s+el\s+tamano|smaller)\b",
     flags=re.IGNORECASE,
 )
 _WIDGET_EPHEMERAL_SIZE_RE = re.compile(
-    r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor|ok|bueno)[,\s]+)*"
-    r"(?:(?:haz(?:lo|la|los|las)?|pon(?:lo|la|los|las)?|deja(?:lo|la)?|vuelve(?:lo|la)?)\s+)?"
-    r"(?:(?:un\s+poco|mucho|bastante|bien)\s+)?"
-    r"(?:mas\s+grandes?|mas\s+pequenos?|mas\s+chicos?|agranda(?:lo|la|los|las|r)?|achica(?:lo|la|los|las|r)?)"
-    r"(?:\s+(?:eso|esto|el\s+texto|la\s+letra|el\s+panel|los\s+paneles|la\s+nota|por\s+favor|ahora|ya))?[.!?,;\s]*$",
+    r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor|ok|bueno|please)[,\s]+)*"
+    r"(?:(?:haz(?:lo|la|los|las)?|pon(?:lo|la|los|las)?|deja(?:lo|la)?|vuelve(?:lo|la)?|"
+    r"make\s+(?:it|that|this|the\s+text|the\s+note|the\s+annotation))\s+)?"
+    r"(?:(?:un\s+poco|mucho|muchisimo|bastante|bien|super|way|much|a\s+bit|a\s+lot)\s+)?"
+    r"(?:mas\s+grandes?|mas\s+pequenos?|mas\s+chicos?|agranda(?:lo|la|los|las|r)?|achica(?:lo|la|los|las|r)?|"
+    r"enormes?|gigantes?|gigantescos?|gigantescas?|bigger|larger|smaller|huge|enormous|giant)"
+    r"(?:\s+(?:eso|esto|el\s+texto|la\s+letra|el\s+panel|los\s+paneles|la\s+nota|la\s+anotacion|it|that|por\s+favor|ahora|ya|please))?[.!?,;\s]*$",
     flags=re.IGNORECASE,
 )
 _WIDGET_FONT_SIZE_NUM_RE = re.compile(
@@ -937,32 +964,49 @@ def classify_screen_widget_voice_command(text: str) -> dict[str, Any] | None:
         return {"action": "pin_zone", "at_cursor": True}
 
     # 8) Dynamic panel & ephemeral text restyling (colors, font size, move to cursor)
-    mentions_panel = bool(re.search(r"\b(?:panel|paneles|cuadro|tarjeta|recuadro|nota)\b", folded))
-    mentions_deictic = bool(re.search(r"\b(?:eso|esto|texto|letra|fuente)\b", folded))
+    mentions_panel = bool(re.search(r"\b(?:panel|paneles|cuadro|tarjeta|recuadro|nota|notas|anotacion|anotaciones|note|annotation)\b", folded))
+    mentions_deictic = bool(re.search(r"\b(?:eso|esto|texto|letra|fuente|text|font|it|that)\b", folded))
     bg_m = _WIDGET_BG_COLOR_RE.search(folded)
     txt_m = _WIDGET_TEXT_COLOR_RE.search(folded)
     eph_color_m = None if (bg_m or txt_m) else _WIDGET_EPHEMERAL_COLOR_RE.search(folded)
+    way_larger = bool(_WIDGET_SIZE_WAY_LARGER_RE.search(folded))
     larger = bool(_WIDGET_SIZE_LARGER_RE.search(folded))
     smaller = bool(_WIDGET_SIZE_SMALLER_RE.search(folded))
     eph_size = bool(_WIDGET_EPHEMERAL_SIZE_RE.match(folded))
     fs_m = _WIDGET_FONT_SIZE_NUM_RE.search(folded)
+    standalone_fs = bool(
+        fs_m
+        and re.match(
+            r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor|ok|bueno)[,\s]+)*"
+            r"(?:(?:pon(?:lo|la)?|cambia(?:lo|la)?|hazlo|set)\s+(?:a\s+|en\s+|to\s+)?)?"
+            r"(?:tamano|fuente|letra|font\s+size|size)\s+(?:de\s+|a\s+|to\s+)?\d{2}"
+            r"(?:[,\s]+(?:pt|puntos|por\s+favor|ahora|ya|nova|jarvis))?[.!?,;\s]*$",
+            folded,
+        )
+    )
     move_cursor = bool(_WIDGET_MOVE_CURSOR_RE.search(folded))
 
     if (
         move_cursor
         or eph_color_m is not None
         or eph_size
-        or ((mentions_panel or mentions_deictic) and (bg_m or txt_m or larger or smaller or fs_m))
+        or standalone_fs
+        or ((mentions_panel or mentions_deictic) and (bg_m or txt_m or way_larger or larger or smaller or fs_m))
     ):
         cmd: dict[str, Any] = {"action": "panel_style"}
         if bg_m:
-            cmd["bg_color"] = _normalize_widget_color_token(bg_m.group(1))
+            bg_tok = bg_m.group(1) or bg_m.group(2) or ""
+            cmd["bg_color"] = _normalize_widget_color_token(bg_tok)
         if txt_m:
-            cmd["text_color"] = _normalize_widget_color_token(txt_m.group(1))
+            txt_tok = txt_m.group(1) or txt_m.group(2) or ""
+            cmd["text_color"] = _normalize_widget_color_token(txt_tok)
         elif eph_color_m:
-            cmd["text_color"] = _normalize_widget_color_token(eph_color_m.group(1))
+            eph_tok = eph_color_m.group(1) or eph_color_m.group(2) or ""
+            cmd["text_color"] = _normalize_widget_color_token(eph_tok)
         if fs_m:
-            cmd["font_size"] = max(10, min(28, int(fs_m.group(1))))
+            cmd["font_size"] = max(10, min(64, int(fs_m.group(1))))
+        elif way_larger:
+            cmd["size_delta"] = "way_larger"
         elif larger:
             cmd["size_delta"] = "larger"
         elif smaller:
@@ -3340,6 +3384,10 @@ LIVE_FAST_TOOLS = [
 ]
 
 
+def compute_live_reply_ttl_seconds(text: str) -> float:
+    return max(5.5, min(12.0, 4.5 + 0.04 * len((text or "").strip())))
+
+
 class LiveVoiceBridge:
     """
     Full-duplex low-latency audio + event-driven tab & vision bridge connecting `sounddevice` + `mss` + Gemini Live,
@@ -3583,6 +3631,12 @@ class LiveVoiceBridge:
         self._active_widget_panel_ids: list[str] = []
         self._active_checklist_ids: list[str] = []
         self._scoreboard_players: dict[str, list[str]] = {}
+        self._active_screen_reply_note_id: str | None = None
+        self._active_screen_reply_style: dict[str, Any] = {}
+        self._active_screen_reply_text: str = ""
+        self._active_screen_reply_turn_seq: int = -1
+        self._active_screen_reply_streaming: bool = False
+        self._screen_note_active: bool = False
         self._audio_in_q: asyncio.Queue[tuple[tuple[int, int], bytes]] | None = None
         self._meet_gate = AdaptiveVoiceGate(
             base_floor=25.0,
@@ -4141,16 +4195,179 @@ class LiveVoiceBridge:
         except Exception:
             return False
 
+    def _publish_guidance_event(self, payload: dict[str, Any]) -> bool:
+        """Publishes a local `agent.guidance` event without capturing frames or waking dismissed/stopped sessions."""
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is None or not hasattr(bus, "publish"):
+            return False
+        try:
+            bus.publish("agent.guidance", dict(payload))
+            return True
+        except Exception:
+            return False
+
+    def _reset_screen_reply_note_state(self, *, clear_style: bool = False) -> None:
+        self._active_screen_reply_note_id = None
+        self._active_screen_reply_text = ""
+        self._active_screen_reply_turn_seq = -1
+        self._active_screen_reply_streaming = False
+        self._screen_note_active = False
+        if clear_style:
+            self._active_screen_reply_style.clear()
+
+    def _clear_stale_screen_reply_for_new_turn(self) -> bool:
+        """Clears a completed live reply note from a prior turn when a new user query begins."""
+        if self._bar_dismissed or self.voice_control_state in ("paused", "stopped"):
+            return False
+        if self._pending_user_handoff is not None:
+            return False
+        old_id = self._active_screen_reply_note_id
+        if not old_id:
+            return False
+        if self._active_screen_reply_turn_seq == self._user_turn_seq:
+            return False
+        if self._active_screen_reply_streaming:
+            return False
+        return self._publish_free_zone_screen_reply(clear=True, note_id=old_id)
+
+    def _cached_frame_monitor_index(self) -> int | None:
+        """Reads cached `monitor_index` from the latest permitted vision frame without capturing."""
+        perception = getattr(self.runtime, "perception", None)
+        read = getattr(getattr(perception, "vision_service", None), "get_latest_jpeg", None)
+        context = getattr(perception, "context_store", None)
+        permissions = getattr(self.runtime, "persistent_permissions", None)
+        cap = getattr(self.runtime, "capture", None)
+        if not callable(read) or not permissions or not getattr(cap, "screen_enabled", False):
+            return None
+        if getattr(context, "paused", True):
+            return None
+        try:
+            if not permissions.is_resource_enabled("screen"):
+                return None
+            _jpeg, meta = read()
+        except Exception:
+            return None
+        if isinstance(meta, dict) and meta.get("ok") and not meta.get("blocked") and not meta.get("is_stale"):
+            raw_mon = meta.get("monitor_index")
+            if isinstance(raw_mon, int) and not isinstance(raw_mon, bool) and raw_mon >= 0:
+                return raw_mon
+        return None
+
+    def _publish_free_zone_screen_reply(
+        self,
+        text: str = "",
+        *,
+        streaming: bool = False,
+        note_id: str | None = None,
+        allow_empty: bool = False,
+        surface: str = "pill",
+        keep_visible: bool = False,
+        ttl_seconds: float | None = None,
+        replace_live_replies: bool = True,
+        live_stream: bool = False,
+        clear: bool = False,
+        monitor_index: int | None = None,
+    ) -> bool:
+        """Mirrors Skydive live replies onto `agent.guidance` free-zone `auto_note` notes.
+
+        - Uses a stable `note_id` per reply turn for in-place streaming updates without jumping.
+        - Supports empty `text=""` with `streaming=True` and `allow_empty=True` for pre-stream `○`.
+        - Never captures screenshots/frames.
+        - Never wakes paused, stopped, or dismissed sessions or overwrites an active handoff note.
+        """
+        if clear:
+            target_id = str(note_id or self._active_screen_reply_note_id or "").strip() or None
+            had_active = bool(target_id or self._screen_note_active)
+            self._reset_screen_reply_note_state(clear_style=False)
+            if not had_active:
+                return False
+            clear_payload: dict[str, Any] = {"action": "clear", "reason": "reply_cleared"}
+            if target_id is not None:
+                clear_payload["note_id"] = target_id
+            return self._publish_guidance_event(clear_payload)
+
+        if self._bar_dismissed or self.voice_control_state in ("paused", "stopped"):
+            return False
+        if self._pending_user_handoff is not None:
+            return False
+        clean = (text or "").strip()[:420]
+        if not clean and not (allow_empty and streaming):
+            return False
+
+        explicit_id = str(note_id or "").strip()
+        if explicit_id:
+            eff_note_id = explicit_id
+        elif self._active_screen_reply_note_id and self._active_screen_reply_turn_seq == self._user_turn_seq:
+            eff_note_id = self._active_screen_reply_note_id
+        else:
+            eff_note_id = f"skydive_reply_{self._user_turn_seq}"
+
+        eff_mon = monitor_index if isinstance(monitor_index, int) and not isinstance(monitor_index, bool) else self._cached_frame_monitor_index()
+        style = self._active_screen_reply_style
+        eff_surface = str(style.get("surface") or surface or "pill").strip().lower() or "pill"
+        eff_ttl: float | None = (
+            None
+            if keep_visible
+            else (
+                float(ttl_seconds)
+                if ttl_seconds is not None
+                else compute_live_reply_ttl_seconds(clean)
+            )
+        )
+        ann: dict[str, Any] = {
+            "shape": "note",
+            "note_id": eff_note_id,
+            "text": clean,
+            "streaming": bool(streaming),
+            "keep_visible": bool(keep_visible),
+            "replace_live_replies": bool(replace_live_replies),
+            "is_live_reply": True,
+            "surface": eff_surface,
+        }
+        if eff_ttl is not None:
+            ann["ttl_seconds"] = eff_ttl
+        for sk in ("bg_color", "text_color", "font_size", "x", "y"):
+            if sk in style and style[sk] is not None:
+                ann[sk] = style[sk]
+        payload: dict[str, Any] = {
+            "action": "show",
+            "goal": clean,
+            "note_id": eff_note_id,
+            "streaming": bool(streaming),
+            "keep_visible": bool(keep_visible),
+            "replace_live_replies": bool(replace_live_replies),
+            "is_live_reply": True,
+            "localization_source": "skydive_live_reply",
+            "annotations": [ann],
+        }
+        if eff_ttl is not None:
+            payload["ttl_seconds"] = eff_ttl
+        if eff_mon is not None:
+            payload["monitor_index"] = eff_mon
+        if live_stream:
+            payload["live_stream"] = True
+        ok = self._publish_guidance_event(payload)
+        if ok:
+            self._active_screen_reply_note_id = eff_note_id
+            self._active_screen_reply_text = clean
+            self._active_screen_reply_turn_seq = self._user_turn_seq
+            self._active_screen_reply_streaming = bool(streaming)
+            self._screen_note_active = True
+        return ok
+
     def _publish_skydive_bar_text(
         self,
         text: str,
         *,
         streaming: bool = False,
         live_stream: bool = False,
+        mirror_screen_note: bool | None = None,
     ) -> bool:
         clean = (text or "").strip()[:420]
         if not clean:
             return False
+        should_mirror = live_stream if mirror_screen_note is None else bool(mirror_screen_note)
+        overlay_active = bool(getattr(self.runtime, "_guidance_overlay_active", False))
         payload: dict[str, Any] = {
             "action": "text",
             "text": clean,
@@ -4159,7 +4376,19 @@ class LiveVoiceBridge:
         }
         if live_stream:
             payload["live_stream"] = True
-        return self._publish_skydive_bar(payload)
+        if should_mirror and overlay_active:
+            payload["mirrored_to_overlay"] = True
+            payload["suppress_card"] = True
+        published = self._publish_skydive_bar(payload)
+        if published and should_mirror:
+            self._publish_free_zone_screen_reply(
+                clean,
+                streaming=bool(streaming),
+                keep_visible=False,
+                replace_live_replies=True,
+                live_stream=bool(live_stream),
+            )
+        return published
 
     def _clear_model_thinking_state(self, *, force_publish: bool = False) -> None:
         was_thinking = bool(self._model_thinking or self._thinking_indicator_active)
@@ -4181,6 +4410,7 @@ class LiveVoiceBridge:
         *,
         force: bool = False,
         live_stream: bool = True,
+        mirror_screen_note: bool | None = None,
     ) -> bool:
         clean = (text or "").strip()[:420]
         if not clean:
@@ -4188,7 +4418,12 @@ class LiveVoiceBridge:
         key = (self._user_turn_seq, clean)
         if not force and self._last_live_bar_final_key == key:
             return False
-        published = self._publish_skydive_bar_text(clean, streaming=False, live_stream=live_stream)
+        published = self._publish_skydive_bar_text(
+            clean,
+            streaming=False,
+            live_stream=live_stream,
+            mirror_screen_note=mirror_screen_note,
+        )
         if published:
             self._last_live_bar_final_key = key
         return published
@@ -5537,6 +5772,7 @@ class LiveVoiceBridge:
             )
 
         bus = getattr(self.runtime, "event_bus", None)
+        self._reset_screen_reply_note_state(clear_style=False)
         if bus is not None and hasattr(bus, "publish"):
             try:
                 bus.publish("agent.guidance", {"action": "clear", "reason": "paused"})
@@ -5705,6 +5941,7 @@ class LiveVoiceBridge:
                 summary_es="Automatización visual cancelada.",
             )
 
+        self._reset_screen_reply_note_state(clear_style=True)
         if bus is not None and hasattr(bus, "publish"):
             try:
                 bus.publish("agent.guidance", {"action": "clear", "reason": "stopped"})
@@ -5817,6 +6054,7 @@ class LiveVoiceBridge:
     def _fast_clear_guidance_marks(self, clean: str, *, state: str) -> dict[str, Any]:
         """Clears active whiteboard annotations immediately without screen capture, LLM calls, or state reactivation."""
         self._turns.cancel_guide()
+        self._reset_screen_reply_note_state(clear_style=True)
         summary = "Listo, quité las marcas de la pantalla."
         reg = getattr(self.runtime, "registry", None)
         if reg is not None:
@@ -5902,7 +6140,7 @@ class LiveVoiceBridge:
                 entry[extra_k] = res[extra_k]
         self._pending_user_handoff = entry
         if prompt:
-            self._publish_skydive_bar_text(prompt, streaming=False, live_stream=True)
+            self._publish_skydive_bar_text(prompt, streaming=False, live_stream=True, mirror_screen_note=False)
         return entry
 
     def handle_pending_handoff(
@@ -5997,7 +6235,7 @@ class LiveVoiceBridge:
                     verified=False,
                     ok=False,
                 )
-                self._publish_skydive_bar_text("Acción cancelada.", streaming=False, live_stream=True)
+                self._publish_skydive_bar_text("Acción cancelada.", streaming=False, live_stream=True, mirror_screen_note=False)
             return {
                 "ok": True,
                 "decision": "cancel",
@@ -6567,8 +6805,9 @@ class LiveVoiceBridge:
                 "summary_es": "Panel actualizado.",
             }
 
-        if action == "panel_style":
+        if action in ("panel_style", "note_restyle"):
             explicit_pid = str(parsed_cmd.get("panel_id") or "").strip()
+            explicit_note_id = str(parsed_cmd.get("note_id") or "").strip() or None
             if explicit_pid:
                 target_ids = [explicit_pid]
             elif self._live_translation_panels:
@@ -6580,18 +6819,33 @@ class LiveVoiceBridge:
 
             bg_color = _normalize_widget_color_token(str(parsed_cmd.get("bg_color") or "")) or None
             text_color = _normalize_widget_color_token(str(parsed_cmd.get("text_color") or "")) or None
+            raw_surface = str(parsed_cmd.get("surface") or "").strip().lower()
+            surface_opt: str | None = raw_surface if raw_surface in ("pill", "bare", "auto") else None
             font_size: int | None = None
             if parsed_cmd.get("font_size") is not None:
                 try:
-                    font_size = max(10, min(28, int(parsed_cmd["font_size"])))
+                    font_size = max(10, min(64, int(parsed_cmd["font_size"])))
                     self._widget_panel_font_size = font_size
                 except (TypeError, ValueError):
                     font_size = None
+            elif parsed_cmd.get("font_size_delta") is not None:
+                try:
+                    delta_num = int(parsed_cmd["font_size_delta"])
+                    font_size = max(10, min(64, self._widget_panel_font_size + delta_num))
+                    self._widget_panel_font_size = font_size
+                except (TypeError, ValueError):
+                    font_size = None
+            elif parsed_cmd.get("size_delta") == "way_larger":
+                font_size = max(10, min(64, self._widget_panel_font_size + 14))
+                self._widget_panel_font_size = font_size
             elif parsed_cmd.get("size_delta") == "larger":
-                font_size = max(10, min(28, self._widget_panel_font_size + 4))
+                font_size = max(10, min(64, self._widget_panel_font_size + 4))
+                self._widget_panel_font_size = font_size
+            elif parsed_cmd.get("size_delta") == "way_smaller":
+                font_size = max(10, min(64, self._widget_panel_font_size - 10))
                 self._widget_panel_font_size = font_size
             elif parsed_cmd.get("size_delta") == "smaller":
-                font_size = max(10, min(28, self._widget_panel_font_size - 3))
+                font_size = max(10, min(64, self._widget_panel_font_size - 3))
                 self._widget_panel_font_size = font_size
 
             mx: int | None = None
@@ -6604,69 +6858,111 @@ class LiveVoiceBridge:
             if mx is not None and my is not None and self._live_translation_panels:
                 self._live_translation_anchor = (mx, my)
 
-            for pid in target_ids:
-                st_payload: dict[str, Any] = {
-                    "action": "panel_style",
-                    "panel_id": pid,
+            style_updates: dict[str, Any] = {}
+            if bg_color is not None:
+                style_updates["bg_color"] = bg_color
+            if text_color is not None:
+                style_updates["text_color"] = text_color
+            if font_size is not None:
+                style_updates["font_size"] = font_size
+            if surface_opt is not None:
+                style_updates["surface"] = surface_opt
+            if mx is not None and my is not None:
+                style_updates["x"] = mx
+                style_updates["y"] = my
+
+            if action == "panel_style" and not explicit_note_id:
+                for pid in target_ids:
+                    st_payload: dict[str, Any] = {
+                        "action": "panel_style",
+                        "panel_id": pid,
+                        "source": source,
+                        **style_updates,
+                    }
+                    if not explicit_pid:
+                        st_payload["target"] = "all"
+                    cur_st_map = self._live_translation_styles.setdefault(pid, {})
+                    for sk, sv in style_updates.items():
+                        if sk in ("bg_color", "text_color", "font_size", "surface", "x", "y"):
+                            cur_st_map[sk] = sv
+                    self._publish_floating_widget(st_payload)
+
+            # Mirror restyle/resize/move onto active auto_note / direct_note notes on `agent.guidance`
+            should_restyle_notes = action == "note_restyle" or explicit_note_id is not None or not explicit_pid
+            target_note_id = explicit_note_id or self._active_screen_reply_note_id
+            if should_restyle_notes:
+                if not explicit_pid:
+                    self._active_screen_reply_style.update(style_updates)
+                note_restyle_payload: dict[str, Any] = {
+                    "action": "note_restyle",
                     "source": source,
+                    **style_updates,
                 }
-                if bg_color is not None:
-                    st_payload["bg_color"] = bg_color
-                if text_color is not None:
-                    st_payload["text_color"] = text_color
-                if font_size is not None:
-                    st_payload["font_size"] = font_size
-                if mx is not None and my is not None:
-                    st_payload["x"] = mx
-                    st_payload["y"] = my
-                cur_st_map = self._live_translation_styles.setdefault(pid, {})
-                for sk in ("bg_color", "text_color", "font_size", "x", "y"):
-                    if sk in st_payload:
-                        cur_st_map[sk] = st_payload[sk]
-                self._publish_floating_widget(st_payload)
+                if target_note_id:
+                    note_restyle_payload["note_id"] = target_note_id
+                if bool(parsed_cmd.get("move_to_cursor")):
+                    note_restyle_payload["move_to_cursor"] = True
+                self._publish_guidance_event(note_restyle_payload)
 
             return {
                 "ok": True,
                 "verified": True,
-                "action": "panel_style",
-                "panel_ids": target_ids,
+                "action": action,
+                "panel_ids": target_ids if action == "panel_style" else [],
+                "note_id": target_note_id if should_restyle_notes else None,
                 "bg_color": bg_color,
                 "text_color": text_color,
                 "font_size": font_size,
+                "surface": surface_opt,
                 "x": mx,
                 "y": my,
                 "source": source,
                 "capture_performed": False,
-                "summary_es": "Estilo del panel actualizado.",
+                "summary_es": "Estilo del panel y anotación actualizado." if should_restyle_notes else "Estilo del panel actualizado.",
             }
 
         if action == "panel_clear":
             pid = str(parsed_cmd.get("panel_id") or "").strip() or None
-            if pid is None:
+            explicit_note_id = str(parsed_cmd.get("note_id") or "").strip() or None
+            if pid is None and explicit_note_id is None:
                 self._live_translation_panels.clear()
                 self._live_translation_anchor = None
                 self._live_translation_texts.clear()
                 self._live_translation_styles.clear()
                 self._active_widget_panel_ids.clear()
-            else:
+                self._reset_screen_reply_note_state(clear_style=True)
+                self._turns.cancel_guide()
+            elif pid is not None:
                 if pid in self._live_translation_panels:
                     self._live_translation_panels.remove(pid)
                 if pid in self._active_widget_panel_ids:
                     self._active_widget_panel_ids.remove(pid)
                 self._live_translation_texts.pop(pid, None)
                 self._live_translation_styles.pop(pid, None)
-            clear_payload: dict[str, Any] = {"action": "panel_clear", "source": source}
-            if pid is not None:
-                clear_payload["panel_id"] = pid
-            self._publish_floating_widget(clear_payload)
+            elif explicit_note_id is not None and explicit_note_id == self._active_screen_reply_note_id:
+                self._reset_screen_reply_note_state(clear_style=True)
+
+            if explicit_note_id is None:
+                clear_payload: dict[str, Any] = {"action": "panel_clear", "source": source}
+                if pid is not None:
+                    clear_payload["panel_id"] = pid
+                self._publish_floating_widget(clear_payload)
+
+            if pid is None or explicit_note_id is not None:
+                g_clear: dict[str, Any] = {"action": "clear", "reason": "user_command", "source": source}
+                if explicit_note_id is not None:
+                    g_clear["note_id"] = explicit_note_id
+                self._publish_guidance_event(g_clear)
+
             return {
                 "ok": True,
                 "verified": True,
                 "action": "panel_clear",
                 "panel_id": pid,
+                "note_id": explicit_note_id,
                 "source": source,
                 "capture_performed": False,
-                "summary_es": "Paneles cerrados.",
+                "summary_es": "Paneles y anotaciones cerrados." if pid is None else "Panel cerrado.",
             }
 
         if action == "checklist_upsert":
@@ -7186,6 +7482,7 @@ class LiveVoiceBridge:
             if bus is not None and hasattr(bus, "publish"):
                 bus.publish("agent.thinking", {"active": False})
             return {"ok": False, "error": "visual_operation_busy", "route": "local_deterministic" if prefer_local else "busy"}
+        self._clear_stale_screen_reply_for_new_turn()
         if replacing_local and bus is not None:
             bus.publish("agent.redirecting", {"status": "Corrigiendo…", "source": "skydive_composer"})
         if self._active_live_query_pill_id:
@@ -12312,7 +12609,12 @@ class LiveVoiceBridge:
                 "keystrokes_injected": False,
                 "error": "El texto a mostrar en pantalla está vacío.",
             }
-        self._publish_live_bar_final_text(text, force=True, live_stream=True)
+        self._publish_live_bar_final_text(
+            text,
+            force=True,
+            live_stream=True,
+            mirror_screen_note=False,
+        )
         note_shown = False
         if explicit_screen_note and self._can_show_rerouted_screen_note():
             reg = getattr(self.runtime, "registry", None)
@@ -12356,6 +12658,8 @@ class LiveVoiceBridge:
                         note_shown = True
                     except Exception:
                         note_shown = False
+            if note_shown:
+                self._screen_note_active = True
         return {
             "ok": True,
             "verified": True,
@@ -13371,6 +13675,7 @@ class LiveVoiceBridge:
                                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=True, live_stream=True)
                                 if turn_streamed_live_text and not had_partial_out:
                                     self._publish_skydive_bar({"action": "clear"})
+                                    self._publish_free_zone_screen_reply(clear=True)
                                 turn_streamed_live_text = False
                                 self._last_live_bar_final_key = None
 
@@ -13757,9 +14062,21 @@ class LiveVoiceBridge:
                                 redirect_stop_sent_for_turn = True
                                 turn_suppress_passive_reply = False
                                 self._trigger_visual_redirect(redirect_text=acc_raw, source="voice_instant")
+                            wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
+                            if (
+                                user_turn_bumped
+                                and not turn_suppress_passive_reply
+                                and not redirect_stop_sent_for_turn
+                                and not silence_sent_for_turn
+                                and not media_sent_for_turn
+                                and not widget_sent_for_turn
+                                and self._pending_user_handoff is None
+                                and self._has_meaningful_speech_text(acc_raw)
+                                and wake_satisfied
+                            ):
+                                self._clear_stale_screen_reply_for_new_turn()
                             if self._is_skydive_silent() and acc_low and not turn_suppress_passive_reply:
                                 self._publish_skydive_bar({"action": "user", "text": acc_raw[-90:]})
-                            wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
                             if (
                                 not turn_suppress_passive_reply
                                 and self._has_meaningful_speech_text(chunk_txt)
@@ -13805,6 +14122,7 @@ class LiveVoiceBridge:
                                     turn_quiet_exec_pcm_buf.clear()
                                     if turn_streamed_live_text:
                                         self._publish_skydive_bar({"action": "clear"})
+                                        self._publish_free_zone_screen_reply(clear=True)
                                         turn_streamed_live_text = False
                                 elif (
                                     turn_had_tool_call
@@ -13876,6 +14194,7 @@ class LiveVoiceBridge:
                                 last_tool_turn_u_txt = ""
                                 if turn_streamed_live_text:
                                     self._publish_skydive_bar({"action": "clear"})
+                                    self._publish_free_zone_screen_reply(clear=True)
                                 turn_streamed_live_text = False
                                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=False)
                                 continue
@@ -13934,6 +14253,7 @@ class LiveVoiceBridge:
                                 )
                             elif turn_streamed_live_text:
                                 self._publish_skydive_bar({"action": "clear"})
+                                self._publish_free_zone_screen_reply(clear=True)
                             turn_streamed_live_text = False
                             self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=False)
                             ra = getattr(self.runtime, "realtime_adapter", None)

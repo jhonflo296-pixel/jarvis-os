@@ -407,7 +407,7 @@ def test_v113_dual_stacked_streaming_panels_dot_and_live_restyle_preserves_text(
                 "panel_id": "zh",
                 "bg_color": "#1d4ed8",
                 "text_color": "#fde047",
-                "font_size": 99,  # clamped cleanly to 28
+                "font_size": 99,  # clamped cleanly to 64 (v117 _PANEL_FONT_MAX)
                 "x": 980,
                 "y": 700,
             },
@@ -421,7 +421,7 @@ def test_v113_dual_stacked_streaming_panels_dot_and_live_restyle_preserves_text(
         assert styled["en"]["font_size"] == 18
         assert styled["zh"]["bg_color"] == "#1d4ed8"
         assert styled["zh"]["text_color"] == "#fde047"
-        assert styled["zh"]["font_size"] == 28
+        assert styled["zh"]["font_size"] == 64
 
         pm_styled = _render_overlay(overlay, 1280, 720, dpr=1.0)
         r_en2 = overlay.last_panel_rects["en"]
