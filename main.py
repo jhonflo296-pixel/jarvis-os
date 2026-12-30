@@ -155,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Inicia GUI en modo nube flotante ligera (Skydive) con acceso al Centro de Misión.",
     )
+    parser.add_argument(
+        "--full-panel",
+        action="store_true",
+        help="Abre directamente el Centro de Misión completo en lugar del modo nube flotante nativo.",
+    )
     parser.add_argument("--offline", action="store_true", help="Fuerza modo estrictamente local sin llamadas externas.")
     parser.add_argument("--no-api", action="store_true", help="Omite el servidor FastAPI loopback en modo GUI.")
     parser.add_argument(
@@ -260,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         runtime.scheduler.start()
         from jarvis.ui.desktop import launch_desktop_ui
 
-        return launch_desktop_ui(runtime, compact=args.compact)
+        return launch_desktop_ui(runtime, compact=not args.full_panel)
     finally:
         runtime.shutdown()
         _release_instance_mutex()

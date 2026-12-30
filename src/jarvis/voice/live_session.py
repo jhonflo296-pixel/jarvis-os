@@ -1794,6 +1794,112 @@ def _could_be_trivial_boilerplate_prefix(text: str) -> bool:
         return True
     return any(clause.startswith(last_norm) for clause in _TRIVIAL_BOILERPLATE_CLAUSES)
 
+
+_GENERIC_COURTESY_QUESTION_CLAUSES: frozenset[str] = frozenset(
+    {
+        "algo mas",
+        "alguna otra cosa",
+        "deseas algo mas",
+        "en que mas te ayudo",
+        "en que mas te puedo ayudar",
+        "en que te ayudo",
+        "en que te puedo ayudar",
+        "necesitas algo mas",
+        "necesitas ayuda con algo mas",
+        "puedo ayudarte en algo mas",
+        "que mas necesitas",
+        "que mas quieres",
+        "que necesitas",
+        "te ayudo con algo mas",
+        "te puedo ayudar en algo mas",
+        "algo mas en lo que te pueda ayudar",
+        "anything else",
+        "can i help with anything else",
+        "how can i help",
+        "how else can i help",
+        "is there anything else",
+        "need anything else",
+        "what else do you need",
+    }
+)
+_NECESSARY_NOTICE_RE = re.compile(
+    r"\b(?:"
+    r"no\s+pude|no\s+puedo|no\s+fue\s+posible|error|fallo|fallido|fallaron|bloquead[oa]|bloqueo|"
+    r"permiso(?:s)?|autoriza(?:r|cion)?|confirma(?:r|cion)?|captcha|iniciar\s+sesion|"
+    r"contrasena|clave|2fa|verificacion|pago|falta(?:n|ria)?|necesito\s+que|"
+    r"no\s+encontre|no\s+encuentro|no\s+veo|no\s+hay|no\s+existe|incierto|incierta|"
+    r"no\s+esta\s+disponible|no\s+disponible|detenid[oa]|cancelad[oa]|pausad[oa]|"
+    r"interrumpid[oa]|sin\s+verificar|advertencia|aviso|atencion|cuidado|requiere|"
+    r"cannot|couldn't|could\s+not|failed|blocked|confirm|permission|missing|"
+    r"need\s+you\s+to|not\s+found|unable\s+to|warning|paused|cancelled|canceled|"
+    r"unverified|unavailable"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_SCREEN_TEXT_OR_INFO_RE = re.compile(
+    r"(?:"
+    r"\b(?:anota|escribe|escribeme|pon|muestra|muestrame|deja)\s+"
+    r"(?:eso\s+|esto\s+|aqui\s+|un\s+texto\s+|una\s+nota\s+)?en\s+(?:la\s+)?pantalla\b|"
+    r"\b(?:dime|dimelo|explicame|explica|resumeme|resumen|resume|traduce|traduceme|"
+    r"leeme|compara|que\s+ves|que\s+dice|que\s+hay|que\s+significa|que\s+pasa|"
+    r"que\s+aparece|cuantos|cuantas|cual\s+es|cuales\s+son|"
+    r"tell\s+me|explain|summarize|translate|what\s+do\s+you\s+see|what\s+does\s+it\s+say|"
+    r"write\s+on\s+(?:the\s+)?screen|show\s+on\s+(?:the\s+)?screen)\b|"
+    r"\blee\s+(?:esto|eso|la\s+pantalla|el\s+texto|la\s+nota|la\s+pagina)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def is_necessary_screen_notice(reply_text: str) -> bool:
+    """True when a reply is an actionable notice (error, blocker, finding, or real clarification question)."""
+    raw = str(reply_text or "").strip()
+    if not raw:
+        return False
+    if "?" in raw or "¿" in raw:
+        for seg in re.findall(r"¿[^?.!]*\?|[^?.!¿]+\?", raw):
+            norm_q = _normalize_boilerplate_clause(seg)
+            if norm_q and norm_q not in _GENERIC_COURTESY_QUESTION_CLAUSES:
+                return True
+    folded = fold_accents(raw).lower()
+    return bool(_NECESSARY_NOTICE_RE.search(folded))
+
+
+def is_explicit_screen_text_or_info_request(user_text: str) -> bool:
+    """True for explicit info, explanation, summary, translation, or on-screen note requests."""
+    raw = str(user_text or "").strip()
+    if not raw:
+        return False
+    folded = fold_accents(raw).lower()
+    return bool(_EXPLICIT_SCREEN_TEXT_OR_INFO_RE.search(folded))
+
+
+def classify_screen_note_eligibility(
+    user_text: str,
+    reply_text: str = "",
+    *,
+    utterance_kind: str = "",
+    had_tool_call: bool = False,
+    all_tools_ok: bool = True,
+    needs_user_notice: bool = False,
+    explicit_screen_note: bool = False,
+) -> dict[str, Any]:
+    """Decides whether NOVA should show a floating screen text note for this turn."""
+    if explicit_screen_note:
+        return {"show": True, "reason": "explicit_screen_note"}
+    if needs_user_notice or (had_tool_call and not all_tools_ok):
+        return {"show": True, "reason": "tool_notice_or_failure"}
+    if is_necessary_screen_notice(reply_text):
+        return {"show": True, "reason": "necessary_notice"}
+    eff_kind = str(utterance_kind or "").strip().lower()
+    if not eff_kind and str(user_text or "").strip():
+        eff_kind = str(classify_passive_utterance(user_text, passive_mode=True).get("kind") or "")
+    if eff_kind == "question" or is_explicit_screen_text_or_info_request(user_text):
+        return {"show": True, "reason": "question"}
+    if eff_kind in ("command", "redirection", "urgent_control") or (had_tool_call and all_tools_ok):
+        return {"show": False, "reason": "command_quiet_working_pill"}
+    return {"show": False, "reason": "non_question_suppressed"}
+
 _MORNING_STYLES = (
     ("Buenos días", "con tono cálido y natural, preguntando en qué arrancan hoy"),
     ("Buenos días", "con tono enérgico y breve, como colega listo para trabajar"),
@@ -4101,6 +4207,27 @@ class LiveVoiceBridge:
             return False
         return all(bool(o.get("silent_exec")) and bool(o.get("clean_ok")) for o in self._turn_tool_outcomes)
 
+    def _turn_all_tools_ok(self) -> bool:
+        if self._pending_user_handoff is not None:
+            return False
+        if self._turn_tool_outcomes_seq != self._user_turn_seq or not self._turn_tool_outcomes:
+            return True
+        return all(bool(o.get("clean_ok")) for o in self._turn_tool_outcomes)
+
+    _OWN_PILL_TOOLS: frozenset[str] = frozenset(
+        {
+            "operate_screen_and_web",
+            "operate_desktop_app",
+            "draw_on_canvas",
+            "execute_jarvis_mission",
+            "open_or_focus_app",
+            "guide_on_screen",
+            "find_on_screen",
+            "interact_with_screen",
+            "keyboard_mouse_action",
+        }
+    )
+
     @property
     def is_bar_dismissed(self) -> bool:
         """True after the user explicitly closed/dismissed the floating Skydive bar."""
@@ -4362,6 +4489,7 @@ class LiveVoiceBridge:
         streaming: bool = False,
         live_stream: bool = False,
         mirror_screen_note: bool | None = None,
+        suppress_unnecessary_card: bool = False,
     ) -> bool:
         clean = (text or "").strip()[:420]
         if not clean:
@@ -4376,9 +4504,10 @@ class LiveVoiceBridge:
         }
         if live_stream:
             payload["live_stream"] = True
-        if should_mirror and overlay_active:
-            payload["mirrored_to_overlay"] = True
+        if overlay_active and (should_mirror or suppress_unnecessary_card):
             payload["suppress_card"] = True
+            if should_mirror:
+                payload["mirrored_to_overlay"] = True
         published = self._publish_skydive_bar(payload)
         if published and should_mirror:
             self._publish_free_zone_screen_reply(
@@ -4411,6 +4540,7 @@ class LiveVoiceBridge:
         force: bool = False,
         live_stream: bool = True,
         mirror_screen_note: bool | None = None,
+        suppress_unnecessary_card: bool = False,
     ) -> bool:
         clean = (text or "").strip()[:420]
         if not clean:
@@ -4423,6 +4553,7 @@ class LiveVoiceBridge:
             streaming=False,
             live_stream=live_stream,
             mirror_screen_note=mirror_screen_note,
+            suppress_unnecessary_card=suppress_unnecessary_card,
         )
         if published:
             self._last_live_bar_final_key = key
@@ -13513,6 +13644,11 @@ class LiveVoiceBridge:
         widget_sent_for_turn = False
         visual_cue_pushed_for_turn = False
         turn_streamed_live_text = False
+        turn_streamed_screen_note = False
+        turn_utterance_kind = ""
+        last_tool_turn_kind = ""
+        turn_command_pill_id: str | None = None
+        turn_command_pill_turn_seq = -1
         last_tool_turn_u_txt = ""
         prev_in_ts = 0.0
         pending_ambiguous_ctrl: tuple[str, str] | None = None
@@ -13661,6 +13797,10 @@ class LiveVoiceBridge:
                                 ok=False,
                                 label="Detenido",
                             )
+                            turn_command_pill_id = None
+                            turn_command_pill_turn_seq = -1
+                            turn_utterance_kind = ""
+                            last_tool_turn_kind = ""
                             self.interrupt_audio()
                             if ctrl_state_now in ("paused", "stopped") or was_suppressed_interrupt:
                                 self._model_thinking = False
@@ -13668,6 +13808,7 @@ class LiveVoiceBridge:
                                 in_buf.clear()
                                 out_buf.clear()
                                 turn_streamed_live_text = False
+                                turn_streamed_screen_note = False
                             else:
                                 self._clear_model_thinking_state(force_publish=not published_thinking_false_for_msg)
                                 published_thinking_false_for_msg = True
@@ -13675,8 +13816,10 @@ class LiveVoiceBridge:
                                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=True, live_stream=True)
                                 if turn_streamed_live_text and not had_partial_out:
                                     self._publish_skydive_bar({"action": "clear"})
-                                    self._publish_free_zone_screen_reply(clear=True)
+                                    if turn_streamed_screen_note:
+                                        self._publish_free_zone_screen_reply(clear=True)
                                 turn_streamed_live_text = False
+                                turn_streamed_screen_note = False
                                 self._last_live_bar_final_key = None
 
                         if (
@@ -13737,8 +13880,24 @@ class LiveVoiceBridge:
                                             turn_quiet_exec_revealed = True
                                             _flush_quiet_exec_pcm()
                                             self._last_live_bar_final_key = None
-                                            if self._publish_skydive_bar_text(acc_m_out, streaming=True, live_stream=True):
+                                            elig_m = classify_screen_note_eligibility(
+                                                "".join(in_buf).strip() or last_tool_turn_u_txt,
+                                                acc_m_out,
+                                                utterance_kind=turn_utterance_kind or last_tool_turn_kind,
+                                                had_tool_call=turn_had_tool_call,
+                                                all_tools_ok=self._turn_all_tools_ok(),
+                                            )
+                                            show_m_note = bool(elig_m["show"])
+                                            if self._publish_skydive_bar_text(
+                                                acc_m_out,
+                                                streaming=True,
+                                                live_stream=True,
+                                                mirror_screen_note=show_m_note,
+                                                suppress_unnecessary_card=not show_m_note,
+                                            ):
                                                 turn_streamed_live_text = True
+                                                if show_m_note:
+                                                    turn_streamed_screen_note = True
                             else:
                                 suppressing = self._suppress_playback_until > 0.0 and time.monotonic() < self._suppress_playback_until
                                 if not suppressing:
@@ -13760,9 +13919,26 @@ class LiveVoiceBridge:
                                         self._greeting_spoken = True
                                         self._greeting_pending_since = None
                                         out_buf.append(str(part.text))
+                                        acc_m_out2 = "".join(out_buf)
                                         self._last_live_bar_final_key = None
-                                        if self._publish_skydive_bar_text("".join(out_buf), streaming=True, live_stream=True):
+                                        elig_m2 = classify_screen_note_eligibility(
+                                            "".join(in_buf).strip() or last_tool_turn_u_txt,
+                                            acc_m_out2,
+                                            utterance_kind=turn_utterance_kind or last_tool_turn_kind,
+                                            had_tool_call=turn_had_tool_call,
+                                            all_tools_ok=self._turn_all_tools_ok(),
+                                        )
+                                        show_m2_note = bool(elig_m2["show"])
+                                        if self._publish_skydive_bar_text(
+                                            acc_m_out2,
+                                            streaming=True,
+                                            live_stream=True,
+                                            mirror_screen_note=show_m2_note,
+                                            suppress_unnecessary_card=not show_m2_note,
+                                        ):
                                             turn_streamed_live_text = True
+                                            if show_m2_note:
+                                                turn_streamed_screen_note = True
 
                         if sc.input_transcription and sc.input_transcription.text:
                             chunk_txt = str(sc.input_transcription.text)
@@ -13816,6 +13992,10 @@ class LiveVoiceBridge:
                                     self._turns.begin(guide_only(getattr(self.runtime, "voice", None)))
                                 self._last_live_bar_final_key = None
                                 user_turn_bumped = True
+                                turn_utterance_kind = ""
+                                last_tool_turn_kind = ""
+                                turn_command_pill_id = None
+                                turn_command_pill_turn_seq = -1
                                 turn_toggled_passive = None
                                 turn_suppress_passive_reply = False
                                 turn_had_tool_call = False
@@ -13874,6 +14054,7 @@ class LiveVoiceBridge:
                                 op_active=op_active_now,
                                 passive_mode=self._is_passive_listening(),
                             )
+                            turn_utterance_kind = str(passive_cls.get("kind") or "")
                             turn_suppress_passive_reply = (
                                 (not bool(passive_cls.get("should_respond", True))) and (not turn_had_tool_call)
                             )
@@ -14075,6 +14256,40 @@ class LiveVoiceBridge:
                                 and wake_satisfied
                             ):
                                 self._clear_stale_screen_reply_for_new_turn()
+                            if (
+                                turn_utterance_kind in ("command", "redirection")
+                                and not turn_suppress_passive_reply
+                                and not silence_sent_for_turn
+                                and not media_sent_for_turn
+                                and not widget_sent_for_turn
+                                and (not redirect_stop_sent_for_turn or turn_utterance_kind == "redirection")
+                                and self._pending_user_handoff is None
+                                and self._has_meaningful_speech_text(acc_raw)
+                                and wake_satisfied
+                                and ctrl_state_now == "listening"
+                            ):
+                                cmd_is_same_turn = (
+                                    turn_command_pill_id is not None
+                                    and turn_command_pill_turn_seq == self._user_turn_seq
+                                    and self._active_live_query_pill_id == turn_command_pill_id
+                                )
+                                if not self._active_live_query_pill_id or cmd_is_same_turn:
+                                    if not cmd_is_same_turn:
+                                        turn_command_pill_id = f"live_cmd_{uuid.uuid4().hex[:8]}"
+                                        turn_command_pill_turn_seq = self._user_turn_seq
+                                        self._active_live_query_pill_id = turn_command_pill_id
+                                        self._active_live_query_pill_kind = "task"
+                                        self._active_live_query_pill_started_ts = now_in
+                                    cmd_fallback = "Corrigiendo..." if turn_utterance_kind == "redirection" else "Trabajando..."
+                                    self._publish_task_pill(
+                                        phase="running",
+                                        task_id=turn_command_pill_id,
+                                        kind="task",
+                                        label=self._compact_task_pill_label(acc_raw, fallback=cmd_fallback),
+                                        status="running",
+                                        verified=None,
+                                        ok=None,
+                                    )
                             if self._is_skydive_silent() and acc_low and not turn_suppress_passive_reply:
                                 self._publish_skydive_bar({"action": "user", "text": acc_raw[-90:]})
                             if (
@@ -14122,8 +14337,10 @@ class LiveVoiceBridge:
                                     turn_quiet_exec_pcm_buf.clear()
                                     if turn_streamed_live_text:
                                         self._publish_skydive_bar({"action": "clear"})
-                                        self._publish_free_zone_screen_reply(clear=True)
+                                        if turn_streamed_screen_note:
+                                            self._publish_free_zone_screen_reply(clear=True)
                                         turn_streamed_live_text = False
+                                        turn_streamed_screen_note = False
                                 elif (
                                     turn_had_tool_call
                                     and self._turn_all_tools_silent_ok()
@@ -14136,8 +14353,24 @@ class LiveVoiceBridge:
                                         turn_quiet_exec_revealed = True
                                         _flush_quiet_exec_pcm()
                                     self._last_live_bar_final_key = None
-                                    if self._publish_skydive_bar_text(acc_out, streaming=True, live_stream=True):
+                                    elig_o = classify_screen_note_eligibility(
+                                        "".join(in_buf).strip() or last_tool_turn_u_txt,
+                                        acc_out,
+                                        utterance_kind=turn_utterance_kind or last_tool_turn_kind,
+                                        had_tool_call=turn_had_tool_call,
+                                        all_tools_ok=self._turn_all_tools_ok(),
+                                    )
+                                    show_o_note = bool(elig_o["show"])
+                                    if self._publish_skydive_bar_text(
+                                        acc_out,
+                                        streaming=True,
+                                        live_stream=True,
+                                        mirror_screen_note=show_o_note,
+                                        suppress_unnecessary_card=not show_o_note,
+                                    ):
                                         turn_streamed_live_text = True
+                                        if show_o_note:
+                                            turn_streamed_screen_note = True
 
                         # Match the SDK receive boundary: a specified interaction
                         # status takes precedence, else use legacy turn_complete.
@@ -14152,6 +14385,13 @@ class LiveVoiceBridge:
                             )
                             was_quiet_exec_turn = bool(turn_had_tool_call and self._turn_all_tools_silent_ok())
                             was_quiet_exec_revealed = turn_quiet_exec_revealed
+                            was_had_tool_call = turn_had_tool_call
+                            was_turn_utterance_kind = turn_utterance_kind or last_tool_turn_kind
+                            was_cmd_pill_id = turn_command_pill_id
+                            turn_command_pill_id = None
+                            turn_command_pill_turn_seq = -1
+                            turn_utterance_kind = ""
+                            last_tool_turn_kind = ""
                             self._model_turn_active = False
                             self._pending_user_speech_since = None
                             self._first_unanswered_speech_ts = None
@@ -14194,8 +14434,10 @@ class LiveVoiceBridge:
                                 last_tool_turn_u_txt = ""
                                 if turn_streamed_live_text:
                                     self._publish_skydive_bar({"action": "clear"})
-                                    self._publish_free_zone_screen_reply(clear=True)
+                                    if turn_streamed_screen_note:
+                                        self._publish_free_zone_screen_reply(clear=True)
                                 turn_streamed_live_text = False
+                                turn_streamed_screen_note = False
                                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=False)
                                 continue
                             self._clear_model_thinking_state(force_publish=not published_thinking_false_for_msg)
@@ -14233,10 +14475,57 @@ class LiveVoiceBridge:
                             if coord is not None:
                                 coord.end_output("live")
                             if self._active_live_query_pill_id:
+                                is_live_cmd_pill = bool(
+                                    was_cmd_pill_id
+                                    and self._active_live_query_pill_id == was_cmd_pill_id
+                                ) or str(self._active_live_query_pill_id).startswith("live_cmd_")
                                 if ctrl_state_now == "stopped":
                                     self._finish_active_live_query_pill(status="cancelled", verified=False, ok=False, label="Detenido")
                                 elif ctrl_state_now == "paused":
                                     self._finish_active_live_query_pill(status="paused", verified=False, ok=False, label="Pausado")
+                                elif is_live_cmd_pill:
+                                    if was_had_tool_call:
+                                        if self._turn_all_tools_ok():
+                                            self._finish_active_live_query_pill(
+                                                status="succeeded",
+                                                verified=True,
+                                                ok=True,
+                                                label="Completado",
+                                            )
+                                        else:
+                                            self._finish_active_live_query_pill(
+                                                status="failed",
+                                                verified=False,
+                                                ok=False,
+                                                label="No completado",
+                                            )
+                                    elif turn_out_txt or (
+                                        self._active_live_query_pill_started_ts > 0.0
+                                        and self._last_model_audio_ts >= self._active_live_query_pill_started_ts
+                                    ):
+                                        clr_pid = self._active_live_query_pill_id
+                                        self._active_live_query_pill_id = None
+                                        self._publish_task_pill(
+                                            phase="clear",
+                                            task_id=str(clr_pid or ""),
+                                            kind="task",
+                                            label="",
+                                            status="cancelled",
+                                            verified=None,
+                                            ok=None,
+                                        )
+                                    else:
+                                        clr_pid = self._active_live_query_pill_id
+                                        self._active_live_query_pill_id = None
+                                        self._publish_task_pill(
+                                            phase="clear",
+                                            task_id=str(clr_pid or ""),
+                                            kind="task",
+                                            label="",
+                                            status="cancelled",
+                                            verified=None,
+                                            ok=None,
+                                        )
                                 elif turn_out_txt or suppress_quiet_boilerplate or (
                                     self._active_live_query_pill_started_ts > 0.0
                                     and self._last_model_audio_ts >= self._active_live_query_pill_started_ts
@@ -14246,15 +14535,29 @@ class LiveVoiceBridge:
                                 else:
                                     self._finish_active_live_query_pill(status="failed", verified=False, ok=False, label="No completado")
                             if turn_out_txt:
+                                elig_final = classify_screen_note_eligibility(
+                                    turn_u_txt,
+                                    turn_out_txt,
+                                    utterance_kind=was_turn_utterance_kind,
+                                    had_tool_call=was_had_tool_call,
+                                    all_tools_ok=self._turn_all_tools_ok(),
+                                )
+                                show_final_note = bool(elig_final["show"])
                                 self._publish_live_bar_final_text(
                                     turn_out_txt,
                                     force=turn_streamed_live_text,
                                     live_stream=True,
+                                    mirror_screen_note=show_final_note,
+                                    suppress_unnecessary_card=not show_final_note,
                                 )
+                                if turn_streamed_screen_note and not show_final_note:
+                                    self._publish_free_zone_screen_reply(clear=True)
                             elif turn_streamed_live_text:
                                 self._publish_skydive_bar({"action": "clear"})
-                                self._publish_free_zone_screen_reply(clear=True)
+                                if turn_streamed_screen_note:
+                                    self._publish_free_zone_screen_reply(clear=True)
                             turn_streamed_live_text = False
+                            turn_streamed_screen_note = False
                             self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=False)
                             ra = getattr(self.runtime, "realtime_adapter", None)
                             if turn_u_txt and ra is not None:
@@ -14285,6 +14588,22 @@ class LiveVoiceBridge:
                         turn_suppress_passive_reply = False
                         turn_quiet_exec_revealed = False
                         turn_quiet_exec_pcm_buf.clear()
+                        if turn_utterance_kind:
+                            last_tool_turn_kind = turn_utterance_kind
+                        batch_calls = list(msg.tool_call.function_calls)
+                        batch_has_own_pill = any(
+                            (
+                                str((getattr(fc, "args", None) or {}).get("tool_name") or "").strip()
+                                if str(getattr(fc, "name", "") or "") == "run_jarvis_tool"
+                                else str(getattr(fc, "name", "") or "")
+                            )
+                            in self._OWN_PILL_TOOLS
+                            for fc in batch_calls
+                        )
+                        if batch_has_own_pill and self._active_live_query_pill_id and str(self._active_live_query_pill_id).startswith("live_cmd_"):
+                            self._active_live_query_pill_id = None
+                            turn_command_pill_id = None
+                            turn_command_pill_turn_seq = -1
                         if self.voice_control_state in ("paused", "stopped"):
                             self._model_thinking = False
                             self._thinking_indicator_active = False
@@ -14359,4 +14678,7 @@ class LiveVoiceBridge:
                 self._persist_voice_buffers(in_buf, out_buf, publish_bar_text=True, live_stream=True)
                 if turn_streamed_live_text and not had_pending_out:
                     self._publish_skydive_bar({"action": "clear"})
+                    if turn_streamed_screen_note:
+                        self._publish_free_zone_screen_reply(clear=True)
             turn_streamed_live_text = False
+            turn_streamed_screen_note = False

@@ -177,6 +177,7 @@ class JarvisMainWindow(QMainWindow):
         self.resize(1180, 760)
         self._apply_theme()
 
+        self._apply_native_active_defaults()
         central = QWidget()
         self.setCentralWidget(central)
         root_lay = QVBoxLayout(central)
@@ -404,20 +405,153 @@ class JarvisMainWindow(QMainWindow):
         header.addLayout(row_actions)
         return header
 
+    def _apply_native_active_defaults(self) -> None:
+        """Keep the 7 core capabilities natively active on normal startup without bypassing STOP or revoked permissions."""
+        runtime = self.runtime
+        voice = getattr(runtime, "voice", None)
+        state = str(getattr(voice, "voice_control_state", "listening") or "listening").strip().lower()
+        if state == "stopped":
+            return
+
+        perms = getattr(runtime, "persistent_permissions", None)
+        mic_allowed = bool(perms.is_resource_enabled("microphone")) if perms is not None else True
+        screen_allowed = bool(perms.is_resource_enabled("screen")) if perms is not None else True
+
+        if voice is not None:
+            gate = getattr(voice, "gate", None)
+            if mic_allowed and gate is not None and bool(getattr(gate, "muted", False)):
+                if callable(getattr(voice, "set_muted", None)):
+                    voice.set_muted(False)
+                else:
+                    try:
+                        gate.muted = False
+                    except Exception:
+                        pass
+
+            if gate is not None and not bool(getattr(gate, "noise_suppression_enabled", True)):
+                setter = getattr(gate, "set_noise_suppression", None)
+                if callable(setter):
+                    try:
+                        setter(True)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        gate.noise_suppression_enabled = True
+                    except Exception:
+                        pass
+
+            cur_call_mode = str(getattr(voice, "call_audio_mode", "") or "").strip().lower()
+            if cur_call_mode not in ("auto", "on", "off"):
+                if callable(getattr(voice, "set_call_audio_mode", None)):
+                    voice.set_call_audio_mode("auto")
+                else:
+                    voice.call_audio_mode = "auto"
+
+        perception = getattr(runtime, "perception", None)
+        ctx_store = getattr(perception, "context_store", None) if perception is not None else None
+        if state != "paused" and ctx_store is not None and bool(getattr(ctx_store, "paused", False)):
+            if callable(getattr(perception, "resume", None)):
+                perception.resume()
+
+        capture = getattr(runtime, "capture", None)
+        cfg = getattr(runtime, "config", None)
+        router = getattr(runtime, "router", None)
+        share = getattr(runtime, "screen_consent", None)
+        startup_applied = bool(getattr(runtime, "_startup_screen_permission_applied", False))
+        consent_revoked = bool(
+            share is not None and not share.is_active() and int(getattr(share, "_generation", 0)) > 0
+        )
+        can_attempt_screen_startup = (
+            state != "paused"
+            and screen_allowed
+            and not startup_applied
+            and not consent_revoked
+            and callable(getattr(runtime, "activate_screen_sharing_on_startup", None))
+        )
+        if can_attempt_screen_startup:
+            prev_cap = bool(getattr(capture, "screen_enabled", False)) if capture is not None else False
+            elevated_cap = False
+            if (
+                capture is not None
+                and not prev_cap
+                and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+                and bool(getattr(cfg, "screen_capture_enabled", True))
+                and bool(getattr(cfg, "screen_share_on_startup", False))
+                and not bool(getattr(cfg, "offline_only", False))
+                and not bool(getattr(router, "offline_only", False))
+            ):
+                capture.screen_enabled = True
+                elevated_cap = True
+            activated = bool(runtime.activate_screen_sharing_on_startup())
+            if elevated_cap and not activated and capture is not None:
+                capture.screen_enabled = prev_cap
+
     def _add_top_bar_action_buttons(self, top_bar: QHBoxLayout) -> None:
         runtime = self.runtime
-        self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO")
+        self._top_bar_actions_layout = top_bar
+
+        # Hidden native-active controls: kept as owned attributes for state sync & legacy callers/tests,
+        # never added to the visible Mission Center top toolbar.
+        self.btn_mute = QPushButton("🎙 VOZ ACTIVA" if not runtime.voice.gate.muted else "🔇 SILENCIADO", self)
         self.btn_mute.clicked.connect(self._toggle_mute)
-        top_bar.addWidget(self.btn_mute)
+        self.btn_mute.hide()
+        self.btn_mute.setVisible(False)
 
         ns_enabled = bool(getattr(getattr(runtime.voice, "gate", None), "noise_suppression_enabled", True))
-        self.btn_noise_suppress = QPushButton(self._noise_suppress_label(ns_enabled))
+        self.btn_noise_suppress = QPushButton(self._noise_suppress_label(ns_enabled), self)
         self.btn_noise_suppress.setToolTip(
             "Activa o desactiva el supresor espectral de ruido de fondo en tiempo real (ventilador, TV, teclado, tráfico)."
         )
         self.btn_noise_suppress.clicked.connect(self._toggle_noise_suppression)
-        top_bar.addWidget(self.btn_noise_suppress)
+        self.btn_noise_suppress.hide()
+        self.btn_noise_suppress.setVisible(False)
 
+        cur_call_mode = str(getattr(runtime.voice, "call_audio_mode", "auto") or "auto").lower()
+        self.btn_call_audio = QPushButton(self._call_audio_label(cur_call_mode), self)
+        self.btn_call_audio.setToolTip(
+            "Escucha las voces de los demás participantes en llamadas de PC (Meet, Zoom, Teams, Discord, WhatsApp) vía WASAPI loopback sin eco propio."
+        )
+        self.btn_call_audio.clicked.connect(self._cycle_call_audio_mode)
+        self.btn_call_audio.hide()
+        self.btn_call_audio.setVisible(False)
+
+        self.btn_screen = QPushButton("👁 PANTALLA ON" if runtime.capture.screen_enabled else "👁 PANTALLA OFF", self)
+        self.btn_screen.clicked.connect(self._toggle_screen)
+        self.btn_screen.hide()
+        self.btn_screen.setVisible(False)
+
+        self.btn_cloud_screen = QPushButton("PANTALLA IA: OFF", self)
+        self.btn_cloud_screen.setToolTip("Autoriza enviar imágenes de la pantalla al proveedor IA solo durante esta sesión.")
+        self.btn_cloud_screen.clicked.connect(self._toggle_cloud_screen)
+        self.btn_cloud_screen.hide()
+        self.btn_cloud_screen.setVisible(False)
+
+        self.btn_perc_pause = QPushButton(
+            "▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA",
+            self,
+        )
+        self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
+        self.btn_perc_pause.hide()
+        self.btn_perc_pause.setVisible(False)
+
+        self.btn_compact = QPushButton("☁ MODO NUBE", self)
+        self.btn_compact.setToolTip("Contrae el Centro de Misión a la nube flotante de Nova Agent.")
+        self.btn_compact.clicked.connect(lambda: self.switch_to_compact(force_skydive=True))
+        self.btn_compact.hide()
+        self.btn_compact.setVisible(False)
+
+        self._native_hidden_controls: tuple[QPushButton, ...] = (
+            self.btn_mute,
+            self.btn_noise_suppress,
+            self.btn_call_audio,
+            self.btn_screen,
+            self.btn_cloud_screen,
+            self.btn_perc_pause,
+            self.btn_compact,
+        )
+
+        # Clean visible top toolbar: strictly the 4 essential controls.
         self.btn_skydive_silent = QPushButton(
             "Nova Agent · SOLO TEXTO"
             if bool(getattr(runtime.voice, "skydive_silent_mode", False))
@@ -428,34 +562,6 @@ class JarvisMainWindow(QMainWindow):
         )
         self.btn_skydive_silent.clicked.connect(self._toggle_skydive_silent_mode)
         top_bar.addWidget(self.btn_skydive_silent)
-
-        cur_call_mode = str(getattr(runtime.voice, "call_audio_mode", "auto") or "auto").lower()
-        self.btn_call_audio = QPushButton(self._call_audio_label(cur_call_mode))
-        self.btn_call_audio.setToolTip(
-            "Escucha las voces de los demás participantes en llamadas de PC (Meet, Zoom, Teams, Discord, WhatsApp) vía WASAPI loopback sin eco propio."
-        )
-        self.btn_call_audio.clicked.connect(self._cycle_call_audio_mode)
-        top_bar.addWidget(self.btn_call_audio)
-
-        self.btn_screen = QPushButton("👁 PANTALLA ON" if runtime.capture.screen_enabled else "👁 PANTALLA OFF")
-        self.btn_screen.clicked.connect(self._toggle_screen)
-        top_bar.addWidget(self.btn_screen)
-
-        self.btn_cloud_screen = QPushButton("PANTALLA IA: OFF")
-        self.btn_cloud_screen.setToolTip("Autoriza enviar imágenes de la pantalla al proveedor IA solo durante esta sesión.")
-        self.btn_cloud_screen.clicked.connect(self._toggle_cloud_screen)
-        top_bar.addWidget(self.btn_cloud_screen)
-
-        self.btn_perc_pause = QPushButton(
-            "▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA"
-        )
-        self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
-        top_bar.addWidget(self.btn_perc_pause)
-
-        self.btn_compact = QPushButton("☁ MODO NUBE")
-        self.btn_compact.setToolTip("Contrae el Centro de Misión a la nube flotante de Nova Agent.")
-        self.btn_compact.clicked.connect(lambda: self.switch_to_compact(force_skydive=True))
-        top_bar.addWidget(self.btn_compact)
 
         self.btn_mobile = QPushButton("📱 Celular")
         self.btn_mobile.setToolTip("Muestra los datos de enlace manual para conectar NOVA Android a esta laptop.")
@@ -1113,6 +1219,7 @@ class JarvisMainWindow(QMainWindow):
         self._refresh_ecosystem()
         self._refresh_flow_studio()
         self._restore_chat_history()
+        self._refresh_cloud_screen_ui()
 
     # ------------------------------------------------------------------ executor helper
     def _execute_ui_step(
@@ -2256,32 +2363,48 @@ class JarvisMainWindow(QMainWindow):
         elif (getattr(task, "source", "") == "skydive_bar" or
                 bool(getattr(self.runtime.voice, "skydive_silent_mode", False))) and resp_text.strip():
             clean = resp_text.strip()[:420]
-            ttl_s = max(5.5, min(12.0, 4.5 + 0.04 * len(clean)))
-            note_id = f"skydive_reply_typed_{int(time.monotonic() * 1000)}"
-            self.runtime.event_bus.publish(
-                "agent.guidance",
-                {
-                    "action": "show",
-                    "note_id": note_id,
-                    "localization_source": "skydive_live_reply",
-                    "is_live_reply": True,
-                    "keep_visible": False,
-                    "ttl_seconds": ttl_s,
-                    "replace_live_replies": True,
-                    "annotations": [
-                        {
-                            "shape": "note",
-                            "note_id": note_id,
-                            "text": clean,
-                            "streaming": False,
-                            "keep_visible": False,
-                            "ttl_seconds": ttl_s,
-                            "localization_source": "skydive_live_reply",
-                            "is_live_reply": True,
-                        }
-                    ],
-                },
+            req_txt = str(
+                getattr(task, "user_text", "")
+                or getattr(task, "instruction", "")
+                or getattr(task, "goal", "")
+                or ""
             )
+            from jarvis.voice.live_session import classify_screen_note_eligibility
+
+            elig = classify_screen_note_eligibility(
+                req_txt,
+                clean,
+                had_tool_call=True,
+                all_tools_ok=(status_val == "succeeded"),
+                needs_user_notice=(status_val != "succeeded"),
+            )
+            if elig["show"]:
+                ttl_s = max(5.5, min(12.0, 4.5 + 0.04 * len(clean)))
+                note_id = f"skydive_reply_typed_{int(time.monotonic() * 1000)}"
+                self.runtime.event_bus.publish(
+                    "agent.guidance",
+                    {
+                        "action": "show",
+                        "note_id": note_id,
+                        "localization_source": "skydive_live_reply",
+                        "is_live_reply": True,
+                        "keep_visible": False,
+                        "ttl_seconds": ttl_s,
+                        "replace_live_replies": True,
+                        "annotations": [
+                            {
+                                "shape": "note",
+                                "note_id": note_id,
+                                "text": clean,
+                                "streaming": False,
+                                "keep_visible": False,
+                                "ttl_seconds": ttl_s,
+                                "localization_source": "skydive_live_reply",
+                                "is_live_reply": True,
+                            }
+                        ],
+                    },
+                )
             self.runtime.event_bus.publish(
                 "agent.skydive_bar",
                 {
@@ -3147,7 +3270,7 @@ class JarvisMainWindow(QMainWindow):
             )
 
 
-def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
+def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = True) -> int:
     if os.name == "nt" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         try:
             import ctypes

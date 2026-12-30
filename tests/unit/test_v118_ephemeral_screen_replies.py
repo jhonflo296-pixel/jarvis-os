@@ -362,6 +362,7 @@ def test_desktop_typed_fallback_publishes_ephemeral_overlay_note_and_suppresses_
         task = SimpleNamespace(
             task_id="t_v118",
             source="skydive_bar",
+            user_text="¿Ya quedó lista mi tarea?",
             response_text="Tu tarea quedó lista en modo silencioso.",
             status=SimpleNamespace(value="succeeded"),
             plan=None,
