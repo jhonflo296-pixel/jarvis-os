@@ -27,6 +27,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from jarvis.core.desktop_turn import current_turn
+from jarvis.core.skydive_v128 import OverlayChecklist
 from jarvis.ui.note_placement import choose_note_rect, is_region_flat, recent_detail_map, region_edge_density
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
@@ -192,6 +193,17 @@ def _is_live_reply_note(ann: dict[str, Any]) -> bool:
         or str(ann.get("localization_source") or "").strip() == "skydive_live_reply"
         or str(ann.get("note_id") or "").strip().startswith("skydive_reply_")
     )
+
+
+def format_overlay_checklist(checklist: OverlayChecklist) -> str:
+    """Formats an OverlayChecklist as a compact single-note body with progress."""
+    done, total = checklist.progress()
+    title = str(checklist.title or "Checklist").strip() or "Checklist"
+    header = f"{title} ({done}/{total})"
+    lines = checklist.render_lines()
+    if not lines:
+        return header
+    return "\n".join([header, *lines])
 
 
 def _safe_color(raw: Any, default: str = DEFAULT_GUIDE_COLOR) -> QColor:
@@ -2109,6 +2121,35 @@ class ScreenGuidanceOverlayWidget(QWidget):
             localization_source=localization_source,
             replace_live_replies=replace_live_replies,
             is_live_reply=is_live_reply,
+            now=now,
+        )
+
+    def show_checklist(
+        self,
+        checklist: OverlayChecklist,
+        *,
+        note_id: str = "skydive_checklist",
+        ttl_seconds: float | None = None,
+        keep_visible: bool = True,
+        anchor_side: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Shows or updates an OverlayChecklist in-place inside a single floating note."""
+        eff_note_id = str(note_id or "").strip()[:48] or "skydive_checklist"
+        item: dict[str, Any] = {
+            "kind": "note",
+            "note_id": eff_note_id,
+            "text": format_overlay_checklist(checklist),
+            "placement": "clear_space",
+            "keep_visible": bool(keep_visible),
+            "localization_source": "skydive_checklist",
+        }
+        if anchor_side:
+            item["anchor_side"] = anchor_side
+        return self.show_annotations(
+            [item],
+            ttl_seconds=ttl_seconds,
+            localization_source="skydive_checklist",
             now=now,
         )
 

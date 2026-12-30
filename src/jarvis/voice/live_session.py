@@ -31,6 +31,7 @@ from jarvis.core.desktop_turn import (
     guide_only,
     stale_turn,
 )
+from jarvis.core.skydive_v127 import should_ignore_background_chatter
 from jarvis.memory.indexing import fold_accents
 from jarvis.providers.llm import (
     _extract_clean_desktop_app_name,
@@ -14180,6 +14181,15 @@ class LiveVoiceBridge:
                             turn_suppress_passive_reply = (
                                 (not bool(passive_cls.get("should_respond", True))) and (not turn_had_tool_call)
                             )
+                            if (
+                                not turn_suppress_passive_reply
+                                and op_active_now
+                                and self._is_passive_listening()
+                                and self._pending_user_handoff is None
+                                and not turn_had_tool_call
+                                and should_ignore_background_chatter(acc_raw, multistep_active=True)
+                            ):
+                                turn_suppress_passive_reply = True
                             if turn_suppress_passive_reply:
                                 self._pending_user_speech_since = None
                                 self._first_unanswered_speech_ts = None

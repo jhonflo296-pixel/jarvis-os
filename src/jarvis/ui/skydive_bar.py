@@ -26,6 +26,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QHBoxLayout, QInputDialog, QLineEdit, QMenu, QWidget
 
 from jarvis.core.desktop_turn import current_turn
+from jarvis.core.skydive_v127 import ZeroRetentionStatus, format_zero_retention_badge
 from jarvis.ui.minimal_orb import draw_red_skydive_badge
 from jarvis.ui.session_controls import BRAND, ComposeFocus, SessionControls
 
@@ -3505,6 +3506,18 @@ class SkydiveFloatingBarWidget(QWidget):
         # Single concise read-only live status line at the top
         act_status = menu.addAction(f"Voz: {self.live_state_label} · Pantalla IA: {self.screen_ai_menu_status}")
         act_status.setEnabled(False)
+        zero_ret_text = format_zero_retention_badge(
+            ZeroRetentionStatus(
+                screen_active=bool(self.screen_ai_active),
+                mic_active=not self._is_mic_muted(),
+                retained_on_disk=False,
+                used_for_training=False,
+                language="es",
+            )
+        )
+        act_privacy = menu.addAction(zero_ret_text)
+        act_privacy.setEnabled(False)
+        act_privacy.setToolTip(zero_ret_text)
 
         menu.addSeparator()
 

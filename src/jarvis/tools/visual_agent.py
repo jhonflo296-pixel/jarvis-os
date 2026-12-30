@@ -27,6 +27,7 @@ import httpx
 from jarvis.core.contracts import DataSensitivity, RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.desktop_turn import stale_turn
 from jarvis.core.interfaces import SecretStore
+from jarvis.core.skydive_v127 import FastRiskProbe, IrreversibleActionGate
 from jarvis.tools.browser import (
     CHROME_EXE,
     _resolve_target_url,
@@ -278,6 +279,27 @@ def _visual_completion_fields(reported_summary: str, verification: dict[str, Any
             "verification_mode": "unverified", "visual_decision_verified": False, "retry_safe": False,
             "visual_decision_probability": verification.get("probability"), "verification_error": reason,
             "summary_es": f"No pude confirmar el resultado en pantalla. {reason} Revisa el estado actual antes de repetir acciones; no se reintentó automáticamente."}
+
+
+def evaluate_action_risk_v127(
+    action_text: str,
+    *,
+    gate: IrreversibleActionGate | None = None,
+    probe: FastRiskProbe | None = None,
+) -> dict[str, Any]:
+    """Run Stage-1 FastRiskProbe and IrreversibleActionGate for traceability."""
+    text = str(action_text or "").strip()
+    active_probe = probe if probe is not None else FastRiskProbe()
+    active_gate = gate if gate is not None else IrreversibleActionGate()
+    probe_result = active_probe.probe(text)
+    gate_decision = active_gate.evaluate(text)
+    return {
+        "tier": probe_result.tier,
+        "requires_stage2": probe_result.requires_stage2,
+        "requires_confirmation": gate_decision.requires_confirmation,
+        "category": gate_decision.category or probe_result.category,
+        "prompt_es": gate_decision.prompt_es,
+    }
 
 
 def verify_foreground_hwnd(expected_hwnd: int) -> bool:
@@ -13172,6 +13194,7 @@ def register_visual_agent_tools(
             return {"ok": False, "status": "failed", "error": "Falta describir el objetivo ('goal') a ejecutar en pantalla."}
 
         session_id = f"vis_{int(time.time() * 1000)}"
+        risk_probe_v127 = evaluate_action_risk_v127(goal)
         steps_log: list[dict[str, Any]] = list(prior_steps)
         has_desktop_target_pre = bool(target_app) and not _is_browser_target_app(target_app)
         audio_cmd = _classify_media_audio_command(goal)
@@ -13198,6 +13221,7 @@ def register_visual_agent_tools(
                     "audio_command": audio_cmd,
                     "steps_log": [],
                     "speed": speed,
+                    "risk_probe_v127": dict(risk_probe_v127),
                 }
                 if audio_cmd == "unmute":
                     res_aud = audio_control.ensure_media_audible(
@@ -13536,6 +13560,7 @@ def register_visual_agent_tools(
                     }
                     if target_app:
                         fast_state["target_app"] = target_app
+                    fast_state["risk_probe_v127"] = dict(risk_probe_v127)
                     _save_session_preserving_guide(fast_state, clear_guide=escalated_from_guide)
                     return fast_state
 
@@ -13605,6 +13630,7 @@ def register_visual_agent_tools(
                     "steps_completed": len(steps_log),
                     "steps_log": steps_log,
                     "speed": speed,
+                    "risk_probe_v127": dict(risk_probe_v127),
                     "summary_es": done_msg,
                 }
                 if target_app:
@@ -13675,6 +13701,7 @@ def register_visual_agent_tools(
                 state["escalated_from_guide"] = True
             if steered_from_goal:
                 state["steered_from_goal"] = steered_from_goal
+            state["risk_probe_v127"] = dict(risk_probe_v127)
             return state
 
         def _handle_safety_stop() -> dict[str, Any]:
