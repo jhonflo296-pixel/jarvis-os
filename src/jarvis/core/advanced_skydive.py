@@ -153,3 +153,110 @@ def validate_mobile_bridge_command(
     if not text:
         return {"ok": False, "error": "empty_command"}
     return {"ok": True, "text": text, "source": source, "requires_confirmation": bool(payload.get("sensitive", False))}
+
+
+def compute_2x2_tile_rects(bounds: dict[str, int], *, gap: int = 8) -> list[dict[str, int]]:
+    """Computes 4 non-overlapping 2x2 window tile rectangles inside bounds."""
+    left = int(bounds.get("left", 0))
+    top = int(bounds.get("top", 0))
+    width = max(2, int(bounds.get("width", 1280)))
+    height = max(2, int(bounds.get("height", 720)))
+    gx = min(max(0, int(gap)), max(0, width - 2))
+    gy = min(max(0, int(gap)), max(0, height - 2))
+    cell_w = max(1, (width - gx) // 2)
+    cell_h = max(1, (height - gy) // 2)
+    right_left = left + cell_w + gx
+    bottom_top = top + cell_h + gy
+    right_w = max(1, (left + width) - right_left)
+    bottom_h = max(1, (top + height) - bottom_top)
+    return [
+        {"left": left, "top": top, "width": cell_w, "height": cell_h},
+        {"left": right_left, "top": top, "width": right_w, "height": cell_h},
+        {"left": left, "top": bottom_top, "width": cell_w, "height": bottom_h},
+        {"left": right_left, "top": bottom_top, "width": right_w, "height": bottom_h},
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpeedProfile:
+    """Model inference speed profile, separate from mouse_speed_preset."""
+
+    preset: str
+    label: str
+    quota_multiplier_hint: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset,
+            "label": self.label,
+            "quota_multiplier_hint": self.quota_multiplier_hint,
+        }
+
+
+_MODEL_SPEED_PROFILES: dict[str, ModelSpeedProfile] = {
+    "deliberate": ModelSpeedProfile(preset="deliberate", label="Deliberate", quota_multiplier_hint=0.5),
+    "balanced": ModelSpeedProfile(preset="balanced", label="Balanced", quota_multiplier_hint=1.0),
+    "fastest": ModelSpeedProfile(preset="fastest", label="Fastest", quota_multiplier_hint=9.0),
+}
+
+
+def resolve_model_speed_profile(preset: str) -> dict[str, Any]:
+    """Resolves a model speed preset to its profile dict, defaulting to 'balanced'."""
+    key = str(preset or "").strip().lower()
+    profile = _MODEL_SPEED_PROFILES.get(key, _MODEL_SPEED_PROFILES["balanced"])
+    return profile.to_dict()
+
+
+class ControlHandoffTracker:
+    """Tracks whether the AI, user, pause, or stop currently owns control."""
+
+    _LABELS: dict[str, str] = {
+        "ai": "IA",
+        "user": "Usuario",
+        "paused": "Pausado",
+        "stopped": "Detenido",
+    }
+
+    def __init__(self, *, initial_owner: str = "user", reason: str = "") -> None:
+        key = str(initial_owner or "").strip().lower()
+        self.owner: str = key if key in self._LABELS else "user"
+        self.reason: str = str(reason or "").strip()[:120]
+
+    def take_ai_control(self, reason: str = "") -> str:
+        self.owner = "ai"
+        self.reason = str(reason or "").strip()[:120]
+        return self.owner
+
+    def yield_to_user(self, reason: str = "") -> str:
+        self.owner = "user"
+        self.reason = str(reason or "").strip()[:120]
+        return self.owner
+
+    def pause(self, reason: str = "") -> str:
+        self.owner = "paused"
+        self.reason = str(reason or "").strip()[:120]
+        return self.owner
+
+    def stop(self, reason: str = "") -> str:
+        self.owner = "stopped"
+        self.reason = str(reason or "").strip()[:120]
+        return self.owner
+
+    def banner_text(self) -> str:
+        base = f"Control: {self._LABELS.get(self.owner, 'Usuario')}"
+        if self.reason:
+            return f"{base} ({self.reason})"
+        return base
+
+
+def format_shortcut_hint_label(label: str, shortcut: str = "") -> str:
+    """Formats a compact callout label with an optional inline keyboard shortcut."""
+    clean_label = " ".join(str(label or "").strip().split())
+    clean_shortcut = " ".join(str(shortcut or "").strip().split())
+    if clean_label and clean_shortcut:
+        return f"{clean_label} ({clean_shortcut})"
+    if clean_label:
+        return clean_label
+    if clean_shortcut:
+        return f"({clean_shortcut})"
+    return ""
