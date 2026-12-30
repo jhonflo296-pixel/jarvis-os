@@ -190,15 +190,63 @@ try {{
             pass
 
 
+def upscale_image_for_ocr(
+    image_bytes: bytes,
+    *,
+    min_short_edge: int = 1080,
+    max_scale: float = 2.0,
+    max_dim: int = 3840,
+) -> tuple[bytes, float, int, int]:
+    """
+    Upscales low-resolution screenshots with LANCZOS + lossless PNG before OCR so tiny,
+    closely packed UI text stays crisp. Returns ``(bytes_out, scale_factor, orig_w, orig_h)``.
+    If already sharp enough or Pillow is unavailable, returns original bytes with scale ``1.0``.
+    """
+    if not image_bytes or int(min_short_edge or 0) <= 0:
+        return image_bytes, 1.0, 0, 0
+    try:
+        import io
+
+        from PIL import Image, ImageFilter
+
+        with Image.open(io.BytesIO(image_bytes)) as src:
+            img = src.convert("RGB")
+        orig_w, orig_h = img.size
+        if orig_w <= 0 or orig_h <= 0:
+            return image_bytes, 1.0, 0, 0
+        short_edge = min(orig_w, orig_h)
+        long_edge = max(orig_w, orig_h)
+        if short_edge >= int(min_short_edge):
+            return image_bytes, 1.0, orig_w, orig_h
+        desired = float(min_short_edge) / float(short_edge)
+        cap_by_dim = float(max_dim) / float(long_edge) if long_edge > 0 else 1.0
+        scale = min(desired, float(max_scale), cap_by_dim)
+        if scale <= 1.05:
+            return image_bytes, 1.0, orig_w, orig_h
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        up = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        # Subtle unsharp mask sharpens glyph strokes without inventing ringing halos.
+        up = up.filter(ImageFilter.UnsharpMask(radius=0.8, percent=70, threshold=3))
+        out = io.BytesIO()
+        up.save(out, format="PNG")
+        return out.getvalue(), float(new_w) / float(orig_w), orig_w, orig_h
+    except Exception:
+        return image_bytes, 1.0, 0, 0
+
+
 def recognize_ocr_boxes_windows(
     image_bytes: bytes,
     lang_tag: str = "es-MX",
     *,
     timeout_s: float = 3.5,
+    upscale_min_short_edge: int = 0,
 ) -> dict[str, Any]:
     """
     Runs local Windows 11 `Windows.Media.Ocr` offline and returns exact physical pixel
     bounding boxes (`lines` and `words`) plus normalized `0..1000` coordinates.
+    When ``upscale_min_short_edge > 0``, low-res frames are upscaled with LANCZOS before OCR
+    and returned coordinates are scaled accurately back to the original image dimensions.
     """
     if os.name != "nt" or not image_bytes:
         return {
@@ -212,9 +260,14 @@ def recognize_ocr_boxes_windows(
             "reason": "OCR local no disponible.",
         }
 
+    ocr_bytes, ocr_scale, orig_w, orig_h = upscale_image_for_ocr(
+        image_bytes,
+        min_short_edge=int(upscale_min_short_edge or 0),
+    )
+    img_ext = ".png" if ocr_scale > 1.0 else ".jpg"
     safe_lang = _sanitize_lang_tag(lang_tag)
-    tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_box_{uuid.uuid4().hex[:8]}.jpg"
-    tmp_img.write_bytes(image_bytes)
+    tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_box_{uuid.uuid4().hex[:8]}{img_ext}"
+    tmp_img.write_bytes(ocr_bytes)
     safe_path = str(tmp_img).replace("'", "''")
     ps = f"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -314,8 +367,11 @@ try {{
                 "reason": "OCR vacío.",
             }
         payload = json.loads(raw)
-        img_w = max(1, int(payload.get("width") or 1))
-        img_h = max(1, int(payload.get("height") or 1))
+        raw_img_w = max(1, int(payload.get("width") or 1))
+        raw_img_h = max(1, int(payload.get("height") or 1))
+        inv_scale = (1.0 / ocr_scale) if ocr_scale > 1.0 else 1.0
+        img_w = orig_w if (ocr_scale > 1.0 and orig_w > 0) else max(1, int(round(raw_img_w * inv_scale)))
+        img_h = orig_h if (ocr_scale > 1.0 and orig_h > 0) else max(1, int(round(raw_img_h * inv_scale)))
 
         def _norm_items(raw_list: Any) -> list[dict[str, Any]]:
             if isinstance(raw_list, dict):
@@ -329,10 +385,10 @@ try {{
                 txt = str(it.get("text") or "").strip()
                 if not txt:
                     continue
-                x = max(0, int(it.get("x") or 0))
-                y = max(0, int(it.get("y") or 0))
-                w = max(1, int(it.get("w") or 1))
-                h = max(1, int(it.get("h") or 1))
+                x = max(0, int(round(float(it.get("x") or 0) * inv_scale)))
+                y = max(0, int(round(float(it.get("y") or 0) * inv_scale)))
+                w = max(1, int(round(float(it.get("w") or 1) * inv_scale)))
+                h = max(1, int(round(float(it.get("h") or 1) * inv_scale)))
                 cx = x + w * 0.5
                 cy = y + h * 0.5
                 out.append(
@@ -390,6 +446,7 @@ try {{
             "ok": True,
             "width": img_w,
             "height": img_h,
+            "ocr_scale": round(ocr_scale, 3),
             "language": safe_lang,
             "lines": lines,
             "words": words,

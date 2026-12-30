@@ -27,6 +27,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from jarvis.core.desktop_turn import current_turn
+from jarvis.core.skydive_v127 import TemporalTickScheduler
 from jarvis.core.skydive_v128 import OverlayChecklist
 from jarvis.ui.note_placement import choose_note_rect, is_region_flat, recent_detail_map, region_edge_density
 
@@ -498,6 +499,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         window_probe: Callable[[int | None], dict[str, Any] | None] | None = None,
         ignored_hwnds_provider: Callable[[], set[int]] | None = None,
         backdrop_luminance_probe: Callable[[], float | None] | None = None,
+        temporal_scheduler: TemporalTickScheduler | None = None,
     ) -> None:
         super().__init__(parent)
         self.runtime = runtime
@@ -560,6 +562,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._hovered_step: int | None = None
         self._completed_hold_s = 0.65
         self._last_reposition_check_ts = 0.0
+        self.temporal_scheduler = (
+            temporal_scheduler
+            if temporal_scheduler is not None
+            else TemporalTickScheduler(interval_seconds=1.0)
+        )
+        self._temporal_callbacks: list[Callable[[int], Any]] = []
+        self._last_temporal_tick: int | None = None
 
         self.setWindowTitle("Nova Agent — Guía visual")
         self.setWindowFlags(
@@ -718,6 +727,40 @@ class ScreenGuidanceOverlayWidget(QWidget):
     @property
     def last_scoreboard_rects(self) -> dict[str, QRectF]:
         return {k: QRectF(v) for k, v in self._last_scoreboard_rects.items()}
+
+    @property
+    def last_temporal_tick(self) -> int | None:
+        return self._last_temporal_tick
+
+    def register_temporal_callback(self, callback: Callable[[int], Any]) -> None:
+        """Registers a callback invoked with the tick index on each aligned temporal tick."""
+        if self._closed or not callable(callback):
+            return
+        if callback not in self._temporal_callbacks:
+            self._temporal_callbacks.append(callback)
+
+    def unregister_temporal_callback(self, callback: Callable[[int], Any]) -> bool:
+        """Removes a previously registered temporal callback."""
+        try:
+            self._temporal_callbacks.remove(callback)
+            return True
+        except ValueError:
+            return False
+
+    def advance_temporal_ticks(self, now: float | None = None) -> int | None:
+        """Polls TemporalTickScheduler and executes registered callbacks once per aligned tick."""
+        if self._closed:
+            return None
+        tick_index = self.temporal_scheduler.poll_due_tick(now=now)
+        if tick_index is None:
+            return None
+        self._last_temporal_tick = tick_index
+        for cb in tuple(self._temporal_callbacks):
+            try:
+                cb(tick_index)
+            except Exception:
+                pass
+        return tick_index
 
     def _cursor_timer_active(self) -> bool:
         return isinstance(self._cursor_timer, dict) and bool(self._cursor_timer.get("active", False))
@@ -4796,6 +4839,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         if self._closed or not self.isVisible():
             self._timer.stop()
             return
+        self.advance_temporal_ticks()
         if not self._has_any_visual_content():
             self.clear_guidance()
             return
@@ -4838,6 +4882,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self._last_checklist_rects.clear()
             self._scoreboards.clear()
             self._last_scoreboard_rects.clear()
+            self._temporal_callbacks.clear()
             self._preferred_anchor_pos = None
             self._goal = ""
             self._timer.stop()

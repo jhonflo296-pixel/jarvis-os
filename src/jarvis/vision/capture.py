@@ -454,9 +454,15 @@ class ScreenCaptureService:
                 img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
             changed, diff_ratio = self._compute_change_ratio(img)
-            img.thumbnail((safe_w, safe_h), Image.Resampling.BILINEAR)
+            # Use LANCZOS + 4:4:4 chroma for high-quality text captures (e.g., guide_on_screen)
+            # while keeping fast BILINEAR defaults for continuous background previews.
+            resample = Image.Resampling.LANCZOS if safe_q >= 88 else Image.Resampling.BILINEAR
+            img.thumbnail((safe_w, safe_h), resample)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=safe_q)
+            if safe_q >= 88:
+                img.save(buf, format="JPEG", quality=safe_q, subsampling=0)
+            else:
+                img.save(buf, format="JPEG", quality=safe_q)
             self.last_capture_ok = True
             self.last_window_title = title
             return {

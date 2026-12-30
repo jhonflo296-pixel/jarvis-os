@@ -27,6 +27,7 @@ from PySide6.QtWidgets import QHBoxLayout, QInputDialog, QLineEdit, QMenu, QWidg
 
 from jarvis.core.desktop_turn import current_turn
 from jarvis.core.skydive_v127 import ZeroRetentionStatus, format_zero_retention_badge
+from jarvis.core.skydive_v132_handoff import create_skydive_session_state
 from jarvis.ui.minimal_orb import draw_red_skydive_badge
 from jarvis.ui.session_controls import BRAND, ComposeFocus, SessionControls
 
@@ -832,6 +833,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._task_pill_text: str = ""
         self.keep_focus_in_bar: bool = False
         self.mouse_speed_preset: str = "fast"
+        self.skydive_session_state = create_skydive_session_state()
         self._task_pill_state: str = "idle"
         self._task_pill_kind: str = ""
         self._task_pill_verified: bool | None = None
@@ -2758,6 +2760,10 @@ class SkydiveFloatingBarWidget(QWidget):
                     self._state = "stopped"
                     self._paused = False
                     self._thinking_since = 0.0
+                    self.skydive_session_state.apply_bar_state(
+                        "stopped",
+                        reason=str(ev.get("source") or "safety_stop"),
+                    )
                     had_card = self._hide_reply_bubble_state()
                     self._status = "Detenido"
                     had_marks = self._active_annotations_count > 0
@@ -2838,10 +2844,15 @@ class SkydiveFloatingBarWidget(QWidget):
                     if st_name not in ("idle", "hide"):
                         self._state = "acting"
                         self._status = "Actuando"
+                        self.skydive_session_state.apply_bar_state(
+                            "acting",
+                            reason=str(ev.get("label") or st_name),
+                        )
                         self.update()
                     elif self._state == "acting":
                         self._state = "listening"
                         self._status = "Escuchando"
+                        self.skydive_session_state.apply_bar_state("listening")
                         self.update()
                 elif topic == "agent.redirecting":
                     if self._state == "stopped":
@@ -2850,6 +2861,7 @@ class SkydiveFloatingBarWidget(QWidget):
                     self._paused = False
                     st_redir = str(ev.get("status") or "Redirigiendo…").strip()[:48]
                     self._status = st_redir or "Redirigiendo…"
+                    self.skydive_session_state.apply_bar_state("acting", reason=self._status)
                     self.update()
                 elif topic == "agent.paused":
                     paused = bool(ev.get("paused", True))
@@ -2862,6 +2874,10 @@ class SkydiveFloatingBarWidget(QWidget):
                         had_card = self._hide_reply_bubble_state()
                         st_p = str(ev.get("status") or "Pausado").strip()[:48]
                         self._status = st_p or "Pausado"
+                        self.skydive_session_state.apply_bar_state(
+                            "paused",
+                            reason=str(ev.get("source") or self._status),
+                        )
                         had_marks = self._active_annotations_count > 0
                         self._active_annotations_count = 0
                         if self._task_pill_visible and self._task_pill_state == "running":
@@ -2880,6 +2896,10 @@ class SkydiveFloatingBarWidget(QWidget):
                         self._state = "listening"
                         st_r = str(ev.get("status") or "Escuchando").strip()[:48]
                         self._status = st_r or "Escuchando"
+                        self.skydive_session_state.apply_bar_state(
+                            "listening",
+                            reason=str(ev.get("source") or ""),
+                        )
                         if self._task_pill_visible and self._task_pill_state == "paused":
                             self.clear_task_pill()
                     if had_marks or had_card:
@@ -2896,6 +2916,10 @@ class SkydiveFloatingBarWidget(QWidget):
                         self._thinking_since = 0.0
                         had_card = self._hide_reply_bubble_state()
                         self._status = "Detenido"
+                        self.skydive_session_state.apply_bar_state(
+                            "stopped",
+                            reason=str(ev.get("source") or "voice_state"),
+                        )
                         had_marks = self._active_annotations_count > 0
                         self._active_annotations_count = 0
                         if self._on_cloud_screen_changed is not None:
@@ -2907,6 +2931,10 @@ class SkydiveFloatingBarWidget(QWidget):
                         had_card = self._hide_reply_bubble_state()
                         st_vs = str(ev.get("status") or "Pausado").strip()[:48]
                         self._status = st_vs or "Pausado"
+                        self.skydive_session_state.apply_bar_state(
+                            "paused",
+                            reason=str(ev.get("source") or self._status),
+                        )
                         had_marks = self._active_annotations_count > 0
                         self._active_annotations_count = 0
                     elif v_state in ("listening", "resumed"):
@@ -2915,11 +2943,13 @@ class SkydiveFloatingBarWidget(QWidget):
                         self._thinking_since = 0.0
                         st_vs = str(ev.get("status") or "Escuchando").strip()[:48]
                         self._status = st_vs or "Escuchando"
+                        self.skydive_session_state.apply_bar_state("listening")
                     elif v_state in ("thinking", "acting"):
                         self._state = v_state
                         self._thinking_since = ts if v_state == "thinking" else 0.0
                         st_vs = str(ev.get("status") or ("Pensando" if v_state == "thinking" else "Actuando")).strip()[:48]
                         self._status = st_vs
+                        self.skydive_session_state.apply_bar_state(v_state, reason=self._status)
                     if had_marks or had_card:
                         self._sync_geometry_and_visibility(should_show=True)
                     else:
@@ -2929,6 +2959,11 @@ class SkydiveFloatingBarWidget(QWidget):
                     if act_i == "completed":
                         self._state = "reply"
                         self._status = "Paso completado ✓"
+                        self.skydive_session_state.evaluate_tutorial_pause(
+                            user_busy_seconds=0.0,
+                            step_completed=True,
+                            now=ts,
+                        )
                         self.update()
         except queue.Empty:
             pass

@@ -17,7 +17,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,11 @@ import httpx
 
 from jarvis.core.contracts import DataSensitivity, RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.desktop_turn import stale_turn
+from jarvis.core.dom_workflow import DomElementRef, SemanticSelector
 from jarvis.core.interfaces import SecretStore
+from jarvis.core.secure_session import SessionRegistry
 from jarvis.core.skydive_v127 import FastRiskProbe, IrreversibleActionGate
+from jarvis.core.skydive_v132_browser import BrowserWorkflowSession
 from jarvis.tools.browser import (
     CHROME_EXE,
     _resolve_target_url,
@@ -302,6 +305,29 @@ def evaluate_action_risk_v127(
     }
 
 
+def resolve_dom_and_session_v132(
+    url_or_origin: str,
+    elements: Sequence[DomElementRef],
+    selector: SemanticSelector,
+    *,
+    session: BrowserWorkflowSession | None = None,
+    sessions: SessionRegistry | None = None,
+    require_auth: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Resolve a coordinate-free DOM target gated by active origin session state (v132)."""
+    active_session = (
+        session if session is not None else BrowserWorkflowSession(sessions=sessions)
+    )
+    return active_session.resolve_target(
+        url_or_origin,
+        elements,
+        selector,
+        require_auth=require_auth,
+        now=now,
+    ).to_dict()
+
+
 def verify_foreground_hwnd(expected_hwnd: int) -> bool:
     """Lazily delegates to jarvis.tools.windows_control.verify_foreground_hwnd (True when expected_hwnd <= 0)."""
     exp = int(expected_hwnd or 0)
@@ -570,14 +596,35 @@ def _capture_screen_for_monitor(
     *,
     monitor_index: int = 1,
     with_local_ocr: bool = False,
+    max_w: int | None = None,
+    max_h: int | None = None,
+    quality: int | None = None,
 ) -> dict[str, Any]:
-    """Calls capture_srv.capture_screen passing monitor_index only when non-default for mock compatibility."""
+    """Calls capture_srv.capture_screen passing monitor_index / HD kwargs only when supported for mock compatibility."""
     mon_idx = int(monitor_index or 1)
-    if mon_idx != 1:
-        try:
-            return capture_srv.capture_screen(monitor_index=mon_idx, with_local_ocr=with_local_ocr)
-        except TypeError:
-            pass
+    hd_kwargs: dict[str, Any] = {}
+    if max_w is not None:
+        hd_kwargs["max_w"] = int(max_w)
+    if max_h is not None:
+        hd_kwargs["max_h"] = int(max_h)
+    if quality is not None:
+        hd_kwargs["quality"] = int(quality)
+    if mon_idx != 1 or hd_kwargs:
+        if mon_idx != 1 and hd_kwargs:
+            try:
+                return capture_srv.capture_screen(monitor_index=mon_idx, with_local_ocr=with_local_ocr, **hd_kwargs)
+            except TypeError:
+                pass
+        if hd_kwargs:
+            try:
+                return capture_srv.capture_screen(with_local_ocr=with_local_ocr, **hd_kwargs)
+            except TypeError:
+                pass
+        if mon_idx != 1:
+            try:
+                return capture_srv.capture_screen(monitor_index=mon_idx, with_local_ocr=with_local_ocr)
+            except TypeError:
+                pass
     return capture_srv.capture_screen(with_local_ocr=with_local_ocr)
 
 
@@ -2221,6 +2268,12 @@ def _extract_ocr_word_span_candidates(
         return []
     words: list[dict[str, Any]] = []
     scale = max(1.0, float(dpi_scale or 1.0))
+    _SEGMENT_DELIMITERS = {"|", "/", "\\", "·", "•", "›", "»", "—", "–"}
+
+    def _is_delim_text(raw_t: str) -> bool:
+        stripped = raw_t.strip()
+        return bool(stripped) and all(ch in _SEGMENT_DELIMITERS for ch in stripped)
+
     for item in raw_words:
         if not isinstance(item, dict):
             continue
@@ -2233,7 +2286,8 @@ def _extract_ocr_word_span_candidates(
         bh = float(item.get("h") or 0) * sy
         if not (math.isfinite(bx) and math.isfinite(by) and math.isfinite(bw) and math.isfinite(bh)):
             continue
-        if bw < 2.0 or bh < 4.0:
+        is_delim = _is_delim_text(txt)
+        if (bw < (1.0 if is_delim else 2.0)) or bh < 4.0:
             continue
         # Reject huge/noisy OCR boxes that exceed realistic label/control bounds
         if bw > float(target_w) * 0.28 or bh > float(target_h) * 0.16:
@@ -2251,13 +2305,17 @@ def _extract_ocr_word_span_candidates(
             ry1 = float(region_rect["y"] + region_rect["h"]) + 6.0
             if not (rx0 <= abs_cx <= rx1 and ry0 <= abs_cy <= ry1):
                 continue
-        w_norm_txt, _ = _normalize_uia_text(txt)
-        w_toks = [t for t in w_norm_txt.split() if t]
-        if not w_toks:
-            continue
+        if is_delim:
+            w_toks: list[str] = []
+        else:
+            w_norm_txt, _ = _normalize_uia_text(txt)
+            w_toks = [t for t in w_norm_txt.split() if t]
+            if not w_toks:
+                continue
         words.append({
             "text": txt,
             "toks": w_toks,
+            "is_delim": is_delim,
             "x1": bx,
             "y1": by,
             "x2": bx + bw,
@@ -2271,15 +2329,18 @@ def _extract_ocr_word_span_candidates(
     if not words:
         return []
 
-    # Group words into visual rows by vertical alignment, then sort each row left-to-right
+    # Group words into visual rows by vertical alignment + baseline proximity, then sort each row left-to-right
     words.sort(key=lambda w: (w["cy"], w["x1"]))
     rows: list[list[dict[str, Any]]] = []
     for w in words:
         placed = False
         for row in rows:
             ref = row[-1]
-            v_tol = max(ref["h"], w["h"]) * 0.65
-            if abs(w["cy"] - ref["cy"]) <= v_tol:
+            # Tighter vertical tolerance prevents merging stacked menu/list rows with similar line height.
+            min_h = min(ref["h"], w["h"])
+            v_tol = max(4.0, min_h * 0.52)
+            base_tol = max(4.0, min_h * 0.55)
+            if abs(w["cy"] - ref["cy"]) <= v_tol and abs(w["y2"] - ref["y2"]) <= base_tol:
                 row.append(w)
                 placed = True
                 break
@@ -2288,6 +2349,9 @@ def _extract_ocr_word_span_candidates(
 
     def _word_matches_any_target(w_toks: list[str]) -> bool:
         return any(_guidance_tokens_match(tt, wt) for tt in m_target for wt in w_toks)
+
+    def _word_is_delimiter(word_obj: dict[str, Any]) -> bool:
+        return bool(word_obj.get("is_delim")) or _is_delim_text(str(word_obj.get("text") or ""))
 
     def _word_is_connector_only(w_toks: list[str]) -> bool:
         return all((wt in _GUIDANCE_CONNECTOR_STOPWORDS or len(wt) <= 1) for wt in w_toks)
@@ -2298,21 +2362,28 @@ def _extract_ocr_word_span_candidates(
         row.sort(key=lambda w: w["x1"])
         n = len(row)
         for i in range(n):
-            if not _word_matches_any_target(row[i]["toks"]):
+            if _word_is_delimiter(row[i]) or not _word_matches_any_target(row[i]["toks"]):
                 continue
             for j in range(i + 1, min(n, i + max_span_len) + 1):
                 if j - i > 1:
                     prev_w = row[j - 2]
                     cur_w = row[j - 1]
+                    if _word_is_delimiter(cur_w):
+                        break
                     gap = cur_w["x1"] - prev_w["x2"]
                     avg_h = (prev_w["h"] + cur_w["h"]) / 2.0
-                    # Do not merge across wide horizontal gaps separating adjacent UI controls/columns
-                    if gap > max(avg_h * 2.2, 42.0 * scale):
+                    # Tight horizontal gap cap separates closely packed adjacent buttons/tabs/columns
+                    # while still allowing multi-word labels on the same control.
+                    max_gap = min(max(avg_h * 1.45, 18.0 * scale), 36.0 * scale)
+                    if gap > max_gap:
                         break
                     # Interior words before the final word must match a target token or be a connector stopword
                     if j - i > 2:
                         mid_w = row[j - 2]
-                        if not _word_matches_any_target(mid_w["toks"]) and not _word_is_connector_only(mid_w["toks"]):
+                        if _word_is_delimiter(mid_w) or (
+                            not _word_matches_any_target(mid_w["toks"])
+                            and not _word_is_connector_only(mid_w["toks"])
+                        ):
                             break
                 if not _word_matches_any_target(row[j - 1]["toks"]):
                     if not _word_is_connector_only(row[j - 1]["toks"]):
@@ -11256,6 +11327,9 @@ def register_visual_agent_tools(
                 capture_service,
                 monitor_index=resolved_mon_idx,
                 with_local_ocr=False,
+                max_w=1920,
+                max_h=1080,
+                quality=92,
             )
             timing_ms["capture_ms"] = round((time.perf_counter() - t_cap) * 1000.0, 2)
             capture_performed = True
@@ -11340,7 +11414,15 @@ def register_visual_agent_tools(
                 if (not in_offscreen or ocr_patched) and (jpeg_ram or ocr_patched):
                     t_ocr = time.perf_counter()
                     try:
-                        ocr_boxes = recognize_ocr_boxes_windows(jpeg_ram, "es-MX", timeout_s=2.5)
+                        try:
+                            ocr_boxes = recognize_ocr_boxes_windows(
+                                jpeg_ram,
+                                "es-MX",
+                                timeout_s=2.5,
+                                upscale_min_short_edge=1080,
+                            )
+                        except TypeError:
+                            ocr_boxes = recognize_ocr_boxes_windows(jpeg_ram, "es-MX", timeout_s=2.5)
                     except Exception:
                         ocr_boxes = None
                     if isinstance(ocr_boxes, dict) and ocr_boxes.get("ok"):
