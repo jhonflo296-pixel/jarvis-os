@@ -1,50 +1,136 @@
-# JARVIS v5.3 — Auto-Evolución Cognitiva Verificada, Percepción Continua, Baja Latencia y Modo Orbe (Windows)
+# Nova Agents
 
-Asistente agéntico autónomo, verificable y modular para Windows 11/10 con arquitectura hexagonal, motor de seguridad determinista (`R0–R3`), administrador persistente de permisos, visión continua + rastreo instantáneo de pestañas (`120 ms`) + cursor propio holográfico (`JarvisAgentCursorWidget`), automatización Chrome + Playwright + mensajería en redes sociales usando tu propio navegador (`send_social_message`), autoaprendizaje autónomo en Internet en segundo plano sin abrir Chrome (`autonomous_web_self_learn`), **auto-evolución y autoprogramación autónoma verificada (`evolve_new_capability` + `invoke_evolved_capability`)** con puerta AST, subproceso aislado (`python -I`), carga en caliente y rollback automático sin tocar el núcleo de seguridad, análisis técnico + predicción Monte Carlo + Paper Trading, memoria multicapa SQLite WAL + RAG híbrido (`FTS5` + NumPy), núcleo auto-mejorable estilo Hermes Agent, **Fast-Path reflexivo compuesto + ejecución DAG paralela por oleadas**, voz en vivo de ultra-baja latencia (`gemini-3.8-live`) y Centro de Mando PySide6 de 8 pestañas con Modo Orbe flotante sin entrada en la barra de tareas y cierre total (`⏻ CERRAR JARVIS`).
+Nova Agents es un asistente de escritorio para Windows. Recibe instrucciones por texto o voz, localiza controles en pantalla y puede guiarte o actuar en aplicaciones autorizadas. Puedes empezar con una consulta local, revisar los permisos y después habilitar las integraciones que necesites.
 
-## Capacidades Principales (v5.3 — `76` Herramientas Verificadas)
-- **Percepción Continua y Entorno Digital (`src/jarvis/perception/`, [ARCHITECTURE_PERCEPTION.md](file:///C:/Users/HP/.gemini/antigravity/scratch/jarvis-os/ARCHITECTURE_PERCEPTION.md))**: Servicio desacoplado en segundo plano con `WindowTracker` (`SetWinEventHook` + reconciliación Win32), `ContinuousVisionService` (captura adaptativa multi-monitor DPI-aware con marcas `timestamp`/`age_seconds`/`is_stale` y OCR bajo demanda), `BrowserAdapter` (Chrome/Edge + defensa `<untrusted_data>`), `SystemTelemetryService` (inventario completo OS/CPU/GPU/discos/red/software instalado), `AndroidAdapter` (ADB autorizado con confirmación `R2` para APK/compras), `DesktopController` (`human_idle_ms` y `manage_clipboard`), `ContextStore` y recuperación automática tras suspensión.
-- **Visión de Pantalla en Tiempo Real (`mss` + `Windows.Media.Ocr` + UIA)**: Captura multi-monitor, detección de cambios entre fotogramas, lectura OCR local sin envío innecesario de datos y flujo en vivo hacia Gemini Live cuando el usuario lo autoriza, manteniendo bloqueadas únicamente ventanas sensibles del sistema o gestores de contraseñas.
-- **Control Avanzado de Windows y Archivos**: Teclado y ratón vía Win32 `SendInput`, gestión de ventanas (`listar`, `enfocar`, `minimizar`, `maximizar`, `restaurar`), búsqueda recursiva y organización automática de directorios por tipo, comandos PowerShell/CMD autorizados (`R2` con bloqueo `R3` de comandos destructivos) y diagnóstico de errores críticos del Visor de Eventos.
-- **Google Chrome Inteligente + Playwright**: Detección automática de perfiles Chrome con coincidencia por alias (`"chanchito"` -> `Profile 1`) y correo aproximado, apertura directa de plataformas, búsqueda web (`web_search`), lectura DOM verificada (`analyze_web_page`) y flujos multipaso (`playwright_multi_step`) con detección de CAPTCHAs sin evadir autenticación.
-- **Permisos Persistentes y Temporales**: Configuración de recursos (`Pantalla`, `Micrófono`, `Archivos`, `Teclado/Ratón`, `Shell`, `Chrome/Web`, `Trading Paper`), permisos permanentes o temporales (TTL), aplicaciones dinámicas permitidas y revocación inmediata desde la UI o la API `/v1/permissions*`, conservando confirmación humana obligatoria en acciones irreversibles o financieras (`R2`).
-- **Mouse Visual Propio, Mensajería Social Directa y Control en Pantalla (`agent_cursor.py` + `visual_agent.py`)**: Cursor holográfico click-through con animación y etiqueta en vivo; localiza botones, menús, pestañas de Chrome (`control_chrome_tabs`) o buscadores de gráficos financieros (`switch_trading_chart`) mediante grounding visual, consulta al instante la pestaña activa (`get_instant_active_tab`, `<1 ms` local Win32), escribe al instante (`type_instant_message`, UTF-16LE `<15 ms`) y envía mensajes en WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn y TikTok usando el Chrome propio del usuario (`send_social_message`).
-- **Autoaprendizaje Autónomo en Segundo Plano (`autonomous_learner.py`) y Auto-Evolución Cognitiva Verificada (`self_evolution.py`)**: Elige temas y capacidades por iniciativa propia (`autonomous_web_self_learn`, `evolve_new_capability`), investiga en Wikipedia ES, DuckDuckGo Lite, arXiv y Crossref sin abrir el Chrome del usuario, sintetiza código Python puro seguro, valida AST + pruebas aisladas (`python -I`), instala herramientas `evolved_<nombre>` en caliente (`invoke_evolved_capability`) y revierte automáticamente si algo falla manteniendo `src/jarvis/security/` inmutable.
-- **Experto Cuantitativo y Predicción de Escenarios**: Indicadores técnicos reales sobre OHLCV (`EMA 9/21/50`, `SMA 200`, `RSI 14`, `MACD`, `Bollinger`, `ATR`), decisiones cuantitativas (`evaluate_investment_decision`), escáner de portafolio (`scan_market_opportunities`), simulación predictiva Monte Carlo (`simulate_future_scenarios` con escenarios Alcista/Base/Bajista, VaR 95% y plan si-entonces), evaluador financiero VAN/TIR (`evaluate_financial_scenario`), backtesting (`backtest_strategy`) y Paper Trading (`PaperTradingEngine`).
-- **Voz Full-Duplex de Baja Latencia y Modo Orbe Solo + Cierre Total**: Modelo `gemini-3.8-live`, audio continuo por *jitter pre-buffer* de `100 ms` (`4800` bytes), captura de micrófono de `40 ms`, respuestas inmediatas de herramientas (`FunctionResponseScheduling.INTERRUPT`), *watchdog* anti-silencio (`9 s`), envío de video sin bloqueos en `send_realtime_input`, saludos naturales variados por hora local, Modo Orbe 3D ocultando la ventana principal de la barra de tareas (`self.hide()`) con menú contextual en el orbe, y botón explícito `⏻ CERRAR JARVIS` / cierre de ventana para finalizar completamente sin permanecer en segundo plano.
-- **Aprendizaje Continuo y Captura de Conocimiento (`memory/learning.py`)**: Permite enseñar o captar al vuelo reglas, conceptos, fórmulas, preferencias y procedimientos (`learn_knowledge` + `recall_learned_knowledge`), captura automática de lecciones tras misiones, almacenamiento deduplicado en SQLite + cuadernos Markdown indexados en Hybrid RAG (`FTS5` + vectores) e inyección en futuras sesiones de voz y misiones.
-- **Arquitectura Hermes Agent Auto-Mejorable (`agents/hermes.py`)**: Skills modulares `SKILL.md` (`agentskills.io`) con Progressive Disclosure (`skill_view`), auto-parchado (`skill_manage`), cristalización automática tras misiones exitosas, búsqueda cross-session sin amnesia (`session_search`), perfil evolutivo del usuario (`user_profile_model` + `data/user_profile.json`), endpoints `/v1/hermes/*` y delegación acotada (`delegate_subagent_task`) vía `SupervisorAgent`.
-- **Ultra-Baja Latencia y Ejecución Paralela de Comandos Complejos (`hardware.py`, `llm.py`, `planner.py`, `orchestrator.py`, `batch.py`)**: Percepción sub-ms (`collect_fast_world_facts`), caché WMI (`p50 = 38.06 ms` en misión local), keep-alive HTTP persistente + caché de mercado `20 s`, descomposición de órdenes compuestas en `<1 ms` sin viaje de red, ejecución topológica en oleadas paralelas + aprendizaje post-misión asíncrono y herramienta `execute_parallel_batch`.
-- **Participante Autónomo en Google Meet (`tools/meet_participant.py`, `tools/meetings.py`, `voice/live_session.py`)**: Sesión Chrome aislada en `data/agent_meet_profile` para cuenta aparte de JARVIS (login único respetado sin evasión), puente WebRTC CDP full-duplex (habla dentro de Meet sin sonar en altavoz local y escucha a todos los participantes), cámara avatar holográfica y registro de integrantes/experiencia en memoria continua (`setup_agent_meeting_account`, `interact_with_meeting_participants`, `join_video_meeting`, `control_video_meeting`, `summarize_live_meeting`).
-- **Razonamiento General, Aprendizaje Continuo, Autoaprendizaje Profundo y Comprensión Humana (`intelligence/world_cognition.py`)**: Grafo causal persistente multi-orden (`deep_self_learn`, `deep_reason_world_model`), contrafactuales, analogías multidominio, comprensión pragmática y humana del contexto y autorreflexión automática tras cada misión.
-- **Quant Predictivo Institucional, Analítica Big-Data, Investigación Científica y Flujos Complejos (`intelligence/`)**: Pronóstico de régimen y riesgo de cola (`forecast_market_regime_and_risk`: Hurst, EWMA, CVaR 95/99%, Half-Kelly), análisis tabular vectorizado (`analyze_complex_dataset`: anomalías MAD/IQR, correlaciones y regresión Ridge), síntesis académica (`synthesize_scientific_research`: LaTeX/PDF local + arXiv/Crossref con citas `[n]`) y automatización de sistemas complejos (`solve_and_automate_complex_workflow`).
-- **Arquitectura Cognitiva General Híbrida v4.0 (`L06 — Jarvis Researcher`)**: Núcleo neuro-simbólico con 24 disciplinas y calibración de alucinaciones (`neuro_symbolic_reason_and_verify`), memoria de 10 capas con GraphRAG y poda (`manage_memory_lifecycle`), aprendizaje adaptativo UCB1 RL (`adapt_from_feedback_and_rl`), método científico reproducible de 10 pasos (`run_scientific_experiment_cycle`), BI y detección de fraude Benford/MAD (`run_business_and_fraud_intel`), automejora supervisada con frontera inmutable en seguridad (`supervised_self_improve`), gobernador de hardware/coste (`resource_governor.py`), malla de `28` roles (`25` v4.0 + alias heredados), tolerancia a fallos controlada en el orquestador y evaluación cognitiva de 8 ejes (`evaluate_cognitive_maturity`).
-- **Continuidad Conversacional entre Reinicios (`SCHEMA_V2`)**: Historial unificado de voz y texto en SQLite (`conversation_turns` + FTS5) con redacción automática de secretos, reinyección transparente en Gemini 3.8 Live y `MissionOrchestrator` tras reiniciar la aplicación, restauración visual en `JarvisMainWindow` y API `GET /v1/conversations`.
+[Primeros pasos](#primeros-pasos) · [Funciones](#funciones) · [Permisos](#permisos-y-privacidad) · [API y Android](#api-y-android) · [Pruebas](#pruebas-y-diagnóstico) · [Historial de desarrollo](docs/antigravity/nova-agents/README.md)
 
-## Modos de Ejecución
-- **Centro de Mando Desktop (GUI PySide6 8 pestañas + API Loopback `127.0.0.1:8765`)**:
-  ```powershell
-  python main.py
-  ```
-- **Modo Orbe 3D Compacto con Bandeja del Sistema** (también vía `Iniciar_JARVIS.bat` o `jarvis_daemon.py`, usa `--restart` para reemplazar una instancia previa):
-  ```powershell
-  python main.py --compact
-  python main.py --compact --restart
-  ```
-- **Modo CLI Interactivo / Misión Única / Offline**:
-  ```powershell
-  python main.py --cli
-  python main.py --prompt "Consulta estado del hardware"
-  python main.py --offline --prompt "Organiza mis archivos"
-  ```
-- **Autodiagnóstico (`--doctor`), Benchmark de Percepción y Pruebas (`scripts\test.ps1`)**:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
-  python scripts\benchmark_perception.py
-  powershell -ExecutionPolicy Bypass -File scripts\test.ps1
-  ```
+## Primeros pasos
 
-## Respaldos, Seguridad y Desinstalación
-- **Respaldo y Versiones**: Las modificaciones de archivos en workspace generan copias previas `.bak` en `data\versions\`. Los permisos persistentes residen en `data\permissions_state.json` y la cartera virtual en `data\paper_trading.json`.
-- **Reconciliación tras Reinicio**: Al arrancar, `orchestrator.startup_reconcile()` marca pasos externos interrumpidos sin repetir efectos secundarios.
-- **Desinstalación Limpia**: Ejecuta `python main.py --autostart disable`, detén procesos activos de JARVIS y elimina la carpeta del proyecto (conservando `data\jarvis.db` si deseas mantener memoria histórica).
+Usa Windows 10 u 11 y Python 3.12. El [proyecto](pyproject.toml) declara compatibilidad con Python 3.11 y 3.12. Estos comandos de PowerShell parten de la raíz de `jarvis-os` y usan un entorno virtual fuera del repositorio.
+
+```powershell
+py -3.12 -m venv ..\nova-agents-venv
+..\nova-agents-venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python main.py --offline --doctor
+python main.py --offline --prompt "Consulta el estado del hardware"
+```
+
+El diagnóstico muestra el modo de trabajo, los proveedores, los dispositivos y las herramientas registradas. La consulta devuelve un objeto JSON con `status`, `response` y `evidence`. Si aparece `awaiting_approval`, la acción sigue pendiente. Para continuar sin activar el entorno en PowerShell, sustituye `python` por `..\nova-agents-venv\Scripts\python.exe`.
+
+**Antes de abrir la interfaz**, revisa [la configuración inicial](configs/defaults.json). Esta copia arranca en modo `operator`, con voz, captura de pantalla y `vision.screen_share_on_startup` habilitadas. La cámara está desactivada.
+
+- La interfaz puede activar el micrófono y autorizar el envío de imágenes al proveedor sin pedir otra confirmación si se cumplen los permisos de sesión. Para desactivar la voz en vivo y el permiso automático de pantalla, cambia `voice.enabled` y `vision.screen_share_on_startup` a `false`.
+- Para desactivar también la captura local, cambia `vision.screen_capture_enabled` a `false`.
+- Revisa `sandbox.allowed_roots` y limita el acceso a las carpetas necesarias. Esta copia incluye una ruta absoluta del equipo de desarrollo.
+
+Puedes explorar la interfaz con proveedores locales y sin iniciar la API.
+
+```powershell
+python main.py --offline --no-api
+```
+
+El modo local desactiva la voz en vivo y el envío de pantalla a la nube. La percepción local puede seguir activa. `--offline` filtra proveedores y no sustituye un cortafuegos para herramientas o aplicaciones externas.
+
+## Funciones
+
+| Qué quieres hacer | Cómo hacerlo | Qué comprobar |
+|---|---|---|
+| Encontrar un control | En modo **Guía**, pide «Señala el botón Guardar». Nova Agents usa controles de Windows, OCR y marcas superpuestas. | La ventana debe estar visible. La escala, los monitores y el tipo de interfaz afectan a la localización. |
+| Operar en el escritorio | En modo de acción, pide abrir una aplicación, enfocar una ventana o editar un campo. | La aplicación y el recurso deben estar permitidos. La intervención del usuario puede interrumpir la operación. |
+| Dibujar en Paint | Abre un lienzo vacío, selecciona un pincel y pide «Dibuja un reloj en Paint». | `draw_on_canvas` estima los límites del lienzo y comprueba los cambios de imagen. Ver un cambio de píxeles no garantiza que el dibujo sea correcto. |
+| Trabajar con el navegador | Consulta la pestaña activa, cambia de pestaña, busca información o analiza una página. | Algunas funciones requieren Chrome y Playwright. Los sitios que exigen inicio de sesión o verificación pueden requerir tu intervención. |
+| Consultar archivos y memoria | Busca documentos en las carpetas permitidas, enseña una preferencia o recupera una conversación. | La memoria y el índice de búsqueda se guardan en el equipo. El alcance de archivos depende de la configuración. |
+| Analizar datos | Explora tablas, sintetiza fuentes, prueba estrategias históricas o usa la cartera simulada. | Las consultas externas requieren acceso al servicio. La herramienta de órdenes reales informa de que falta un conector de bróker autenticado. |
+
+### Voz y barra flotante
+
+`Ctrl+Espacio` abre la barra con el atajo predeterminado. Desde la bandeja de Windows puedes elegir **Abrir Centro de Mando**. En la entrada de texto de la barra, `Ctrl+D` controla el micrófono, `Ctrl+G` cambia la guía y `Ctrl+R` muestra la última respuesta. Los atajos y algunas preferencias se guardan entre sesiones.
+
+- **Escucha pasiva** limita las respuestas a preguntas y órdenes. Para detener la escucha, silencia el micrófono.
+- **Pausa** permite reanudar. **STOP** detiene la tarea. Silenciar la salida de voz es un control independiente.
+- **Guía** señala elementos. Para modificar el contenido de una aplicación, cambia al modo de acción y comprueba el destino.
+
+En el Centro de Misión puedes consultar las tareas, las aprobaciones y la telemetría. El orquestador puede dividir una misión en pasos, delegar tareas y ejecutar en paralelo las que sean independientes. La pestaña **Memoria, Aprendizaje y Skills** reúne las funciones de aprendizaje.
+
+Las funciones de reuniones, mensajería y Estudio Flow dependen del navegador, de cuentas autorizadas y de la disponibilidad de cada servicio.
+
+## Formas de inicio
+
+| Comando | Uso |
+|---|---|
+| `python main.py` | Interfaz de escritorio y API local. Según las preferencias guardadas, puede aparecer la barra compacta. |
+| `python main.py --compact` | Barra flotante. [Iniciar_NOVA.bat](Iniciar_NOVA.bat) usa este modo con el `pythonw.exe` disponible en el sistema. |
+| `python main.py --cli` | Sesión de texto interactiva. Escribe `salir` para finalizar. |
+| `python main.py --prompt "Consulta el estado del hardware"` | Una sola misión con salida JSON. |
+| `python main.py --no-api` | Interfaz sin servidor HTTP. |
+| `python main.py --autostart status` | Consulta el inicio automático. Cambia `status` por `enable` o `disable` para modificarlo. |
+
+La interfaz comprueba si ya hay una instancia de esta copia. `--restart` no cierra otros procesos. Si necesitas cambiar el modo de inicio, sal por completo desde la bandeja y vuelve a abrir la aplicación. Consulta `python main.py --help` para ver las opciones disponibles.
+
+## Permisos y privacidad
+
+En **Permisos y Apps** revisa pantalla, micrófono, archivos, teclado y ratón, navegador y aplicaciones autorizadas. Las preferencias guardadas pueden modificar los valores iniciales. La ejecución de comandos de consola está desactivada de forma predeterminada. Puedes retirar **Compartir pantalla con IA** desde la bandeja durante la sesión.
+
+La [política de ejecución](src/jarvis/security/policy.py) comprueba el alcance y el riesgo de cada herramienta. [permissions.json](configs/permissions.json) define exclusiones, procesos protegidos y la vigencia de las aprobaciones.
+
+| Nivel | Comportamiento |
+|---|---|
+| `R0` | Lectura dentro del alcance autorizado. |
+| `R1` | Acción sujeta al modo y los permisos. En copiloto puede requerir confirmación. |
+| `R2` | Requiere aprobación humana para la acción y sus parámetros. Las acciones irreversibles o financieras también pasan por esta comprobación. |
+| `R3` | La política bloquea la acción. |
+
+### Proveedores y requisitos opcionales
+
+- [providers.json](configs/providers.json) incluye perfiles para Gemini, servicios compatibles con OpenAI, Anthropic, OpenCode y el planificador local. Anthropic está desactivado por defecto. Los modelos configurados dependen del acceso disponible en cada cuenta.
+- Para Gemini Live, Nova Agents consulta `GEMINI_API_KEY` en el [almacén de secretos](src/jarvis/security/secrets.py) o en el entorno del proceso. También necesita un dispositivo de audio disponible y permiso de micrófono. `.env.example` sirve como referencia de nombres. No guardes credenciales en el repositorio.
+- La [transcripción local](src/jarvis/voice/stt_worker.py) busca modelos de Faster Whisper ya descargados. Puedes indicar uno mediante `NOVA_WHISPER_MODEL`. Esta función y la conversación en vivo tienen requisitos distintos.
+- Para las funciones de navegador que usan Playwright, instala Chrome y ejecuta `python -m pip install playwright` en el entorno virtual. Playwright es opcional y se instala por separado.
+
+## API y Android
+
+La interfaz inicia FastAPI en `127.0.0.1:8765` de forma predeterminada. `JARVIS_API_HOST` y `JARVIS_API_PORT` permiten cambiar la dirección y el puerto. Las [rutas protegidas](src/jarvis/api/routes.py) aceptan `X-Jarvis-Token` o `Authorization: Bearer` con el token local. Puedes consultar `GET /v1/health`, `GET /v1/capabilities` y `GET /v1/permissions`. Trata el token y el historial de conversaciones como datos privados.
+
+El [cliente Android](android/) puede enlazarse manualmente con el escritorio. Para habilitar el puente usa `python main.py --lan-bridge` o [Iniciar_NOVA_Puente_Movil.bat](Iniciar_NOVA_Puente_Movil.bat). El servidor escucha entonces en `0.0.0.0`, en todas las interfaces de red. Úsalo solo en una red de confianza. El botón **Celular** abre el diálogo con la dirección y el token para el teléfono. Para volver al acceso local, cierra la aplicación y reiníciala sin el puente.
+
+El [proyecto móvil](android/app/build.gradle.kts) usa Java 17, `compileSdk 36` y `minSdk 26`. El [script de compilación](scripts/build_android_apk.ps1) requiere Android SDK y genera el paquete de depuración en `dist/`.
+
+## Pruebas y diagnóstico
+
+Instala las dependencias de desarrollo para ejecutar Ruff y pytest. Esta selección comprueba la generación de trazos, la integración con Paint y otras aplicaciones, el enrutamiento de voz y el flujo completo de v115.
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m ruff check src tests main.py
+$archivos = (Get-ChildItem -Path .\tests\unit\test_v115_*.py -File).FullName
+python -m pytest -q @archivos
+```
+
+Las pruebas de v115 simulan ventanas, captura, entradas y dispositivos. Para evaluar un equipo concreto, comprueba el resultado en un lienzo de prueba y revisa el estado en **Telemetría y Auditoría**. El número de herramientas de `--doctor` indica cuántas se registraron al arrancar. Cada integración externa requiere su propia comprobación.
+
+En la [revisión de v115](https://github.com/jhonflo296-pixel/jarvis-os/commit/841b7b40bbe2bbde147dea9219854e0c183cf788), el diagnóstico local con Python 3.12 registró 119 herramientas y 29 especialistas. La selección ampliada de v99 a v115, consentimiento de pantalla, escritorio y transporte de voz pasó 814 pruebas en 61 archivos con Qt en modo `offscreen`.
+
+El [script de pruebas](scripts/test.ps1) ejecuta Ruff y la suite con cobertura. [benchmark_perception.py](scripts/benchmark_perception.py) mide la percepción local. Las mediciones dependen del hardware y de la sesión.
+
+## Datos locales y mantenimiento
+
+Cierra la aplicación antes de hacer una copia de seguridad. Conserva `data/` en un destino privado si necesitas recuperar el historial y las preferencias.
+
+| Ruta | Contenido |
+|---|---|
+| `data/jarvis.db` | Memoria, conversaciones, misiones y auditoría en SQLite. |
+| `data/permissions_state.json` y `data/voice_preferences.json` | Permisos y preferencias de voz. |
+| `data/secrets.dpapi` | Secretos protegidos mediante DPAPI de Windows. Una copia puede no ser utilizable desde otra cuenta o equipo. |
+| `data/versions/` y `data/paper_trading.json` | Versiones de archivos gestionadas por las herramientas y cartera simulada. |
+| `logs/` | Registros locales de ejecución. |
+
+Al reiniciar, el [orquestador](src/jarvis/core/orchestrator.py) revisa las tareas interrumpidas. Comprueba su estado antes de repetir acciones externas. Para retirar la instalación, ejecuta `python main.py --autostart disable`, cierra la aplicación, conserva los datos necesarios y retira la copia local y su entorno virtual.
+
+## Mapa del código
+
+- [Entrada y modos](main.py) · [Inicialización y herramientas registradas](src/jarvis/app.py) · [Planificación](src/jarvis/core/planner.py) · [Ejecución](src/jarvis/execution/)
+- [Interfaz](src/jarvis/ui/desktop.py) · [Barra flotante](src/jarvis/ui/skydive_bar.py) · [Voz](src/jarvis/voice/live_session.py) · [Percepción](src/jarvis/perception/) · [Control visual y dibujo](src/jarvis/tools/visual_agent.py)
+- [Memoria](src/jarvis/memory/) · [Habilidades y delegación](src/jarvis/agents/hermes.py) · [Investigación, análisis y propuestas de mejora](src/jarvis/intelligence/) · [Pruebas](tests/)
+
+El producto se llama **Nova Agents**. El repositorio conserva el nombre [jarvis-os](https://github.com/jhonflo296-pixel/jarvis-os) y el paquete `jarvis` por compatibilidad. `v115` identifica la serie de pruebas y cambios de escritorio. El [archivo de desarrollo](docs/antigravity/nova-agents/README.md) conserva la conversación histórica y los informes del equipo con los datos sensibles ocultos.
