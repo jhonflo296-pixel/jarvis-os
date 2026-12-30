@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0 select-none">
+  <div class="py-2 space-y-2 min-w-0">
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-2 border-b border-[var(--card-border)] text-xs">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="font-mono uppercase tracking-wider text-[var(--primary)] font-semibold">HUD 3D //</span>
+        <select id="elementSelect" class="bg-[var(--card)] text-[var(--foreground)] border border-[var(--card-border)] rounded px-2 py-1 text-xs outline-none">
+          <option value="6" selected>Carbono (Z=6)</option>
+          <option value="1">Hidrógeno (Z=1)</option>
+          <option value="10">Neón (Z=10)</option>
+          <option value="26">Hierro (Z=26)</option>
+        </select>
+      </div>
+      <label class="text-[var(--muted-foreground)] flex items-center gap-2">
+        <span>Órbita</span>
+        <input id="speedRange" type="range" min="0" max="250" value="100" class="accent-[var(--primary)] w-24" />
+      </label>
+      <span id="telemetry" class="font-mono tabular-nums text-[var(--muted-foreground)]">Arrastra para rotar 3D</span>
+    </div>
+
+    <div class="relative w-full overflow-hidden">
+      <canvas id="hudCanvas" class="w-full h-[340px] cursor-grab active:cursor-grabbing block"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('hudCanvas');
+    const ctx = canvas.getContext('2d');
+    const elementSelect = document.getElementById('elementSelect');
+    const speedRange = document.getElementById('speedRange');
+    const telemetry = document.getElementById('telemetry');
+
+    const ELEMENTS = {
+      1: { name: 'Hidrógeno', symbol: 'H', mass: '1.008 u', shells: [1], nucleons: 2 },
+      6: { name: 'Carbono', symbol: 'C', mass: '12.011 u', shells: [2, 4], nucleons: 12 },
+      10: { name: 'Neón', symbol: 'Ne', mass: '20.180 u', shells: [2, 8], nucleons: 16 },
+      26: { name: 'Hierro', symbol: 'Fe', mass: '55.845 u', shells: [2, 8, 14, 2], nucleons: 24 }
+    };
+
+    let rotX = 0.45;
+    let rotY = 0.6;
+    let velX = 0;
+    let velY = 0.004;
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+    let time = 0;
+    let currentZ = 6;
+    let nucleons = [];
+    let electrons = [];
+
+    function rebuildAtom(z) {
+      currentZ = z;
+      const el = ELEMENTS[z];
+      nucleons = [];
+      for (let i = 0; i < el.nucleons; i++) {
+        const phi = Math.acos(1 - 2 * (i + 0.5) / el.nucleons);
+        const theta = Math.PI * (1 + Math.sqrt(5)) * i;
+        const r = el.nucleons === 2 ? 6 : 12;
+        nucleons.push({
+          x: r * Math.sin(phi) * Math.cos(theta),
+          y: r * Math.sin(phi) * Math.sin(theta),
+          z: r * Math.cos(phi),
+          proton: i % 2 === 0
+        });
+      }
+
+      electrons = [];
+      el.shells.forEach((count, sIdx) => {
+        const radius = 58 + sIdx * 34;
+        for (let i = 0; i < count; i++) {
+          const tiltA = ((sIdx * 3 + i) * Math.PI) / Math.max(3, count) + sIdx * 0.55;
+          const tiltB = ((i % 3) - 1) * 0.65 + sIdx * 0.3;
+          electrons.push({
+            radius,
+            angle: (i / count) * Math.PI * 2,
+            speed: (0.028 - sIdx * 0.004) * (i % 2 === 0 ? 1 : -0.85),
+            tiltA,
+            tiltB
+          });
+        }
+      });
+      telemetry.textContent = `${el.symbol} · ${z} e⁻ · ${el.mass}`;
+    }
+
+    function rotate3D(x, y, z, ax, ay) {
+      const cosY = Math.cos(ay), sinY = Math.sin(ay);
+      const x1 = x * cosY - z * sinY;
+      const z1 = z * cosY + x * sinY;
+      const cosX = Math.cos(ax), sinX = Math.sin(ax);
+      const y2 = y * cosX - z1 * sinX;
+      const z2 = z1 * cosX + y * sinX;
+      return { x: x1, y: y2, z: z2 };
+    }
+
+    function getThemePalette() {
+      const isLight = document.documentElement.classList.contains('light');
+      return isLight
+        ? {
+            ring: 'rgba(2, 132, 199, 0.28)',
+            hud: 'rgba(2, 132, 199, 0.55)',
+            electron: '#0284c7',
+            glow: 'rgba(14, 165, 233, 0.35)',
+            proton: '#0ea5e9',
+            neutron: '#6366f1',
+            text: 'rgba(15, 23, 42, 0.78)'
+          }
+        : {
+            ring: 'rgba(56, 189, 248, 0.28)',
+            hud: 'rgba(56, 189, 248, 0.65)',
+            electron: '#38bdf8',
+            glow: 'rgba(56, 189, 248, 0.45)',
+            proton: '#38bdf8',
+            neutron: '#818cf8',
+            text: 'rgba(226, 232, 240, 0.85)'
+          };
+    }
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function draw() {
+      const rect = canvas.getBoundingClientRect();
+      const w = rect.width, h = rect.height;
+      const cx = w / 2, cy = h / 2;
+      const pal = getThemePalette();
+      ctx.clearRect(0, 0, w, h);
+
+      // Outer JARVIS HUD reticle
+      ctx.save();
+      ctx.strokeStyle = pal.ring;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.min(w, h) * 0.44, time * 0.15, time * 0.15 + Math.PI * 1.65);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Corner HUD brackets
+      const pad = 12, len = 16;
+      ctx.strokeStyle = pal.hud;
+      [[pad, pad, 1, 1], [w - pad, pad, -1, 1], [pad, h - pad, 1, -1], [w - pad, h - pad, -1, -1]].forEach(([bx, by, sx, sy]) => {
+        ctx.beginPath();
+        ctx.moveTo(bx, by + sy * len);
+        ctx.lineTo(bx, by);
+        ctx.lineTo(bx + sx * len, by);
+        ctx.stroke();
+      });
+      ctx.restore();
+
+      const fov = 380;
+      const renderItems = [];
+
+      // Draw orbital paths
+      electrons.forEach((e) => {
+        ctx.beginPath();
+        for (let s = 0; s <= 48; s++) {
+          const a = (s / 48) * Math.PI * 2;
+          let ox = Math.cos(a) * e.radius;
+          let oy = Math.sin(a) * e.radius;
+          let oz = 0;
+          const t1 = rotate3D(ox, oy, oz, e.tiltA, e.tiltB);
+          const p = rotate3D(t1.x, t1.y, t1.z, rotX, rotY);
+          const scale = fov / (fov + p.z);
+          const sx = cx + p.x * scale;
+          const sy = cy + p.y * scale;
+          if (s === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.strokeStyle = pal.ring;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Electron current position
+        let ex = Math.cos(e.angle) * e.radius;
+        let ey = Math.sin(e.angle) * e.radius;
+        const t1 = rotate3D(ex, ey, 0, e.tiltA, e.tiltB);
+        const p = rotate3D(t1.x, t1.y, t1.z, rotX, rotY);
+        renderItems.push({ type: 'e', ...p });
+      });
+
+      // Nucleons
+      nucleons.forEach((n) => {
+        const p = rotate3D(n.x, n.y, n.z, rotX + time * 0.4, rotY - time * 0.3);
+        renderItems.push({ type: n.proton ? 'p' : 'n', ...p });
+      });
+
+      // Depth sort back-to-front
+      renderItems.sort((a, b) => b.z - a.z);
+
+      renderItems.forEach((item) => {
+        const scale = fov / (fov + item.z);
+        const sx = cx + item.x * scale;
+        const sy = cy + item.y * scale;
+
+        if (item.type === 'e') {
+          const r = Math.max(2.5, 4.2 * scale);
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * 2.6, 0, Math.PI * 2);
+          ctx.fillStyle = pal.glow;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fillStyle = pal.electron;
+          ctx.fill();
+        } else {
+          const r = Math.max(3.5, 5.5 * scale);
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fillStyle = item.type === 'p' ? pal.proton : pal.neutron;
+          ctx.fill();
+        }
+      });
+
+      // HUD telemetry label
+      const el = ELEMENTS[currentZ];
+      ctx.font = '12px monospace';
+      ctx.fillStyle = pal.text;
+      ctx.fillText(`MODO HOLOGRAMA // ${el.name.toUpperCase()}`, 22, 28);
+      ctx.fillText(`CAPAS: [${el.shells.join(', ')}]`, 22, h - 18);
+    }
+
+    function loop() {
+      const speedFactor = Number(speedRange.value) / 100;
+      time += 0.016 * speedFactor;
+      electrons.forEach((e) => { e.angle += e.speed * speedFactor; });
+      if (!dragging) {
+        rotY += velY;
+        rotX += velX;
+        velX *= 0.95;
+        velY = velY * 0.98 + 0.003 * 0.02;
+      }
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      canvas.setPointerCapture(ev.pointerId);
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      const dx = ev.clientX - lastX;
+      const dy = ev.clientY - lastY;
+      rotY += dx * 0.01;
+      rotX += dy * 0.01;
+      velY = dx * 0.002;
+      velX = dy * 0.002;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+    });
+    canvas.addEventListener('pointerup', () => { dragging = false; });
+
+    elementSelect.addEventListener('change', (e) => rebuildAtom(Number(e.target.value)));
+    window.addEventListener('resize', () => { resize(); draw(); });
+    window.addEventListener('themechange', draw);
+
+    resize();
+    rebuildAtom(6);
+    loop();
+  </script>
+</body>
+</html>

@@ -1,0 +1,1167 @@
+{
+  "primero": "2026-12-04T21:23:47Z",
+  "ultimo": "2026-12-30T01:49:35Z",
+  "conversaciones": [
+    {
+      "origen": "principal",
+      "pasos": 10293,
+      "registros": 10287,
+      "mensajes": 883,
+      "detalle": {
+        "Conversación de voz": 222,
+        "Antigravity": 389,
+        "Encargo al agente": 2,
+        "Fin de llamada": 62,
+        "Usuario": 110,
+        "Plan presentado": 84,
+        "Informe de agente": 13,
+        "Mensaje entre agentes": 1
+      },
+      "solo_indice": [
+        4686,
+        10169,
+        10173,
+        10177,
+        10181,
+        10292
+      ]
+    },
+    {
+      "origen": "accurate-local-stt-eng-9880234b",
+      "pasos": 137,
+      "registros": 137,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "adaptive-stream-hud-8e991f5b",
+      "pasos": 96,
+      "registros": 96,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-latency-benchmarks-7f6bdf17",
+      "pasos": 70,
+      "registros": 70,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-pa02-pa06-control-cc671b9b",
+      "pasos": 121,
+      "registros": 121,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-security-qa-9e6220a5",
+      "pasos": 86,
+      "registros": 86,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-tasks-research-266f8324",
+      "pasos": 76,
+      "registros": 76,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-vision-desktop-c758c9a6",
+      "pasos": 60,
+      "registros": 60,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-vision-qa-live-d53333e4",
+      "pasos": 94,
+      "registros": 94,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "audit-voice-control-839a48fb",
+      "pasos": 93,
+      "registros": 93,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "bbox-precision-fixer-07b93f77",
+      "pasos": 134,
+      "registros": 134,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "browser-a0bdfb0a",
+      "pasos": 5,
+      "registros": 5,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "browser-fb31653d",
+      "pasos": 136,
+      "registros": 136,
+      "mensajes": 4,
+      "detalle": {
+        "Mensaje entre agentes": 2,
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "browser-single-window-ba634971",
+      "pasos": 48,
+      "registros": 48,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "canvas-draw-engine-eng-b06a1208",
+      "pasos": 63,
+      "registros": 63,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "capsule-bar-designer-02bb6c66",
+      "pasos": 107,
+      "registros": 107,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "chrome-batch-tabs-3c565516",
+      "pasos": 25,
+      "registros": 25,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "chrome-visual-32a81523",
+      "pasos": 96,
+      "registros": 96,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "chrome-window-win32-d5826f25",
+      "pasos": 54,
+      "registros": 54,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "clean-bar-ui-eng-8b98f651",
+      "pasos": 177,
+      "registros": 177,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "cloud-ui-designer-1cd810a1",
+      "pasos": 158,
+      "registros": 157,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": [
+        26
+      ]
+    },
+    {
+      "origen": "continuous-vision-live-69e65b50",
+      "pasos": 66,
+      "registros": 66,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "cursor-clean-hud-3d53aba6",
+      "pasos": 55,
+      "registros": 55,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "cursor-widgets-ui-eng-dada83e0",
+      "pasos": 78,
+      "registros": 78,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "dag-research-memory-v98-4d38162f",
+      "pasos": 81,
+      "registros": 81,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "desktop-apps-e39948dd",
+      "pasos": 104,
+      "registros": 104,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "desktop-onedrive-apps-102d8429",
+      "pasos": 50,
+      "registros": 50,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "dsp-noise-suppressor-4e6f6231",
+      "pasos": 87,
+      "registros": 87,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "fast-guidance-locator-1d33a5be",
+      "pasos": 145,
+      "registros": 145,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "flow-studio-575d84d7",
+      "pasos": 56,
+      "registros": 56,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "guidance-routing-eng-b92d7d22",
+      "pasos": 154,
+      "registros": 154,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "handoff-media-tabs-eng-1ae5d16b",
+      "pasos": 209,
+      "registros": 209,
+      "mensajes": 6,
+      "detalle": {
+        "Antigravity": 6
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "intel-agents-6598a049",
+      "pasos": 168,
+      "registros": 168,
+      "mensajes": 12,
+      "detalle": {
+        "Antigravity": 12
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "intent-routing-fixer-3e9023b7",
+      "pasos": 106,
+      "registros": 106,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "latency-orchestrator-opt-6cb4b5eb",
+      "pasos": 96,
+      "registros": 96,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "live-fallback-speed-eng-b8f5fe55",
+      "pasos": 116,
+      "registros": 116,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "live-screen-reply-fixer-1d8c07fc",
+      "pasos": 163,
+      "registros": 163,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "live-vision-f8980a4d",
+      "pasos": 66,
+      "registros": 66,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "live-voice-dedup-e7be3854",
+      "pasos": 68,
+      "registros": 68,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "media-action-engine-a4ad4073",
+      "pasos": 47,
+      "registros": 47,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "monitor-23a058ac",
+      "pasos": 795,
+      "registros": 795,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "monitor-2-403172b3",
+      "pasos": 1555,
+      "registros": 1546,
+      "mensajes": 8,
+      "detalle": {
+        "Antigravity": 8
+      },
+      "solo_indice": [
+        426,
+        434,
+        437,
+        739,
+        889,
+        1121,
+        1203,
+        1209,
+        1546,
+        1551
+      ]
+    },
+    {
+      "origen": "negation-intent-fixer-a2635814",
+      "pasos": 107,
+      "registros": 107,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "ocr-click-and-finder-4d4cc650",
+      "pasos": 71,
+      "registros": 71,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "overlay-whiteboard-eng-f4f51c1c",
+      "pasos": 76,
+      "registros": 76,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "paint-desktop-agent-eng-8c3bd947",
+      "pasos": 159,
+      "registros": 159,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "passive-listening-eng-e8750f3a",
+      "pasos": 118,
+      "registros": 118,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "passive-menu-ui-eng-a7034041",
+      "pasos": 69,
+      "registros": 69,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "pause-voice-fixer-4afcb1a9",
+      "pasos": 204,
+      "registros": 203,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": [
+        24
+      ]
+    },
+    {
+      "origen": "planner-autonomy-v97-88897410",
+      "pasos": 70,
+      "registros": 70,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "planner-core-b75e597e",
+      "pasos": 171,
+      "registros": 171,
+      "mensajes": 6,
+      "detalle": {
+        "Antigravity": 6
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "privacy-ocr-vision-a44f2dcb",
+      "pasos": 84,
+      "registros": 84,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-acceptance-verifier-75495d3f",
+      "pasos": 216,
+      "registros": 216,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-dual-ca7f065c",
+      "pasos": 146,
+      "registros": 146,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-skydive-6003fa7e",
+      "pasos": 133,
+      "registros": 133,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-skydive-pro-95d2629f",
+      "pasos": 73,
+      "registros": 73,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-skydive-v89-97e07f68",
+      "pasos": 73,
+      "registros": 73,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-skydive-v91-e1b77324",
+      "pasos": 107,
+      "registros": 107,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-skydive-v92-e94055c3",
+      "pasos": 75,
+      "registros": 75,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v100-verifier-1f6a0904",
+      "pasos": 107,
+      "registros": 107,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v101-verifier-99dc10f4",
+      "pasos": 66,
+      "registros": 66,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v102-verifier-3a453d48",
+      "pasos": 115,
+      "registros": 115,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v103-verifier-fa724150",
+      "pasos": 127,
+      "registros": 126,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": [
+        14
+      ]
+    },
+    {
+      "origen": "qa-v104-verifier-5da4540b",
+      "pasos": 93,
+      "registros": 93,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v105-verifier-15449466",
+      "pasos": 112,
+      "registros": 112,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v106-verifier-a861f098",
+      "pasos": 169,
+      "registros": 169,
+      "mensajes": 9,
+      "detalle": {
+        "Antigravity": 9
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v107-verifier-d4f13ec6",
+      "pasos": 140,
+      "registros": 140,
+      "mensajes": 6,
+      "detalle": {
+        "Antigravity": 6
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v108-verifier-24b8a208",
+      "pasos": 149,
+      "registros": 149,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v109-verifier-d5008e0d",
+      "pasos": 111,
+      "registros": 111,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v110-verifier-dc5e2dd0",
+      "pasos": 68,
+      "registros": 68,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v111-verifier-817ba70c",
+      "pasos": 135,
+      "registros": 135,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v112-verifier-efce881d",
+      "pasos": 124,
+      "registros": 124,
+      "mensajes": 5,
+      "detalle": {
+        "Antigravity": 5
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v113-verifier-9bbe0df8",
+      "pasos": 99,
+      "registros": 99,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "qa-v114-verifier-15a388c9",
+      "pasos": 129,
+      "registros": 127,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": [
+        67,
+        71
+      ]
+    },
+    {
+      "origen": "qa-v115-verifier-84a7560d",
+      "pasos": 188,
+      "registros": 187,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": [
+        186
+      ]
+    },
+    {
+      "origen": "qa-verifier-e7bbd29c",
+      "pasos": 90,
+      "registros": 90,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "red-skydive-icon-924a0011",
+      "pasos": 71,
+      "registros": 71,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "research-solve-engine-1f64c22b",
+      "pasos": 62,
+      "registros": 62,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "routing-voice-7b82004e",
+      "pasos": 209,
+      "registros": 209,
+      "mensajes": 6,
+      "detalle": {
+        "Antigravity": 6
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "safety-boundaries-eng-9f22d1ec",
+      "pasos": 94,
+      "registros": 94,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "scroll-input-engine-9220a09b",
+      "pasos": 64,
+      "registros": 64,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-engine-dd935dd2",
+      "pasos": 61,
+      "registros": 61,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-form-engine-9fe5a4fe",
+      "pasos": 77,
+      "registros": 77,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-hud-redesign-ae5c0f4c",
+      "pasos": 37,
+      "registros": 37,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-live-chrome-f155dce9",
+      "pasos": 117,
+      "registros": 117,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-overlay-0dd1ee00",
+      "pasos": 70,
+      "registros": 70,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-pill-ui-eng-3fd5f10f",
+      "pasos": 69,
+      "registros": 69,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-precision-engine-0ea1ef51",
+      "pasos": 47,
+      "registros": 47,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-ui-5d1a7ace",
+      "pasos": 57,
+      "registros": 57,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-ui-ux-v98-e540b93c",
+      "pasos": 67,
+      "registros": 67,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-voice-routing-ae1eb662",
+      "pasos": 71,
+      "registros": 71,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "skydive-white-hud-ad55ce11",
+      "pasos": 57,
+      "registros": 57,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "startup-menu-cleaner-cdca5604",
+      "pasos": 117,
+      "registros": 117,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "stop-close-voice-fixer-13984e0c",
+      "pasos": 113,
+      "registros": 113,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "streaming-turbo-engine-f4a6388e",
+      "pasos": 151,
+      "registros": 150,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": [
+        149
+      ]
+    },
+    {
+      "origen": "tabs-cam-widgets-eng-0c4138b3",
+      "pasos": 106,
+      "registros": 106,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "task-pill-events-eng-bdba80cd",
+      "pasos": 125,
+      "registros": 125,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "tight-bounds-locator-3de41f80",
+      "pasos": 143,
+      "registros": 143,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "tight-oval-renderer-247beed0",
+      "pasos": 104,
+      "registros": 104,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "tools-web-sys-8b0b75ba",
+      "pasos": 152,
+      "registros": 152,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "ui-api-423a8a60",
+      "pasos": 114,
+      "registros": 114,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "ui-control-and-uia-fixer-c8de4906",
+      "pasos": 200,
+      "registros": 200,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "ui-control-engine-4124d2ea",
+      "pasos": 121,
+      "registros": 121,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "ui-design-248bf0ee",
+      "pasos": 87,
+      "registros": 87,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "universal-web-desktop-d7675978",
+      "pasos": 51,
+      "registros": 51,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "verifier-af3cb1a2",
+      "pasos": 232,
+      "registros": 232,
+      "mensajes": 7,
+      "detalle": {
+        "Antigravity": 7
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "vision-privacy-qa-fixer-7e950533",
+      "pasos": 143,
+      "registros": 143,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "vision-qa-responder-f1f3a9b7",
+      "pasos": 126,
+      "registros": 126,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "visual-engine-v98-c8bd3b5a",
+      "pasos": 156,
+      "registros": 156,
+      "mensajes": 5,
+      "detalle": {
+        "Antigravity": 5
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "visual-media-eabb7231",
+      "pasos": 54,
+      "registros": 54,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "visual-playback-engine-a4c2a1e1",
+      "pasos": 84,
+      "registros": 84,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-4state-control-ecfeb25c",
+      "pasos": 135,
+      "registros": 135,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-autonomy-router-703cc0d2",
+      "pasos": 92,
+      "registros": 92,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-batch-routing-33eef2ee",
+      "pasos": 81,
+      "registros": 81,
+      "mensajes": 1,
+      "detalle": {
+        "Antigravity": 1
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-core-3558eeea",
+      "pasos": 146,
+      "registros": 146,
+      "mensajes": 4,
+      "detalle": {
+        "Antigravity": 4
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-draw-universal-eng-e26b429d",
+      "pasos": 125,
+      "registros": 125,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-overlay-fixer-fa210b1c",
+      "pasos": 168,
+      "registros": 168,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-planner-de4e52db",
+      "pasos": 79,
+      "registros": 79,
+      "mensajes": 3,
+      "detalle": {
+        "Antigravity": 3
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-skydive-full-eng-dbe3d7bf",
+      "pasos": 105,
+      "registros": 105,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    },
+    {
+      "origen": "voice-skydive-routing-c4631a58",
+      "pasos": 65,
+      "registros": 65,
+      "mensajes": 2,
+      "detalle": {
+        "Antigravity": 2
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "walkthrough-checklist-ui-19af6004",
+      "pasos": 133,
+      "registros": 133,
+      "mensajes": 5,
+      "detalle": {
+        "Antigravity": 5
+      },
+      "solo_indice": []
+    },
+    {
+      "origen": "wasapi-audio-f17d4b37",
+      "pasos": 28,
+      "registros": 28,
+      "mensajes": 0,
+      "detalle": {},
+      "solo_indice": []
+    }
+  ],
+  "total": {
+    "Conversación de voz": 222,
+    "Antigravity": 590,
+    "Encargo al agente": 2,
+    "Fin de llamada": 62,
+    "Usuario": 110,
+    "Plan presentado": 84,
+    "Informe de agente": 13,
+    "Mensaje entre agentes": 3
+  },
+  "intercambios": 424,
+  "pasos": 25135,
+  "faltantes_tecnicos": {
+    "17": 21,
+    "132": 2
+  }
+}
