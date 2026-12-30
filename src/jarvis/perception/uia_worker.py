@@ -18,12 +18,68 @@ _SAFE_DESKTOP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class PersistentUIAWorker:
+    READ_CACHE_TTL_S = 0.25
+    READ_CACHE_MAX_ENTRIES = 32
+    BASE_BACKOFF_S = 0.5
+    MAX_BACKOFF_S = 3.0
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._messages: queue.Queue[dict[str, Any]] = queue.Queue()
         self._sequence = 0
         self._backoff_until = 0.0
+        self._consecutive_failures = 0
+        self._read_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self._stats: dict[str, Any] = {
+            "queries": 0,
+            "cache_hits": 0,
+            "stale_drained": 0,
+            "timeouts": 0,
+            "restarts": 0,
+            "last_latency_ms": 0.0,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._stats)
+
+    def invalidate_cache(self, hwnd: int | None = None) -> None:
+        with self._lock:
+            self._invalidate_cache_locked(hwnd)
+
+    def _invalidate_cache_locked(self, hwnd: int | None = None) -> None:
+        if hwnd is None:
+            self._read_cache.clear()
+            return
+        target = int(hwnd)
+        for key in [k for k in self._read_cache if k and k[0] == target]:
+            self._read_cache.pop(key, None)
+
+    def _record_failure_locked(self, *, timed_out: bool = False) -> None:
+        if timed_out:
+            self._stats["timeouts"] = int(self._stats["timeouts"]) + 1
+        self._consecutive_failures += 1
+        delay = min(self.MAX_BACKOFF_S, self.BASE_BACKOFF_S * (2 ** max(0, self._consecutive_failures - 1)))
+        self._backoff_until = time.monotonic() + delay
+
+    def _read_matching_response_locked(self, seq: int, timeout_s: float) -> dict[str, Any] | None:
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            try:
+                item = self._messages.get(timeout=remaining)
+            except queue.Empty:
+                return None
+            if item.get("eof"):
+                return None
+            item_id = item.get("id")
+            if isinstance(item_id, int) and item_id < seq:
+                self._stats["stale_drained"] = int(self._stats["stale_drained"]) + 1
+                continue
+            return item
 
     @staticmethod
     def _reader(proc: subprocess.Popen[str], messages: queue.Queue) -> None:
@@ -89,11 +145,13 @@ class PersistentUIAWorker:
             threading.Thread(target=self._reader, args=(proc, self._messages), daemon=True).start()
             ready = self._messages.get(timeout=startup_timeout)
             if ready.get("ready") is True:
+                self._stats["restarts"] = int(self._stats["restarts"]) + 1
+                self._consecutive_failures = 0
                 return True
         except (OSError, queue.Empty):
             pass
         self._close_locked()
-        self._backoff_until = time.monotonic() + 3
+        self._record_failure_locked(timed_out=True)
         return False
 
     def warm(self) -> bool:
@@ -121,6 +179,26 @@ class PersistentUIAWorker:
         if not self._lock.acquire(timeout=max(0.05, timeout_s)):
             return None
         try:
+            self._stats["queries"] = int(self._stats["queries"]) + 1
+            is_readonly = edit is None and control is None
+            cache_key = (
+                int(hwnd),
+                max(10, int(width)),
+                max(10, int(height)),
+                int(offset_x),
+                int(offset_y),
+                max(4, min(60, int(limit))),
+                str(tab_label or "")[:64],
+                selection_role,
+            )
+            if is_readonly:
+                cached = self._read_cache.get(cache_key)
+                if cached is not None and (time.monotonic() - cached[0]) <= self.READ_CACHE_TTL_S:
+                    self._stats["cache_hits"] = int(self._stats["cache_hits"]) + 1
+                    self._stats["last_latency_ms"] = 0.0
+                    return [dict(item) for item in cached[1]]
+            else:
+                self._invalidate_cache_locked(int(hwnd))
             if not self._start_locked():
                 return None
             proc = self._proc
@@ -185,20 +263,30 @@ class PersistentUIAWorker:
                                      "value": str(g.get("value") or "")[:64], "identity": str(g.get("identity") or "")[:256]}
                                     for g in guards],
                 }
+            t0 = time.perf_counter()
             try:
                 proc.stdin.write(json.dumps(req) + "\n")
                 proc.stdin.flush()
-                result = self._messages.get(timeout=max(0.05, timeout_s))
+                result = self._read_matching_response_locked(seq, timeout_s)
                 if (
-                    result.get("id") == seq
+                    result is not None
+                    and result.get("id") == seq
                     and isinstance(result.get("items"), list)
                     and not result.get("error")
                 ):
-                    return result["items"]
-            except (OSError, queue.Empty):
+                    self._consecutive_failures = 0
+                    self._stats["last_latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+                    items = result["items"]
+                    if is_readonly:
+                        if len(self._read_cache) >= self.READ_CACHE_MAX_ENTRIES:
+                            oldest = min(self._read_cache, key=lambda k: self._read_cache[k][0])
+                            self._read_cache.pop(oldest, None)
+                        self._read_cache[cache_key] = (time.monotonic(), [dict(it) for it in items])
+                    return items
+            except OSError:
                 pass
             self._close_locked()
-            self._backoff_until = time.monotonic() + 3
+            self._record_failure_locked(timed_out=True)
             return None
         finally:
             self._lock.release()
@@ -276,22 +364,28 @@ class PersistentUIAWorker:
             self._sequence += 1
             seq = self._sequence
             req = {"id": seq, "hwnd": target_hwnd, "desktop": payload}
+            if action not in {"inspect_tree", "read_state"}:
+                self._invalidate_cache_locked(target_hwnd)
+            t0 = time.perf_counter()
             try:
                 proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
-                result = self._messages.get(timeout=wait_s)
+                result = self._read_matching_response_locked(seq, wait_s)
                 if (
-                    result.get("id") == seq
+                    result is not None
+                    and result.get("id") == seq
                     and isinstance(result.get("items"), list)
                     and len(result["items"]) == 1
                     and isinstance(result["items"][0], dict)
                     and not result.get("error")
                 ):
+                    self._consecutive_failures = 0
+                    self._stats["last_latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
                     return result["items"][0]
-            except (OSError, queue.Empty):
+            except OSError:
                 pass
             self._close_locked()
-            self._backoff_until = time.monotonic() + 3
+            self._record_failure_locked(timed_out=True)
             return None
         finally:
             self._lock.release()
