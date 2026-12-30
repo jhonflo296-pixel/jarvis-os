@@ -26,6 +26,61 @@ from jarvis.tools.registry import InMemoryToolRegistry
 
 _VISUAL_INPUT_CANCEL = contextvars.ContextVar("nova_visual_input_cancel", default=None)
 
+_MOUSE_SPEED_PRESET = "fast"
+_MOUSE_STEP_DELAYS: dict[str, float] = {
+    "deliberate": 0.018,
+    "balanced": 0.008,
+    "fast": 0.002,
+}
+
+
+def set_mouse_speed_preset(preset: str) -> str:
+    """Set the global mouse movement speed preset ('deliberate', 'balanced', 'fast')."""
+    global _MOUSE_SPEED_PRESET
+    norm = str(preset or "").strip().lower()
+    if norm not in _MOUSE_STEP_DELAYS:
+        norm = "fast"
+    _MOUSE_SPEED_PRESET = norm
+    return _MOUSE_SPEED_PRESET
+
+
+def get_mouse_speed_preset() -> str:
+    """Return the active mouse movement speed preset."""
+    return _MOUSE_SPEED_PRESET
+
+
+def mouse_step_delay_seconds(preset: str | None = None) -> float:
+    """Return the per-step mouse delay in seconds for the given or active preset."""
+    key = (
+        str(preset).strip().lower()
+        if preset is not None
+        else _MOUSE_SPEED_PRESET
+    )
+    return _MOUSE_STEP_DELAYS.get(key, _MOUSE_STEP_DELAYS["fast"])
+
+
+def should_prefer_keyboard_shortcut(goal: str) -> str | None:
+    """Return a preferred keyboard shortcut for common browser/UI goals, else None."""
+    text = str(goal or "").strip().lower()
+    if not text:
+        return None
+    if any(
+        phrase in text
+        for phrase in ("busca en la página", "encuentra en el texto", "find on page", "ctrl+f")
+    ):
+        return "ctrl+f"
+    if any(
+        phrase in text
+        for phrase in ("cierra pestaña", "cierra la pestaña", "close tab")
+    ):
+        return "ctrl+w"
+    if any(
+        phrase in text
+        for phrase in ("barra de direcciones", "address bar")
+    ):
+        return "ctrl+l"
+    return None
+
 
 @contextlib.contextmanager
 def visual_input_cancel_scope(check):

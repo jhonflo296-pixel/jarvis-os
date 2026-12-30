@@ -712,6 +712,7 @@ class SkydiveFloatingBarWidget(QWidget):
     def set_keep_focus_in_bar(self, enabled: bool) -> None:
         """Keep text composer focus inside the bar while NOVA operates other apps."""
         self.keep_focus_in_bar = bool(enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not self.keep_focus_in_bar)
 
     def set_mouse_speed_preset(self, preset: str) -> str:
         """Set visual cursor/interaction speed preset ('deliberate', 'balanced', 'fast')."""
@@ -719,6 +720,12 @@ class SkydiveFloatingBarWidget(QWidget):
         if norm not in self._VALID_MOUSE_SPEED_PRESETS:
             norm = "fast"
         self.mouse_speed_preset = norm
+        try:
+            from jarvis.tools import windows_control
+
+            windows_control.set_mouse_speed_preset(norm)
+        except Exception:
+            pass
         return self.mouse_speed_preset
 
     STREAMING_CURSOR_DOT = "●"

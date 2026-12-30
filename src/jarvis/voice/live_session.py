@@ -3494,6 +3494,34 @@ def compute_live_reply_ttl_seconds(text: str) -> float:
     return max(5.5, min(12.0, 4.5 + 0.04 * len((text or "").strip())))
 
 
+def extract_source_label_from_result(res: Any) -> str:
+    """Extrae el dominio principal de una respuesta web/fact-check como 'Fuente: <dominio>' (máx 48 chars)."""
+    if not isinstance(res, dict):
+        return ""
+    raw_url = res.get("source_url") or res.get("url")
+    if not raw_url:
+        sources = res.get("sources")
+        if isinstance(sources, (list, tuple)) and sources:
+            first = sources[0]
+            if isinstance(first, dict):
+                raw_url = first.get("source_url") or first.get("url")
+            elif isinstance(first, str):
+                raw_url = first
+    if not isinstance(raw_url, str):
+        return ""
+    candidate = raw_url.strip()
+    if not candidate:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(candidate if "://" in candidate else f"https://{candidate}")
+    except Exception:
+        return ""
+    domain = (parsed.hostname or "").strip().lower().removeprefix("www.")
+    if not domain or "." not in domain:
+        return ""
+    return f"Fuente: {domain}"[:48]
+
+
 class LiveVoiceBridge:
     """
     Full-duplex low-latency audio + event-driven tab & vision bridge connecting `sounddevice` + `mss` + Gemini Live,
@@ -4394,6 +4422,7 @@ class LiveVoiceBridge:
         live_stream: bool = False,
         clear: bool = False,
         monitor_index: int | None = None,
+        source_label: str = "",
     ) -> bool:
         """Mirrors Skydive live replies onto `agent.guidance` free-zone `auto_note` notes.
 
@@ -4453,6 +4482,9 @@ class LiveVoiceBridge:
         }
         if eff_ttl is not None:
             ann["ttl_seconds"] = eff_ttl
+        eff_source = str(source_label or "").strip()[:48]
+        if eff_source:
+            ann["source_label"] = eff_source
         for sk in ("bg_color", "text_color", "font_size", "x", "y"):
             if sk in style and style[sk] is not None:
                 ann[sk] = style[sk]
@@ -4467,6 +4499,8 @@ class LiveVoiceBridge:
             "localization_source": "skydive_live_reply",
             "annotations": [ann],
         }
+        if eff_source:
+            payload["source_label"] = eff_source
         if eff_ttl is not None:
             payload["ttl_seconds"] = eff_ttl
         if eff_mon is not None:
@@ -4481,6 +4515,60 @@ class LiveVoiceBridge:
             self._active_screen_reply_streaming = bool(streaming)
             self._screen_note_active = True
         return ok
+
+    def _publish_live_caption(
+        self,
+        text: str = "",
+        *,
+        source_label: str = "",
+        streaming: bool = False,
+        clear: bool = False,
+    ) -> bool:
+        """Emite subtítulos/traducción en vivo en la franja inferior (`caption_mode`) sin capturar pantalla."""
+        if clear:
+            return self._publish_guidance_event(
+                {
+                    "action": "clear",
+                    "note_id": "skydive_live_caption",
+                    "caption_mode": True,
+                    "reason": "caption_cleared",
+                }
+            )
+        if self._bar_dismissed or self.voice_control_state in ("paused", "stopped"):
+            return False
+        clean = (text or "").strip()[:420]
+        if not clean:
+            return False
+        eff_ttl = max(4.5, min(10.0, 3.5 + 0.03 * len(clean)))
+        eff_source = str(source_label or "").strip()[:48]
+        ann: dict[str, Any] = {
+            "shape": "note",
+            "note_id": "skydive_live_caption",
+            "text": clean,
+            "caption_mode": True,
+            "streaming": bool(streaming),
+            "keep_visible": False,
+            "ttl_seconds": eff_ttl,
+            "is_live_reply": True,
+            "replace_live_replies": False,
+        }
+        payload: dict[str, Any] = {
+            "action": "show",
+            "goal": clean,
+            "note_id": "skydive_live_caption",
+            "caption_mode": True,
+            "streaming": bool(streaming),
+            "keep_visible": False,
+            "ttl_seconds": eff_ttl,
+            "is_live_reply": True,
+            "replace_live_replies": False,
+            "localization_source": "skydive_live_caption",
+            "annotations": [ann],
+        }
+        if eff_source:
+            ann["source_label"] = eff_source
+            payload["source_label"] = eff_source
+        return self._publish_guidance_event(payload)
 
     def _publish_skydive_bar_text(
         self,
