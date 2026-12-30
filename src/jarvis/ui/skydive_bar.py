@@ -719,6 +719,7 @@ class SkydiveFloatingBarWidget(QWidget):
         auto_show_reply_card: bool = False,
         on_exit_silent: Callable[[], None] | None = None,
         on_submit_text: Callable[[str], None] | None = None,
+        on_new_note: Callable[[], None] | None = None,
         on_open_panel: Callable[[], None] | None = None,
         on_open_url: Callable[[str], None] | None = None,
         on_hotkey_changed: Callable[[str], None] | None = None,
@@ -742,6 +743,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._stopped_dismissed: bool = False
         self._on_exit_silent = on_exit_silent
         self._on_submit_text = on_submit_text
+        self._on_new_note = on_new_note
         self._on_open_panel = on_open_panel
         self._on_open_url = on_open_url
         self._on_hotkey_changed = on_hotkey_changed
@@ -3519,6 +3521,10 @@ class SkydiveFloatingBarWidget(QWidget):
             act_last_reply = menu.addAction("Ver última respuesta")
             act_last_reply.triggered.connect(lambda _checked=False: self.show_reply_card_now())
 
+        if self._on_new_note is not None:
+            new_note = menu.addAction("Nueva anotación…")
+            new_note.setEnabled(not is_stopped and not self._paused)
+            new_note.triggered.connect(self._on_new_note)
         if self._active_annotations_count > 0:
             act_clear_marks = menu.addAction("Quitar marcas")
             act_clear_marks.triggered.connect(lambda _checked=False: self._clear_guidance_action())

@@ -1145,6 +1145,12 @@ def _extract_direct_screen_note_request(
     raw_goal = str(goal or "").strip()
     if not raw_goal:
         return False, ""
+    # Voice tool calls can carry the entire spoken instruction as a goal instead of a text field.
+    from jarvis.providers.llm import parse_screen_guidance_request
+
+    parsed = parse_screen_guidance_request(raw_goal)
+    if parsed and parsed.get("preferred_shape") == "note":
+        return True, parsed["text"][:220]
     if _DIRECT_NOTE_NEGATION_RE.search(raw_goal):
         return False, ""
 
@@ -2823,6 +2829,30 @@ def _is_sensitive_uia_control(name: str, help_text: str = "", *, is_password: bo
         return False
     folded = "".join(ch for ch in unicodedata.normalize("NFKD", combined) if not unicodedata.combining(ch))
     return bool(_UIA_PASSWORD_OR_SECRET_RE.search(combined) or _UIA_PASSWORD_OR_SECRET_RE.search(folded))
+
+
+def cached_control_bounds(hwnd: int | None) -> list[dict[str, int]]:
+    """Use only geometry from recent UIA observations of this window. Do not query the UI."""
+    if not hwnd:
+        return []
+    now = time.monotonic()
+    with _UIA_CACHE_LOCK:
+        snapshots = [
+            (key, controls)
+            for key, (stamp, controls) in _UIA_SNAPSHOT_CACHE.items()
+            if key[0] == hwnd and 0 <= now - stamp <= _UIA_CACHE_TTL_S
+        ]
+    boxes: set[tuple[int, int, int, int]] = set()
+    for (_, width, height, ox, oy, *_), controls in reversed(snapshots):
+        for control in controls:
+            if control.get("role") == "Document":
+                continue
+            w = max(12, round(width * control.get("w_norm", 65) / 1000))
+            h = max(12, round(height * control.get("h_norm", 35) / 1000))
+            x = ox + round(width * control["x_norm"] / 1000 - w / 2)
+            y = oy + round(height * control["y_norm"] / 1000 - h / 2)
+            boxes.add((x, y, w, h))
+    return [{"x": x, "y": y, "w": w, "h": h} for x, y, w, h in sorted(boxes)]
 
 
 def _clear_uia_snapshot_cache() -> None:
@@ -11062,46 +11092,19 @@ def register_visual_agent_tools(
                         "summary_es": "La vista o el permiso cambió. No escribí nada en pantalla.",
                     }
                 )
-            mon_l = int(mon_bounds["left"])
-            mon_t = int(mon_bounds["top"])
-            mon_w = max(320, int(mon_bounds["width"]))
-            mon_h = max(240, int(mon_bounds["height"]))
-            est_log_w = max(180, min(460, 44 + len(direct_note_text) * 9))
-            est_log_h = max(56, min(180, 44 + max(1, (len(direct_note_text) + 39) // 40) * 22))
-            note_w_px = int(round(est_log_w * dpi_scale))
-            note_h_px = int(round(est_log_h * dpi_scale))
-            pad_x = max(24, int(round(note_w_px * 0.5)) + int(round(16 * dpi_scale)))
-            pad_top = max(int(round(92 * dpi_scale)), int(round(note_h_px * 0.5)) + int(round(20 * dpi_scale)))
-            pad_bot = max(24, int(round(note_h_px * 0.5)) + int(round(16 * dpi_scale)))
-            if anchor_rect is not None and anchor_rect.get("w", 0) >= 200 and anchor_rect.get("h", 0) >= 120:
-                raw_cx = int(anchor_rect["x"]) + int(anchor_rect["w"]) // 2
-                raw_cy = int(anchor_rect["y"]) + max(int(round(120 * dpi_scale)), int(round(anchor_rect["h"] * 0.28)))
-            else:
-                raw_cx = mon_l + mon_w // 2
-                raw_cy = mon_t + int(round(mon_h * 0.24))
-            note_cx = max(mon_l + min(pad_x, mon_w // 2), min(mon_l + mon_w - min(pad_x, mon_w // 2), raw_cx))
-            note_cy = max(mon_t + min(pad_top, mon_h // 2), min(mon_t + mon_h - min(pad_bot, mon_h // 2), raw_cy))
+            # Only the overlay knows the current work area, other layers and actual font metrics.
+            keep_visible = args.get("ttl_seconds") is None
             note_ann: dict[str, Any] = {
                 "shape": "note",
                 "kind": "note",
-                "x": int(note_cx),
-                "y": int(note_cy),
-                "w": int(note_w_px),
-                "h": int(note_h_px),
-                "width": int(note_w_px),
-                "height": int(note_h_px),
-                "bbox": [
-                    int(note_cx - note_w_px // 2),
-                    int(note_cy - note_h_px // 2),
-                    int(note_cx + note_w_px // 2),
-                    int(note_cy + note_h_px // 2),
-                ],
+                "placement": "clear_space",
+                "keep_visible": keep_visible,
                 "label": direct_note_text[:80],
                 "note": direct_note_text[:220],
                 "text": direct_note_text[:220],
                 "step_number": 1,
                 "color": resolved_color,
-                "ttl_seconds": ttl_s,
+                "ttl_seconds": None if keep_visible else ttl_s,
                 "confidence": 1.0,
                 "localization_source": "direct_screen_note",
                 "direct_note": True,
@@ -11115,7 +11118,7 @@ def register_visual_agent_tools(
                     {
                         "action": "show",
                         "annotations": [note_ann],
-                        "ttl_seconds": ttl_s,
+                        "ttl_seconds": note_ann["ttl_seconds"],
                         "goal": goal,
                         "summary_es": note_summary,
                         "anchor_hwnd": anchor_hwnd,
@@ -11149,7 +11152,7 @@ def register_visual_agent_tools(
                     "note_text": direct_note_text,
                     "can_escalate": False,
                     "target_app": target_app,
-                    "ttl_seconds": ttl_s,
+                    "ttl_seconds": note_ann["ttl_seconds"],
                     "window_title": anchor_title,
                     "anchor_hwnd": anchor_hwnd,
                     "anchor_title": anchor_title,

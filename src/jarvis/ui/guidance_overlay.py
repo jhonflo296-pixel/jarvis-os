@@ -24,6 +24,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from jarvis.core.desktop_turn import current_turn
+from jarvis.ui.note_placement import choose_note_rect, recent_detail_map
 
 DEFAULT_GUIDE_COLOR = "#38bdf8"
 DEFAULT_TTL_SECONDS = 12.0
@@ -414,7 +415,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
     _SURFACE_PIXMAP_CACHE_MAX = 96
     _PILL_METRICS_CACHE: dict[tuple[str, str, int], tuple[float, float, float]] = {}
     _PILL_METRICS_CACHE_MAX = 128
-    _NOTE_METRICS_CACHE: dict[tuple[str, str, int], tuple[float, float, float]] = {}
+    _NOTE_METRICS_CACHE: dict[tuple[str, str, int, bool], tuple[float, float, float]] = {}
     _NOTE_METRICS_CACHE_MAX = 128
     _PANEL_METRICS_CACHE: dict[tuple[str, str, int, int], tuple[float, float, float]] = {}
     _PANEL_METRICS_CACHE_MAX = 128
@@ -433,6 +434,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
     _PILL_TITLE_FONT: QFont | None = None
     _PILL_NOTE_FONT: QFont | None = None
     _NOTE_BODY_FONT: QFont | None = None
+    _ANNOTATION_FONT: QFont | None = None
     _NOTE_EYEBROW_FONT: QFont | None = None
     _TIMER_TIME_FONT: QFont | None = None
     _TIMER_LABEL_FONT: QFont | None = None
@@ -1261,6 +1263,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
                     raw_y = float(self._preferred_anchor_pos[1])
                     use_preferred_zone = True
                 else:
+                    if placement == "auto" and note_kind == "note" and not streaming:
+                        placement = "clear_space"
                     raw_x = ref_left + ref_w * 0.5
                     raw_y = ref_top + ref_h * 0.25
             else:
@@ -1328,9 +1332,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
             or (kind == "note" and note_kind in ("handoff", "confirm", "reply"))
         )
 
+        auto_note = (
+            kind == "note" and note_kind == "note" and placement == "clear_space"
+            and not use_preferred_zone and not item_avoid_rect and not item_anchor_rect
+        )
         return {
             "kind": kind,
             "shape": kind,
+            "auto_note": auto_note,
             "note_kind": note_kind,
             "placement": placement,
             "streaming": streaming,
@@ -1345,7 +1354,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "label": label,
             "note": note,
             "text": raw_text,
-            "direct_note": is_direct_note,
+            "direct_note": is_direct_note or auto_note,
             "use_preferred_zone": use_preferred_zone,
             "contrast_theme": contrast_theme,
             "backdrop_luminance": _clamp(bl_val, 0.0, 255.0) if math.isfinite(bl_val) else None,
@@ -1357,11 +1366,80 @@ class ScreenGuidanceOverlayWidget(QWidget):
             "confidence": conf_val if math.isfinite(conf_val) else None,
             "localization_source": loc_src,
             "created_at": now,
-            "expires_at": now + ttl_s,
+            "expires_at": math.inf if auto_note and item.get("keep_visible") and ttl_raw is None else now + ttl_s,
             "hovered": False,
             "completed": False,
             "completed_at": 0.0,
         }
+
+    def _note_obstacles(self) -> list[QRectF]:
+        """All rectangles are local to this overlay, including on a secondary HiDPI monitor."""
+        from jarvis.tools.visual_agent import cached_control_bounds
+
+        rects = [self._last_timer_rect, *self._last_panel_rects.values(),
+                 *self._last_checklist_rects.values(), *self._last_scoreboard_rects.values()]
+        for step in self._last_walkthrough_rects:
+            rects.extend((step["pill_rect"], step["badge_rect"]))
+        cursor = self._poll_physical_cursor_logical()
+        if cursor is not None:
+            rects.append(QRectF(cursor[0] - 65, cursor[1] - 45, 130, 90))
+        for window in QGuiApplication.topLevelWindows():
+            try:
+                if window is self.windowHandle() or not window.isVisible():
+                    continue
+                box = window.geometry().translated(-self.geometry().topLeft())
+            except RuntimeError:
+                # A transient Qt menu or dialog may have been destroyed since enumeration.
+                continue
+            if box.width() * box.height() < self.width() * self.height() * 0.5:
+                rects.append(QRectF(box))
+        for rect in cached_control_bounds(self._anchor_hwnd):
+            rects.append(self._physical_rect_to_logical(rect))
+        return rects
+
+    def _place_screen_notes(self, previous: list[dict[str, Any]]) -> None:
+        """Choose positions once on arrival, never by recapturing or rescoring every paint."""
+        viewport = QRectF(self.rect())
+        work = QRectF(viewport)
+        if self._monitor_bounds:
+            screen = self._find_matching_screen(
+                self._monitor_bounds, monitor_index=self._monitor_index, scale=self._dpi_scale
+            )
+            if screen is not None:
+                area = screen.availableGeometry().translated(-screen.geometry().topLeft())
+                work = work.intersected(QRectF(area))
+        if work.isEmpty():
+            work = viewport
+        window = self._physical_rect_to_logical(self._anchor_rect) if self._anchor_rect else None
+        obstacles = self._note_obstacles()
+        detail = recent_detail_map(self.runtime, self._monitor_index, self._source_window_title)
+        placed = previous[:]
+        for ann in self._annotations:
+            # A repeated voice transcript refreshes a note, it does not create copies.
+            placed = [old for old in placed if old["text"] != ann["text"]]
+            w, h, margin = self._measure_note_size(ann, view_w=work.width(), view_h=work.height())
+            available = work.adjusted(margin, margin, -margin, -margin)
+            if available.isEmpty():
+                available = work
+            w, h = min(w, available.width()), min(h, available.height())
+            while True:
+                rect = choose_note_rect(
+                    viewport, available, (w, h), obstacles=obstacles,
+                    occupied=[old["layout_rect"] for old in placed], window=window, detail=detail,
+                )
+                if rect is not None:
+                    break
+                # If the monitor is full, retire the oldest note instead of covering it.
+                placed.pop(0)
+            ann["layout_rect"] = rect
+            scale = self._dpi_scale or self._get_dpr()
+            origin = self._monitor_bounds or {}
+            ann["x"] = origin.get("left", self.x() * scale) + rect.center().x() * scale
+            ann["y"] = origin.get("top", self.y() * scale) + rect.center().y() * scale
+            placed.append(ann)
+        self._annotations = placed[-self.MAX_ANNOTATIONS:]
+        for index, note in enumerate(self._annotations, 1):
+            note["step_number"] = index
 
     def show_annotations(
         self,
@@ -1441,6 +1519,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self.clear_guidance(reason="empty_annotations")
             return 0
 
+        previous = []
+        automatic = all(ann["auto_note"] for ann in normalized)
+        if (automatic and parsed_mb == self._monitor_bounds and parsed_mon_idx == self._monitor_index
+                and parsed_hwnd == self._anchor_hwnd and parsed_scale == self._dpi_scale):
+            previous = [a for a in self._annotations if a.get("layout_rect") and a["expires_at"] > ts]
         self._paused_suppressed = False
         self._annotations = normalized
         self._goal = str(goal or "").strip()[:120]
@@ -1451,6 +1534,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._monitor_index = parsed_mon_idx
         self._monitor_bounds = parsed_mb
         self._dpi_scale = parsed_scale
+        self._sync_screen_geometry()
+        if automatic:
+            self._place_screen_notes(previous)
         for ann in self._annotations:
             if ann.get("kind") == "note":
                 self._resolve_note_theme(ann, refresh=True)
@@ -1460,7 +1546,6 @@ class ScreenGuidanceOverlayWidget(QWidget):
         self._pressed_step = None
         is_down, _was_pressed = self._poll_primary_button_state()
         self._prev_left_down = is_down
-        self._sync_screen_geometry()
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -1526,6 +1611,8 @@ class ScreenGuidanceOverlayWidget(QWidget):
             if int(ann["step_number"]) == target_step:
                 ann["x"] = nx
                 ann["y"] = ny
+                ann.pop("layout_rect", None)
+                ann.pop("reveal_underneath", None)
                 ttl_s = _safe_float(ann.get("ttl_seconds"), self.DEFAULT_TTL_SECONDS)
                 ann["expires_at"] = max(float(ann["expires_at"]), ts + ttl_s)
                 moved = True
@@ -3496,6 +3583,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         bus = getattr(self.runtime, "event_bus", None)
 
         for ann in self._annotations:
+            if ann.get("layout_rect") is not None:
+                # A newly opened menu or button must remain visible under the pointer.
+                ann["reveal_underneath"] = ann["layout_rect"].contains(pt)
             if ann.get("completed") or ann.get("direct_note"):
                 ann["hovered"] = False
                 continue
@@ -3986,7 +4076,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         seed = int(ann["step_number"]) * 73 + int(round(lx)) * 13 + int(round(ly)) * 29
 
         if kind == "note":
-            note_rect = self._compute_contextual_note_rect(
+            if ann.get("auto_note"):
+                multi_step = False
+            note_rect = ann.get("layout_rect") or self._compute_contextual_note_rect(
                 ann,
                 lx,
                 ly,
@@ -3995,10 +4087,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 dpr=dpr,
                 multi_step=multi_step,
             )
+            if ann.get("layout_rect") and not QRectF(0, 0, view_w, view_h).contains(note_rect):
+                note_rect = self._compute_note_rect(ann, lx, ly, view_w=view_w, view_h=view_h)
             self._last_note_rect = QRectF(note_rect)
             self._last_note_streaming = bool(ann.get("streaming", False))
             self._last_note_kind = str(ann.get("note_kind") or "note")
             self._last_note_display_text = self.note_display_text(ann)
+            if ann.get("reveal_underneath"):
+                return
             self._draw_whiteboard_note(
                 p,
                 note_rect,
@@ -4335,12 +4431,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
         p.drawLine(start, cur_end)
 
     @classmethod
-    def _note_fonts(cls) -> tuple[QFont, QFont]:
+    def _note_fonts(cls, *, annotation: bool = False) -> tuple[QFont, QFont]:
         if cls._NOTE_BODY_FONT is None:
             cls._NOTE_BODY_FONT = QFont("Segoe UI", 11, QFont.Weight.Medium)
+        if cls._ANNOTATION_FONT is None:
+            cls._ANNOTATION_FONT = QFont("Segoe UI", 13, QFont.Weight.DemiBold)
         if cls._NOTE_EYEBROW_FONT is None:
             cls._NOTE_EYEBROW_FONT = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
-        return cls._NOTE_BODY_FONT, cls._NOTE_EYEBROW_FONT
+        return (cls._ANNOTATION_FONT if annotation else cls._NOTE_BODY_FONT), cls._NOTE_EYEBROW_FONT
 
     def _physical_rect_to_logical(
         self,
@@ -4391,7 +4489,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
         display_text = self.note_display_text(ann)
         raw_body = str(ann.get("text") or ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
         label_text = str(ann.get("label") or "").strip()[:80]
-        show_subtitle = bool(label_text and raw_body and label_text.lower() != raw_body.lower())
+        show_subtitle = bool(not ann.get("auto_note") and label_text and raw_body and label_text.lower() != raw_body.lower())
         show_eyebrow = bool(multi_step or show_subtitle)
         eye_text = (
             (f"{int(ann.get('step_number', 1))}. {label_text}" if show_subtitle else f"Paso {int(ann.get('step_number', 1))}")
@@ -4405,15 +4503,16 @@ class ScreenGuidanceOverlayWidget(QWidget):
         pad_x = 16.0
         inner_max_w = max(84.0, max_w - pad_x * 2.0)
 
-        m_key = (display_text, eye_text, int(round(inner_max_w)))
+        annotation = bool(ann.get("auto_note"))
+        m_key = (display_text, eye_text, int(round(inner_max_w)), annotation)
         cached = self._NOTE_METRICS_CACHE.get(m_key)
         if cached is not None:
             body_w, body_h, eye_w = cached
         else:
-            body_font, eye_font = self._note_fonts()
+            body_font, eye_font = self._note_fonts(annotation=annotation)
             body_br = QFontMetricsF(body_font).boundingRect(
                 QRectF(0.0, 0.0, inner_max_w, max_h),
-                int(Qt.TextFlag.TextWordWrap),
+                int(Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere),
                 display_text,
             )
             body_w = float(body_br.width())
@@ -4605,9 +4704,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
         raw_body = str(ann.get("text") or ann.get("note") or ann.get("label") or self._goal or "Nota").strip()[:220]
         display_text = self.note_display_text(ann)
         label_text = str(ann.get("label") or "").strip()[:80]
-        show_subtitle = bool(label_text and raw_body and label_text.lower() != raw_body.lower())
+        show_subtitle = bool(not ann.get("auto_note") and label_text and raw_body and label_text.lower() != raw_body.lower())
         show_eyebrow = bool(multi_step or show_subtitle)
-        body_font, eye_font = self._note_fonts()
+        body_font, eye_font = self._note_fonts(annotation=bool(ann.get("auto_note")))
 
         text_x = rect.left() + 16.0
         text_w = max(60.0, rect.width() - 32.0)
@@ -4639,7 +4738,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         p.setFont(body_font)
         p.setPen(text_col)
-        p.drawText(QRectF(text_x, body_y, text_w, body_h), align, display_text)
+        p.drawText(QRectF(text_x, body_y, text_w, body_h), align | int(Qt.TextFlag.TextWrapAnywhere), display_text)
         p.restore()
 
     @classmethod

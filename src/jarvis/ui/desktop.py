@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -1026,6 +1027,7 @@ class JarvisMainWindow(QMainWindow):
             minimal_dock=bool(getattr(runtime.voice, "skydive_minimal_icon", True)),
             on_exit_silent=lambda: self._set_skydive_silent_mode(False),
             on_submit_text=self._submit_skydive_bar_text,
+            on_new_note=self._new_screen_note,
             on_open_panel=self.restore_from_compact,
             on_hotkey_changed=self._on_skydive_hotkey_changed,
             on_edit_instructions=self._show_skydive_instructions_dialog,
@@ -1338,6 +1340,34 @@ class JarvisMainWindow(QMainWindow):
             clear_visual_pause()
         except Exception:
             pass
+
+    def _new_screen_note(self) -> None:
+        """Treat everything in this editor as literal text, never as a desktop command."""
+        bar = self.skydive_bar
+        dialog = QInputDialog(bar)
+        dialog.setWindowTitle("Nova Agents · Anotación en pantalla")
+        dialog.setLabelText("Texto de la anotación (hasta 220 caracteres)")
+        dialog.setOkButtonText("Mostrar")
+        dialog.setCancelButtonText("Cancelar")
+        dialog.setMinimumWidth(380)
+        field = dialog.findChild(QLineEdit)
+        if field is not None:
+            field.setMaxLength(220)
+            field.setPlaceholderText("Ejemplo: Revisar el total antes de enviar")
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            text = dialog.textValue().strip()
+        finally:
+            dialog.deleteLater()
+        if not text or bar.is_paused or bar.live_state == "stopped":
+            return
+        result, output = self._execute_ui_step(
+            f"ui_note_{time.monotonic_ns()}", "guide_on_screen",
+            {"action": "show", "preferred_shape": "note", "text": text},
+        )
+        if not result.ok or not output.get("ok"):
+            bar.controls.notice(output.get("summary_es") or "No se pudo mostrar la anotación. Revisa los permisos.")
 
     def _submit_skydive_bar_text(self, text: str) -> dict[str, Any] | None:
         clean = str(text or "").strip()

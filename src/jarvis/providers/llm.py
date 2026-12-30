@@ -784,9 +784,10 @@ _VISUAL_MULTI_STEP_CUE_RE = re.compile(r"\b(?:y\s+(?:crea|llena|completa|configu
 _SKYDIVE_CLEAR_GUIDE_RE = re.compile(
     r"\b(?:limpia(?:r)?|borra(?:r)?|quita(?:r)?|oculta(?:r)?|elimina(?:r)?|desactiva(?:r)?)\s+"
     r"(?:(?:las?|los?|el|mis?|esas?|esos?|estas?|estos?|todas?\s+las?|todos?\s+los?)\s+)?"
-    r"(?:gu[ií]as?(?:\s+visuales?)?|flechas?|anotaciones?|marcas?|se[ñn]ales?|dibujos?|trazos?|c[ií]rculos?|etiquetas?)\b"
+    r"(?:gu[ií]as?(?:\s+visuales?)?|flechas?|anotaci[oó]n(?:es)?|marcas?|se[ñn]ales?|dibujos?|trazos?|c[ií]rculos?|etiquetas?|"
+    r"(?:notas?|textos?)\s+(?:flotantes?|(?:de|en|sobre)\s+(?:la\s+|mi\s+)?pantalla))\b"
     r"|\b(?:limpia(?:r)?|borra(?:r)?)\s+(?:la\s+)?(?:pantalla|pizarra)\b"
-    r"|\b(?:clear|remove|hide|erase|dismiss)\s+(?:all\s+)?(?:the\s+)?(?:screen\s+)?(?:marks?|annotations?|drawings?|guides?|highlights?|circles?|arrows?|labels?|whiteboard)\b",
+    r"|\b(?:clear|remove|hide|erase|dismiss)\s+(?:all\s+)?(?:the\s+)?(?:screen\s+)?(?:marks?|annotations?|screen\s+notes?|drawings?|guides?|highlights?|circles?|arrows?|labels?|whiteboard)\b",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_RELEASE_MOUSE_RE = re.compile(
@@ -929,40 +930,37 @@ _SCREEN_NOTE_APP_EXCLUDE_RE = re.compile(
     r")\b",
     flags=re.IGNORECASE,
 )
+_NOTE_NOUN = r"(?:(?:una?|la|el)\s+)?(?:anotaci[oó]n(?:\s+de\s+texto)?|nota|texto|mensaje|cartel|aviso)\b"
+_NOTE_LOCATION = r"(?:en|sobre)\s+(?:(?:la|mi|esta)\s+)?(?:pantalla|pizarra)\b"
 _SCREEN_NOTE_LOC_FIRST_RE = re.compile(
     r"^(?:"
-    r"(?:escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+"
-    r"(?:(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))\s+)?"
-    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))"
-    r"|(?:pon|poner|ponme|coloca|colocar|muestra|mostrar)\s+"
-    r"(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))\s+"
-    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))"
-    r"|(?:pon|poner|ponme|coloca|colocar)\s+"
-    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))\s+"
-    r"(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))"
-    r"|(?:pon|poner|ponme|coloca|colocar)\s+"
-    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))\s+"
-    r"(?=(?:que\s+diga\b|diciendo\b|[«\"'“]))"
+    r"(?:muestra|mu[eé]strame|mostrar|pon|poner|ponme|coloca|colocar|a[nñ]ade|agrega|crea|"
+    r"escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+"
+    rf"(?:{_NOTE_NOUN}\s+(?:flotante\b(?:\s+{_NOTE_LOCATION})?|{_NOTE_LOCATION})"
+    rf"|{_NOTE_LOCATION}\s+{_NOTE_NOUN})"
+    rf"|(?:escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+{_NOTE_LOCATION}"
+    rf"|(?:pon|poner|ponme|coloca|colocar|muestra|mostrar)\s+{_NOTE_LOCATION}"
+    r"(?=\s*(?:que\s+diga\b|diciendo\b|[:«\"'“]))"
     r"|(?:write|put\s+(?:a\s+)?(?:text|note)|annotate)\s+"
     r"(?:(?:a\s+)?(?:text|note)\s+)?"
     r"(?:on\s+(?:the\s+|my\s+)?(?:screen|whiteboard))"
     r")"
     r"(?:\s+en\s+color\s+(?:rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|negro|negra))?"
-    r"(?:\s*(?:que\s+diga|diciendo|con\s+(?:el\s+)?texto|saying|that\s+says)\b)?"
-    r"[\s:,\-–—]*"
-    r"(?P<body>.+)$",
+    r"(?P<intro>\s*(?:que\s+diga|diciendo|con\s+(?:el\s+)?texto|saying|that\s+says)\b)?"
+    r"(?P<sep>[\s:,\-–—]*)"
+    r"(?P<body>\S.*)$",
     flags=re.IGNORECASE,
 )
 _SCREEN_NOTE_TEXT_FIRST_RE = re.compile(
     r"^(?:"
     r"(?:escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+"
     r"(?:(?:(?:el|un)\s+texto|(?:la|una)\s+nota)\s+)?"
-    r"|(?:pon|poner|ponme|coloca|colocar)\s+(?:(?:el|un)\s+texto|(?:la|una)\s+nota)\s+"
-    r"|(?:pon|poner|ponme|coloca|colocar)\s+(?=[«\"'“])"
+    r"|(?:pon|poner|ponme|coloca|colocar|muestra|mostrar)\s+(?:(?:el|un)\s+texto|(?:la|una)\s+(?:nota|anotaci[oó]n))\s+"
+    r"|(?:pon|poner|ponme|coloca|colocar|muestra|mostrar)\s+(?=[«\"'“])"
     r"|(?:write|put)\s+"
     r")"
     r"(?P<body>.+?)\s+"
-    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra)|on\s+(?:the\s+|my\s+)?(?:screen|whiteboard))"
+    r"(?:(?:en|sobre)\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra)|on\s+(?:the\s+|my\s+)?(?:screen|whiteboard))"
     r"(?:\s+(?:en\s+color\s+(?:rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|negro|negra)|por\s+favor))*"
     r"[\s.!?]*$",
     flags=re.IGNORECASE,
@@ -993,13 +991,16 @@ def _clean_screen_note_body(raw_body: str) -> str:
 
 def _parse_direct_screen_note_request(clean_text: str, f_unq: str) -> tuple[str, str] | None:
     """Detects explicit direct on-screen writing ('escribe en la pantalla ...') and returns `(note_text, color)`."""
-    if _SCREEN_NOTE_APP_EXCLUDE_RE.search(f_unq):
-        return None
     stripped = _DESKTOP_LEAD_FILLER_RE.sub("", (clean_text or "").strip()).strip()
     if not stripped:
         return None
     m = _SCREEN_NOTE_LOC_FIRST_RE.match(stripped) or _SCREEN_NOTE_TEXT_FIRST_RE.match(stripped)
     if not m:
+        return None
+    # In an explicit note, text after a colon or "que diga" is data, even if it names an app.
+    if m.re is _SCREEN_NOTE_LOC_FIRST_RE and (m["intro"] or ":" in m["sep"]):
+        f_unq = fold_accents(stripped[:m.start("body")].lower())
+    elif _SCREEN_NOTE_APP_EXCLUDE_RE.search(f_unq):
         return None
     note_text = _clean_screen_note_body(m.group("body"))
     if not note_text:
@@ -1043,7 +1044,14 @@ def _parse_screen_guidance_cached(text: str) -> tuple[str, str, str, str, str] |
     if not f_unq.strip(" .,:;!?¿¡"):
         return None
 
-    # 1. Clear-marks requests (0 LLM round-trips; allowed even if other words appear)
+    # Do not execute a command embedded in a screen note, e.g. "Anota en pantalla: borra las marcas".
+    if not {"screen", "write"}.intersection(neg_cats):
+        note_match = _parse_direct_screen_note_request(clean_text or raw, f_unq)
+        if note_match is not None:
+            note_text, note_color = note_match
+            return ("show", (clean_text or raw).strip(), "note", note_color, note_text)
+
+    # Clear-marks requests (0 LLM round-trips; allowed even if other words appear)
     if _SKYDIVE_CLEAR_GUIDE_RE.search(f_unq):
         return ("clear", "", "", "", "")
 
@@ -1056,14 +1064,6 @@ def _parse_screen_guidance_cached(text: str) -> tuple[str, str, str, str, str] |
         return None
     if _SKYDIVE_SILENT_ON_RE.search(f_unq) and not _SKYDIVE_GUIDANCE_TASK_CUE_RE.search(f_unq):
         return None
-
-    # 3. Direct on-screen whiteboard writing ("escribe en la pantalla «Hola»", "anota en la pantalla ...")
-    if "write" not in neg_cats:
-        note_match = _parse_direct_screen_note_request(clean_text or raw, f_unq)
-        if note_match is not None:
-            note_text, note_color = note_match
-            effective_goal = (clean_text or raw).strip()
-            return ("show", effective_goal, "note", note_color, note_text)
 
     matched_show = (
         bool(_SKYDIVE_GUIDE_RE.search(f_unq))
@@ -2665,6 +2665,10 @@ class LocalHeuristicPlannerProvider:
     def _plan_clauses(self, goal_text: str) -> tuple[list[dict[str, Any]], bool]:
         if is_pure_consultation_request(goal_text):
             return [], True
+        guidance = parse_screen_guidance_request(goal_text)
+        if guidance and guidance.get("preferred_shape") == "note":
+            # Keep conjunctions inside a note out of the desktop command splitter.
+            return self._plan_screen_guidance(self._build_clause_context(goal_text)) or [], True
         clauses = self._split_compound_clauses(goal_text)
         if len(clauses) <= 1:
             single_steps = _filter_negated_steps(goal_text, self._plan_single_clause(goal_text, step_prefix="s"))

@@ -55,6 +55,16 @@ En el Centro de Misión puedes consultar las tareas, las aprobaciones y la telem
 
 Las funciones de reuniones, mensajería y Estudio Flow dependen del navegador, de cuentas autorizadas y de la disponibilidad de cada servicio.
 
+### Anotaciones en pantalla
+
+Abre el menú de la barra flotante, elige **Nueva anotación…**, escribe hasta 220 caracteres y pulsa **Mostrar**. También puedes decir o escribir «Muestra una anotación en pantalla: Revisar el total antes de enviar». Nova Agents muestra el texto sobre la aplicación, sin escribir en ella ni interceptar los clics.
+
+Se requiere permiso de pantalla. Para ubicar cada nota, Nova Agents usa la geometría del monitor, el puntero y los controles conocidos. Si ya dispone de una imagen reciente y autorizada de la ventana, también analiza localmente las zonas con menos contenido. Si una nota tapa algo, pasa el puntero por encima para ocultarla temporalmente.
+
+Puedes mantener hasta 12 anotaciones distintas en la misma ventana. Si falta espacio, Nova Agents retira primero la más antigua para evitar que se superpongan.
+
+Para quitar las marcas de la pantalla, di «Borra las anotaciones», elige **Quitar marcas** en el menú o pulsa `Ctrl+Mayús+C`. También se retiran al cambiar de ventana o activar **STOP**.
+
 ## Formas de inicio
 
 | Comando | Uso |

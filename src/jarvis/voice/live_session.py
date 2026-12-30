@@ -1318,6 +1318,8 @@ def classify_canvas_drawing_request(
         return None
     if _CANVAS_CLEAR_OVERLAY_RE.search(folded):
         return None
+    if (parse_screen_guidance_request(clean) or {}).get("preferred_shape") == "note":
+        return None
     # Explicit pointing / UI-highlighting verbs ALWAYS belong to guide_on_screen, even if Paint is named.
     if _CANVAS_GUIDANCE_ONLY_CUE_RE.search(folded):
         return None
@@ -2222,7 +2224,8 @@ VOICE_TOOLS = [
             "properties": {
                 "goal": {"type": "STRING", "description": "Elemento o paso a señalar en pantalla."},
                 "action": {"type": "STRING", "enum": ["show", "clear"]},
-                "preferred_shape": {"type": "STRING", "enum": ["circle", "arrow", "label", "box"], "description": "Forma preferida de la anotación en pizarra."},
+                "preferred_shape": {"type": "STRING", "enum": ["circle", "arrow", "label", "box", "note"]},
+                "text": {"type": "STRING", "description": "Texto literal de la nota flotante. No escribe en la app."},
                 "target_app": {"type": "STRING", "description": "App de escritorio opcional a enfocar antes de señalar."},
                 "window_hint": {"type": "STRING", "description": "Título o pista de ventana opcional."},
                 "monitor_index": {"type": "INTEGER", "description": "Índice de monitor opcional."},
@@ -3194,7 +3197,7 @@ CRITERIO DUAL (ESCRITORIO vs WEB) Y SKYDIVE:
 - SCROLL / CONTAR LISTAS: deslizar o contar suscripciones -> UNA llamada a `operate_screen_and_web` con `max_steps=12`.
 - BUSCAR EN PANTALLA / INVESTIGAR: ubicar/scrollear algo visible -> `run_jarvis_tool(tool_name="find_on_screen", query=..., region="sidebar"|"auto", direction="up"|"down"|"auto")`. Tarea técnica desconocida -> `run_jarvis_tool(tool_name="research_and_prepare_solution", query=...)` primero y luego ejecuta en la app del usuario.
 - YOUTUBE / MULTIMEDIA: reproducir en YouTube -> `operate_screen_and_web` hasta clicar y reproducir (JAMÁS te quedes en resultados ni digas "ya está sonando" si `steps_completed==0`); en `control_chrome_tabs` pasa `action` y `target` (nunca `{}`).
-- MODO DUAL SKYDIVE: señalar -> `run_jarvis_tool(tool_name="guide_on_screen", query="...")` o `operate_screen_and_web(mode="guide", goal=...)` (nombre corto). "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`; nueva -> `action="run"`; corrección -> `action="steer"`. Cede al ratón o teclado. STOP con Esc x2. Corrección sin reiniciar desde cero.
+- MODO DUAL SKYDIVE: `run_jarvis_tool(tool_name="guide_on_screen", query="...")` para señalar. Anota con arguments={"text":...}, borra con {"action":"clear"}. `operate_screen_and_web(mode="guide")`. "hazlo por mí" -> `operate_screen_and_web(action="escalate_last_guide", mode="act", speed="turbo")`. Nueva -> `action="run"`. Corrección -> `action="steer"`. Cede al ratón o teclado. STOP con Esc x2.
 - SKYDIVE SILENCIOSO: "modo Skydive"/"modo SkyDrive" -> `set_skydive_silent_mode` (`"on"`/`"off"`).
 
 PC WINDOWS 11 Y HERRAMIENTAS:
@@ -10089,7 +10092,7 @@ class LiveVoiceBridge:
                 fallback_g = str(sub_args.get("query") or sub_args.get("instruction") or "").strip()
                 if fallback_g:
                     sub_args["goal"] = fallback_g
-            for str_k in ("action", "target_app", "color", "preferred_shape", "window_hint"):
+            for str_k in ("action", "target_app", "color", "preferred_shape", "window_hint", "text"):
                 if str(args.get(str_k) or "").strip() and not str(sub_args.get(str_k) or "").strip():
                     val = str(args[str_k]).strip()
                     if str_k == "target_app":
