@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import contextlib
+import contextvars
 import ctypes
 import json
 import math
@@ -11,7 +13,9 @@ import subprocess
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from ctypes import wintypes
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,33 @@ import psutil
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.tools.registry import InMemoryToolRegistry
+
+_VISUAL_INPUT_CANCEL = contextvars.ContextVar("nova_visual_input_cancel", default=None)
+
+
+@contextlib.contextmanager
+def visual_input_cancel_scope(check):
+    """Restrict cancellation to the calling visual action and its nested primitives."""
+    token = _VISUAL_INPUT_CANCEL.set(check)
+    try:
+        yield
+    finally:
+        _VISUAL_INPUT_CANCEL.reset(token)
+
+
+def visual_input_cancelled() -> bool:
+    from jarvis.core.desktop_turn import stale_turn
+
+    if stale_turn():
+        return True
+    check = _VISUAL_INPUT_CANCEL.get()
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return True
+
 
 CREATE_NO_WINDOW = 0x08000000
 SW_MINIMIZE = 6
@@ -31,6 +62,7 @@ SWP_NOZORDER = 0x0004
 VK_MENU = 0x12
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -39,6 +71,8 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 SM_XVIRTUALSCREEN = 76
@@ -50,6 +84,18 @@ MONITORINFOF_PRIMARY = 0x00000001
 VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
 VK_MBUTTON = 0x04
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_STOP = 0xB2
+VK_MEDIA_PLAY_PAUSE = 0xB3
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_SHIFT = 0x10
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+VK_OEM_COMMA = 0xBC
+VK_OEM_PERIOD = 0xBE
 _MODIFIER_RELEASE_VKS: tuple[int, ...] = (
     0x10,
     0x11,
@@ -282,7 +328,7 @@ def get_monitor_rect_for_hwnd(hwnd: int) -> dict[str, int] | None:
 
 
 def _send_unicode_text(text: str) -> int:
-    if os.name != "nt" or not text:
+    if os.name != "nt" or not text or visual_input_cancelled():
         return 0
     user32 = ctypes.windll.user32
     inputs: list[_INPUT] = []
@@ -297,7 +343,7 @@ def _send_unicode_text(text: str) -> int:
                 code_unit = int.from_bytes(raw_u16[idx : idx + 2], "little")
                 inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, 0))))
                 inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0))))
-    if not inputs:
+    if not inputs or visual_input_cancelled():
         return 0
     arr = (_INPUT * len(inputs))(*inputs)
     return int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
@@ -333,9 +379,240 @@ VK_MAP: dict[str, int] = {
     "del": 0x2E,
     "slash": 0xBF,
     "/": 0xBF,
+    "comma": VK_OEM_COMMA,
+    ",": VK_OEM_COMMA,
+    "period": VK_OEM_PERIOD,
+    ".": VK_OEM_PERIOD,
+    "media_next": VK_MEDIA_NEXT_TRACK,
+    "media_prev": VK_MEDIA_PREV_TRACK,
+    "media_stop": VK_MEDIA_STOP,
+    "media_play_pause": VK_MEDIA_PLAY_PAUSE,
+    "volume_mute": VK_VOLUME_MUTE,
+    "volume_down": VK_VOLUME_DOWN,
+    "volume_up": VK_VOLUME_UP,
     **{str(i): 0x30 + i for i in range(10)},
     **{chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)},
 }
+
+
+_MEDIA_KEY_ACTIONS: dict[str, tuple[int, str]] = {
+    "play_pause": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "toggle": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "pause": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "play": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "resume": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "media_play_pause": (VK_MEDIA_PLAY_PAUSE, "play_pause"),
+    "stop": (VK_MEDIA_STOP, "stop"),
+    "media_stop": (VK_MEDIA_STOP, "stop"),
+    "next": (VK_MEDIA_NEXT_TRACK, "next"),
+    "next_track": (VK_MEDIA_NEXT_TRACK, "next"),
+    "media_next": (VK_MEDIA_NEXT_TRACK, "next"),
+    "prev": (VK_MEDIA_PREV_TRACK, "prev"),
+    "previous": (VK_MEDIA_PREV_TRACK, "prev"),
+    "prev_track": (VK_MEDIA_PREV_TRACK, "prev"),
+    "media_prev": (VK_MEDIA_PREV_TRACK, "prev"),
+    "volume_up": (VK_VOLUME_UP, "volume_up"),
+    "vol_up": (VK_VOLUME_UP, "volume_up"),
+    "media_volume_up": (VK_VOLUME_UP, "volume_up"),
+    "volume_down": (VK_VOLUME_DOWN, "volume_down"),
+    "vol_down": (VK_VOLUME_DOWN, "volume_down"),
+    "media_volume_down": (VK_VOLUME_DOWN, "volume_down"),
+    "volume_mute": (VK_VOLUME_MUTE, "volume_mute"),
+    "vol_mute": (VK_VOLUME_MUTE, "volume_mute"),
+    "mute": (VK_VOLUME_MUTE, "volume_mute"),
+    "media_volume_mute": (VK_VOLUME_MUTE, "volume_mute"),
+}
+
+_TUTORIAL_PLAYBACK_ACTIONS: dict[str, tuple[int, bool, str]] = {
+    "toggle_video_pause": (0x4B, False, "toggle_video_pause"),
+    "video_pause": (0x4B, False, "toggle_video_pause"),
+    "pause_video": (0x4B, False, "toggle_video_pause"),
+    "resume_video": (0x4B, False, "toggle_video_pause"),
+    "seek_back_5s": (VK_LEFT, False, "seek_back_5s"),
+    "seek_forward_5s": (VK_RIGHT, False, "seek_forward_5s"),
+    "seek_back_10s": (0x4A, False, "seek_back_10s"),
+    "seek_forward_10s": (0x4C, False, "seek_forward_10s"),
+    "speed_up": (VK_OEM_PERIOD, True, "speed_up"),
+    "faster": (VK_OEM_PERIOD, True, "speed_up"),
+    "playback_speed_up": (VK_OEM_PERIOD, True, "speed_up"),
+    "speed_down": (VK_OEM_COMMA, True, "speed_down"),
+    "slower": (VK_OEM_COMMA, True, "speed_down"),
+    "playback_speed_down": (VK_OEM_COMMA, True, "speed_down"),
+    "fullscreen": (0x46, False, "fullscreen"),
+    "toggle_fullscreen": (0x46, False, "fullscreen"),
+    "captions": (0x43, False, "captions"),
+    "subtitles": (0x43, False, "captions"),
+    "toggle_captions": (0x43, False, "captions"),
+}
+_TUTORIAL_REPEATABLE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "seek_back_5s",
+        "seek_forward_5s",
+        "seek_back_10s",
+        "seek_forward_10s",
+        "speed_up",
+        "speed_down",
+    }
+)
+
+
+def _dispatch_media_vk(vk: int) -> bool:
+    """Dispatches a single Win32 hardware media virtual-key tap via SendInput (patchable seam for unit tests)."""
+    if os.name != "nt":
+        return False
+    if visual_input_cancelled():
+        return False
+    if (
+        os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        and getattr(ctypes, "windll", None) is _DEFAULT_CTYPES_WINDLL
+    ):
+        return False
+    vk_int = int(vk)
+    inputs = [
+        _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_int, 0, 0, 0, 0))),
+        _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_int, 0, KEYEVENTF_KEYUP, 0, 0))),
+    ]
+    arr = (_INPUT * len(inputs))(*inputs)
+    sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)) or 0)
+    return sent == len(inputs)
+
+
+def send_media_key(
+    action: str,
+    *,
+    dry_run: bool = False,
+    steps: int | None = None,
+) -> dict[str, Any]:
+    """Dispatches instant (<5 ms) hardware media/volume transport keys without tripping NOVA session state."""
+    norm_raw = re.sub(r"[\s\-]+", "_", str(action or "play_pause").strip().lower())
+    spec = _MEDIA_KEY_ACTIONS.get(norm_raw)
+    if spec is None:
+        return {
+            "ok": False,
+            "verified": False,
+            "action": norm_raw,
+            "error": f"Acción multimedia no soportada: '{action}'.",
+        }
+    vk, canonical = spec
+    if canonical in ("volume_up", "volume_down"):
+        try:
+            req_steps = 2 if steps is None else int(steps)
+        except (TypeError, ValueError):
+            req_steps = 2
+        repeat = max(1, min(10, req_steps))
+    else:
+        repeat = 1
+
+    if dry_run:
+        dispatched = True
+        dispatched_count = repeat
+    else:
+        dispatched_count = 0
+        for _ in range(repeat):
+            if _dispatch_media_vk(vk):
+                dispatched_count += 1
+            else:
+                break
+        dispatched = dispatched_count == repeat
+
+    labels_es = {
+        "play_pause": "Reproducción multimedia pausada o reanudada.",
+        "stop": "Reproducción multimedia detenida.",
+        "next": "Siguiente canción.",
+        "prev": "Canción anterior.",
+        "volume_up": "Subí el volumen del sistema.",
+        "volume_down": "Bajé el volumen del sistema.",
+        "volume_mute": "Silencio del volumen alternado.",
+    }
+    return {
+        "ok": dispatched,
+        "verified": dispatched,
+        "action": canonical,
+        "vk": vk,
+        "vk_hex": f"0x{vk:02X}",
+        "steps": repeat,
+        "dispatched_count": dispatched_count,
+        "dry_run": bool(dry_run),
+        "summary_es": labels_es[canonical] if dispatched else "No se pudo enviar la tecla multimedia.",
+    }
+
+
+def _dispatch_playback_keys(keys: list[tuple[int, bool]]) -> bool:
+    """Dispatches tutorial/video playback virtual-key taps via Win32 SendInput (patchable seam for unit tests)."""
+    if os.name != "nt" or not keys or visual_input_cancelled():
+        return False
+    if (
+        os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        and getattr(ctypes, "windll", None) is _DEFAULT_CTYPES_WINDLL
+    ):
+        return False
+    inputs: list[_INPUT] = []
+    for vk, with_shift in keys:
+        vk_int = int(vk)
+        if with_shift:
+            inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_SHIFT, 0, 0, 0, 0))))
+        inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_int, 0, 0, 0, 0))))
+        inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk_int, 0, KEYEVENTF_KEYUP, 0, 0))))
+        if with_shift:
+            inputs.append(
+                _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0, 0)))
+            )
+    if not inputs or visual_input_cancelled():
+        return False
+    arr = (_INPUT * len(inputs))(*inputs)
+    sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)) or 0)
+    return sent == len(inputs)
+
+
+def send_tutorial_playback_control(
+    action: str,
+    *,
+    steps: int = 1,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Dispatches hands-free tutorial/video playback pace, seek, fullscreen & captions keys safely."""
+    norm_raw = re.sub(r"[\s\-]+", "_", str(action or "").strip().lower())
+    spec = _TUTORIAL_PLAYBACK_ACTIONS.get(norm_raw)
+    if spec is None:
+        return {
+            "ok": False,
+            "verified": False,
+            "action": norm_raw,
+            "error": f"Control de reproducción no soportado: '{action}'.",
+        }
+    vk, with_shift, canonical = spec
+    if canonical in _TUTORIAL_REPEATABLE_ACTIONS:
+        try:
+            repeat = max(1, min(10, int(steps)))
+        except (TypeError, ValueError):
+            repeat = 1
+    else:
+        repeat = 1
+    key_seq: list[tuple[int, bool]] = [(vk, with_shift)] * repeat
+    dispatched = True if dry_run else bool(_dispatch_playback_keys(key_seq))
+    labels_es = {
+        "toggle_video_pause": "Video pausado o reanudado.",
+        "seek_back_5s": "Video retrocedido 5 segundos.",
+        "seek_forward_5s": "Video adelantado 5 segundos.",
+        "seek_back_10s": "Video retrocedido 10 segundos.",
+        "seek_forward_10s": "Video adelantado 10 segundos.",
+        "speed_up": "Velocidad del video aumentada.",
+        "speed_down": "Velocidad del video reducida.",
+        "fullscreen": "Pantalla completa alternada.",
+        "captions": "Subtítulos alternados.",
+    }
+    return {
+        "ok": dispatched,
+        "verified": dispatched,
+        "action": canonical,
+        "vk": vk,
+        "vk_hex": f"0x{vk:02X}",
+        "shift": with_shift,
+        "steps": repeat,
+        "keys": list(key_seq),
+        "dry_run": bool(dry_run),
+        "summary_es": labels_es[canonical] if dispatched else "No se pudo controlar la reproducción del video.",
+    }
 
 
 def send_vk_combo(combo: str) -> bool:
@@ -352,6 +629,8 @@ def send_vk_combo(combo: str) -> bool:
     for vk in reversed(vks):
         inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))))
     arr = (_INPUT * len(inputs))(*inputs)
+    if visual_input_cancelled():
+        return False
     sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
     return sent == len(inputs)
 
@@ -575,6 +854,8 @@ def smooth_move_cursor(
     steps_n = max(1, int(steps))
     delay = max(0.004, float(duration_s) / steps_n)
     for i in range(1, steps_n + 1):
+        if visual_input_cancelled():
+            break
         if i == steps_n:
             cx, cy = tx_i, ty_i
         else:
@@ -647,10 +928,14 @@ def perform_click_at(
     user32 = ctypes.windll.user32
     if event_bus is not None:
         event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
+    if visual_input_cancelled():
+        return ax, ay
     if action == "click":
         _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
     elif action == "double_click":
         for idx in range(2):
+            if visual_input_cancelled():
+                break
             _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
             if idx == 0:
                 time.sleep(0.035)
@@ -749,6 +1034,8 @@ def send_mouse_wheel(
     delay_s = max(0.0, float(step_delay_s))
     sent_total = 0
     for idx, notch_delta in enumerate(chunks):
+        if visual_input_cancelled():
+            break
         mouse_data = int(notch_delta) & 0xFFFFFFFF
         inp = _INPUT(
             type=INPUT_MOUSE,
@@ -769,6 +1056,162 @@ def send_mouse_wheel(
     }
 
 
+def _perform_strict_drag(sx, sy, ex, ey, *, expected_start, point_guard, event_bus=None, label="",
+                         steps=24, duration_s=0.42, trace=None) -> tuple[int, int]:
+    """Bounded cursor trajectory; no potentially blocking hit-test while button is down."""
+    def debug(stage, **fields):
+        if trace is not None:
+            trace.update(stage=stage, **fields)
+
+    debug("initial", down_sent=False, moves=0, watchdog=False)
+    if os.name != "nt" or expected_start is None or point_guard is None:
+        return -1, -1
+    _ensure_dpi_awareness()
+    user32 = ctypes.windll.user32
+
+    def position():
+        pt = wintypes.POINT()
+        return (int(pt.x), int(pt.y)) if user32.GetCursorPos(ctypes.byref(pt)) else None
+
+    def unchanged(expected):
+        actual = position()
+        return actual is not None and max(abs(actual[0]-expected[0]), abs(actual[1]-expected[1])) <= 3
+
+    def other_buttons():
+        return any(int(user32.GetAsyncKeyState(vk)) & 0x8000 for vk in (2, 4))
+
+    def left_held():
+        return bool(int(user32.GetAsyncKeyState(1)) & 0x8000)
+
+    aborted = threading.Event()
+    released = threading.Event()
+    release_lock = threading.Lock()
+    release_ok = False
+    def ready(expected, before_down=False):
+        return (not aborted.is_set() and not visual_input_cancelled() and unchanged(expected) and not other_buttons()
+                and ((not left_held()) if before_down else left_held()))
+
+    expected = tuple(map(int, expected_start))
+    if not ready(expected, True):
+        debug("initial_guard")
+        return -1, -1
+    # Validate a dense line, but dispatch a short series of native packets.
+    # Tiny eased movements can spend most of the safety deadline below the
+    # OS drag threshold. Sparse linear moves enter the drag gesture promptly.
+    dense_count = max(12, min(32, int(steps)))
+    dense_path = [(round(sx+(ex-sx)*i/dense_count),round(sy+(ey-sy)*i/dense_count))
+                  for i in range(1,dense_count+1)]
+    count = max(3, min(5, (dense_count+7)//8))
+    path = [(round(sx+(ex-sx)*i/count),round(sy+(ey-sy)*i/count))
+            for i in range(1,count+1)]
+    # WindowFromPoint can synchronously wait on a native Win32 modal drag loop.
+    # Complete all native hit-tests before any button-down, then only verify
+    # foreground, cursor and cancellation in the pressed interval.
+    debug("path_preflight")
+    if not point_guard(sx,sy) or any(not point_guard(*point) for point in (*dense_path,*path)):
+        debug("path_rejected")
+        return -1,-1
+    if not ready(expected,True):
+        debug("post_preflight_guard")
+        return -1,-1
+    start=position()
+    if start is None:
+        return -1,-1
+    debug("approach")
+    for i in range(1,9):
+        if not ready(expected,True):
+            debug("approach_guard")
+            return -1,-1
+        ease=1.0-(1.0-i/8.0)**3
+        expected=(round(start[0]+(sx-start[0])*ease),round(start[1]+(sy-start[1])*ease))
+        if not user32.SetCursorPos(*expected):
+            debug("approach_move_failed")
+            return -1,-1
+        time.sleep(0.012)
+    if not ready((sx,sy),True) or not point_guard(sx,sy) or not ready((sx,sy),True):
+        debug("source_guard")
+        return -1,-1
+    vx,vy,vw,vh=(int(user32.GetSystemMetrics(n)) for n in (76,77,78,79))
+    if vw<2 or vh<2:
+        debug("display_geometry")
+        return -1,-1
+    down=_INPUT(type=INPUT_MOUSE,union=_INPUT_UNION(mi=_MOUSEINPUT(0,0,0,MOUSEEVENTF_LEFTDOWN,0,0)))
+    up=_INPUT(type=INPUT_MOUSE,union=_INPUT_UNION(mi=_MOUSEINPUT(0,0,0,MOUSEEVENTF_LEFTUP,0,0)))
+    # Separate watchdog releases the agent's own button-down even if the
+    # interaction thread blocks in a native operation. Never starts another drag.
+    def release():
+        nonlocal release_ok
+        with release_lock:
+            if released.is_set():
+                return
+            try:
+                release_ok=int(user32.SendInput(1,ctypes.byref(up),ctypes.sizeof(_INPUT)))==1
+                if not release_ok and left_held():
+                    release_ok=int(user32.SendInput(1,ctypes.byref(up),ctypes.sizeof(_INPUT)))==1
+            finally:
+                released.set()
+    def watchdog():
+        if not released.wait(1.65):
+            if trace is not None:
+                trace["watchdog"] = True
+            aborted.set()
+            release()
+    debug("down")
+    if int(user32.SendInput(1,ctypes.byref(down),ctypes.sizeof(_INPUT)))!=1:
+        debug("down_failed")
+        return -1,-1
+    debug("pressed", down_sent=True)
+    watcher=threading.Thread(target=watchdog,name="nova-drag-release-watchdog",daemon=True)
+    watcher.start()
+    expected=(sx,sy)
+    finished=False
+    # Send native mouse MOVE packets rather than only SetCursorPos while held;
+    # a Windows drag destination should receive the normal drag gesture.
+    try:
+        # Subscribers may be synchronous (including GUI bridges). Do not
+        # publish callbacks until the agent's own mouse button is released.
+        time.sleep(0.06)
+        for i,point in enumerate(path,1):
+            guard_start = time.perf_counter()
+            allowed = ready(expected)
+            if trace is not None:
+                trace["max_guard_ms"] = max(trace.get("max_guard_ms",0),round((time.perf_counter()-guard_start)*1000,1))
+            if not allowed:
+                debug("held_guard", left_held=left_held(), cursor_consistent=unchanged(expected),
+                      other_buttons=other_buttons(), cancelled=visual_input_cancelled())
+                break
+            xnorm=round((point[0]-vx)*65535/(vw-1))
+            ynorm=round((point[1]-vy)*65535/(vh-1))
+            if not 0<=xnorm<=65535 or not 0<=ynorm<=65535:
+                debug("normalized_outside_display")
+                break
+            move=_INPUT(type=INPUT_MOUSE,union=_INPUT_UNION(mi=_MOUSEINPUT(xnorm,ynorm,0,0x0001|0x4000|0x8000,0,0)))
+            debug("move_packet", move_attempt=i)
+            packet_start = time.perf_counter()
+            sent = int(user32.SendInput(1,ctypes.byref(move),ctypes.sizeof(_INPUT)))
+            if trace is not None:
+                trace["max_send_ms"] = max(trace.get("max_send_ms",0),round((time.perf_counter()-packet_start)*1000,1))
+            if sent!=1:
+                debug("move_failed")
+                break
+            debug("move_sent", moves=i)
+            expected=point
+            time.sleep(max(0.008,min(0.6,duration_s)/count))
+        else:
+            time.sleep(0.08)
+            finished=ready(expected) and expected==(ex,ey)
+            debug("path_complete" if finished else "destination_guard")
+    finally:
+        release()
+        watcher.join(timeout=0.15)
+    success = finished and release_ok and not aborted.is_set()
+    if trace is not None:
+        trace.update(release_ok=release_ok, success=success)
+    if success and event_bus is not None:
+        event_bus.publish("agent.cursor",{"state":"move","x":ex,"y":ey,"label":label or "Arrastre"})
+    return (ex,ey) if success else (-1,-1)
+
+
 def perform_drag_drop(
     sx: int,
     sy: int,
@@ -779,9 +1222,16 @@ def perform_drag_drop(
     label: str = "",
     steps: int = 16,
     duration_s: float = 0.24,
+    strict_pointer: bool = False,
+    expected_start: tuple[int,int] | None = None,
+    point_guard: Any = None,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
-    """Performs a reliable Win32 SendInput left-button drag-and-drop with settle delays and guaranteed release."""
+    """Performs a Win32 drag; strict mode validates pointer and path at every step."""
     sx_i, sy_i, ex_i, ey_i = int(sx), int(sy), int(ex), int(ey)
+    if strict_pointer:
+        return _perform_strict_drag(sx_i,sy_i,ex_i,ey_i,expected_start=expected_start,point_guard=point_guard,
+                                    event_bus=event_bus,label=label,steps=steps,duration_s=duration_s,trace=trace)
     if os.name != "nt":
         return ex_i, ey_i
     user32 = ctypes.windll.user32
@@ -804,12 +1254,16 @@ def perform_drag_drop(
         type=INPUT_MOUSE,
         union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)),
     )
+    if visual_input_cancelled():
+        return sx_i, sy_i
     user32.SendInput(1, ctypes.byref(down_inp), ctypes.sizeof(_INPUT))
     time.sleep(0.06)
     try:
         steps_n = max(2, int(steps))
         delay = max(0.004, float(duration_s) / steps_n)
         for i in range(1, steps_n + 1):
+            if visual_input_cancelled():
+                break
             t = i / steps_n
             ease = 3.0 * (t**2) - 2.0 * (t**3)
             cx = int(round(sx_i + (ex_i - sx_i) * ease))
@@ -826,6 +1280,1169 @@ def perform_drag_drop(
     if user32.GetCursorPos(ctypes.byref(after_pt)):
         return int(after_pt.x), int(after_pt.y)
     return ex_i, ey_i
+
+
+def _canvas_stroke_cancelled(cancel_check: Callable[[], bool] | None) -> bool:
+    if visual_input_cancelled():
+        return True
+    if cancel_check is not None:
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return True
+    return False
+
+
+def _canvas_focus_ok(expected_hwnd: int) -> bool:
+    if expected_hwnd <= 0:
+        return True
+    return get_foreground_hwnd() == expected_hwnd
+
+
+def _canvas_point_guard_ok(
+    point_guard: Callable[[int, int], bool] | None,
+    x: int,
+    y: int,
+) -> bool:
+    if point_guard is None:
+        return True
+    try:
+        return bool(point_guard(int(x), int(y)))
+    except Exception:
+        return False
+
+
+def _coerce_finite_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return int(round(num))
+
+
+def _coerce_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _dispatch_canvas_stroke_points(
+    points_px: list[tuple[int, int]],
+    *,
+    step_delay_s: float = 0.004,
+    cancel_check: Callable[[], bool] | None = None,
+    expected_hwnd: int = 0,
+    point_guard: Callable[[int, int], bool] | None = None,
+    event_bus: Any = None,
+    label: str = "Dibujando",
+) -> dict[str, Any]:
+    """Dispatches a single continuous bounded Win32 mouse stroke (patchable seam for unit tests)."""
+    total = len(points_px)
+    if total == 0:
+        return {
+            "ok": False,
+            "error": "invalid_stroke_points",
+            "points_drawn": 0,
+            "total_points": 0,
+            "cancelled": False,
+            "released": True,
+            "start_xy": None,
+            "end_xy": None,
+        }
+
+    x0, y0 = int(points_px[0][0]), int(points_px[0][1])
+    start_xy = [x0, y0]
+    label_str = str(label or "Dibujando")
+
+    if os.name != "nt":
+        return {
+            "ok": False,
+            "error": "win32_unavailable",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+    if (
+        os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        and getattr(ctypes, "windll", None) is _DEFAULT_CTYPES_WINDLL
+    ):
+        return {
+            "ok": False,
+            "error": "offscreen_real_win32_blocked",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+
+    def _emit_cursor(state: str, px: int, py: int) -> None:
+        if event_bus is None:
+            return
+        with contextlib.suppress(Exception):
+            event_bus.publish(
+                "agent.cursor",
+                {"state": state, "x": int(px), "y": int(py), "label": label_str},
+            )
+
+    if _canvas_stroke_cancelled(cancel_check):
+        return {
+            "ok": False,
+            "error": "cancelled",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": True,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+    if not _canvas_focus_ok(expected_hwnd):
+        return {
+            "ok": False,
+            "error": "focus_lost",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+    if not _canvas_point_guard_ok(point_guard, x0, y0):
+        return {
+            "ok": False,
+            "error": "point_guard_rejected",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+
+    _ensure_dpi_awareness()
+    user32 = ctypes.windll.user32
+    send_input_fn = getattr(user32, "SendInput", None)
+    mouse_event_fn = getattr(user32, "mouse_event", None)
+    set_cursor_fn = getattr(user32, "SetCursorPos", None)
+    get_cursor_fn = getattr(user32, "GetCursorPos", None)
+    get_metrics_fn = getattr(user32, "GetSystemMetrics", None)
+
+    vx, vy, vw, vh = 0, 0, 0, 0
+    if callable(get_metrics_fn):
+        with contextlib.suppress(Exception):
+            vx = int(get_metrics_fn(SM_XVIRTUALSCREEN))
+            vy = int(get_metrics_fn(SM_YVIRTUALSCREEN))
+            vw = int(get_metrics_fn(SM_CXVIRTUALSCREEN))
+            vh = int(get_metrics_fn(SM_CYVIRTUALSCREEN))
+
+    def _send_button(flag: int) -> bool:
+        if callable(send_input_fn):
+            inp = _INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0)),
+            )
+            return int(send_input_fn(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)) or 0) > 0
+        if callable(mouse_event_fn):
+            mouse_event_fn(flag, 0, 0, 0, 0)
+            return True
+        return False
+
+    def _move_pointer(px: int, py: int, *, pressed: bool) -> None:
+        if pressed and callable(send_input_fn) and vw >= 2 and vh >= 2:
+            xnorm = max(0, min(65535, int(round((px - vx) * 65535 / (vw - 1)))))
+            ynorm = max(0, min(65535, int(round((py - vy) * 65535 / (vh - 1)))))
+            move_inp = _INPUT(
+                type=INPUT_MOUSE,
+                union=_INPUT_UNION(
+                    mi=_MOUSEINPUT(
+                        xnorm,
+                        ynorm,
+                        0,
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE,
+                        0,
+                        0,
+                    )
+                ),
+            )
+            if int(send_input_fn(1, ctypes.byref(move_inp), ctypes.sizeof(_INPUT)) or 0) > 0:
+                return
+        if callable(set_cursor_fn):
+            set_cursor_fn(int(px), int(py))
+
+    raw_delay = _coerce_finite_float(step_delay_s)
+    delay_s = max(0.0, min(0.25, 0.004 if raw_delay is None else raw_delay))
+
+    # Smoothly approach start point before pressing left mouse button.
+    cur_x, cur_y = x0, y0
+    if callable(get_cursor_fn):
+        with contextlib.suppress(Exception):
+            pt = wintypes.POINT()
+            if get_cursor_fn(ctypes.byref(pt)):
+                cur_x, cur_y = int(pt.x), int(pt.y)
+
+    approach_dist = math.hypot(x0 - cur_x, y0 - cur_y)
+    if approach_dist > 4.0 and delay_s > 0.0:
+        approach_steps = 4
+        approach_delay = min(0.006, max(0.002, delay_s))
+        for step_i in range(1, approach_steps + 1):
+            if _canvas_stroke_cancelled(cancel_check):
+                return {
+                    "ok": False,
+                    "error": "cancelled",
+                    "points_drawn": 0,
+                    "total_points": total,
+                    "cancelled": True,
+                    "released": True,
+                    "start_xy": start_xy,
+                    "end_xy": start_xy,
+                }
+            if not _canvas_focus_ok(expected_hwnd):
+                return {
+                    "ok": False,
+                    "error": "focus_lost",
+                    "points_drawn": 0,
+                    "total_points": total,
+                    "cancelled": False,
+                    "released": True,
+                    "start_xy": start_xy,
+                    "end_xy": start_xy,
+                }
+            frac = step_i / approach_steps
+            ease = 1.0 - ((1.0 - frac) ** 3)
+            ax = x0 if step_i == approach_steps else int(round(cur_x + (x0 - cur_x) * ease))
+            ay = y0 if step_i == approach_steps else int(round(cur_y + (y0 - cur_y) * ease))
+            _move_pointer(ax, ay, pressed=False)
+            time.sleep(approach_delay)
+    else:
+        _move_pointer(x0, y0, pressed=False)
+
+    # Re-verify guards right before pressing MOUSEEVENTF_LEFTDOWN.
+    if _canvas_stroke_cancelled(cancel_check):
+        return {
+            "ok": False,
+            "error": "cancelled",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": True,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+    if not _canvas_focus_ok(expected_hwnd):
+        return {
+            "ok": False,
+            "error": "focus_lost",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+    if not _canvas_point_guard_ok(point_guard, x0, y0):
+        return {
+            "ok": False,
+            "error": "point_guard_rejected",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+
+    if not _send_button(MOUSEEVENTF_LEFTDOWN):
+        return {
+            "ok": False,
+            "error": "mouse_down_failed",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+        }
+
+    points_drawn = 1
+    last_x, last_y = x0, y0
+    cancelled = False
+    aborted_reason = ""
+    _emit_cursor("click", x0, y0)
+
+    try:
+        if total == 1:
+            if delay_s > 0.0:
+                time.sleep(min(0.02, max(0.004, delay_s)))
+        else:
+            if delay_s > 0.0:
+                time.sleep(min(0.012, max(0.002, delay_s)))
+            emit_stride = max(2, total // 12)
+            last_emit_t = time.monotonic()
+            prev_x, prev_y = x0, y0
+
+            for idx in range(1, total):
+                tx, ty = int(points_px[idx][0]), int(points_px[idx][1])
+                if _canvas_stroke_cancelled(cancel_check):
+                    cancelled = True
+                    aborted_reason = "cancelled"
+                    break
+                if not _canvas_focus_ok(expected_hwnd):
+                    aborted_reason = "focus_lost"
+                    break
+                if not _canvas_point_guard_ok(point_guard, tx, ty):
+                    aborted_reason = "point_guard_rejected"
+                    break
+
+                dx = tx - prev_x
+                dy = ty - prev_y
+                dist = math.hypot(dx, dy)
+                substeps = 1 if dist <= 8.0 else min(120, max(2, int(math.ceil(dist / 8.0))))
+                if delay_s <= 0.0:
+                    sub_delay = 0.0
+                elif substeps == 1:
+                    sub_delay = delay_s
+                else:
+                    sub_delay = max(0.001, delay_s / min(substeps, 4))
+
+                for sub_i in range(1, substeps + 1):
+                    if sub_i == substeps:
+                        ix, iy = tx, ty
+                    else:
+                        frac = sub_i / substeps
+                        ix = int(round(prev_x + dx * frac))
+                        iy = int(round(prev_y + dy * frac))
+                        if _canvas_stroke_cancelled(cancel_check):
+                            cancelled = True
+                            aborted_reason = "cancelled"
+                            break
+                        if not _canvas_focus_ok(expected_hwnd):
+                            aborted_reason = "focus_lost"
+                            break
+                        if not _canvas_point_guard_ok(point_guard, ix, iy):
+                            aborted_reason = "point_guard_rejected"
+                            break
+                    _move_pointer(ix, iy, pressed=True)
+                    last_x, last_y = ix, iy
+                    if sub_delay > 0.0:
+                        time.sleep(sub_delay)
+
+                if aborted_reason:
+                    break
+
+                prev_x, prev_y = tx, ty
+                points_drawn = idx + 1
+                if event_bus is not None:
+                    now = time.monotonic()
+                    if idx == 1 or idx == total - 1 or (idx % emit_stride == 0) or (now - last_emit_t >= 0.03):
+                        _emit_cursor("move", tx, ty)
+                        last_emit_t = now
+
+            if not aborted_reason and delay_s > 0.0:
+                time.sleep(min(0.012, max(0.002, delay_s)))
+    except Exception as exc:
+        aborted_reason = f"win32_error:{type(exc).__name__}"
+    finally:
+        try:
+            if not _send_button(MOUSEEVENTF_LEFTUP):
+                _send_button(MOUSEEVENTF_LEFTUP)
+        except Exception:
+            with contextlib.suppress(Exception):
+                _send_button(MOUSEEVENTF_LEFTUP)
+        _emit_cursor("idle", last_x, last_y)
+
+    ok = (not aborted_reason) and (not cancelled) and (points_drawn == total)
+    out: dict[str, Any] = {
+        "ok": ok,
+        "points_drawn": points_drawn,
+        "total_points": total,
+        "cancelled": cancelled,
+        "released": True,
+        "start_xy": start_xy,
+        "end_xy": [last_x, last_y],
+    }
+    if aborted_reason:
+        out["error"] = aborted_reason
+    return out
+
+
+def perform_canvas_stroke(
+    points: list[tuple[int, int]] | list[list[int]],
+    *,
+    window_bounds: tuple[int, int, int, int] | None = None,
+    expected_hwnd: int = 0,
+    event_bus: Any = None,
+    label: str = "Dibujando",
+    step_delay_s: float = 0.004,
+    cancel_check: Callable[[], bool] | None = None,
+    point_guard: Callable[[int, int], bool] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Executes a safe, strictly bounded continuous pen-down stroke inside a drawing canvas."""
+    is_dry = bool(dry_run)
+    if points is None or isinstance(points, (str, bytes)):
+        return {
+            "ok": False,
+            "error": "invalid_stroke_points",
+            "points_drawn": 0,
+            "total_points": 0,
+            "cancelled": False,
+            "released": True,
+            "start_xy": None,
+            "end_xy": None,
+            "dry_run": is_dry,
+        }
+
+    parsed_points: list[tuple[int, int]] = []
+    try:
+        for item in points:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                return {
+                    "ok": False,
+                    "error": "invalid_stroke_points",
+                    "points_drawn": 0,
+                    "total_points": 0,
+                    "cancelled": False,
+                    "released": True,
+                    "start_xy": None,
+                    "end_xy": None,
+                    "dry_run": is_dry,
+                }
+            px = _coerce_finite_int(item[0])
+            py = _coerce_finite_int(item[1])
+            if px is None or py is None:
+                return {
+                    "ok": False,
+                    "error": "invalid_stroke_points",
+                    "points_drawn": 0,
+                    "total_points": 0,
+                    "cancelled": False,
+                    "released": True,
+                    "start_xy": None,
+                    "end_xy": None,
+                    "dry_run": is_dry,
+                }
+            parsed_points.append((px, py))
+    except TypeError:
+        return {
+            "ok": False,
+            "error": "invalid_stroke_points",
+            "points_drawn": 0,
+            "total_points": 0,
+            "cancelled": False,
+            "released": True,
+            "start_xy": None,
+            "end_xy": None,
+            "dry_run": is_dry,
+        }
+
+    if not parsed_points:
+        return {
+            "ok": False,
+            "error": "invalid_stroke_points",
+            "points_drawn": 0,
+            "total_points": 0,
+            "cancelled": False,
+            "released": True,
+            "start_xy": None,
+            "end_xy": None,
+            "dry_run": is_dry,
+        }
+
+    clamped_points = parsed_points
+    if window_bounds is not None:
+        if not isinstance(window_bounds, (tuple, list)) or len(window_bounds) != 4:
+            return {
+                "ok": False,
+                "error": "stroke_out_of_canvas_bounds",
+                "points_drawn": 0,
+                "total_points": len(parsed_points),
+                "cancelled": False,
+                "released": True,
+                "start_xy": None,
+                "end_xy": None,
+                "dry_run": is_dry,
+            }
+        b_left = _coerce_finite_int(window_bounds[0])
+        b_top = _coerce_finite_int(window_bounds[1])
+        b_right = _coerce_finite_int(window_bounds[2])
+        b_bottom = _coerce_finite_int(window_bounds[3])
+        if (
+            b_left is None
+            or b_top is None
+            or b_right is None
+            or b_bottom is None
+            or b_right <= b_left
+            or b_bottom <= b_top
+        ):
+            return {
+                "ok": False,
+                "error": "stroke_out_of_canvas_bounds",
+                "points_drawn": 0,
+                "total_points": len(parsed_points),
+                "cancelled": False,
+                "released": True,
+                "start_xy": None,
+                "end_xy": None,
+                "dry_run": is_dry,
+            }
+        any_inside = any(
+            b_left <= px <= b_right and b_top <= py <= b_bottom
+            for px, py in parsed_points
+        )
+        if not any_inside:
+            return {
+                "ok": False,
+                "error": "stroke_out_of_canvas_bounds",
+                "points_drawn": 0,
+                "total_points": len(parsed_points),
+                "cancelled": False,
+                "released": True,
+                "start_xy": None,
+                "end_xy": None,
+                "dry_run": is_dry,
+            }
+        clamped_points = [
+            (max(b_left, min(b_right, px)), max(b_top, min(b_bottom, py)))
+            for px, py in parsed_points
+        ]
+
+    total = len(clamped_points)
+    start_xy = [clamped_points[0][0], clamped_points[0][1]]
+    end_xy = [clamped_points[-1][0], clamped_points[-1][1]]
+
+    try:
+        expected_hwnd_i = int(expected_hwnd or 0)
+    except (TypeError, ValueError):
+        expected_hwnd_i = 0
+
+    if _canvas_stroke_cancelled(cancel_check):
+        return {
+            "ok": False,
+            "error": "cancelled",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": True,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+            "dry_run": is_dry,
+        }
+
+    if not is_dry and not _canvas_focus_ok(expected_hwnd_i):
+        return {
+            "ok": False,
+            "error": "focus_lost",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+            "dry_run": is_dry,
+        }
+
+    if not _canvas_point_guard_ok(point_guard, clamped_points[0][0], clamped_points[0][1]):
+        return {
+            "ok": False,
+            "error": "point_guard_rejected",
+            "points_drawn": 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": start_xy,
+            "dry_run": is_dry,
+        }
+
+    if is_dry:
+        drawn = 1
+        last_xy = start_xy
+        for idx in range(1, total):
+            px, py = clamped_points[idx]
+            if _canvas_stroke_cancelled(cancel_check):
+                return {
+                    "ok": False,
+                    "error": "cancelled",
+                    "points_drawn": drawn,
+                    "total_points": total,
+                    "cancelled": True,
+                    "released": True,
+                    "start_xy": start_xy,
+                    "end_xy": last_xy,
+                    "dry_run": True,
+                }
+            if not _canvas_point_guard_ok(point_guard, px, py):
+                return {
+                    "ok": False,
+                    "error": "point_guard_rejected",
+                    "points_drawn": drawn,
+                    "total_points": total,
+                    "cancelled": False,
+                    "released": True,
+                    "start_xy": start_xy,
+                    "end_xy": last_xy,
+                    "dry_run": True,
+                }
+            drawn = idx + 1
+            last_xy = [px, py]
+        return {
+            "ok": True,
+            "points_drawn": drawn,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": last_xy,
+            "dry_run": True,
+        }
+
+    raw_delay = _coerce_finite_float(step_delay_s)
+    delay_s = max(0.0, min(0.25, 0.004 if raw_delay is None else raw_delay))
+    dispatched = _dispatch_canvas_stroke_points(
+        clamped_points,
+        step_delay_s=delay_s,
+        cancel_check=cancel_check,
+        expected_hwnd=expected_hwnd_i,
+        point_guard=point_guard,
+        event_bus=event_bus,
+        label=str(label or "Dibujando"),
+    )
+
+    if isinstance(dispatched, dict):
+        ok = bool(dispatched.get("ok", False))
+        raw_drawn = dispatched.get("points_drawn", total if ok else 0)
+        drawn_i = _coerce_finite_int(raw_drawn)
+        points_drawn = max(0, min(total, drawn_i if drawn_i is not None else (total if ok else 0)))
+        cancelled = bool(dispatched.get("cancelled", False))
+        released = bool(dispatched.get("released", True))
+        raw_end = dispatched.get("end_xy")
+        if isinstance(raw_end, (list, tuple)) and len(raw_end) == 2:
+            ex = _coerce_finite_int(raw_end[0])
+            ey = _coerce_finite_int(raw_end[1])
+            final_end = [ex, ey] if (ex is not None and ey is not None) else (end_xy if ok else start_xy)
+        elif ok:
+            final_end = end_xy
+        elif points_drawn > 0:
+            final_end = list(clamped_points[points_drawn - 1])
+        else:
+            final_end = start_xy
+        result: dict[str, Any] = {
+            "ok": ok,
+            "points_drawn": points_drawn,
+            "total_points": total,
+            "cancelled": cancelled,
+            "released": released,
+            "start_xy": start_xy,
+            "end_xy": final_end,
+            "dry_run": False,
+        }
+        if dispatched.get("error"):
+            result["error"] = str(dispatched["error"])
+        return result
+
+    if isinstance(dispatched, bool):
+        return {
+            "ok": dispatched,
+            "points_drawn": total if dispatched else 0,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": end_xy if dispatched else start_xy,
+            "dry_run": False,
+        }
+
+    if isinstance(dispatched, int):
+        drawn = max(0, min(total, dispatched))
+        ok = drawn == total
+        return {
+            "ok": ok,
+            "points_drawn": drawn,
+            "total_points": total,
+            "cancelled": False,
+            "released": True,
+            "start_xy": start_xy,
+            "end_xy": list(clamped_points[drawn - 1]) if drawn > 0 else start_xy,
+            "dry_run": False,
+        }
+
+    return {
+        "ok": False,
+        "error": "dispatch_failed",
+        "points_drawn": 0,
+        "total_points": total,
+        "cancelled": False,
+        "released": True,
+        "start_xy": start_xy,
+        "end_xy": start_xy,
+        "dry_run": False,
+    }
+
+
+_CANVAS_SHAPE_ALIASES: dict[str, str] = {
+    "circle": "circle",
+    "circulo": "circle",
+    "circunferencia": "circle",
+    "oval": "ellipse",
+    "ovalo": "ellipse",
+    "ellipse": "ellipse",
+    "elipse": "ellipse",
+    "line": "line",
+    "linea": "line",
+    "segment": "line",
+    "segmento": "line",
+    "arrow": "arrow",
+    "flecha": "arrow",
+    "rect": "rect",
+    "rectangle": "rect",
+    "rectangulo": "rect",
+    "box": "rect",
+    "caja": "rect",
+    "square": "square",
+    "cuadrado": "square",
+    "triangle": "triangle",
+    "triangulo": "triangle",
+    "star": "star",
+    "estrella": "star",
+    "heart": "heart",
+    "corazon": "heart",
+    "arc": "arc",
+    "arco": "arc",
+    "clock": "clock",
+    "reloj": "clock",
+    "analog clock": "clock",
+    "reloj analogico": "clock",
+    "reloj de pared": "clock",
+    "house": "house",
+    "casa": "house",
+    "casita": "house",
+    "sun": "sun",
+    "sol": "sun",
+    "smiley": "smiley",
+    "carita": "smiley",
+    "cara feliz": "smiley",
+    "carita feliz": "smiley",
+    "smiley face": "smiley",
+    "happy face": "smiley",
+}
+
+_CLOCK_TIME_STR_RE = re.compile(r"(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*(\d{2}))?")
+
+
+def _normalize_canvas_shape_name(shape: str) -> str:
+    raw = str(shape or "").strip().lower()
+    if not raw:
+        return ""
+    decomposed = unicodedata.normalize("NFD", raw)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    collapsed = re.sub(r"[\s_\-]+", " ", stripped).strip()
+    return _CANVAS_SHAPE_ALIASES.get(collapsed, "")
+
+
+def _closed_ellipse_stroke(
+    cx: int,
+    cy: int,
+    rx: float,
+    ry: float,
+    *,
+    segments: int = 48,
+) -> list[tuple[int, int]]:
+    seg_n = max(8, min(180, int(segments)))
+    pts: list[tuple[int, int]] = []
+    for idx in range(seg_n):
+        angle = -math.pi / 2.0 + (2.0 * math.pi * idx) / seg_n
+        px = int(round(cx + rx * math.cos(angle)))
+        py = int(round(cy + ry * math.sin(angle)))
+        pts.append((px, py))
+    pts.append(pts[0])
+    return pts
+
+
+def _parse_clock_time_params(cfg: dict[str, Any]) -> tuple[float, float, float | None]:
+    raw_hour = cfg.get("hour", cfg.get("hours", cfg.get("hora")))
+    raw_min = cfg.get("minute", cfg.get("minutes", cfg.get("minuto")))
+    raw_sec = cfg.get("seconds", cfg.get("second", cfg.get("segundo")))
+
+    parsed_hour = _coerce_finite_float(raw_hour)
+    parsed_min = _coerce_finite_float(raw_min)
+    parsed_sec = _coerce_finite_float(raw_sec)
+
+    time_str = cfg.get("time_hint", cfg.get("time"))
+    if isinstance(time_str, str) and (parsed_hour is None or parsed_min is None):
+        match = _CLOCK_TIME_STR_RE.search(time_str)
+        if match:
+            if parsed_hour is None:
+                parsed_hour = float(int(match.group(1)))
+            if parsed_min is None:
+                parsed_min = float(int(match.group(2)))
+            if parsed_sec is None and match.group(3) is not None:
+                parsed_sec = float(int(match.group(3)))
+
+    if parsed_hour is None and parsed_min is None:
+        hour_val = 10.0
+        min_val = 10.0
+    elif parsed_hour is not None and parsed_min is None:
+        hour_val = parsed_hour
+        min_val = 0.0
+    elif parsed_hour is None and parsed_min is not None:
+        hour_val = 10.0
+        min_val = parsed_min
+    else:
+        hour_val = float(parsed_hour)
+        min_val = float(parsed_min)
+
+    style = str(cfg.get("style", "") or "").strip().lower()
+    if parsed_sec is None and style == "swiss":
+        parsed_sec = 30.0
+
+    return hour_val % 12.0, min_val % 60.0, (parsed_sec % 60.0 if parsed_sec is not None else None)
+
+
+def generate_canvas_shape_strokes(
+    shape: str,
+    cx: int,
+    cy: int,
+    rx: int,
+    ry: int | None = None,
+    *,
+    params: dict[str, Any] | None = None,
+) -> list[list[tuple[int, int]]]:
+    """Generates pure deterministic pen-down canvas strokes for recognizable 2D shapes."""
+    canonical = _normalize_canvas_shape_name(shape)
+    if not canonical:
+        return []
+
+    cx_i = _coerce_finite_int(cx)
+    cy_i = _coerce_finite_int(cy)
+    rx_raw = _coerce_finite_int(rx)
+    ry_raw = rx_raw if ry is None else _coerce_finite_int(ry)
+    if cx_i is None or cy_i is None or rx_raw is None or ry_raw is None:
+        return []
+
+    cfg = dict(params) if isinstance(params, dict) else {}
+    rx_i = max(1, abs(rx_raw))
+    ry_i = max(1, abs(ry_raw))
+
+    if canonical == "circle":
+        seg = _coerce_finite_int(cfg.get("segments")) or 48
+        r = min(rx_i, ry_i)
+        return [_closed_ellipse_stroke(cx_i, cy_i, r, r, segments=seg)]
+
+    if canonical == "ellipse":
+        seg = _coerce_finite_int(cfg.get("segments")) or 48
+        return [_closed_ellipse_stroke(cx_i, cy_i, rx_i, ry_i, segments=seg)]
+
+    if canonical == "line":
+        x1 = _coerce_finite_int(cfg.get("x1"))
+        y1 = _coerce_finite_int(cfg.get("y1"))
+        x2 = _coerce_finite_int(cfg.get("x2"))
+        y2 = _coerce_finite_int(cfg.get("y2"))
+        if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+            return [[(x1, y1), (x2, y2)]]
+        angle_deg = _coerce_finite_float(cfg.get("angle_deg"))
+        if angle_deg is not None:
+            rad = math.radians(angle_deg)
+            p1 = (int(round(cx_i - rx_i * math.cos(rad))), int(round(cy_i - ry_i * math.sin(rad))))
+            p2 = (int(round(cx_i + rx_i * math.cos(rad))), int(round(cy_i + ry_i * math.sin(rad))))
+            return [[p1, p2]]
+        return [[(cx_i - rx_i, cy_i), (cx_i + rx_i, cy_i)]]
+
+    if canonical == "arrow":
+        x1 = _coerce_finite_int(cfg.get("x1"))
+        y1 = _coerce_finite_int(cfg.get("y1"))
+        x2 = _coerce_finite_int(cfg.get("x2"))
+        y2 = _coerce_finite_int(cfg.get("y2"))
+        if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+            p1, p2 = (x1, y1), (x2, y2)
+        else:
+            direction = str(cfg.get("direction", "") or "").strip().lower()
+            angle_deg = _coerce_finite_float(cfg.get("angle_deg"))
+            if direction in ("left", "izquierda"):
+                p1, p2 = (cx_i + rx_i, cy_i), (cx_i - rx_i, cy_i)
+            elif direction in ("up", "arriba"):
+                p1, p2 = (cx_i, cy_i + ry_i), (cx_i, cy_i - ry_i)
+            elif direction in ("down", "abajo"):
+                p1, p2 = (cx_i, cy_i - ry_i), (cx_i, cy_i + ry_i)
+            elif angle_deg is not None:
+                rad = math.radians(angle_deg)
+                p1 = (int(round(cx_i - rx_i * math.cos(rad))), int(round(cy_i - ry_i * math.sin(rad))))
+                p2 = (int(round(cx_i + rx_i * math.cos(rad))), int(round(cy_i + ry_i * math.sin(rad))))
+            else:
+                p1, p2 = (cx_i - rx_i, cy_i), (cx_i + rx_i, cy_i)
+
+        dx = p2[0] - p1[0]
+        dy = p2[1] - p1[1]
+        length = math.hypot(dx, dy)
+        if length < 1.0:
+            p2 = (p1[0] + max(10, rx_i), p1[1])
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            length = math.hypot(dx, dy)
+        theta = math.atan2(dy, dx)
+        head_len = max(8.0, min(length * 0.35, min(rx_i, ry_i) * 0.9))
+        spread = math.radians(30.0)
+        w1 = (
+            int(round(p2[0] - head_len * math.cos(theta - spread))),
+            int(round(p2[1] - head_len * math.sin(theta - spread))),
+        )
+        w2 = (
+            int(round(p2[0] - head_len * math.cos(theta + spread))),
+            int(round(p2[1] - head_len * math.sin(theta + spread))),
+        )
+        return [[p1, p2], [w1, p2, w2]]
+
+    if canonical in ("rect", "square"):
+        hx = min(rx_i, ry_i) if canonical == "square" else rx_i
+        hy = min(rx_i, ry_i) if canonical == "square" else ry_i
+        return [
+            [
+                (cx_i - hx, cy_i - hy),
+                (cx_i + hx, cy_i - hy),
+                (cx_i + hx, cy_i + hy),
+                (cx_i - hx, cy_i + hy),
+                (cx_i - hx, cy_i - hy),
+            ]
+        ]
+
+    if canonical == "triangle":
+        return [
+            [
+                (cx_i, cy_i - ry_i),
+                (cx_i + rx_i, cy_i + ry_i),
+                (cx_i - rx_i, cy_i + ry_i),
+                (cx_i, cy_i - ry_i),
+            ]
+        ]
+
+    if canonical == "star":
+        inner_raw = _coerce_finite_float(cfg.get("inner_ratio"))
+        inner_ratio = max(0.15, min(0.85, 0.40 if inner_raw is None else inner_raw))
+        r_out = min(rx_i, ry_i)
+        pts: list[tuple[int, int]] = []
+        for idx in range(10):
+            angle = -math.pi / 2.0 + idx * (math.pi / 5.0)
+            scale = 1.0 if idx % 2 == 0 else inner_ratio
+            pts.append(
+                (
+                    int(round(cx_i + r_out * scale * math.cos(angle))),
+                    int(round(cy_i + r_out * scale * math.sin(angle))),
+                )
+            )
+        pts.append(pts[0])
+        return [pts]
+
+    if canonical == "heart":
+        seg = max(20, min(120, _coerce_finite_int(cfg.get("segments")) or 40))
+        raw_pts: list[tuple[float, float]] = []
+        for idx in range(seg):
+            t = (2.0 * math.pi * idx) / seg
+            hx = 16.0 * (math.sin(t) ** 3)
+            hy = -(
+                13.0 * math.cos(t)
+                - 5.0 * math.cos(2.0 * t)
+                - 2.0 * math.cos(3.0 * t)
+                - math.cos(4.0 * t)
+            )
+            raw_pts.append((hx, hy))
+        min_x = min(p[0] for p in raw_pts)
+        max_x = max(p[0] for p in raw_pts)
+        min_y = min(p[1] for p in raw_pts)
+        max_y = max(p[1] for p in raw_pts)
+        mid_x = 0.5 * (min_x + max_x)
+        mid_y = 0.5 * (min_y + max_y)
+        half_x = max(1e-6, 0.5 * (max_x - min_x))
+        half_y = max(1e-6, 0.5 * (max_y - min_y))
+        pts = [
+            (
+                int(round(cx_i + ((hx - mid_x) / half_x) * rx_i)),
+                int(round(cy_i + ((hy - mid_y) / half_y) * ry_i)),
+            )
+            for hx, hy in raw_pts
+        ]
+        pts.append(pts[0])
+        return [pts]
+
+    if canonical == "arc":
+        start_deg = _coerce_finite_float(cfg.get("start_deg"))
+        end_deg = _coerce_finite_float(cfg.get("end_deg"))
+        s_deg = 0.0 if start_deg is None else start_deg
+        e_deg = 180.0 if end_deg is None else end_deg
+        span = abs(e_deg - s_deg)
+        default_seg = max(12, min(72, int(round(span / 7.5)) if span > 0 else 12))
+        seg = max(4, min(180, _coerce_finite_int(cfg.get("segments")) or default_seg))
+        pts = []
+        for idx in range(seg + 1):
+            deg = s_deg + (e_deg - s_deg) * (idx / seg)
+            rad = math.radians(deg)
+            pts.append(
+                (
+                    int(round(cx_i + rx_i * math.cos(rad))),
+                    int(round(cy_i + ry_i * math.sin(rad))),
+                )
+            )
+        return [pts]
+
+    if canonical == "clock":
+        r = min(rx_i, ry_i)
+        strokes: list[list[tuple[int, int]]] = []
+
+        # Stroke 1: circular clock face (48 vertices closed).
+        strokes.append(_closed_ellipse_stroke(cx_i, cy_i, r, r, segments=48))
+
+        # Strokes 2..13: 12 crisp radial hour tick marks (longer at 12, 3, 6, 9).
+        r_outer = r * 0.92
+        for hour_idx in range(12):
+            angle = -math.pi / 2.0 + (2.0 * math.pi * hour_idx) / 12.0
+            r_inner = r * (0.76 if hour_idx in (0, 3, 6, 9) else 0.84)
+            p_out = (int(round(cx_i + r_outer * math.cos(angle))), int(round(cy_i + r_outer * math.sin(angle))))
+            p_in = (int(round(cx_i + r_inner * math.cos(angle))), int(round(cy_i + r_inner * math.sin(angle))))
+            strokes.append([p_out, p_in])
+
+        # Stroke 14: small center hub circle.
+        r_hub = max(4, int(r * 0.05))
+        strokes.append(_closed_ellipse_stroke(cx_i, cy_i, r_hub, r_hub, segments=16))
+
+        # Strokes 15..16 (+ optional 17): hour, minute, and optional seconds hands.
+        hour_val, min_val, sec_val = _parse_clock_time_params(cfg)
+        hour_pos = (hour_val % 12.0) + (min_val / 60.0)
+        hour_angle = -math.pi / 2.0 + (2.0 * math.pi * hour_pos) / 12.0
+        hour_len = 0.52 * r
+        strokes.append(
+            [
+                (cx_i, cy_i),
+                (
+                    int(round(cx_i + hour_len * math.cos(hour_angle))),
+                    int(round(cy_i + hour_len * math.sin(hour_angle))),
+                ),
+            ]
+        )
+
+        min_angle = -math.pi / 2.0 + (2.0 * math.pi * min_val) / 60.0
+        min_len = 0.76 * r
+        strokes.append(
+            [
+                (cx_i, cy_i),
+                (
+                    int(round(cx_i + min_len * math.cos(min_angle))),
+                    int(round(cy_i + min_len * math.sin(min_angle))),
+                ),
+            ]
+        )
+
+        if sec_val is not None:
+            sec_angle = -math.pi / 2.0 + (2.0 * math.pi * sec_val) / 60.0
+            sec_len = 0.84 * r
+            strokes.append(
+                [
+                    (cx_i, cy_i),
+                    (
+                        int(round(cx_i + sec_len * math.cos(sec_angle))),
+                        int(round(cy_i + sec_len * math.sin(sec_angle))),
+                    ),
+                ]
+            )
+
+        return strokes
+
+    if canonical == "house":
+        w = min(rx_i, ry_i)
+        y_roof = cy_i - int(round(w * 0.12))
+        y_base = cy_i + w
+        x_body_l = cx_i - int(round(w * 0.78))
+        x_body_r = cx_i + int(round(w * 0.78))
+        x_eave_l = cx_i - w
+        x_eave_r = cx_i + w
+
+        body = [
+            (x_body_l, y_roof),
+            (x_body_r, y_roof),
+            (x_body_r, y_base),
+            (x_body_l, y_base),
+            (x_body_l, y_roof),
+        ]
+        roof = [
+            (x_eave_l, y_roof),
+            (cx_i, cy_i - w),
+            (x_eave_r, y_roof),
+            (x_eave_l, y_roof),
+        ]
+        door_l = cx_i - int(round(w * 0.50))
+        door_r = cx_i - int(round(w * 0.10))
+        door_t = cy_i + int(round(w * 0.36))
+        door = [
+            (door_l, y_base),
+            (door_l, door_t),
+            (door_r, door_t),
+            (door_r, y_base),
+            (door_l, y_base),
+        ]
+        win_l = cx_i + int(round(w * 0.16))
+        win_r = cx_i + int(round(w * 0.56))
+        win_t = y_roof + int(round(w * 0.24))
+        win_b = y_roof + int(round(w * 0.64))
+        window = [
+            (win_l, win_t),
+            (win_r, win_t),
+            (win_r, win_b),
+            (win_l, win_b),
+            (win_l, win_t),
+        ]
+        return [body, roof, door, window]
+
+    if canonical == "sun":
+        r = min(rx_i, ry_i)
+        r_core = max(6, int(round(r * 0.48)))
+        strokes = [_closed_ellipse_stroke(cx_i, cy_i, r_core, r_core, segments=48)]
+        r_in = r * 0.62
+        r_out = r * 1.0
+        for idx in range(8):
+            angle = (2.0 * math.pi * idx) / 8.0
+            strokes.append(
+                [
+                    (int(round(cx_i + r_in * math.cos(angle))), int(round(cy_i + r_in * math.sin(angle)))),
+                    (int(round(cx_i + r_out * math.cos(angle))), int(round(cy_i + r_out * math.sin(angle)))),
+                ]
+            )
+        return strokes
+
+    if canonical == "smiley":
+        r = min(rx_i, ry_i)
+        face = _closed_ellipse_stroke(cx_i, cy_i, r, r, segments=48)
+        eye_dx = int(round(r * 0.34))
+        eye_dy = int(round(r * 0.24))
+        r_eye = max(3, int(round(r * 0.08)))
+        left_eye = _closed_ellipse_stroke(cx_i - eye_dx, cy_i - eye_dy, r_eye, r_eye, segments=16)
+        right_eye = _closed_ellipse_stroke(cx_i + eye_dx, cy_i - eye_dy, r_eye, r_eye, segments=16)
+        smile_cy = cy_i + int(round(r * 0.04))
+        r_smile = max(4, int(round(r * 0.56)))
+        smile_pts: list[tuple[int, int]] = []
+        smile_segs = 20
+        for idx in range(smile_segs + 1):
+            deg = 25.0 + (130.0 * idx) / smile_segs
+            rad = math.radians(deg)
+            smile_pts.append(
+                (
+                    int(round(cx_i + r_smile * math.cos(rad))),
+                    int(round(smile_cy + r_smile * math.sin(rad))),
+                )
+            )
+        return [face, left_eye, right_eye, smile_pts]
+
+    return []
 
 
 def _enum_visible_windows() -> list[dict[str, Any]]:
@@ -854,6 +2471,7 @@ enum_visible_windows = _enum_visible_windows
 _DEFAULT_ENUM_VISIBLE_WINDOWS = _enum_visible_windows
 
 _IGNORED_INTERACTIVE_WINDOW_MARKERS: tuple[str, ...] = (
+    "nova agent —",
     "nova v",
     "nova — orbe",
     "nova — indicador",
@@ -962,8 +2580,12 @@ _APP_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "notion": ("notion",),
     "blender": ("blender",),
     "canva": ("canva",),
-    "camara": ("cámara", "camera"),
-    "cámara": ("cámara", "camera"),
+    "camara": ("cámara", "camera", "webcam", "cámara web"),
+    "cámara": ("cámara", "camera", "webcam", "cámara web"),
+    "camera": ("camera", "cámara", "webcam"),
+    "webcam": ("cámara", "camera", "webcam"),
+    "camara web": ("cámara", "camera", "webcam"),
+    "cámara web": ("cámara", "camera", "webcam"),
     "fotos": ("fotos", "photos"),
     "reloj": ("reloj", "alarms"),
     "tiempo": ("el tiempo", "weather"),
@@ -1024,7 +2646,8 @@ _BROWSER_TITLE_SUFFIXES = (
 )
 
 _DESKTOP_QUERY_LEAD_VERB_RE = re.compile(
-    r"^(?:por\s+favor\s+)?(?:abre|[aá]breme|abrir|enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame|pasa\s+a)\s+",
+    r"^(?:por\s+favor\s+)?(?:abre|[aá]breme|abrir|activa|activar|act[ií]vame|enciende|encender|prende|prender|"
+    r"enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame|pasa\s+a)\s+",
     flags=re.IGNORECASE,
 )
 
@@ -1035,7 +2658,7 @@ _DESKTOP_QUERY_PREFIX_RE = re.compile(
     r"(?:el|la|los|las|un|una|mi|mis|tu)\s+"
     r"(?:"
     r"(?:app|aplicaci[oó]n|aplicativo|programa|software|herramienta|ventana|acceso\s+directo)\s+"
-    r"(?:(?:de\s+escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
+    r"(?:(?:de\s+(?:(?:mi|tu|el)\s+)?escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
     r"(?:d(?:el|e)|a|llamad[oa])?\s*"
     r"|"
     r"panel\s+(?!de\s+control\b)(?:d(?:el|e)\s+)?"
@@ -1043,7 +2666,7 @@ _DESKTOP_QUERY_PREFIX_RE = re.compile(
     r"navegador\s+"
     r")?|"
     r"(?:app|aplicaci[oó]n|aplicativo|programa|software|herramienta|ventana|acceso\s+directo)\s+"
-    r"(?:(?:de\s+escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
+    r"(?:(?:de\s+(?:(?:mi|tu|el)\s+)?escritorio|de\s+windows|nativ[oa]|independiente|oficial|local)\s+)*"
     r"(?:d(?:el|e)|a|llamad[oa])?\s*"
     r")",
     flags=re.IGNORECASE,
@@ -1060,11 +2683,17 @@ _DESKTOP_QUERY_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"(?:[,;:\s]+(?:(?:pero|y)\s+)?(?:"
-        r"sin\s+(?:abrir|usar|entrar\s+(?:a|en)|pasar\s+por|iniciar|lanzar|utilizar)\b.*|"
+        r"sin\s+(?:abrir|usar|entrar\s+(?:a|en)|pasar\s+por|iniciar|lanzar|utilizar|escribir|guardar|modificar|editar|crear|tocar|borrar|eliminar|cerrar|cambiar|hacer|enviar|ejecutar|teclear|pegar|poner|nada)\b.*|"
         r"sin\s+(?:el\s+)?(?:google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|navegador)\b.*|"
         r"(?:y|pero)\s+no\s+(?:en\s+|dentro\s+d(?:el|e)\s+|como\s+|el\s+)?(?:navegador|google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|web)\b.*|"
+        r"(?:y|pero)\s+no\s+(?:escrib\w*|guard\w*|modif\w*|edit\w*|cre\w*|toqu\w*|toc\w*|borr\w*|elimin\w*|cierr\w*|cerr\w*|cambi\w*|hag\w*|envi\w*|ejecut\w*|abr\w*|us\w*|pon\w*|peg\w*|tecle\w*)\b.*|"
         r"no\s+(?:en|dentro\s+d(?:el|e)|mediante|por|v[ií]a)\s+(?:el\s+)?(?:navegador|google\s+chrome|chrome|edge|microsoft\s+edge|firefox|brave|web)\b.*|"
         r",\s*no\s+(?:google\s+chrome|chrome|edge|firefox|navegador)\b.*"
+        r")|[,;:]\s*(?:(?:pero|y)\s+)?(?:"
+        r"sin\s+\S+.*|"
+        r"no\s+(?:escrib\w*|guard\w*|modif\w*|edit\w*|cre\w*|toqu\w*|toc\w*|borr\w*|elimin\w*|cierr\w*|cerr\w*|cambi\w*|hag\w*|envi\w*|ejecut\w*|abr\w*|us\w*|pon\w*|peg\w*|tecle\w*)\b.*|"
+        r"without\s+\S+.*|"
+        r"(?:don'?t|do\s+not)\s+\S+.*"
         r"))\s*$",
         flags=re.IGNORECASE,
     ),
@@ -1079,7 +2708,7 @@ _DESKTOP_QUERY_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"(?:[,;:\s]+(?:"
-        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:en|desde|d(?:el|e))\s+(?:el\s+)?escritorio(?:\s+de\s+windows(?:\s+1[01])?)?|"
+        r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|tienes|veo|ves)\s+)?(?:en|desde|d(?:el|e))\s+(?:(?:el|mi|tu)\s+)?escritorio(?:\s+de\s+windows(?:\s+1[01])?)?|"
         r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:desde|en|d(?:el|e))\s+(?:el\s+)?men[uú]\s+(?:de\s+)?inicio(?:\s+de\s+windows(?:\s+1[01])?)?|"
         r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo|ves)\s+)?(?:(?:fijad[oa]|anclad[oa]|puest[oa]|ubicad[oa])\s+)?(?:en|de)\s+(?:la\s+)?barra\s+de\s+tareas(?:\s+de\s+windows(?:\s+1[01])?)?|"
         r"(?:que\s+(?:aparece|est[aá]|se\s+encuentra|tengo)\s+)?(?:instalad[oa]\s+)?(?:en|para)\s+windows(?:\s+1[01])?|"
@@ -1110,17 +2739,56 @@ _JUNK_APP_TOKENS = (
 _START_APPS_CACHE_TTL_S = 60.0
 _START_APPS_LOCK = threading.Lock()
 _START_APPS_CACHE: list[dict[str, str]] = []
+_START_APPS_INDEX: tuple[tuple[str, str, str, str], ...] = ()
 _START_APPS_CACHE_TS: float = 0.0
 _START_APPS_CACHE_VALID: bool = False
 _WINREG_APPS_CACHE: list[dict[str, str]] = []
+_WINREG_APPS_INDEX: tuple[tuple[str, str, str, str], ...] = ()
 _WINREG_APPS_CACHE_TS: float = 0.0
 _WINREG_APPS_CACHE_VALID: bool = False
 
+# Mtime-validated shortcut index caches (Desktop & Start Menu)
+_SHORTCUT_INDEX_LOCK = threading.Lock()
+# Windows NTFS updates directory mtimes on ~15.6 ms system timer ticks; avoid caching
+# directories modified within the last 35 ms so rapid test/user writes are never stale.
+_MTIME_RACY_GUARD_NS = 35_000_000
+_DESKTOP_DIR_CACHE: dict[
+    str,
+    tuple[
+        int,
+        int,
+        tuple[tuple[str, str, int, str, str], ...],
+        dict[str, tuple[int, str, str]],
+    ],
+] = {}
+_START_MENU_DIR_CACHE: dict[
+    str,
+    tuple[
+        int,
+        tuple[tuple[str, int], ...],
+        tuple[tuple[str, str, str], ...],
+        dict[str, str],
+    ],
+] = {}
+
+_CSIDL_PERSONAL = 0x0005  # Documents / Documentos
+_CSIDL_MYMUSIC = 0x000D  # Music / Música
+_CSIDL_MYVIDEO = 0x000E  # Videos / Vídeos
+_CSIDL_DESKTOPDIRECTORY = 0x0010  # User Desktop (follows OneDrive redirection)
+_CSIDL_COMMON_DESKTOPDIRECTORY = 0x0019  # Public Desktop
+_CSIDL_MYPICTURES = 0x0027  # Pictures / Imágenes
+_ONEDRIVE_ENV_VARS: tuple[str, ...] = ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
+
 
 def _fold_text(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    s = (text or "").strip().lower()
+    if not s:
+        return ""
+    if s.isascii():
+        return " ".join(s.split())
+    nfkd = unicodedata.normalize("NFKD", s)
     no_acc = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", no_acc).strip()
+    return " ".join(no_acc.split())
 
 
 def normalize_desktop_app_query(raw: str) -> str:
@@ -1160,6 +2828,8 @@ def normalize_desktop_app_query(raw: str) -> str:
 
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"', "«", "»"):
         text = text[1:-1].strip()
+    if re.fullmatch(r'[^\\/:]+\.(?:lnk|exe)', text, flags=re.IGNORECASE):
+        text = Path(text).stem.strip()
     return text
 
 
@@ -1178,21 +2848,65 @@ def _build_app_hints(norm: str) -> list[str]:
 
 
 def clear_start_apps_cache() -> None:
-    """Clears the cached StartApps discovery list (primarily for deterministic tests)."""
-    global _START_APPS_CACHE, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
-    global _WINREG_APPS_CACHE, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
+    """Clears the cached StartApps, WinReg, Desktop, and Start Menu shortcut caches."""
+    global _START_APPS_CACHE, _START_APPS_INDEX, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
+    global _WINREG_APPS_CACHE, _WINREG_APPS_INDEX, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
     with _START_APPS_LOCK:
         _START_APPS_CACHE = []
+        _START_APPS_INDEX = ()
         _START_APPS_CACHE_TS = 0.0
         _START_APPS_CACHE_VALID = False
         _WINREG_APPS_CACHE = []
+        _WINREG_APPS_INDEX = ()
         _WINREG_APPS_CACHE_TS = 0.0
         _WINREG_APPS_CACHE_VALID = False
+    with _SHORTCUT_INDEX_LOCK:
+        _DESKTOP_DIR_CACHE.clear()
+        _START_MENU_DIR_CACHE.clear()
+
+
+def _index_start_apps(items: list[dict[str, str]]) -> tuple[tuple[str, str, str, str], ...]:
+    """Pre-folds StartApps/UWP records for sub-millisecond repeated matching."""
+    indexed: list[tuple[str, str, str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or item.get("name") or "").strip()
+        app_id = str(item.get("AppID") or item.get("app_id") or item.get("appid") or "").strip()
+        if not app_id:
+            continue
+        app_id_low = app_id.lower()
+        if app_id_low.startswith(("http://", "https://")) or app_id_low.endswith(_NON_APP_START_EXTS):
+            continue
+        indexed.append((_fold_text(name), _fold_text(app_id), app_id, app_id_low))
+    return tuple(indexed)
+
+
+def _get_cached_start_apps_index_if_valid() -> tuple[tuple[str, str, str, str], ...] | None:
+    """Returns pre-folded StartApps index if valid and within TTL, else None."""
+    if os.name != "nt":
+        return None
+    now = time.monotonic()
+    with _START_APPS_LOCK:
+        if _START_APPS_CACHE_VALID and (now - _START_APPS_CACHE_TS) < _START_APPS_CACHE_TTL_S:
+            return _START_APPS_INDEX
+    return None
+
+
+def _get_cached_winreg_apps_index_if_valid() -> tuple[tuple[str, str, str, str], ...] | None:
+    """Returns pre-folded WinReg UWP index if valid and within TTL, else None."""
+    if os.name != "nt":
+        return None
+    now = time.monotonic()
+    with _START_APPS_LOCK:
+        if _WINREG_APPS_CACHE_VALID and (now - _WINREG_APPS_CACHE_TS) < _START_APPS_CACHE_TTL_S:
+            return _WINREG_APPS_INDEX
+    return None
 
 
 def _discover_uwp_apps_from_winreg() -> list[dict[str, str]]:
     """Fast (<35ms) Windows registry scan of MSIX/UWP apps with human-readable DisplayNames."""
-    global _WINREG_APPS_CACHE, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
+    global _WINREG_APPS_CACHE, _WINREG_APPS_INDEX, _WINREG_APPS_CACHE_TS, _WINREG_APPS_CACHE_VALID
     if os.name != "nt":
         return []
     now = time.monotonic()
@@ -1245,8 +2959,10 @@ def _discover_uwp_apps_from_winreg() -> list[dict[str, str]]:
     except OSError:
         return []
 
+    indexed = _index_start_apps(discovered)
     with _START_APPS_LOCK:
         _WINREG_APPS_CACHE = [dict(item) for item in discovered]
+        _WINREG_APPS_INDEX = indexed
         _WINREG_APPS_CACHE_TS = time.monotonic()
         _WINREG_APPS_CACHE_VALID = True
     return discovered
@@ -1254,7 +2970,7 @@ def _discover_uwp_apps_from_winreg() -> list[dict[str, str]]:
 
 def _list_windows_start_apps(*, refresh: bool = False) -> list[dict[str, str]]:
     """Lists installed Windows Start Menu / UWP / MSIX apps via Get-StartApps with a 60s TTL cache."""
-    global _START_APPS_CACHE, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
+    global _START_APPS_CACHE, _START_APPS_INDEX, _START_APPS_CACHE_TS, _START_APPS_CACHE_VALID
     if os.name != "nt":
         return []
     now = time.monotonic()
@@ -1301,8 +3017,10 @@ def _list_windows_start_apps(*, refresh: bool = False) -> list[dict[str, str]]:
         if name or app_id:
             cleaned_items.append({"Name": name, "AppID": app_id})
 
+    indexed = _index_start_apps(cleaned_items)
     with _START_APPS_LOCK:
         _START_APPS_CACHE = [dict(item) for item in cleaned_items]
+        _START_APPS_INDEX = indexed
         _START_APPS_CACHE_TS = time.monotonic()
         _START_APPS_CACHE_VALID = True
     return cleaned_items
@@ -1316,18 +3034,22 @@ def _is_junk_candidate(stem_folded: str, norm_folded: str) -> bool:
     return any(tok in stem_folded and tok not in norm_folded for tok in _JUNK_APP_TOKENS)
 
 
-def _score_candidate_text(cand_text: str, hints: list[str]) -> int:
-    cand_f = _fold_text(cand_text)
-    if not cand_f:
-        return 0
-    cand_tokens = _TOKEN_RE.findall(cand_f)
-    best = 0
+def _precompute_folded_hints(hints: list[str]) -> list[tuple[str, list[str], int]]:
+    out: list[tuple[str, list[str], int]] = []
     for idx, hint in enumerate(hints):
         hint_f = _fold_text(hint)
         if not hint_f:
             continue
-        hint_tokens = _TOKEN_RE.findall(hint_f)
-        penalty = min(200, idx * 25)
+        out.append((hint_f, _TOKEN_RE.findall(hint_f), min(200, idx * 25)))
+    return out
+
+
+def _score_folded_candidate(cand_f: str, precomputed_hints: list[tuple[str, list[str], int]]) -> int:
+    if not cand_f:
+        return 0
+    cand_tokens: list[str] | None = None
+    best = 0
+    for hint_f, hint_tokens, penalty in precomputed_hints:
         score = 0
         if cand_f == hint_f:
             score = 1000
@@ -1335,15 +3057,27 @@ def _score_candidate_text(cand_text: str, hints: list[str]) -> int:
             score = 850
         elif f" {hint_f} " in f" {cand_f} ":
             score = 800
-        elif hint_tokens and all(tok in cand_tokens for tok in hint_tokens):
-            score = 650 + len(hint_tokens) * 30 - min(100, len(cand_tokens) * 5)
-        elif len(hint_f) >= 4 and cand_f.startswith(hint_f):
-            score = 500
-        elif len(hint_f) >= 5 and hint_f in cand_f:
-            score = 350
+        else:
+            if hint_tokens and all(tok in cand_f for tok in hint_tokens):
+                if cand_tokens is None:
+                    cand_tokens = _TOKEN_RE.findall(cand_f)
+                if all(tok in cand_tokens for tok in hint_tokens):
+                    score = 650 + len(hint_tokens) * 30 - min(100, len(cand_tokens) * 5)
+            if score == 0:
+                if len(hint_f) >= 4 and cand_f.startswith(hint_f):
+                    score = 500
+                elif len(hint_f) >= 5 and hint_f in cand_f:
+                    score = 350
         if score > 0:
             best = max(best, max(1, score - penalty))
     return best
+
+
+def _score_candidate_text(cand_text: str, hints: list[str]) -> int:
+    cand_f = _fold_text(cand_text)
+    if not cand_f:
+        return 0
+    return _score_folded_candidate(cand_f, _precompute_folded_hints(hints))
 
 
 def _hint_matches_title(hint: str, title_lower: str) -> int:
@@ -1384,6 +3118,7 @@ def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) 
         if any(
             jm in tl
             for jm in (
+                "nova agent —",
                 "nova v",
                 "nova — orbe",
                 "nova — indicador",
@@ -1422,30 +3157,22 @@ def _find_matching_desktop_window(app_name: str, windows: list[dict[str, Any]]) 
     return None
 
 
-def _select_best_start_app(
-    start_apps: list[dict[str, str]],
-    hints: list[str],
+def _select_best_start_app_indexed(
+    indexed_apps: tuple[tuple[str, str, str, str], ...],
+    precomputed_hints: list[tuple[str, list[str], int]],
     norm_f: str,
 ) -> tuple[int, str] | None:
-    """Scores StartApps/UWP entries by Name and AppID and returns (score, app_id) for the best match."""
+    """Scores pre-folded StartApps/UWP entries and returns (score, app_id) for the best match."""
+    if not precomputed_hints or not indexed_apps:
+        return None
     best: tuple[int, int, str] | None = None
-    for item in start_apps:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("Name") or item.get("name") or "").strip()
-        app_id = str(item.get("AppID") or item.get("app_id") or item.get("appid") or "").strip()
-        if not app_id:
-            continue
-        app_id_low = app_id.lower()
-        if app_id_low.startswith(("http://", "https://")) or app_id_low.endswith(_NON_APP_START_EXTS):
-            continue
-        name_f = _fold_text(name)
+    for name_f, appid_f, app_id, app_id_low in indexed_apps:
         if name_f and _is_junk_candidate(name_f, norm_f):
             continue
         if "_crx_" in app_id_low and "chrome" not in norm_f:
             continue
-        s_name = _score_candidate_text(name, hints)
-        s_appid = _score_candidate_text(app_id, hints)
+        s_name = _score_folded_candidate(name_f, precomputed_hints) if name_f else 0
+        s_appid = _score_folded_candidate(appid_f, precomputed_hints)
         if s_name <= 0 and s_appid <= 0:
             continue
         total = max(s_name, s_appid) + (min(s_name, s_appid) // 4)
@@ -1463,18 +3190,406 @@ def _select_best_start_app(
     return (best[0], best[2])
 
 
+def _select_best_start_app(
+    start_apps: list[dict[str, str]],
+    hints: list[str],
+    norm_f: str,
+) -> tuple[int, str] | None:
+    """Scores StartApps/UWP entries by Name and AppID and returns (score, app_id) for the best match."""
+    precomputed_hints = _precompute_folded_hints(hints)
+    if not precomputed_hints:
+        return None
+    return _select_best_start_app_indexed(_index_start_apps(start_apps), precomputed_hints, norm_f)
+
+
+def _windows_shgetfolderpath(csidl: int) -> Path | None:
+    """Queries Win32 SHGetFolderPathW for an authoritative Windows Known Folder path."""
+    if os.name != "nt":
+        return None
+    try:
+        shell = ctypes.windll.shell32
+        buf = ctypes.create_unicode_buffer(32768)
+        if shell.SHGetFolderPathW(None, int(csidl), None, 0, buf) == 0 and buf.value:
+            return Path(buf.value)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _windows_known_desktop_paths() -> list[Path]:
+    """Windows' actual desktop paths, including redirected/OneDrive desktops."""
+    if os.name != "nt":
+        return []
+    out: list[Path] = []
+    # CSIDL_DESKTOPDIRECTORY (0x10) and CSIDL_COMMON_DESKTOPDIRECTORY (0x19).
+    for folder in (_CSIDL_DESKTOPDIRECTORY, _CSIDL_COMMON_DESKTOPDIRECTORY):
+        path = _windows_shgetfolderpath(folder)
+        if path is not None:
+            out.append(path)
+    return out
+
+
+def _onedrive_root_paths() -> list[Path]:
+    """Returns deduplicated candidate OneDrive roots from Windows environment variables and USERPROFILE."""
+    roots: list[Path] = []
+    seen_raw: set[str] = set()
+    candidates: list[Path] = []
+    for env_name in _ONEDRIVE_ENV_VARS:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            candidates.append(Path(val))
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    if user_profile:
+        candidates.append(Path(user_profile) / "OneDrive")
+    for cand in candidates:
+        key = os.path.normcase(os.path.normpath(str(cand)))
+        if key not in seen_raw:
+            seen_raw.add(key)
+            roots.append(cand)
+    return roots
+
+
+def _desktop_search_paths() -> list[Path]:
+    """
+    Returns existing Desktop directories in strict priority order:
+    1) Authoritative Windows Known Folders (SHGetFolderPathW CSIDL 0x10 / 0x19)
+    2) OneDrive Desktop / Escritorio locations (OneDrive, OneDriveCommercial, OneDriveConsumer, USERPROFILE\\OneDrive)
+    3) Fallback %USERPROFILE%\\Desktop and %PUBLIC%\\Desktop
+    Deduplicated by resolved normcase path.
+    """
+    paths: list[Path] = list(_windows_known_desktop_paths())
+    for od_root in _onedrive_root_paths():
+        paths.append(od_root / "Desktop")
+        paths.append(od_root / "Escritorio")
+    for name in ("USERPROFILE", "PUBLIC"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            paths.append(Path(value) / "Desktop")
+    seen_raw: set[str] = set()
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in paths:
+        raw_key = os.path.normcase(os.path.normpath(str(path)))
+        if raw_key in seen_raw:
+            continue
+        seen_raw.add(raw_key)
+        try:
+            if not path.is_dir():
+                continue
+            key = os.path.normcase(str(path.resolve()))
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _get_desktop_dir_index(
+    desk_dir: Path,
+) -> tuple[tuple[tuple[str, str, int, str, str], ...], dict[str, tuple[int, str, str]]]:
+    """
+    Returns an mtime-validated cached snapshot of direct `.lnk`/`.exe` files in `desk_dir`.
+    Automatically invalidates when `desk_dir`'s `st_mtime_ns` changes or on `clear_start_apps_cache()`.
+    """
+    dir_str = str(desk_dir)
+    cache_key = os.path.normcase(dir_str)
+    try:
+        cur_mtime_ns = os.stat(dir_str).st_mtime_ns
+    except OSError:
+        return (), {}
+
+    now_ns = time.time_ns()
+    with _SHORTCUT_INDEX_LOCK:
+        cached = _DESKTOP_DIR_CACHE.get(cache_key)
+    if cached is not None:
+        cached_mtime_ns, captured_ns, cached_entries, cached_exact = cached
+        if (
+            cached_mtime_ns == cur_mtime_ns
+            and (captured_ns - cached_mtime_ns) >= _MTIME_RACY_GUARD_NS
+            and (now_ns - cur_mtime_ns) >= _MTIME_RACY_GUARD_NS
+        ):
+            return cached_entries, cached_exact
+
+    raw_items: list[tuple[str, str, str, int, str, str]] = []
+    try:
+        with os.scandir(dir_str) as it:
+            for entry in it:
+                name = entry.name
+                dot_idx = name.rfind(".")
+                if dot_idx <= 0:
+                    continue
+                ext = name[dot_idx:].lower()
+                if ext not in (".lnk", ".exe"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                stem = name[:dot_idx]
+                stem_f = _fold_text(stem)
+                kind = "exe" if ext == ".exe" else "lnk"
+                tie = 1 if ext == ".lnk" else 0
+                raw_items.append((name.casefold(), stem, stem_f, tie, kind, entry.path))
+    except OSError:
+        return (), {}
+
+    raw_items.sort(key=lambda item: item[0])
+    entries = tuple((stem, stem_f, tie, kind, full_path) for _cf, stem, stem_f, tie, kind, full_path in raw_items)
+    exact_by_folded: dict[str, tuple[int, str, str]] = {}
+    for _stem, stem_f, tie, kind, full_path in entries:
+        if not stem_f:
+            continue
+        prev = exact_by_folded.get(stem_f)
+        if prev is None or tie > prev[0]:
+            exact_by_folded[stem_f] = (tie, kind, full_path)
+
+    captured_ns = time.time_ns()
+    with _SHORTCUT_INDEX_LOCK:
+        _DESKTOP_DIR_CACHE[cache_key] = (cur_mtime_ns, captured_ns, entries, exact_by_folded)
+    return entries, exact_by_folded
+
+
+def _get_start_menu_root_index(
+    sm_root: Path,
+) -> tuple[tuple[tuple[str, str, str], ...], dict[str, str]]:
+    """
+    Returns an mtime-validated cached recursive snapshot of `.lnk` shortcuts under `sm_root`.
+    Validates every subdirectory's `st_mtime_ns` and invalidates immediately on any change.
+    """
+    root_str = str(sm_root)
+    cache_key = os.path.normcase(root_str)
+    now_ns = time.time_ns()
+
+    with _SHORTCUT_INDEX_LOCK:
+        cached = _START_MENU_DIR_CACHE.get(cache_key)
+    if cached is not None:
+        captured_ns, dir_mtimes, cached_entries, cached_exact = cached
+        valid = True
+        for dpath, prev_mtime_ns in dir_mtimes:
+            try:
+                cur_mtime_ns = os.stat(dpath).st_mtime_ns
+            except OSError:
+                valid = False
+                break
+            if (
+                cur_mtime_ns != prev_mtime_ns
+                or (captured_ns - prev_mtime_ns) < _MTIME_RACY_GUARD_NS
+                or (now_ns - cur_mtime_ns) < _MTIME_RACY_GUARD_NS
+            ):
+                valid = False
+                break
+        if valid:
+            return cached_entries, cached_exact
+
+    dir_mtimes_list: list[tuple[str, int]] = []
+    entries_list: list[tuple[str, str, str]] = []
+    exact_by_folded: dict[str, str] = {}
+
+    def _scan_dir(dpath: str) -> None:
+        try:
+            st_mtime = os.stat(dpath).st_mtime_ns
+        except OSError:
+            return
+        dir_mtimes_list.append((dpath, st_mtime))
+        subdirs: list[str] = []
+        try:
+            with os.scandir(dpath) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(entry.path)
+                            continue
+                        name = entry.name
+                        if not name.lower().endswith(".lnk"):
+                            continue
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    stem = name[:-4]
+                    stem_f = _fold_text(stem)
+                    entries_list.append((stem, stem_f, entry.path))
+                    if stem_f and stem_f not in exact_by_folded:
+                        exact_by_folded[stem_f] = entry.path
+        except OSError:
+            return
+        for sd in subdirs:
+            _scan_dir(sd)
+
+    _scan_dir(root_str)
+    entries = tuple(entries_list)
+    dir_mtimes = tuple(dir_mtimes_list)
+    captured_ns = time.time_ns()
+    with _SHORTCUT_INDEX_LOCK:
+        _START_MENU_DIR_CACHE[cache_key] = (captured_ns, dir_mtimes, entries, exact_by_folded)
+    return entries, exact_by_folded
+
+
+_DEFAULT_OS_STARTFILE = getattr(os, "startfile", None)
+
+_PROTOCOL_APP_ALIASES: dict[str, str] = {
+    "camara": "microsoft.windows.camera:",
+    "cámara": "microsoft.windows.camera:",
+    "camera": "microsoft.windows.camera:",
+    "webcam": "microsoft.windows.camera:",
+    "camara web": "microsoft.windows.camera:",
+    "cámara web": "microsoft.windows.camera:",
+}
+_ALLOWED_PROTOCOL_URIS: frozenset[str] = frozenset(_PROTOCOL_APP_ALIASES.values())
+_CAMERA_DEVICE_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:de\s+mi|del|de\s+la|de\s+este|de\s+esta)\s+"
+    r"(?:ordenador|pc|laptop|port[aá]til|computador[a]?|equipo|m[aá]quina|compu))?"
+    r"(?:\s+(?:porque|para\s+que)\b.*)?$",
+    flags=re.IGNORECASE,
+)
+
+
+def resolve_protocol_app_uri(app_name: str) -> str | None:
+    """Resolves allowlisted Windows protocol app aliases (e.g. Cámara/Webcam -> `microsoft.windows.camera:`)."""
+    cleaned = normalize_desktop_app_query(app_name)
+    raw_cand = cleaned or str(app_name or "").strip()
+    if not raw_cand:
+        return None
+    direct_low = re.sub(r"\s+", " ", raw_cand.strip().lower())
+    if direct_low in _PROTOCOL_APP_ALIASES:
+        return _PROTOCOL_APP_ALIASES[direct_low]
+    folded = _fold_text(direct_low)
+    if folded in _PROTOCOL_APP_ALIASES:
+        return _PROTOCOL_APP_ALIASES[folded]
+    stripped = _CAMERA_DEVICE_SUFFIX_RE.sub("", folded).strip(" \t\r\n.,:;!?")
+    if stripped in _PROTOCOL_APP_ALIASES:
+        return _PROTOCOL_APP_ALIASES[stripped]
+    return None
+
+
+def _is_visual_stopped_or_paused() -> bool:
+    """Checks cancellation plus visual STOP/Pause state without circular import side-effects."""
+    if visual_input_cancelled():
+        return True
+    try:
+        import sys
+
+        vis = sys.modules.get("jarvis.tools.visual_agent")
+        if vis is not None:
+            stop_fn = getattr(vis, "is_visual_safety_stop_set", None)
+            pause_fn = getattr(vis, "is_visual_pause_set", None)
+            if (callable(stop_fn) and bool(stop_fn())) or (callable(pause_fn) and bool(pause_fn())):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _launch_protocol_uri(uri: str) -> bool:
+    """Launches an allowlisted Windows protocol URI (e.g. `microsoft.windows.camera:`). Patchable seam for tests."""
+    clean = str(uri or "").strip()
+    if not clean or clean not in _ALLOWED_PROTOCOL_URIS:
+        return False
+    if os.name != "nt" or _is_visual_stopped_or_paused():
+        return False
+    cur_startfile = getattr(os, "startfile", None)
+    if (
+        os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        and cur_startfile is _DEFAULT_OS_STARTFILE
+    ):
+        return False
+    if not callable(cur_startfile):
+        return False
+    cur_startfile(clean)
+    return True
+
+
+def open_application(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
+    """Opens a native Windows protocol alias (e.g. Camera) or installed app, strictly respecting STOP/Pause."""
+    raw = str(app_name or "").strip()
+    cleaned = normalize_desktop_app_query(raw) or raw
+    if not cleaned:
+        return {"ok": False, "verified": False, "error": "Debes indicar el nombre de la aplicación."}
+    if _is_visual_stopped_or_paused():
+        return {
+            "ok": False,
+            "verified": False,
+            "blocked": True,
+            "app": cleaned,
+            "error": "Acción bloqueada porque NOVA está detenida o en pausa.",
+        }
+    proto_uri = resolve_protocol_app_uri(cleaned)
+    if proto_uri:
+        launched = True if dry_run else bool(_launch_protocol_uri(proto_uri))
+        return {
+            "ok": launched,
+            "verified": launched,
+            "mode": "launched_protocol_app",
+            "app": cleaned,
+            "target_kind": "protocol",
+            "protocol_uri": proto_uri,
+            "executable": proto_uri,
+            "dry_run": dry_run,
+        }
+    target = _resolve_installed_app_launch_target(cleaned)
+    if target is None:
+        return {
+            "ok": False,
+            "verified": False,
+            "found": False,
+            "app": cleaned,
+            "error": f"No se encontró la aplicación '{cleaned}'.",
+        }
+    kind, path = target
+    if not dry_run and os.name == "nt":
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+            return {
+                "ok": False,
+                "verified": False,
+                "blocked": True,
+                "app": cleaned,
+                "target_kind": kind,
+                "executable": path,
+                "error": "Lanzamiento real bloqueado en modo offscreen.",
+            }
+        try:
+            if kind == "lnk":
+                os.startfile(path)
+            elif kind == "appx":
+                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{path}"], shell=False)
+            else:
+                subprocess.Popen([path], shell=False)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "app": cleaned,
+                "error": f"No se pudo iniciar '{cleaned}': {type(exc).__name__}",
+            }
+    return {
+        "ok": True,
+        "verified": True,
+        "mode": "launched_application",
+        "app": cleaned,
+        "target_kind": kind,
+        "executable": path,
+        "dry_run": dry_run,
+    }
+
+
 def _resolve_installed_app_launch_target(
     app_name: str,
     *,
     start_apps_override: list[dict[str, str]] | None = None,
 ) -> tuple[str, str] | None:
-    """Resolves a local executable, Desktop/Start Menu shortcut, or Windows StartApp (UWP/MSIX) target."""
+    """Resolves a local executable, Desktop/Start Menu shortcut, protocol alias, or Windows StartApp target."""
+    proto_uri = resolve_protocol_app_uri(app_name)
+    if proto_uri:
+        return ("protocol", proto_uri)
     cleaned = normalize_desktop_app_query(app_name)
     norm = re.sub(r"\s+", " ", (cleaned or "").strip().lower())
     if not norm:
         return None
     norm_f = _fold_text(norm)
     hints = _build_app_hints(norm)
+    precomputed_hints = _precompute_folded_hints(hints)
 
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     prog_files = os.environ.get("PROGRAMFILES", "").strip()
@@ -1484,7 +3599,56 @@ def _resolve_installed_app_launch_target(
     def _p(base: str, *parts: str) -> str:
         return str(Path(base).joinpath(*parts)) if base else ""
 
-    # 1) Direct known executables (<0.5 ms)
+    direct_system_exes: dict[str, tuple[str, ...]] = {
+        "notepad": (_p(sys_root, "System32", "notepad.exe"),),
+        "bloc de notas": (_p(sys_root, "System32", "notepad.exe"),),
+        "calculadora": (_p(sys_root, "System32", "calc.exe"),),
+        "calculator": (_p(sys_root, "System32", "calc.exe"),),
+        "calc": (_p(sys_root, "System32", "calc.exe"),),
+        "taskmgr": (_p(sys_root, "System32", "Taskmgr.exe"),),
+        "administrador de tareas": (_p(sys_root, "System32", "Taskmgr.exe"),),
+        "panel de control": (_p(sys_root, "System32", "control.exe"),),
+        "cmd": (_p(sys_root, "System32", "cmd.exe"),),
+        "powershell": (_p(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),),
+        "paint": (_p(sys_root, "System32", "mspaint.exe"),),
+        "mspaint": (_p(sys_root, "System32", "mspaint.exe"),),
+    }
+
+    # 0) Fast path for built-in Windows system executables: check only for an exact Desktop
+    # `.lnk`/`.exe` override (O(1) stat per desktop dir, no full Desktop scan on cold start),
+    # then immediately return the System32 executable.
+    direct_sys_cands = direct_system_exes.get(norm) or direct_system_exes.get(norm_f)
+    if direct_sys_cands:
+        desk_dirs = _desktop_search_paths()
+        for ext, kind in ((".lnk", "lnk"), (".exe", "exe")):
+            for desk_dir in desk_dirs:
+                override_path = desk_dir / f"{norm_f}{ext}"
+                if override_path.is_file():
+                    return (kind, str(override_path))
+        for cand in direct_sys_cands:
+            if cand and os.path.isfile(cand):
+                return ("exe", cand)
+    else:
+        desk_dirs = _desktop_search_paths()
+
+    # 1) O(1) exact Desktop override lookup using mtime-validated Desktop index.
+    # Preserves `.lnk` over `.exe` preference and shell folder priority (Known Folder > OneDrive > Fallback).
+    desktop_indices: list[
+        tuple[tuple[tuple[str, str, int, str, str], ...], dict[str, tuple[int, str, str]]]
+    ] = []
+    best_exact_desktop: tuple[int, str, str] | None = None
+    for desk_dir in desk_dirs:
+        idx_entry = _get_desktop_dir_index(desk_dir)
+        desktop_indices.append(idx_entry)
+        cand_exact = idx_entry[1].get(norm_f)
+        if cand_exact is not None and (best_exact_desktop is None or cand_exact[0] > best_exact_desktop[0]):
+            best_exact_desktop = cand_exact
+            if best_exact_desktop[0] == 1:
+                return (best_exact_desktop[1], best_exact_desktop[2])
+    if best_exact_desktop is not None:
+        return (best_exact_desktop[1], best_exact_desktop[2])
+
+    # 2) Direct known executables (<0.5 ms) — avoids scanning Desktop/Start Menu when no exact Desktop override exists.
     known_exes: dict[str, tuple[str, ...]] = {
         "antigravity": (
             _p(local_app, "Programs", "Antigravity", "Antigravity.exe"),
@@ -1510,10 +3674,6 @@ def _resolve_installed_app_launch_target(
             _p(local_app, "Programs", "Microsoft VS Code", "Code.exe"),
             _p(prog_files, "Microsoft VS Code", "Code.exe"),
         ),
-        "notepad": (_p(sys_root, "System32", "notepad.exe"),),
-        "bloc de notas": (_p(sys_root, "System32", "notepad.exe"),),
-        "calculadora": (_p(sys_root, "System32", "calc.exe"),),
-        "calc": (_p(sys_root, "System32", "calc.exe"),),
         "edge": (
             _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
             _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -1526,51 +3686,27 @@ def _resolve_installed_app_launch_target(
             _p(prog_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
             _p(prog_files, "Microsoft", "Edge", "Application", "msedge.exe"),
         ),
-        "taskmgr": (_p(sys_root, "System32", "Taskmgr.exe"),),
-        "administrador de tareas": (_p(sys_root, "System32", "Taskmgr.exe"),),
-        "panel de control": (_p(sys_root, "System32", "control.exe"),),
-        "cmd": (_p(sys_root, "System32", "cmd.exe"),),
-        "powershell": (_p(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),),
-        "paint": (_p(sys_root, "System32", "mspaint.exe"),),
-        "mspaint": (_p(sys_root, "System32", "mspaint.exe"),),
     }
     for cand in known_exes.get(norm) or known_exes.get(norm_f) or ():
-        if cand and Path(cand).is_file():
+        if cand and os.path.isfile(cand):
             return ("exe", cand)
 
-    # 2) Direct non-recursive Desktop scan (USERPROFILE\Desktop and PUBLIC\Desktop) for .lnk and .exe
+    # 3) Fuzzy match over cached Desktop entries (zero extra filesystem I/O).
     best_desktop: tuple[int, int, str, str] | None = None
-    for env_key in ("USERPROFILE", "PUBLIC"):
-        env_val = os.environ.get(env_key, "").strip()
-        if not env_val:
-            continue
-        desk_dir = Path(env_val) / "Desktop"
-        if not desk_dir.is_dir():
-            continue
-        try:
-            for entry in desk_dir.iterdir():
-                if not entry.is_file():
-                    continue
-                ext = entry.suffix.lower()
-                if ext not in (".lnk", ".exe"):
-                    continue
-                stem_f = _fold_text(entry.stem)
-                if _is_junk_candidate(stem_f, norm_f):
-                    continue
-                sc = _score_candidate_text(entry.stem, hints)
-                if sc <= 0:
-                    continue
-                kind = "exe" if ext == ".exe" else "lnk"
-                tie = 1 if ext == ".exe" else 0
-                cand_tuple = (sc, tie, kind, str(entry))
-                if best_desktop is None or cand_tuple[:2] > best_desktop[:2]:
-                    best_desktop = cand_tuple
-        except OSError:
-            continue
+    for entries, _exact_map in desktop_indices:
+        for _stem, stem_f, tie, kind, full_path in entries:
+            if _is_junk_candidate(stem_f, norm_f):
+                continue
+            sc = _score_folded_candidate(stem_f, precomputed_hints)
+            if sc <= 0:
+                continue
+            cand_tuple = (sc, tie, kind, full_path)
+            if best_desktop is None or cand_tuple[:2] > best_desktop[:2]:
+                best_desktop = cand_tuple
     if best_desktop is not None:
         return (best_desktop[2], best_desktop[3])
 
-    # 3) Start Menu Programs scan (.lnk)
+    # 4) Start Menu Programs scan (.lnk) using mtime-validated recursive index cache.
     best_start_menu: tuple[int, str] | None = None
     for env_key in ("APPDATA", "PROGRAMDATA"):
         env_val = os.environ.get(env_key, "").strip()
@@ -1579,31 +3715,27 @@ def _resolve_installed_app_launch_target(
         sm_root = Path(env_val) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
         if not sm_root.is_dir():
             continue
-        try:
-            for dirpath, _dirnames, filenames in os.walk(sm_root):
-                for fname in filenames:
-                    if not fname.lower().endswith(".lnk"):
-                        continue
-                    stem = Path(fname).stem
-                    stem_f = _fold_text(stem)
-                    if _is_junk_candidate(stem_f, norm_f):
-                        continue
-                    sc = _score_candidate_text(stem, hints)
-                    if sc <= 0:
-                        continue
-                    full_path = str(Path(dirpath) / fname)
-                    if best_start_menu is None or sc > best_start_menu[0]:
-                        best_start_menu = (sc, full_path)
-        except OSError:
-            continue
+        entries, exact_map = _get_start_menu_root_index(sm_root)
+        exact_sm = exact_map.get(norm_f)
+        if exact_sm is not None:
+            return ("lnk", exact_sm)
+        for _stem, stem_f, full_path in entries:
+            if _is_junk_candidate(stem_f, norm_f):
+                continue
+            sc = _score_folded_candidate(stem_f, precomputed_hints)
+            if sc <= 0:
+                continue
+            if best_start_menu is None or sc > best_start_menu[0]:
+                best_start_menu = (sc, full_path)
     if best_start_menu is not None:
         return ("lnk", best_start_menu[1])
 
-    # 4) PATH executables (.exe) & LocalAppData\Programs
+    # 5) PATH executables (.exe) & LocalAppData\Programs
     for h in hints:
         if len(h) < 3 or ("." in h and not h.endswith(".exe")):
             continue
-        exe_cand = shutil.which(h)
+        query_exe = h if h.endswith(".exe") else f"{h}.exe"
+        exe_cand = shutil.which(query_exe)
         if exe_cand:
             exe_path = Path(exe_cand)
             if exe_path.is_file() and exe_path.suffix.lower() == ".exe":
@@ -1616,26 +3748,34 @@ def _resolve_installed_app_launch_target(
             if p.is_file():
                 return ("exe", str(p))
 
-    # 5) Windows StartApps / UWP / MSIX discovery (override -> cached StartApps -> fast winreg -> Get-StartApps)
+    # 6) Windows StartApps / UWP / MSIX discovery (override -> cached StartApps -> fast winreg -> Get-StartApps)
     if start_apps_override is not None:
         best_override = _select_best_start_app(list(start_apps_override), hints, norm_f)
         return ("appx", best_override[1]) if best_override is not None else None
 
-    if _START_APPS_CACHE_VALID:
-        best_cached = _select_best_start_app(_list_windows_start_apps(), hints, norm_f)
+    cached_start_index = _get_cached_start_apps_index_if_valid()
+    if cached_start_index is not None:
+        best_cached = _select_best_start_app_indexed(cached_start_index, precomputed_hints, norm_f)
         if best_cached is not None:
             return ("appx", best_cached[1])
 
-    winreg_apps = _discover_uwp_apps_from_winreg()
-    if winreg_apps:
-        best_reg = _select_best_start_app(winreg_apps, hints, norm_f)
+    cached_winreg_index = _get_cached_winreg_apps_index_if_valid()
+    if cached_winreg_index is not None:
+        best_reg = _select_best_start_app_indexed(cached_winreg_index, precomputed_hints, norm_f)
         if best_reg is not None and best_reg[0] >= 650:
             return ("appx", best_reg[1])
+    else:
+        winreg_apps = _discover_uwp_apps_from_winreg()
+        if winreg_apps:
+            best_reg = _select_best_start_app(winreg_apps, hints, norm_f)
+            if best_reg is not None and best_reg[0] >= 650:
+                return ("appx", best_reg[1])
 
-    start_apps = _list_windows_start_apps()
-    best_ps = _select_best_start_app(start_apps, hints, norm_f)
-    if best_ps is not None:
-        return ("appx", best_ps[1])
+    if cached_start_index is None:
+        start_apps = _list_windows_start_apps()
+        best_ps = _select_best_start_app(start_apps, hints, norm_f)
+        if best_ps is not None:
+            return ("appx", best_ps[1])
     return None
 
 
@@ -2022,6 +4162,67 @@ _KNOWN_USER_FOLDERS: dict[str, tuple[str, str]] = {
 }
 
 
+_KNOWN_USER_FOLDER_CSIDLS: dict[str, int] = {
+    "Escritorio": _CSIDL_DESKTOPDIRECTORY,
+    "Documentos": _CSIDL_PERSONAL,
+    "Imágenes": _CSIDL_MYPICTURES,
+    "Música": _CSIDL_MYMUSIC,
+    "Videos": _CSIDL_MYVIDEO,
+}
+
+
+def _resolve_known_user_folder_path(label_es: str, sub_en: str) -> Path:
+    """
+    Resolves a Windows known user folder honoring:
+    1) Authoritative Windows Known Folders (`SHGetFolderPathW`, including OneDrive-redirected paths)
+    2) OneDrive-redirected environment paths (English & Spanish folder names)
+    3) Fallback `%USERPROFILE%` / `Path.home()` subdirectories.
+    """
+    if label_es == "Escritorio":
+        for known_desk in _windows_known_desktop_paths():
+            try:
+                if known_desk.is_dir():
+                    return known_desk
+            except OSError:
+                continue
+    else:
+        csidl = _KNOWN_USER_FOLDER_CSIDLS.get(label_es)
+        if csidl is not None:
+            known_path = _windows_shgetfolderpath(csidl)
+            if known_path is not None:
+                try:
+                    if known_path.is_dir():
+                        return known_path
+                except OSError:
+                    pass
+
+    folded_es = _fold_text(label_es).title()
+    sub_candidates: list[str] = []
+    for sub in (sub_en, label_es, folded_es):
+        if sub and sub not in sub_candidates:
+            sub_candidates.append(sub)
+
+    for od_root in _onedrive_root_paths():
+        for sub in sub_candidates:
+            cand = od_root / sub
+            try:
+                if cand.is_dir():
+                    return cand
+            except OSError:
+                continue
+
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    home = Path(user_profile) if user_profile else Path.home()
+    for sub in sub_candidates:
+        cand = home / sub
+        try:
+            if cand.exists():
+                return cand
+        except OSError:
+            continue
+    return home / sub_en
+
+
 def _open_or_focus_known_folder(
     norm_key: str,
     wins: list[dict[str, Any]],
@@ -2029,11 +4230,11 @@ def _open_or_focus_known_folder(
     dry_run: bool,
     has_override: bool,
 ) -> dict[str, Any] | None:
-    if norm_key not in _KNOWN_USER_FOLDERS:
+    key = norm_key if norm_key in _KNOWN_USER_FOLDERS else _fold_text(norm_key)
+    if key not in _KNOWN_USER_FOLDERS:
         return None
-    label_es, sub_en = _KNOWN_USER_FOLDERS[norm_key]
-    home = Path.home()
-    folder_path = (home / sub_en) if (home / sub_en).exists() else ((home / label_es) if (home / label_es).exists() else (home / sub_en))
+    label_es, sub_en = _KNOWN_USER_FOLDERS[key]
+    folder_path = _resolve_known_user_folder_path(label_es, sub_en)
     match_folder = _find_matching_desktop_window(label_es, wins) or _find_matching_desktop_window(sub_en, wins)
     if match_folder is not None:
         hwnd = int(match_folder.get("hwnd") or 0)
@@ -2057,6 +4258,822 @@ def _open_or_focus_known_folder(
         "folder_path": str(folder_path),
         "window": label_es,
         "dry_run": dry_run,
+    }
+
+
+_CALC_BUTTON_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
+    "0": ("num0Button", ("Cero", "Zero", "0")),
+    "1": ("num1Button", ("Uno", "One", "1")),
+    "2": ("num2Button", ("Dos", "Two", "2")),
+    "3": ("num3Button", ("Tres", "Three", "3")),
+    "4": ("num4Button", ("Cuatro", "Four", "4")),
+    "5": ("num5Button", ("Cinco", "Five", "5")),
+    "6": ("num6Button", ("Seis", "Six", "6")),
+    "7": ("num7Button", ("Siete", "Seven", "7")),
+    "8": ("num8Button", ("Ocho", "Eight", "8")),
+    "9": ("num9Button", ("Nueve", "Nine", "9")),
+    ".": ("decimalSeparatorButton", ("Separador decimal", "Decimal separator", ".", ",")),
+    "+": ("plusButton", ("Más", "Mas", "Plus", "+")),
+    "-": ("minusButton", ("Menos", "Minus", "-")),
+    "*": ("multiplyButton", ("Multiplicar por", "Multiply by", "Por", "*")),
+    "/": ("divideButton", ("Dividir por", "Divide by", "/")),
+    "=": ("equalButton", ("Igual a", "Equals", "=")),
+    "C": ("clearButton", ("Borrar", "Clear", "Limpiar", "Clear entry", "Borrar entrada")),
+    "CE": ("clearEntryButton", ("Borrar entrada", "Clear entry", "CE")),
+    "(": ("openParenthesisButton", ("Paréntesis abierto", "Open parenthesis", "(")),
+    ")": ("closeParenthesisButton", ("Paréntesis cerrado", "Close parenthesis", ")")),
+}
+
+_CALC_EXPR_PHRASE_REPLACERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bmultiplicad[oa]\s+por\b", flags=re.IGNORECASE), " * "),
+    (re.compile(r"\bdividid[oa]\s+(?:entre|por)\b", flags=re.IGNORECASE), " / "),
+    (re.compile(r"\bdivided\s+by\b", flags=re.IGNORECASE), " / "),
+    (re.compile(r"\bmultiplied\s+by\b", flags=re.IGNORECASE), " * "),
+    (re.compile(r"\b(?:por|times)\b", flags=re.IGNORECASE), " * "),
+    (re.compile(r"\bentre\b", flags=re.IGNORECASE), " / "),
+    (re.compile(r"\b(?:m[aá]s|plus)\b", flags=re.IGNORECASE), " + "),
+    (re.compile(r"\b(?:menos|minus)\b", flags=re.IGNORECASE), " - "),
+    (re.compile(r"[×·]"), " * "),
+    (re.compile(r"÷"), " / "),
+    (re.compile(r"[−–]"), " - "),
+    (re.compile(r"(?<=\d)\s*[xX]\s*(?=\d)"), " * "),
+)
+
+_CALC_EXPR_EXTRACT_RE = re.compile(r"[\d(][\d\s.,+\-*/()]*\d(?:\s*\))*")
+_CALC_VERB_CONJ_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:multiplica|multiplicar)\s+(\d[\d.,]*)\s+y\s+(\d[\d.,]*)", flags=re.IGNORECASE), r"\1 * \2"),
+    (re.compile(r"\b(?:suma|sumar)\s+(\d[\d.,]*)\s+y\s+(\d[\d.,]*)", flags=re.IGNORECASE), r"\1 + \2"),
+    (re.compile(r"\b(?:resta|restar)\s+(\d[\d.,]*)\s+y\s+(\d[\d.,]*)", flags=re.IGNORECASE), r"\1 - \2"),
+    (re.compile(r"\b(?:divide|dividir)\s+(\d[\d.,]*)\s+y\s+(\d[\d.,]*)", flags=re.IGNORECASE), r"\1 / \2"),
+)
+_CALC_DISPLAY_PREFIX_RE = re.compile(
+    r"(?:la\s+pantalla\s+muestra|display\s+is|el\s+resultado\s+es|result\s+is)\s*[:\-]?\s*([+\-−]?\s*\d[\d\s.,]*)",
+    flags=re.IGNORECASE,
+)
+_CALC_ERROR_DISPLAY_RE = re.compile(
+    r"(?:no\s+se\s+puede\s+dividir|cannot\s+divide|resultado\s+no\s+definido|result\s+is\s+undefined|"
+    r"desbordamiento|overflow|entrada\s+no\s+v[aá]lida|invalid\s+input)",
+    flags=re.IGNORECASE,
+)
+
+
+def _safe_eval_arithmetic_ast(expr: str) -> Decimal | None:
+    """Safely evaluates a validated arithmetic expression via AST (never `eval()`)."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval_node(node: ast.AST) -> Decimal:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return Decimal(str(node.value))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            val = _eval_node(node.operand)
+            return val if isinstance(node.op, ast.UAdd) else -val
+        if isinstance(node, ast.BinOp):
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    raise ZeroDivisionError("division by zero")
+                return left / right
+        raise ValueError("unsupported AST node")
+
+    try:
+        return _eval_node(tree)
+    except (ValueError, ZeroDivisionError, InvalidOperation, ArithmeticError):
+        return None
+
+
+def _format_decimal_clean(val: Decimal) -> str:
+    norm = val.normalize()
+    s = format(norm, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def _normalize_numeric_string(raw: str) -> str | None:
+    """Normalizes localized number strings (e.g. '1.234,5', '1,234.5', '−391') to canonical decimal text."""
+    s = str(raw or "").strip().replace("−", "-").replace("–", "-").replace("\u00a0", " ")
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+    if not re.fullmatch(r"[+\-]?\d[\d.,]*", s):
+        return None
+    sign = ""
+    if s[0] in ("+", "-"):
+        sign = "-" if s[0] == "-" else ""
+        s = s[1:]
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) >= 1:
+            s = "".join(parts)
+        elif all(len(p) == 3 for p in parts[1:]):
+            s = "".join(parts)
+        else:
+            s = s.replace(",", ".")
+    elif "." in s:
+        parts = s.split(".")
+        if len(parts) > 2 and all(len(p) == 3 for p in parts[1:]):
+            s = "".join(parts)
+    try:
+        dec = Decimal(sign + s)
+    except InvalidOperation:
+        return None
+    return _format_decimal_clean(dec)
+
+
+def parse_calculator_expression(raw: str) -> dict[str, Any]:
+    """Parses Spanish/English math phrasing or raw arithmetic into normalized tokens & safe expected result."""
+    text = str(raw or "").strip()
+    if not text:
+        return {"ok": False, "expression": "", "tokens": [], "expected_value": "", "error": "Expresión aritmética vacía."}
+
+    transformed = text
+    for pat, repl in _CALC_VERB_CONJ_PATTERNS:
+        transformed = pat.sub(repl, transformed)
+    for pat, repl in _CALC_EXPR_PHRASE_REPLACERS:
+        transformed = pat.sub(repl, transformed)
+    transformed = re.sub(r"(?<=\d),(?=\d)", ".", transformed)
+
+    candidates = _CALC_EXPR_EXTRACT_RE.findall(transformed)
+    candidate = ""
+    for cand in candidates:
+        compact = re.sub(r"\s+", "", cand).strip(".,;:")
+        while compact.count(")") > compact.count("(") and compact.endswith(")"):
+            compact = compact[:-1]
+        if any(op in compact for op in ("+", "-", "*", "/")):
+            candidate = compact
+            break
+    if not candidate and candidates:
+        candidate = re.sub(r"\s+", "", candidates[0]).strip(".,;:")
+        while candidate.count(")") > candidate.count("(") and candidate.endswith(")"):
+            candidate = candidate[:-1]
+    if not candidate:
+        return {
+            "ok": False,
+            "expression": "",
+            "tokens": [],
+            "expected_value": "",
+            "error": f"No se encontró una expresión aritmética válida en '{text[:80]}'.",
+        }
+    if not re.fullmatch(r"[0-9.+\-*/()]+", candidate):
+        return {
+            "ok": False,
+            "expression": "",
+            "tokens": [],
+            "expected_value": "",
+            "error": f"Caracteres no aritméticos en la expresión: '{candidate[:60]}'.",
+        }
+
+    tokens = [ch for ch in candidate if ch in _CALC_BUTTON_MAP]
+    if not tokens or not any(ch.isdigit() for ch in tokens):
+        return {
+            "ok": False,
+            "expression": "",
+            "tokens": [],
+            "expected_value": "",
+            "error": "La expresión aritmética no contiene dígitos válidos.",
+        }
+    if tokens[-1] != "=":
+        tokens.append("=")
+
+    expected_dec = _safe_eval_arithmetic_ast(candidate)
+    expected_str = _format_decimal_clean(expected_dec) if expected_dec is not None else ""
+    return {
+        "ok": True,
+        "expression": candidate,
+        "tokens": tokens,
+        "expected_value": expected_str,
+        "error": "",
+    }
+
+
+def parse_calculator_display_text(raw_text: str) -> str | None:
+    """Extracts the normalized numeric result from Windows Calculator UIA (`CalculatorResults`) or OCR text."""
+    text = str(raw_text or "").strip()
+    if not text or _CALC_ERROR_DISPLAY_RE.search(text):
+        return None
+    m = _CALC_DISPLAY_PREFIX_RE.search(text)
+    if m:
+        return _normalize_numeric_string(m.group(1))
+    direct = _normalize_numeric_string(text)
+    if direct is not None:
+        return direct
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if not cleaned or any(op in cleaned for op in ("×", "÷", "=", "+", "*")):
+            continue
+        val = _normalize_numeric_string(cleaned)
+        if val is not None:
+            return val
+    return None
+
+
+def calculator_values_match(observed: str | None, expected: str | None, *, tol: Decimal = Decimal("0.0001")) -> bool:
+    """Compares observed and expected calculator results with locale normalization and decimal tolerance."""
+    obs_norm = _normalize_numeric_string(str(observed or ""))
+    exp_norm = _normalize_numeric_string(str(expected or ""))
+    if obs_norm is None or exp_norm is None:
+        return False
+    if obs_norm == exp_norm:
+        return True
+    try:
+        return abs(Decimal(obs_norm) - Decimal(exp_norm)) <= tol
+    except InvalidOperation:
+        return False
+
+
+def wait_for_app_window_and_focus(
+    app_name: str,
+    *,
+    launch_if_missing: bool = True,
+    timeout_s: float = 6.0,
+    poll_s: float = 0.12,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """
+    Finds an open native Windows application window (or launches it when `launch_if_missing=True`),
+    polls with bounded timeout until the window appears, brings it to the foreground, and VERIFIES
+    foreground HWND via `verify_foreground_hwnd(hwnd)`. Never fakes focus success.
+    """
+    raw_app = str(app_name or "").strip()
+    if not raw_app:
+        return {
+            "ok": False,
+            "focused": False,
+            "verified_foreground": False,
+            "launched": False,
+            "app": "",
+            "window": "",
+            "hwnd": 0,
+            "pid": 0,
+            "cancelled": False,
+            "error": "Nombre de aplicación vacío.",
+        }
+
+    def _is_cancelled() -> bool:
+        if visual_input_cancelled():
+            return True
+        if callable(cancel_check):
+            try:
+                return bool(cancel_check())
+            except Exception:
+                return True
+        return False
+
+    if _is_cancelled():
+        return {
+            "ok": False,
+            "focused": False,
+            "verified_foreground": False,
+            "launched": False,
+            "app": raw_app,
+            "window": "",
+            "hwnd": 0,
+            "pid": 0,
+            "cancelled": True,
+            "error": "Operación cancelada antes de enfocar la ventana.",
+        }
+
+    budget_s = max(0.2, min(15.0, float(timeout_s or 6.0)))
+    step_s = max(0.02, min(0.5, float(poll_s or 0.12)))
+    deadline = time.monotonic() + budget_s
+
+    wins = _enum_visible_windows()
+    match = _find_matching_desktop_window(raw_app, wins)
+    launched = False
+
+    if match is None and launch_if_missing:
+        target = _resolve_installed_app_launch_target(raw_app)
+        if target is None:
+            return {
+                "ok": False,
+                "focused": False,
+                "verified_foreground": False,
+                "launched": False,
+                "app": raw_app,
+                "window": "",
+                "hwnd": 0,
+                "pid": 0,
+                "cancelled": False,
+                "error": f"No se encontró ventana abierta ni aplicación instalada para '{raw_app}'.",
+            }
+        kind, path = target
+        if os.name == "nt":
+            try:
+                if kind == "appx":
+                    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{path}"], shell=False)
+                elif kind == "lnk":
+                    os.startfile(path)
+                else:
+                    subprocess.Popen([path], shell=False)
+                launched = True
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "focused": False,
+                    "verified_foreground": False,
+                    "launched": False,
+                    "app": raw_app,
+                    "window": "",
+                    "hwnd": 0,
+                    "pid": 0,
+                    "cancelled": False,
+                    "error": f"No se pudo iniciar '{raw_app}': {type(exc).__name__}",
+                }
+        while time.monotonic() < deadline:
+            if _is_cancelled():
+                return {
+                    "ok": False,
+                    "focused": False,
+                    "verified_foreground": False,
+                    "launched": launched,
+                    "app": raw_app,
+                    "window": "",
+                    "hwnd": 0,
+                    "pid": 0,
+                    "cancelled": True,
+                    "error": "Operación cancelada mientras se esperaba la ventana.",
+                }
+            wins = _enum_visible_windows()
+            match = _find_matching_desktop_window(raw_app, wins)
+            if match is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(step_s, remaining))
+
+    if match is None:
+        return {
+            "ok": False,
+            "focused": False,
+            "verified_foreground": False,
+            "launched": launched,
+            "app": raw_app,
+            "window": "",
+            "hwnd": 0,
+            "pid": 0,
+            "cancelled": False,
+            "error": f"No apareció ninguna ventana visible de '{raw_app}' dentro de {budget_s:.1f}s.",
+        }
+
+    hwnd = int(match.get("hwnd") or 0)
+    win_title = str(match.get("title") or raw_app)
+    pid = int(match.get("pid") or 0)
+    if hwnd <= 0:
+        return {
+            "ok": False,
+            "focused": False,
+            "verified_foreground": False,
+            "launched": launched,
+            "app": raw_app,
+            "window": win_title,
+            "hwnd": 0,
+            "pid": pid,
+            "cancelled": False,
+            "error": f"Ventana '{win_title}' sin identificador HWND válido.",
+        }
+
+    focused = False
+    verified_fg = False
+    for attempt in range(3):
+        if _is_cancelled():
+            return {
+                "ok": False,
+                "focused": False,
+                "verified_foreground": False,
+                "launched": launched,
+                "app": raw_app,
+                "window": win_title,
+                "hwnd": hwnd,
+                "pid": pid,
+                "cancelled": True,
+                "error": "Operación cancelada al intentar enfocar la ventana.",
+            }
+        focused = bool(_focus_hwnd_win32(hwnd))
+        verified_fg = bool(verify_foreground_hwnd(hwnd))
+        if focused and verified_fg:
+            break
+        if attempt < 2:
+            time.sleep(min(step_s, 0.08))
+
+    if not (focused and verified_fg):
+        return {
+            "ok": False,
+            "focused": focused,
+            "verified_foreground": verified_fg,
+            "launched": launched,
+            "app": raw_app,
+            "window": win_title,
+            "hwnd": hwnd,
+            "pid": pid,
+            "cancelled": False,
+            "error": f"No se pudo verificar el foco en primer plano de '{win_title}' (hwnd={hwnd}).",
+        }
+
+    return {
+        "ok": True,
+        "focused": True,
+        "verified_foreground": True,
+        "launched": launched,
+        "app": raw_app,
+        "window": win_title,
+        "hwnd": hwnd,
+        "pid": pid,
+        "cancelled": False,
+        "error": "",
+    }
+
+
+def _run_ps_uia_json(ps_script: str, *, timeout_s: float = 7.0) -> dict[str, Any]:
+    """Executes a fixed, parameterized Windows UIAutomation PowerShell helper and parses JSON output."""
+    if os.name != "nt":
+        return {"ok": False, "error": "UI Automation solo disponible en Windows."}
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, min(15.0, float(timeout_s or 7.0))),
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "timeout": True, "error": "Tiempo de espera agotado en UI Automation."}
+    except OSError as exc:
+        return {"ok": False, "error": f"Error lanzando UI Automation: {type(exc).__name__}"}
+
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return {"ok": False, "error": "UI Automation no devolvió salida."}
+    try:
+        parsed = json.loads(raw_out)
+        return parsed if isinstance(parsed, dict) else {"ok": False, "error": "Respuesta UIA inválida."}
+    except Exception:
+        return {"ok": False, "error": "No se pudo interpretar respuesta UIA.", "raw": raw_out[:300]}
+
+
+_DEFAULT_RUN_PS_UIA_JSON = _run_ps_uia_json
+
+
+def _try_warm_uia_desktop_action(
+    hwnd: int,
+    desktop: dict[str, Any],
+    *,
+    timeout_s: float = 4.0,
+) -> dict[str, Any] | None:
+    """Attempts a typed UIA desktop op via warm PersistentUIAWorker; returns None on fallback."""
+    if os.name != "nt" or _run_ps_uia_json is not _DEFAULT_RUN_PS_UIA_JSON:
+        return None
+    try:
+        from jarvis.perception.uia_worker import WORKER
+
+        return WORKER.desktop_action(int(hwnd), desktop, timeout_s=timeout_s)
+    except Exception:
+        return None
+
+
+def invoke_uia_calculator_sequence(
+    hwnd: int,
+    tokens: list[str],
+    *,
+    timeout_s: float = 8.0,
+    cancel_check: Callable[[], bool] | None = None,
+    clear_first: bool = True,
+) -> dict[str, Any]:
+    """
+    Operates Windows 10/11 Calculator via UI Automation `InvokePattern` using stable AutomationIds
+    plus localized ES/EN button-name fallbacks, always clearing prior display state before digits,
+    preferring warm PersistentUIAWorker with automatic cold PowerShell fallback, then reading back
+    `CalculatorResults`.
+    """
+    target_hwnd = int(hwnd or 0)
+    if target_hwnd <= 0:
+        return {"ok": False, "method": "uia_invoke", "error": "HWND de Calculadora inválido."}
+    if callable(cancel_check) and cancel_check():
+        return {"ok": False, "method": "uia_invoke", "cancelled": True, "error": "Cancelado antes de invocar UIA."}
+
+    validated_specs: list[dict[str, Any]] = []
+    for tok in tokens:
+        if tok not in _CALC_BUTTON_MAP:
+            return {"ok": False, "method": "uia_invoke", "error": f"Token de Calculadora no permitido: {tok!r}"}
+        aid, names = _CALC_BUTTON_MAP[tok]
+        validated_specs.append({"id": aid, "names": list(names), "optional": False})
+
+    worker_used = "persistent"
+    res = _try_warm_uia_desktop_action(
+        target_hwnd,
+        {"action": "calc_sequence", "steps": validated_specs, "clear_first": bool(clear_first)},
+        timeout_s=min(8.0, max(1.5, float(timeout_s or 6.0))),
+    )
+    if res is None:
+        worker_used = "cold_ps"
+        specs_json = json.dumps(validated_specs, ensure_ascii=False).replace("'", "''")
+        clr_flag = "$true" if clear_first else "$false"
+        ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]{target_hwnd}))
+if ($null -eq $root) {{
+    @{{ ok = $false; error = 'No se pudo obtener elemento UIA para el HWND.' }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$invPat = [System.Windows.Automation.InvokePattern]::Pattern
+function Read-Disp {{
+    $rc = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'CalculatorResults')
+    $re = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $rc)
+    if ($null -ne $re) {{ return [string]$re.Current.Name }}
+    return ''
+}}
+function Is-Zero([string]$raw) {{
+    $t = ($raw -replace '\\s+', ' ').Trim()
+    return ($t -match '^[0]+(?:[.,]0+)?$' -or $t -match '(?i)(?:muestra|is|es)\\s*[:\\-]?\\s*0(?:[.,]0+)?\\s*$')
+}}
+function Press-Btn([string]$aid, $names) {{
+    $el = $null
+    if (-not [string]::IsNullOrWhiteSpace($aid)) {{
+        $cId = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cId)
+    }}
+    if ($null -eq $el -and $null -ne $names) {{
+        foreach ($nm in $names) {{
+            $cNm = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$nm)
+            $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cNm)
+            if ($null -ne $el) {{ break }}
+        }}
+    }}
+    if ($null -eq $el) {{ return @{{ found = $false; invoked = $false }} }}
+    $pat = $null
+    if ($el.TryGetCurrentPattern($invPat, [ref]$pat) -and $null -ne $pat) {{
+        $pat.Invoke()
+        return @{{ found = $true; invoked = $true }}
+    }}
+    return @{{ found = $true; invoked = $false }}
+}}
+$invoked = 0
+$clearFirst = {clr_flag}
+$cleared = $false
+if ($clearFirst) {{
+    for ($a = 0; $a -lt 2; $a++) {{
+        $clr = Press-Btn 'clearButton' @('Borrar', 'Clear', 'Limpiar')
+        if (-not $clr.invoked) {{ $clr = Press-Btn 'clearEntryButton' @('Borrar entrada', 'Clear entry') }}
+        if ($clr.invoked) {{ $invoked++ }}
+        for ($p = 0; $p -lt 6; $p++) {{
+            Start-Sleep -Milliseconds 15
+            if (Is-Zero (Read-Disp)) {{ $cleared = $true; break }}
+        }}
+        if ($cleared) {{ break }}
+    }}
+}}
+$beforeDisp = Read-Disp
+$steps = ConvertFrom-Json '{specs_json}'
+foreach ($st in $steps) {{
+    $stId = [string]$st.id
+    if ($clearFirst -and $cleared -and ($stId -eq 'clearButton' -or $stId -eq 'clearEntryButton')) {{ continue }}
+    $r = Press-Btn $stId $st.names
+    if (-not $r.found) {{
+        if ($st.optional) {{ continue }}
+        @{{ ok = $false; invoked_count = $invoked; cleared = $cleared; error = ('Botón UIA no encontrado: ' + $stId) }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    if (-not $r.invoked) {{
+        if ($st.optional) {{ continue }}
+        @{{ ok = $false; invoked_count = $invoked; cleared = $cleared; error = ('Sin InvokePattern en botón: ' + $stId) }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $invoked++
+    Start-Sleep -Milliseconds 12
+}}
+$dispRaw = ''
+$prevRaw = $beforeDisp
+$stable = 0
+for ($p = 0; $p -lt 12; $p++) {{
+    Start-Sleep -Milliseconds 15
+    $dispRaw = Read-Disp
+    if (-not [string]::IsNullOrWhiteSpace($dispRaw) -and $dispRaw -eq $prevRaw) {{
+        $stable++
+        if ($stable -ge 2 -and ($dispRaw -ne $beforeDisp -or $p -ge 3)) {{ break }}
+    }} else {{
+        $stable = 0
+    }}
+    $prevRaw = $dispRaw
+}}
+@{{ ok = $true; invoked_count = $invoked; cleared = $cleared; display_raw = $dispRaw; window_title = [string]$root.Current.Name }} | ConvertTo-Json -Compress
+"""
+        res = _run_ps_uia_json(ps_script, timeout_s=timeout_s)
+
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "method": "uia_invoke",
+            "worker": worker_used,
+            "invoked_count": int(res.get("invoked_count") or 0),
+            "cleared": bool(res.get("cleared")),
+            "display_raw": "",
+            "display_value": "",
+            "error": str(res.get("error") or "Error invocando botones UIA en Calculadora."),
+        }
+    disp_raw = str(res.get("display_raw") or "").strip()
+    disp_val = parse_calculator_display_text(disp_raw) or ""
+    return {
+        "ok": True,
+        "method": "uia_invoke",
+        "worker": worker_used,
+        "invoked_count": int(res.get("invoked_count") or 0),
+        "cleared": bool(res.get("cleared")),
+        "display_raw": disp_raw,
+        "display_value": disp_val,
+        "window_title": str(res.get("window_title") or ""),
+        "error": "",
+    }
+
+
+def read_uia_window_state(
+    hwnd: int,
+    *,
+    automation_id: str = "",
+    control_name: str = "",
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Reads UIA text/value state from a target HWND (preferring warm PersistentUIAWorker with cold PS fallback)."""
+    target_hwnd = int(hwnd or 0)
+    if target_hwnd <= 0:
+        return {"ok": False, "found": False, "text": "", "display_raw": "", "error": "HWND inválido."}
+    safe_aid = re.sub(r"[\r\n\x00`'\[\]\*\?]", "", str(automation_id or ""))[:64]
+    safe_name = re.sub(r"[\r\n\x00`'\[\]\*\?]", "", str(control_name or ""))[:64]
+
+    res = _try_warm_uia_desktop_action(
+        target_hwnd,
+        {"action": "read_state", "automation_id": safe_aid, "control_name": safe_name, "max_items": 20},
+        timeout_s=min(5.0, max(1.0, float(timeout_s or 4.0))),
+    )
+    if res is None:
+        ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]{target_hwnd}))
+if ($null -eq $root) {{
+    @{{ ok = $false; found = $false; text = ''; error = 'Elemento raíz UIA no encontrado.' }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$valPatId = [System.Windows.Automation.ValuePattern]::Pattern
+$txtPatId = [System.Windows.Automation.TextPattern]::Pattern
+$aid = '{safe_aid}'
+$cname = '{safe_name}'
+if ($aid -ne '' -or $cname -ne '') {{
+    $el = $null
+    if ($aid -ne '') {{
+        $c1 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c1)
+    }}
+    if ($null -eq $el -and $cname -ne '') {{
+        $c2 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $cname)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c2)
+    }}
+    if ($null -eq $el) {{
+        @{{ ok = $false; found = $false; text = ''; window_title = [string]$root.Current.Name; error = 'Control UIA solicitado no encontrado.' }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    if ($el.Current.IsPassword) {{
+        @{{ ok = $false; found = $false; text = ''; window_title = [string]$root.Current.Name; error = 'Control sensible omitido.' }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $txt = [string]$el.Current.Name
+    $vp = $null
+    if ($el.TryGetCurrentPattern($valPatId, [ref]$vp) -and $null -ne $vp -and -not [string]::IsNullOrEmpty($vp.Current.Value)) {{
+        $txt = [string]$vp.Current.Value
+    }}
+    @{{ ok = $true; found = $true; text = $txt; display_raw = $txt; window_title = [string]$root.Current.Name }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$ct = [System.Windows.Automation.ControlType]
+$cond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Document)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Edit)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Text))
+)
+$items = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$parts = New-Object System.Collections.Generic.List[string]
+foreach ($el in $items) {{
+    if ($parts.Count -ge 20) {{ break }}
+    if ($el.Current.IsPassword) {{ continue }}
+    $vp = $null
+    $tp = $null
+    $s = ''
+    if ($el.TryGetCurrentPattern($valPatId, [ref]$vp) -and $null -ne $vp) {{
+        $s = [string]$vp.Current.Value
+    }} elseif ($el.TryGetCurrentPattern($txtPatId, [ref]$tp) -and $null -ne $tp) {{
+        $s = [string]$tp.DocumentRange.GetText(500)
+    }} else {{
+        $s = [string]$el.Current.Name
+    }}
+    $s = ($s -replace '\\r\\n', "`n").Trim()
+    if (-not [string]::IsNullOrWhiteSpace($s)) {{ $parts.Add($s) }}
+}}
+$joined = ($parts -join "`n")
+if ($joined.Length -gt 2000) {{ $joined = $joined.Substring(0, 2000) }}
+@{{ ok = $true; found = ($parts.Count -gt 0); text = $joined; display_raw = $joined; window_title = [string]$root.Current.Name }} | ConvertTo-Json -Compress
+"""
+        res = _run_ps_uia_json(ps_script, timeout_s=timeout_s)
+    return {
+        "ok": bool(res.get("ok")),
+        "found": bool(res.get("found")),
+        "text": str(res.get("text") or ""),
+        "display_raw": str(res.get("display_raw") or res.get("text") or ""),
+        "window_title": str(res.get("window_title") or ""),
+        "error": str(res.get("error") or ""),
+    }
+
+
+def invoke_uia_control_by_name(
+    hwnd: int,
+    *,
+    automation_id: str = "",
+    control_name: str = "",
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Invokes a native UIA control inside `hwnd` by AutomationId or Name (warm worker first, cold PS fallback)."""
+    target_hwnd = int(hwnd or 0)
+    safe_aid = re.sub(r"[\r\n\x00`'\[\]\*\?]", "", str(automation_id or ""))[:64]
+    safe_name = re.sub(r"[\r\n\x00`'\[\]\*\?]", "", str(control_name or ""))[:64]
+    if target_hwnd <= 0 or (not safe_aid and not safe_name):
+        return {"ok": False, "invoked": False, "error": "Se requiere HWND y automation_id o control_name."}
+
+    res = _try_warm_uia_desktop_action(
+        target_hwnd,
+        {"action": "invoke_control", "automation_id": safe_aid, "control_name": safe_name},
+        timeout_s=min(5.0, max(1.0, float(timeout_s or 4.0))),
+    )
+    if res is None:
+        ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]{target_hwnd}))
+if ($null -eq $root) {{
+    @{{ ok = $false; invoked = $false; error = 'HWND UIA no encontrado.' }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$el = $null
+$aid = '{safe_aid}'
+$cname = '{safe_name}'
+if ($aid -ne '') {{
+    $c1 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+    $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c1)
+}}
+if ($null -eq $el -and $cname -ne '') {{
+    $c2 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $cname)
+    $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c2)
+}}
+if ($null -eq $el) {{
+    @{{ ok = $false; invoked = $false; error = 'Control UIA no encontrado en la ventana.' }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$inv = $null
+$tog = $null
+$sel = $null
+if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv) -and $null -ne $inv) {{
+    $inv.Invoke()
+    @{{ ok = $true; invoked = $true; pattern = 'InvokePattern'; name = [string]$el.Current.Name }} | ConvertTo-Json -Compress
+}} elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tog) -and $null -ne $tog) {{
+    $tog.Toggle()
+    @{{ ok = $true; invoked = $true; pattern = 'TogglePattern'; name = [string]$el.Current.Name }} | ConvertTo-Json -Compress
+}} elseif ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel) -and $null -ne $sel) {{
+    $sel.Select()
+    @{{ ok = $true; invoked = $true; pattern = 'SelectionItemPattern'; name = [string]$el.Current.Name }} | ConvertTo-Json -Compress
+}} else {{
+    @{{ ok = $false; invoked = $false; error = 'El control no admite Invoke/Toggle/SelectionPattern.' }} | ConvertTo-Json -Compress
+}}
+"""
+        res = _run_ps_uia_json(ps_script, timeout_s=timeout_s)
+    return {
+        "ok": bool(res.get("ok")),
+        "invoked": bool(res.get("invoked")),
+        "pattern": str(res.get("pattern") or ""),
+        "name": str(res.get("name") or ""),
+        "error": str(res.get("error") or ""),
     }
 
 
@@ -2299,6 +5316,30 @@ def register_advanced_windows_tools(
                     "dry_run": dry_run,
                 }
 
+        proto_uri = resolve_protocol_app_uri(app_name) or resolve_protocol_app_uri(raw_req)
+        if proto_uri:
+            if _is_visual_stopped_or_paused():
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "blocked": True,
+                    "app": app_name,
+                    "target_kind": "protocol",
+                    "protocol_uri": proto_uri,
+                    "error": "Acción bloqueada porque NOVA está detenida o en pausa.",
+                }
+            launched = True if dry_run else bool(_launch_protocol_uri(proto_uri))
+            return {
+                "ok": launched,
+                "verified": launched,
+                "mode": "launched_protocol_app",
+                "app": app_name,
+                "target_kind": "protocol",
+                "protocol_uri": proto_uri,
+                "executable": proto_uri,
+                "dry_run": dry_run,
+            }
+
         if win_override is None or start_apps_override is not None:
             target = _resolve_installed_app_launch_target(
                 app_name,
@@ -2308,6 +5349,28 @@ def register_advanced_windows_tools(
             target = None
         if target is not None:
             kind, path = target
+            if kind == "protocol":
+                if _is_visual_stopped_or_paused():
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "blocked": True,
+                        "app": app_name,
+                        "target_kind": "protocol",
+                        "protocol_uri": path,
+                        "error": "Acción bloqueada porque NOVA está detenida o en pausa.",
+                    }
+                launched = True if dry_run else bool(_launch_protocol_uri(path))
+                return {
+                    "ok": launched,
+                    "verified": launched,
+                    "mode": "launched_protocol_app",
+                    "app": app_name,
+                    "target_kind": "protocol",
+                    "protocol_uri": path,
+                    "executable": path,
+                    "dry_run": dry_run,
+                }
             if kind == "appx":
                 if not dry_run and os.name == "nt":
                     try:
@@ -2387,7 +5450,7 @@ def register_advanced_windows_tools(
             "ok": False,
             "found": False,
             "app": app_name,
-            "error": f"No se encontró ventana abierta ni aplicación instalada para '{app_name}'.",
+            "error": f"No encontré ventana abierta, acceso directo del Escritorio ni aplicación instalada con el nombre '{app_name}'.",
         }
 
     def verify_open_or_focus_app(_args: dict[str, Any], out: Any) -> VerificationResult:

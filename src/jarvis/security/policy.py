@@ -34,6 +34,15 @@ class DeterministicPolicyEngine:
         "search_files": "files",
         "organize_directory": "files",
         "keyboard_mouse_action": "keyboard_mouse",
+        "local_draft_sequence": "keyboard_mouse",
+        "local_edit_text": "keyboard_mouse",
+        "focus_window_by_query": "keyboard_mouse",
+        "guide_on_screen": "screen",
+        "find_on_screen": "screen",
+        "operate_screen_and_web": "screen",
+        "local_approved_action": "keyboard_mouse",
+        "local_approved_form": "keyboard_mouse",
+        "local_approved_dialog": "keyboard_mouse",
         "run_approved_shell": "shell_commands",
         "analyze_screen_and_uia": "screen",
         "open_browser_url": "browser",
@@ -92,6 +101,9 @@ class DeterministicPolicyEngine:
 
     def effective_risk(self, spec: ToolSpec, request: ToolRequest) -> RiskLevel:
         risk = self.risk_overrides.get(spec.name, spec.risk_level)
+        # Overrides can tighten a registered R2/R3 action, but cannot downgrade it.
+        if spec.risk_level == RiskLevel.R3 or (spec.risk_level == RiskLevel.R2 and risk != RiskLevel.R3):
+            risk = spec.risk_level
 
         for key in (
             "path",
@@ -198,7 +210,7 @@ class DeterministicPolicyEngine:
             self.persistent and spec.name in self.persistent.IRREVERSIBLE_OR_FINANCIAL_TOOLS
         )
 
-        if is_irreversible:
+        if is_irreversible or risk == RiskLevel.R2:
             needs_human = True
         elif has_persistent_grant:
             return PermissionDecision(

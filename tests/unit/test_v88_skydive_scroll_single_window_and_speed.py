@@ -199,6 +199,7 @@ def test_perform_drag_drop_sendinput_smooth_steps_and_finally_release(
 def test_visual_operator_new_actions_and_nested_scroll_pagedown_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     for act in ("scroll_left", "scroll_right", "page_down", "page_up", "hover"):
         assert act in _VALID_OPERATOR_ACTIONS
@@ -249,6 +250,14 @@ def test_visual_operator_new_actions_and_nested_scroll_pagedown_fallback(
 
         # Case 1: scroll_down fails initially (screen_changed=False on post_cap + turbo retry),
         # then succeeds on fallback wheel burst + PageDown (zero focus click needed).
+        def observed_scroll(image, title):
+            deltas = [call["delta"] for call in wheel_calls]
+            return image == b"fake" and (
+                (deltas == [-600, -1080] and vk_calls == ["pagedown"] and not click_calls)
+                or (deltas == [600, 1080] and vk_calls == ["pageup", "pageup"] and click_calls == [(960, 540)])
+            )
+
+        decisions = synthetic_verifier(rt, observed_scroll)
         seq1 = [True, False, False, True, True]
         idx1 = {"i": 0}
 
@@ -346,7 +355,7 @@ def test_visual_operator_new_actions_and_nested_scroll_pagedown_fallback(
         assert vk_calls == ["pageup", "pageup"]
         assert click_calls == [(960, 540)]
 
-        # Case 3: Verify hover, scroll_right, page_down, and live drag_drop dispatch cleanly
+        # Case 3: Verify hover/scroll/page down and that unbound physical drag fails closed.
         wheel_calls.clear()
         vk_calls.clear()
         drag_calls.clear()
@@ -383,11 +392,13 @@ def test_visual_operator_new_actions_and_nested_scroll_pagedown_fallback(
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res3.ok and res3.output["status"] == "completed"
+        assert not res3.ok and res3.output["status"] == "failed"
+        assert "Arrastre físico desactivado" in res3.output["error"]
         assert (480, 270) in hover_calls
         assert wheel_calls[0]["horizontal"] is True and wheel_calls[0]["delta"] == 360
         assert vk_calls == ["pagedown"]
-        assert drag_calls == [(1824, 216, 1824, 864)]
+        assert decisions == [True, True]
+        assert drag_calls == []
     finally:
         rt.shutdown()
 
@@ -476,6 +487,7 @@ def test_open_url_for_operator_single_window_chrome_reuse_and_fallbacks(
 def test_uia_zero_csharp_compilation_and_scroll_step_uia_skipping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     sig = inspect.signature(_snapshot_foreground_uia_controls)
     assert sig.parameters["timeout_s"].default == pytest.approx(0.45)
@@ -536,6 +548,9 @@ def test_uia_zero_csharp_compilation_and_scroll_step_uia_skipping(
                 "window_title": t,
             }
 
+        decisions = synthetic_verifier(
+            rt, lambda image, title: image == b"fake" and cap_idx["i"] >= 7 and len(uia_calls) == 2
+        )
         monkeypatch.setattr(rt.capture, "capture_screen", _cap)
         monkeypatch.setattr(
             vis_mod,
@@ -576,6 +591,7 @@ def test_uia_zero_csharp_compilation_and_scroll_step_uia_skipping(
         assert res.ok and res.output["status"] == "completed"
         # UIA queried on step 1 and step 4 (title changed), skipped on steps 2 & 3 (repeated scroll on same title)
         assert len(uia_calls) == 2
+        assert decisions == [True]
         assert seen_uia_flags == [True, False, False, True]
     finally:
         rt.shutdown()
@@ -780,3 +796,100 @@ def test_prompt_scroll_count_guidance_and_default_max_steps_12(
         assert res_cap.output["steps_completed"] == 20
     finally:
         rt.shutdown()
+
+
+@pytest.mark.parametrize("mode,ok,expected_flags",[
+    ("normal",True,[MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP]),
+    ("initial_user_move",False,[]),
+    ("button_already_held",False,[]),
+    ("user_move_during_drag",False,[MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP]),
+    ("path_obscured",False,[]),
+    ("cancel_during_drag",False,[MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP]),
+])
+def test_strict_drag_releases_and_stops_on_pointer_interference(monkeypatch,mode,ok,expected_flags):
+    if win_mod.os.name!="nt":
+        pytest.skip("Win32 fake")
+    pos=[10,20]
+    flags=[]
+    state={"moves":0,"held":False}
+    class Fake:
+        def GetCursorPos(self,p):
+            p._obj.x,p._obj.y=pos
+            return True
+        def SetCursorPos(self,x,y):
+            state["moves"]+=1
+            pos[:]=[int(x),int(y)]
+            return True
+        def GetAsyncKeyState(self,key):
+            return 0x8000 if key==1 and (state["held"] or mode=="button_already_held") else 0
+        def GetSystemMetrics(self,n):
+            return {76:0,77:0,78:1000,79:1000}[n]
+        def SendInput(self,count,inp,size):
+            packet=inp._obj.union.mi
+            flag=int(packet.dwFlags)
+            if flag in (MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP):
+                flags.append(flag)
+                state["held"]=flag==MOUSEEVENTF_LEFTDOWN
+            else:
+                assert flag==0x0001|0x4000|0x8000 and state["held"]
+                state["moves"]+=1
+                pos[:]=[round(packet.dx*999/65535),round(packet.dy*999/65535)]
+            return 1
+    monkeypatch.setattr(win_mod.ctypes,"windll",SimpleNamespace(user32=Fake()),raising=False)
+    monkeypatch.setattr(win_mod,"_ensure_dpi_awareness",lambda:None)
+    def sleep(_seconds):
+        if mode=="user_move_during_drag" and state["held"] and state["moves"]>=1:
+            pos[0]+=20
+    monkeypatch.setattr(win_mod.time,"sleep",sleep)
+    def guard(x,y):
+        assert not state["held"],"Native hit-test must never run while holding mouse"
+        return not (mode=="path_obscured" and 200<y<400)
+    if mode=="initial_user_move":
+        pos[0]+=20
+    class Bus:
+        def publish(self, *_args):
+            assert not state["held"], "No GUI callback while the button is held"
+    with win_mod.visual_input_cancel_scope(lambda:mode=="cancel_during_drag" and state["held"] and state["moves"]>=1):
+        result=perform_drag_drop(100,500,100,100,steps=24,duration_s=.48,strict_pointer=True,expected_start=(10,20),point_guard=guard,event_bus=Bus())
+    assert (result==(100,100)) is ok
+    assert flags==expected_flags and not state["held"]
+
+
+def test_strict_drag_watchdog_releases_if_native_move_blocks(monkeypatch):
+    import threading
+    if win_mod.os.name != "nt":
+        pytest.skip("Win32 fake")
+    pos=[10,20]
+    flags=[]
+    state={"held":False}
+    released=threading.Event()
+    class Fake:
+        def GetCursorPos(self,p):
+            p._obj.x,p._obj.y=pos
+            return True
+        def SetCursorPos(self,x,y):
+            pos[:]=[int(x),int(y)]
+            return True
+        def GetSystemMetrics(self,n):
+            return {76:0,77:0,78:1000,79:1000}[n]
+        def GetAsyncKeyState(self,key):
+            return 0x8000 if key==1 and state["held"] else 0
+        def SendInput(self,count,inp,size):
+            flag=int(inp._obj.union.mi.dwFlags)
+            if flag==MOUSEEVENTF_LEFTDOWN:
+                flags.append(flag)
+                state["held"]=True
+            elif flag==MOUSEEVENTF_LEFTUP:
+                flags.append(flag)
+                state["held"]=False
+                released.set()
+            else:
+                assert released.wait(timeout=3),"Watchdog did not release held button"
+            return 1
+    monkeypatch.setattr(win_mod.ctypes,"windll",SimpleNamespace(user32=Fake()),raising=False)
+    monkeypatch.setattr(win_mod,"_ensure_dpi_awareness",lambda:None)
+    start=win_mod.time.perf_counter()
+    result=perform_drag_drop(100,500,100,100,steps=24,duration_s=.48,strict_pointer=True,expected_start=(10,20),point_guard=lambda *_:True)
+    elapsed=win_mod.time.perf_counter()-start
+    assert result==(-1,-1) and flags==[MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP] and not state["held"]
+    assert elapsed<2.7

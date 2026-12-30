@@ -62,7 +62,7 @@ class JarvisAgentCursorWidget(QWidget):
         self._closed = False
         self._cur_interval_ms = self.ACTIVE_TICK_MS
 
-        self.setWindowTitle("NOVA — Cursor Visual")
+        self.setWindowTitle("Nova Agent — Cursor visual")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
@@ -343,7 +343,7 @@ class JarvisAgentCursorWidget(QWidget):
 
         # Optional label pill (disabled by default for a clean step-free pointer)
         if self._show_label_pill:
-            caption = f"◈ NOVA • {self._label}" if self._label else "◈ NOVA"
+            caption = f"◈ Nova Agent • {self._label}" if self._label else "◈ Nova Agent"
             p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
             fm = p.fontMetrics()
             tw = min(215, fm.horizontalAdvance(caption) + 14)

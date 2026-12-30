@@ -96,10 +96,13 @@ def test_skydive_bar_dark_theme_context_menu_color_consent_and_stop_signal(tmp_p
         # Context menu contains Color de guía, Tema barra, screen consent, and Ctrl+Shift+X stop
         menu = bar.build_context_menu()
         labels = [a.text() for a in menu.actions() if a.text()]
-        assert "Color de guía" in labels
-        assert "Tema barra" in labels
+        assert "Abrir Centro de Misión" in labels
+        bar._set_guide_color("#22c55e")
+        assert rt.voice.skydive_guide_color == "#22c55e"
+        bar._set_bar_theme("light")
+        assert bar._bar_theme() == "light"
         assert any("pantalla" in lbl.lower() for lbl in labels)
-        assert any("Ctrl+Shift+X" in lbl for lbl in labels)
+        assert "Detener todo (STOP)" in labels
 
         # Toggle screen consent directly from bar helper
         prev_scr = bool(rt.capture.screen_enabled)

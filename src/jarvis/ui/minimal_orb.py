@@ -815,8 +815,8 @@ class MinimalistOrbWidget(QWidget):
         chosen_size = str(saved.get("size") or "medium").strip().lower()
         self._size_key = chosen_size if chosen_size in self.SIZES else "medium"
 
-        self.setWindowTitle("NOVA — Orbe Compacto")
-        self.setToolTip("NOVA · En espera")
+        self.setWindowTitle("Nova Agent — Orbe compacto")
+        self.setToolTip("Nova Agent · En espera")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
@@ -885,7 +885,7 @@ class MinimalistOrbWidget(QWidget):
             act_stop.triggered.connect(on_stop)
         if callable(on_quit):
             menu.addSeparator()
-            act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
+            act_quit = menu.addAction("⏻ Cerrar Nova Agent por completo")
             act_quit.triggered.connect(on_quit)
         return menu
 
@@ -1049,7 +1049,7 @@ class MinimalistOrbWidget(QWidget):
             self._timer.setInterval(target_ms)
         if state != self._last_tooltip_state:
             self._last_tooltip_state = state
-            self.setToolTip(f"NOVA · {_STATE_LABELS.get(state, 'En espera')}")
+            self.setToolTip(f"Nova Agent · {_STATE_LABELS.get(state, 'En espera')}")
         now = time.monotonic()
         dt = max(0.01, min(0.20, now - self._last_tick_ts))
         self._last_tick_ts = now

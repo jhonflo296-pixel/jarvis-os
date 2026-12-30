@@ -281,8 +281,10 @@ def test_results_title_and_zero_click_english_goal_guards() -> None:
 def test_operate_screen_and_web_direct_watch_completes_in_one_step_and_respects_extra_actions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v93_direct_watch"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: "Chill Lofi" in title)
     try:
         opened_urls: list[str] = []
         decide_calls: list[str] = []
@@ -368,6 +370,7 @@ def test_operate_screen_and_web_direct_watch_completes_in_one_step_and_respects_
         assert res_extra.output["status"] == "completed"
         assert res_extra.output.get("direct_watch_resolved") is not True
         assert len(decide_calls) >= 1
+        assert decisions == []
     finally:
         rt.shutdown()
 
@@ -451,6 +454,7 @@ async def test_live_voice_blocks_same_turn_preemption_storm_and_allows_new_user_
             return {
                 "ok": True,
                 "status": "completed",
+                "visual_decision_verified": True,
                 "steps_completed": 1,
                 "summary_es": "Reproduciendo música chill en YouTube.",
             }

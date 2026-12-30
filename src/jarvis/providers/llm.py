@@ -9,8 +9,9 @@ import subprocess
 import time
 import urllib.parse
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -93,6 +94,8 @@ class _ClauseContext:
     folded_unquoted: str
     folded_non_url: str
     step_prefix: str
+    clean_goal_text: str = ""
+    negated_categories: frozenset[str] = frozenset()
 
 
 _MARKET_SYMBOLS: tuple[str, ...] = (
@@ -301,8 +304,8 @@ _DESKTOP_APP_INTENT_RE = re.compile(
     r"|\b(?:"
     r"aplicaci[oó]n\s+de\s+escritorio"
     r"|app\s+de\s+escritorio"
-    r"|aplicativo"
-    r"|(?:en|de|del|desde)\s+(?:el\s+|mi\s+)?escritorio(?:\s+de\s+windows)?"
+    r"|aplicativo|acceso\s+directo"
+    r"|(?:en|de|del|desde)\s+(?:(?:el|mi|tu)\s+)?escritorio(?:\s+de\s+windows)?"
     r"|en\s+escritorio"
     r"|men[uú]\s+(?:de\s+)?inicio"
     r"|(?:como\s+)?ventana\s+independiente"
@@ -339,7 +342,20 @@ _FALLBACK_APP_EXTRACT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _DESKTOP_LEAD_FILLER_RE = re.compile(
-    r"^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?(?:por\s+favor[,\s]+)?",
+    r"^[¿¡\s]*(?:"
+    r"(?:por\s+favor|nova|jarvis|ya|oye|oiga|a\s+ver|entonces|bueno|pues|ok(?:ay)?|vale|listo|ahora)"
+    r"[\s,;:]+"
+    r")*"
+    r"(?:(?:solo|s[oó]lo|solamente|[uú]nicamente)\s+)?",
+    flags=re.IGNORECASE,
+)
+_STRIP_LEAD_BEFORE_OPEN_RE = re.compile(
+    r"^[¿¡\s]*(?:"
+    r"(?:por\s+favor|nova|jarvis|ya|oye|oiga|a\s+ver|entonces|bueno|pues|ok(?:ay)?|vale|listo|ahora)"
+    r"[\s,;:]+"
+    r")+"
+    r"(?=(?:(?:solo|s[oó]lo|solamente|[uú]nicamente)\s+)?"
+    r"(?:abre|abrir|[aá]breme|enfoca|enfocar|inicia|iniciar|ejecuta|ejecutar|lanza|lanzar|mu[eé]strame|pasa\s+a|ve\s+a|entra\s+(?:a|en))\b)",
     flags=re.IGNORECASE,
 )
 _DESKTOP_KNOWN_FOLDER_RE = re.compile(
@@ -368,9 +384,10 @@ _DESKTOP_PREFIX_RE = re.compile(
     r"^(?:"
     r"(?:la\s+)?carpeta\s+(?:de\s+|del\s+)?"
     r"|(?:el\s+)?directorio\s+(?:de\s+|del\s+)?"
-    r"|(?:la\s+)?(?:app|aplicaci[oó]n)\s+(?:de\s+escritorio|independiente|nativa|local)(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:la\s+)?(?:app|aplicaci[oó]n)\s+(?:de\s+(?:(?:mi|tu|el)\s+)?escritorio|independiente|nativa|local)(?:\s+(?:llamad[oa]|de))?\s+"
     r"|(?:el\s+)?aplicativo(?:\s+(?:de\s+escritorio|independiente|nativo|local))?(?:\s+(?:llamad[oa]|de))?\s+"
     r"|(?:la\s+)?(?:app|aplicaci[oó]n)(?:\s+(?:llamad[oa]|de))?\s+"
+    r"|(?:el\s+)?acceso\s+directo(?:\s+(?:llamad[oa]|de|del|a))?\s+"
     r"|(?:el\s+)?(?:programa|software)(?:\s+(?:llamad[oa]|de))?\s+"
     r"|(?:una?\s+)?ventana(?:\s+independiente)?(?:\s+de)?\s+"
     r"|(?:el|la|los|las|mi|tu)\s+"
@@ -404,9 +421,9 @@ _DESKTOP_TAIL_RE = re.compile(
     r"|\s*,?\s*(?:que\s+(?:aparece|est[aá]|se\s+encuentra)\s+)?(?:desde|en)\s+(?:el\s+)?men[uú]\s+(?:de\s+)?inicio\b.*"
     r"|\s*,?\s*(?:que\s+(?:est[aá]|aparece|se\s+encuentra)\s+)?(?:fijad[oa]|anclad[oa])\s+en\s+(?:la\s+)?barra\s+de\s+tareas\b.*"
     r"|\s*,?\s*(?:desde|en|de)\s+(?:la\s+)?barra\s+de\s+tareas\b.*"
-    r"|\s*,?\s*(?:que\s+(?:aparece|est[aá]|se\s+encuentra)\s+)?(?:desde|en|de|del)\s+(?:el\s+|mi\s+)?escritorio(?:\s+de\s+windows)?\b.*"
+    r"|\s*,?\s*(?:(?:que\s+)?(?:aparece|est[aá]|se\s+encuentra|tengo|tienes|veo|ves)\s+)?(?:desde|en|de|del)\s+(?:(?:el|mi|tu)\s+)?escritorio(?:\s+de\s+windows)?\b.*"
     r"|\s*,?\s*(?:en|de|para)\s+windows(?:\s+(?:11|10))?\b.*"
-    r"|\s*,?\s*(?:sin\s+(?:abrir|usar|entrar\b)|no\s+(?:en|dentro|abras)|y\s+no\b|en\s+(?:vez|lugar)\s+de\b|fuera\s+de(?:l)?\s+(?:navegador|chrome)\b).*"
+    r"|\s*,?\s*(?:(?:pero|aunque|y)\s+)?(?:sin\s+(?:abrir|usar|entrar|escribir|guardar|crear|generar|modificar|editar|cambiar|borrar|eliminar|tocar|ejecutar|hacer|enviar|mandar|pulsar|presionar|calcular|operar|teclear|clicar|cliquear|mirar|observar|capturar)\b|no\s+(?:en|dentro|abras?|escribas?|guardes?|crees?|generes?|modifiques?|edites?|cambies?|borres?|elimines?|toques?|ejecutes?|hagas?|env[ií]es?|mandes?|pulses?|presiones?|calcules?|operes?|teclees?|cliques?|cliquees?|mires?|observes?|captures?)\b|y\s+no\b|en\s+(?:vez|lugar)\s+de\b|fuera\s+de(?:l)?\s+(?:navegador|chrome)\b).*"
     r"|\s+\bpara\s+(?:[a-záéíóúñ]{1,}(?:ar|er|ir)(?:se|lo|la|le|me|te|nos)?)\b.*"
     r"|\s*,?\s*(?:por\s+favor|ahora\s+mismo|de\s+inmediato|al\s+instante)\b.*"
     r")$",
@@ -453,7 +470,10 @@ def _extract_clean_desktop_app_name(goal_text: str) -> str:
     cleaned2 = _DESKTOP_PREFIX_RE.sub("", cleaned).strip(" .,:;\"'?!")
     if not cleaned2 or _DESKTOP_BARE_DESCRIPTOR_RE.match(cleaned2):
         return ""
-    return cleaned2
+    # Both the local planner and Live tool dispatch use Windows' final normalizer.
+    from jarvis.tools.windows_control import normalize_desktop_app_query
+
+    return normalize_desktop_app_query(cleaned2)
 _RAG_WORD_RE = re.compile(r"\brag\b")
 _VISUAL_RESUME_RE = re.compile(
     r"\b(?:ya\s+inicie\s+sesion|ya\s+puse\s+mis\s+datos|ya\s+ingrese|"
@@ -762,9 +782,11 @@ _VISUAL_EXCLUDE_RE = re.compile(
 )
 _VISUAL_MULTI_STEP_CUE_RE = re.compile(r"\b(?:y\s+(?:crea|llena|completa|configura|enlaza|vincula|entra|pulsa|escribe|selecciona))\b")
 _SKYDIVE_CLEAR_GUIDE_RE = re.compile(
-    r"\b(?:limpia|limpiar|borra|borrar|quita|quitar|oculta|ocultar|elimina|eliminar)\s+"
-    r"(?:las?\s+)?(?:gu[ií]as?|flechas?|anotaciones?|marcas?|se[ñn]ales?)\b"
-    r"|\blimpia(?:r)?\s+la\s+pantalla\b",
+    r"\b(?:limpia(?:r)?|borra(?:r)?|quita(?:r)?|oculta(?:r)?|elimina(?:r)?|desactiva(?:r)?)\s+"
+    r"(?:(?:las?|los?|el|mis?|esas?|esos?|estas?|estos?|todas?\s+las?|todos?\s+los?)\s+)?"
+    r"(?:gu[ií]as?(?:\s+visuales?)?|flechas?|anotaciones?|marcas?|se[ñn]ales?|dibujos?|trazos?|c[ií]rculos?|etiquetas?)\b"
+    r"|\b(?:limpia(?:r)?|borra(?:r)?)\s+(?:la\s+)?(?:pantalla|pizarra)\b"
+    r"|\b(?:clear|remove|hide|erase|dismiss)\s+(?:all\s+)?(?:the\s+)?(?:screen\s+)?(?:marks?|annotations?|drawings?|guides?|highlights?|circles?|arrows?|labels?|whiteboard)\b",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_RELEASE_MOUSE_RE = re.compile(
@@ -821,6 +843,281 @@ _SKYDIVE_GUIDE_RE = re.compile(
     r"modo\s+skydive)\b",
     flags=re.IGNORECASE,
 )
+_GUIDANCE_WHERE_IS_ES_RE = re.compile(
+    r"\b(?:donde\s+estan?|en\s+que\s+(?:parte|lado)\s+estan?)\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_UI_TARGET_CUE_ES_RE = re.compile(
+    r"\b(?:botones?|boton|iconos?|barras?|menus?|opciones?|opcion|campos?|cuadros?|casillas?|"
+    r"pestanas?|enlaces?|links?|secciones?|seccion|paneles?|panel|interruptores?|interruptor|"
+    r"switch|checkbox|selector|desplegable|buscador|busqueda|configuracion|ajustes?|preferencias?|"
+    r"guardar|enviar|imprimir|cerrar|compartir|descargar|exportar|importar|eliminar|borrar|"
+    r"aceptar|cancelar|continuar|siguiente|atras|perfil|cuenta|ayuda|soporte|notificaciones|"
+    r"historial|marcadores|extensiones|herramientas|pantalla|aqui|esta\s+ventana)\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_FILE_PATH_EXCLUDE_RE = re.compile(
+    r"\.(?:txt|md|pdf|docx|doc|csv|json|py|log|xml|yaml|yml|ini|cfg|exe|zip)\b"
+    r"|\bel\s+archivo\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_EXPLICIT_SHOW_ES_RE = re.compile(
+    r"(?:"
+    r"\b(?:senala(?:r|me|lo|la)?)\s+(?:donde\b|en\b|con\b|el\b|la\b|los\b|las\b|ese\b|esa\b|[a-z0-9])"
+    r"|\b(?:muestrame|muestra|ensename|indicame)\s+(?:con\s+una?\s+(?:flecha|circulo|ovalo|etiqueta|marca|cuadro|recuadro)|en\s+(?:la\s+)?pantalla)"
+    r"|\b(?:marca(?:r|me|lo|la)?)\s+(?:con\s+una?\s+(?:circulo|ovalo|flecha|etiqueta|cuadro|recuadro)|en\s+(?:la\s+)?pantalla|(?:el|la|los|las|ese|esa)\s+(?:boton|icono|menu|barra|campo|opcion|pestana|enlace|elemento|cuadro|panel|interruptor|texto))"
+    r"|\b(?:rodea(?:r|me|lo|la)?|encierra(?:me|lo|la)?|encerrar)\s+(?:con\s+un\s+circulo|en\s+un\s+circulo|(?:el|la|ese|esa)\s+\w+)"
+    r"|\b(?:apunta(?:r|me)?)\s+(?:con\s+una\s+flecha|hacia|al\b|a\s+la\b|en\s+(?:la\s+)?pantalla)"
+    r"|\b(?:pon|poner|ponme|coloca(?:r)?|agrega(?:r)?|dibuja(?:r)?)\s+(?:una?\s+)?(?:etiqueta|flecha|circulo|ovalo|marca|anotacion|recuadro|cuadro|rotulo)\s+(?:en|sobre|alrededor\s+de|apuntando\s+a|hacia|para|a)\b"
+    r"|\b(?:rotula(?:r|me)?|etiqueta(?:r)?)\s+(?:el|la|ese|esa|en\s+(?:la\s+)?pantalla)\b"
+    r"|\b(?:resalta(?:r|me)?)\s+(?:el|la|ese|esa|en\s+(?:la\s+)?pantalla)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_WHERE_IS_EN_RE = re.compile(
+    r"\bwhere\s+(?:is|are)\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_UI_TARGET_CUE_EN_RE = re.compile(
+    r"\b(?:buttons?|icons?|bars?|menus?|tabs?|fields?|inputs?|boxes?|links?|options?|panels?|"
+    r"switch(?:es)?|toggles?|checkbox(?:es)?|dropdowns?|search|settings|preferences|"
+    r"save|send|print|share|download|export|delete|close|help|profile|account|file|"
+    r"on\s+(?:the\s+)?screen|here)\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_EXPLICIT_SHOW_EN_RE = re.compile(
+    r"(?:"
+    r"\bshow\s+me\s+where\b"
+    r"|\bpoint(?:\s+with\s+an?(?:\s+[a-z]+)?\s+arrow)?\s+(?:to|at|out)\b"
+    r"|\b(?:draw\s+an?\s+(?:circle|oval|arrow|box|label)|circle\s+(?:around|the))\b"
+    r"|\b(?:put|place|add)\s+an?\s+(?:label|tag|circle|arrow|box|mark)\s+(?:on|at|around|pointing\s+to)\b"
+    r"|\b(?:mark|highlight|annotate|label)\s+(?:the\s+)?(?:[a-z0-9_\-]+\s+){0,4}"
+    r"(?:button|icon|bar|menu|tab|field|input|link|option|settings|save|send|print|file|on\s+(?:the\s+)?screen)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_SHOW_EXCLUDE_RE = re.compile(
+    r"\b(?:busca\s+en\s+(?:la\s+)?(?:web|internet)|buscar\s+en\s+(?:la\s+)?(?:web|internet)|"
+    r"investiga\s+en\s+(?:la\s+)?(?:web|internet)|revisa\s+en\s+(?:la\s+)?(?:web|internet)|"
+    r"verifica\s+en\s+internet|averigua\s+en\s+internet|"
+    r"monografia|articulo|ensayo|tesis|en\s+(?:pdf|word|docx|txt)|genera\s+un\s+informe|"
+    r"(?:en|usa|usar|utiliza|abre|abrir)\s+(?:el\s+|la\s+)?(?:paint|mspaint|photoshop|figma|blender|gimp|illustrator|canva)|"
+    r"(?:des)?marca(?:r)?\s+(?:las?\s+)?casillas?)\b",
+    flags=re.IGNORECASE,
+)
+_GUIDANCE_SHAPE_EXPLICIT_ARROW_RE = re.compile(r"\b(?:flechas?|arrows?)\b", flags=re.IGNORECASE)
+_GUIDANCE_SHAPE_EXPLICIT_LABEL_RE = re.compile(r"\b(?:etiquetas?|rotul(?:a|ar|ame|os?)|labels?|tags?)\b", flags=re.IGNORECASE)
+_GUIDANCE_SHAPE_EXPLICIT_CIRCLE_RE = re.compile(r"\b(?:circulos?|ovalos?|circles?|ovals?)\b", flags=re.IGNORECASE)
+_GUIDANCE_SHAPE_EXPLICIT_BOX_RE = re.compile(r"\b(?:recuadros?|cuadros?|rectangulos?|box(?:es)?)\b", flags=re.IGNORECASE)
+_GUIDANCE_SHAPE_VERB_CIRCLE_RE = re.compile(r"\b(?:rode(?:a|ar|ame)|encierr(?:a|ame)|encerrar)\b", flags=re.IGNORECASE)
+_GUIDANCE_SHAPE_VERB_ARROW_RE = re.compile(r"\b(?:apunt(?:a|ar|ame|ando)|point(?:ing)?\s+(?:to|at|out))\b", flags=re.IGNORECASE)
+_GUIDANCE_MARK_COLOR_RE = re.compile(
+    r"(?:\b(?:con\s+(?:una?\s+)?(?:circulo|flecha|etiqueta|marca|anotacion|cuadro|recuadro|trazo|color)\s+|en\s+color\s+)"
+    r"(rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|"
+    r"red|blue|green|yellow|orange|purple|white)\b)"
+    r"|(?:\bwith\s+an?\s+(red|blue|green|yellow|cyan|orange|purple|white)\s+(?:circle|arrow|label|box|mark)\b)",
+    flags=re.IGNORECASE,
+)
+_ALL_QUOTE_SPAN_RE = re.compile(r"['\"][^'\"]*['\"]|«[^»]*»|“[^”]*”")
+_SCREEN_NOTE_APP_EXCLUDE_RE = re.compile(
+    r"\b(?:"
+    r"bloc\s+de\s+notas|notepad|word|excel|powerpoint|libreoffice|"
+    r"whatsapp|messenger|telegram|discord|slack|instagram|facebook|twitter|"
+    r"paint|mspaint|photoshop|figma|blender|gimp|canva|"
+    r"chrome|google\s+chrome|navegador|archivo|documento|carpeta|"
+    r"campo(?:\s+de)?|casilla|buscador|formulario|chat|correo|email"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_SCREEN_NOTE_LOC_FIRST_RE = re.compile(
+    r"^(?:"
+    r"(?:escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+"
+    r"(?:(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))\s+)?"
+    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))"
+    r"|(?:pon|poner|ponme|coloca|colocar|muestra|mostrar)\s+"
+    r"(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))\s+"
+    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))"
+    r"|(?:pon|poner|ponme|coloca|colocar)\s+"
+    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))\s+"
+    r"(?:(?:un|el)\s+texto|(?:una|la)\s+nota|(?:un|el)\s+(?:mensaje|cartel|aviso))"
+    r"|(?:pon|poner|ponme|coloca|colocar)\s+"
+    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra))\s+"
+    r"(?=(?:que\s+diga\b|diciendo\b|[«\"'“]))"
+    r"|(?:write|put\s+(?:a\s+)?(?:text|note)|annotate)\s+"
+    r"(?:(?:a\s+)?(?:text|note)\s+)?"
+    r"(?:on\s+(?:the\s+|my\s+)?(?:screen|whiteboard))"
+    r")"
+    r"(?:\s+en\s+color\s+(?:rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|negro|negra))?"
+    r"(?:\s*(?:que\s+diga|diciendo|con\s+(?:el\s+)?texto|saying|that\s+says)\b)?"
+    r"[\s:,\-–—]*"
+    r"(?P<body>.+)$",
+    flags=re.IGNORECASE,
+)
+_SCREEN_NOTE_TEXT_FIRST_RE = re.compile(
+    r"^(?:"
+    r"(?:escribe|escribir|escr[ií]beme|anota|anotar|an[oó]tame)\s+"
+    r"(?:(?:(?:el|un)\s+texto|(?:la|una)\s+nota)\s+)?"
+    r"|(?:pon|poner|ponme|coloca|colocar)\s+(?:(?:el|un)\s+texto|(?:la|una)\s+nota)\s+"
+    r"|(?:pon|poner|ponme|coloca|colocar)\s+(?=[«\"'“])"
+    r"|(?:write|put)\s+"
+    r")"
+    r"(?P<body>.+?)\s+"
+    r"(?:en\s+(?:la\s+|mi\s+|esta\s+)?(?:pantalla|pizarra)|on\s+(?:the\s+|my\s+)?(?:screen|whiteboard))"
+    r"(?:\s+(?:en\s+color\s+(?:rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|negro|negra)|por\s+favor))*"
+    r"[\s.!?]*$",
+    flags=re.IGNORECASE,
+)
+_SCREEN_NOTE_BODY_TAIL_RE = re.compile(
+    r"(?:\s+(?:en\s+color\s+(?:rojo|roja|azul|verde|amarillo|amarilla|cian|cyan|naranja|morado|morada|blanco|blanca|negro|negra)|por\s+favor))+$",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_screen_note_body(raw_body: str) -> str:
+    """Strips outer quote pairs and polite/color suffixes from direct on-screen note text."""
+    body = (raw_body or "").strip()
+    if not body:
+        return ""
+    body = _SCREEN_NOTE_BODY_TAIL_RE.sub("", body).strip()
+    was_quoted = False
+    for open_q, close_q in (("«", "»"), ("“", "”"), ('"', '"'), ("'", "'")):
+        if len(body) >= 2 and body[0] == open_q and body[-1] == close_q:
+            body = body[1:-1].strip()
+            was_quoted = True
+            break
+    if not was_quoted:
+        body = body.strip(" :,-–—").rstrip(".")
+        body = body.strip()
+    return body
+
+
+def _parse_direct_screen_note_request(clean_text: str, f_unq: str) -> tuple[str, str] | None:
+    """Detects explicit direct on-screen writing ('escribe en la pantalla ...') and returns `(note_text, color)`."""
+    if _SCREEN_NOTE_APP_EXCLUDE_RE.search(f_unq):
+        return None
+    stripped = _DESKTOP_LEAD_FILLER_RE.sub("", (clean_text or "").strip()).strip()
+    if not stripped:
+        return None
+    m = _SCREEN_NOTE_LOC_FIRST_RE.match(stripped) or _SCREEN_NOTE_TEXT_FIRST_RE.match(stripped)
+    if not m:
+        return None
+    note_text = _clean_screen_note_body(m.group("body"))
+    if not note_text:
+        return None
+    m_col = _GUIDANCE_MARK_COLOR_RE.search(f_unq)
+    color = (m_col.group(1) or m_col.group(2) or "").strip().lower() if m_col else ""
+    return note_text, color
+
+
+def infer_guidance_preferred_shape(folded_text: str) -> str:
+    """Infers canonical whiteboard annotation shape ('circle'|'arrow'|'label'|'box') from folded text."""
+    f = (folded_text or "").strip().lower()
+    if not f:
+        return "circle"
+    if _GUIDANCE_SHAPE_EXPLICIT_ARROW_RE.search(f):
+        return "arrow"
+    if _GUIDANCE_SHAPE_EXPLICIT_LABEL_RE.search(f):
+        return "label"
+    if _GUIDANCE_SHAPE_EXPLICIT_CIRCLE_RE.search(f):
+        return "circle"
+    if _GUIDANCE_SHAPE_EXPLICIT_BOX_RE.search(f):
+        return "box"
+    if _GUIDANCE_SHAPE_VERB_CIRCLE_RE.search(f):
+        return "circle"
+    if _GUIDANCE_SHAPE_VERB_ARROW_RE.search(f):
+        return "arrow"
+    return "circle"
+
+
+@lru_cache(maxsize=256)
+def _parse_screen_guidance_cached(text: str) -> tuple[str, str, str, str, str] | None:
+    """Cached zero-LLM detector returning `(action, goal, preferred_shape, color, note_text)` or `None`."""
+    raw = (text or "").strip()
+    if not raw or is_pure_consultation_request(raw):
+        return None
+    clean_text, neg_cats = _strip_negated_action_clauses_cached(raw)
+    if "any_action" in neg_cats:
+        return None
+    unq = _ALL_QUOTE_SPAN_RE.sub(" ", clean_text) if any(ch in clean_text for ch in ("'", '"', "«", "“")) else clean_text
+    f_unq = fold_accents(unq.lower())
+    if not f_unq.strip(" .,:;!?¿¡"):
+        return None
+
+    # 1. Clear-marks requests (0 LLM round-trips; allowed even if other words appear)
+    if _SKYDIVE_CLEAR_GUIDE_RE.search(f_unq):
+        return ("clear", "", "", "", "")
+
+    # 2. Screen negation strictly blocks showing/capturing screen guidance
+    if "screen" in neg_cats:
+        return None
+    if _GUIDANCE_SHOW_EXCLUDE_RE.search(f_unq):
+        return None
+    if _SKYDIVE_SILENT_OFF_RE.search(f_unq):
+        return None
+    if _SKYDIVE_SILENT_ON_RE.search(f_unq) and not _SKYDIVE_GUIDANCE_TASK_CUE_RE.search(f_unq):
+        return None
+
+    # 3. Direct on-screen whiteboard writing ("escribe en la pantalla «Hola»", "anota en la pantalla ...")
+    if "write" not in neg_cats:
+        note_match = _parse_direct_screen_note_request(clean_text or raw, f_unq)
+        if note_match is not None:
+            note_text, note_color = note_match
+            effective_goal = (clean_text or raw).strip()
+            return ("show", effective_goal, "note", note_color, note_text)
+
+    matched_show = (
+        bool(_SKYDIVE_GUIDE_RE.search(f_unq))
+        or bool(_GUIDANCE_EXPLICIT_SHOW_ES_RE.search(f_unq))
+        or bool(_GUIDANCE_EXPLICIT_SHOW_EN_RE.search(f_unq))
+        or (
+            bool(_GUIDANCE_WHERE_IS_ES_RE.search(f_unq))
+            and bool(_GUIDANCE_UI_TARGET_CUE_ES_RE.search(f_unq))
+            and not bool(_GUIDANCE_FILE_PATH_EXCLUDE_RE.search(f_unq))
+        )
+        or (
+            bool(_GUIDANCE_WHERE_IS_EN_RE.search(f_unq))
+            and bool(_GUIDANCE_UI_TARGET_CUE_EN_RE.search(f_unq))
+            and not bool(_GUIDANCE_FILE_PATH_EXCLUDE_RE.search(f_unq))
+        )
+    )
+    if not matched_show:
+        return None
+
+    # Preserve visual screen-reading Q&A (e.g. "Mira la pantalla y dime qué texto aparece en el botón rojo...")
+    if _LIVE_SCREEN_INSPECT_RE.search(f_unq) and not (
+        _GUIDANCE_WHERE_IS_ES_RE.search(f_unq)
+        or _GUIDANCE_WHERE_IS_EN_RE.search(f_unq)
+        or _GUIDANCE_EXPLICIT_SHOW_ES_RE.search(f_unq)
+        or _GUIDANCE_EXPLICIT_SHOW_EN_RE.search(f_unq)
+        or _SKYDIVE_GUIDE_RE.search(f_unq)
+    ):
+        return None
+
+    shape = infer_guidance_preferred_shape(f_unq)
+    m_col = _GUIDANCE_MARK_COLOR_RE.search(f_unq)
+    color = (m_col.group(1) or m_col.group(2) or "").strip().lower() if m_col else ""
+    effective_goal = (clean_text or raw).strip()
+    return ("show", effective_goal, shape, color, "")
+
+
+def parse_screen_guidance_request(text: str) -> dict[str, Any] | None:
+    """Deterministic zero-LLM parser for read-only on-screen whiteboard guidance (`show` or `clear`)."""
+    parsed = _parse_screen_guidance_cached(text or "")
+    if parsed is None:
+        return None
+    action, goal, shape, color, note_text = parsed
+    if action == "clear":
+        return {"action": "clear"}
+    args: dict[str, Any] = {
+        "action": "show",
+        "goal": goal,
+        "preferred_shape": shape or "circle",
+    }
+    if note_text:
+        args["text"] = note_text
+    if color:
+        args["color"] = color
+    return args
 _RESEARCH_EXPLICIT_HOWTO_ACT_RE = re.compile(
     r"\b(?:investiga(?:r)?|averigua(?:r)?|busca(?:r)?|consulta(?:r)?)\b"
     r"(?:.{0,120}?)"
@@ -1090,6 +1387,736 @@ _MARKET_SYMBOL_RE_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], dict[str, 
     )
     for syms in (_MARKET_SYMBOLS, _MARKET_SYMBOLS_WITH_GOLD, _CHART_SYMBOLS)
 }
+
+# Deterministic Spanish negated-action clause stripper & consultation/advisory detector
+_NEG_WRITE_VERB_PAT = (
+    r"(?:escrib(?:ir|as?|es|e)|guard(?:ar|es?|a)|cre(?:ar|es?|a)|gener(?:ar|es?|a)|"
+    r"redact(?:ar|es?|a)|elabor(?:ar|es?|a)|modifi(?:car|ques?|que)|edit(?:ar|es?|a)|"
+    r"cambi(?:ar|es?|a)|anot(?:ar|es?|a)|sobrescrib(?:ir|as?|a)|actuali(?:zar|ces?|ce))"
+)
+_NEG_TOUCH_VERB_PAT = (
+    r"to(?:car|ques?|que)\s+(?:nada(?:\s+m[aá]s)?|"
+    r"(?:(?:ning[uú]n|ningun[oa]s?|el|la|los|las|mis?|tus?|este|esta|ese|esa)\s+)*"
+    r"(?:archivos?|documentos?|notas?|cambios?|ajustes?|configuraci[oó]n|sistema|pc|nada))"
+)
+_NEG_DELETE_VERB_PAT = r"(?:borr(?:ar|es?|a)|elimin(?:ar|es?|a)|quit(?:ar|es?|a)|suprim(?:ir|as?|a))"
+_NEG_SEND_VERB_PAT = r"(?:env[ií](?:ar|es?|a)|mand(?:ar|es?|a)|publi(?:car|ques?|que))"
+_NEG_UI_OPERATE_VERB_PAT = (
+    r"(?:puls(?:ar|es?|a)|presion(?:ar|es?|a)|cliqu(?:ear|ees?|ee)|clic(?:ar|ques?|que)|"
+    r"hac(?:er|as?|a)\s+(?:un\s+)?clics?|hag(?:as?|a)\s+(?:un\s+)?clics?|"
+    r"calcul(?:ar|es?|a)|oper(?:ar|es?|a)|tecl(?:ear|ees?|ee)|apret(?:ar|es?|a)|apriet(?:es?|a)|"
+    r"multiplic(?:ar|ques?|que)|sum(?:ar|es?|a)|rest(?:ar|es?|a)|divid(?:ir|as?|a))"
+)
+_NEG_SCREEN_VERB_PAT = (
+    r"(?:"
+    r"(?:mir(?:ar|es?|a)|observ(?:ar|es?|a)|analic(?:es?|e)|analiz(?:ar|a)|ve(?:r|as?|a)|le(?:er|as?|a))\s+"
+    r"(?:(?:la|mi|esta|tu|ning[uú]n|ningun[oa]s?|una?)\s+)*"
+    r"(?:pantalla(?:\s+actual)?|capturas?(?:\s+de\s+pantalla)?|texto(?:\s+en\s+pantalla)?|ventana)"
+    r"|captur(?:ar|es?|a)(?:\s+(?:nada(?:\s+m[aá]s)?|(?:la|mi|esta|tu)\s+pantalla(?:\s+actual)?|pantalla|im[aá]genes?|fotos?))?"
+    r"|(?:se[ñn]al(?:ar|es?|a)|marc(?:ar|ques?|que)|dibuj(?:ar|es?|a)|resalt(?:ar|es?|a))\s+"
+    r"(?:nada(?:\s+m[aá]s)?|(?:(?:ning[uú]n\w*|las?|los?|una?)\s+)*(?:marcas?|anotaciones?|dibujos?|flechas?|c[ií]rculos?|elementos?|botones?)|en\s+(?:la\s+|mi\s+)?pantalla)"
+    r")"
+)
+_NEG_EXEC_VERB_PAT = (
+    r"(?:ejecut(?:ar|es?|a)(?:\s+(?:acciones?|nada(?:\s+m[aá]s)?|ning[uú]n\w*(?:\s+acci[oó]n)?|comandos?|herramientas?|cambios?))?|"
+    r"(?:reali(?:zar|ces?|ce)|hac(?:er)|hag(?:as?|a))\s+"
+    r"(?:nada(?:\s+m[aá]s)?|ning[uú]n\w*(?:\s+(?:acci[oó]n|cambio))?|acciones?|cambios?|modificaciones?))"
+)
+_NEG_OPEN_DOC_PAT = (
+    r"abr(?:ir|as?|a)\s+(?:(?:ning[uú]n|ningun[oa]s?|un[oa]?s?|el|la|los|las|mis?|tus?|ese|esa|este|esta)\s+)?"
+    r"(?:archivos?|documentos?|notas?|textos?)"
+)
+_NEG_OPEN_BROWSER_CHAIN_PAT = (
+    r"(?:abr(?:ir|as?|a)|us(?:ar|es?|a))\s+(?:el\s+|mi\s+|tu\s+)?"
+    r"(?:navegador(?:\s+(?:web|(?:google\s+)?chrome))?|(?:google\s+)?chrome)"
+)
+_NEG_OBJ_PAT = (
+    r"(?:"
+    r"\s+(?:nada(?:\s+m[aá]s)?|ning[uú]n|ningun[oa]s?|cambios?|acciones?|herramientas?|comandos?|"
+    r"archivos?|documentos?|notas?|mensajes?|correos?|texto|contenido|datos?|cosas?|ajustes?|configuraci[oó]n|"
+    r"bot[oó]n(?:es)?|teclas?|n[uú]meros?|operaci[oó]n(?:es)?|c[aá]lculos?|pantalla|capturas?(?:\s+de\s+pantalla)?|im[aá]genes?)"
+    r"|\s+(?:(?:el|la|los|las|un|una|unos|unas|este|esta|ese|esa|mi|mis|tu|tus|ning[uú]n|ningun[oa]s?)\s+)+"
+    r"(?:archivos?|documentos?|notas?|mensajes?|correos?|cambios?|acciones?|herramientas?|comandos?|texto|contenido|datos?|ajustes?|configuraci[oó]n|"
+    r"bot[oó]n(?:es)?|teclas?|n[uú]meros?|operaci[oó]n(?:es)?|c[aá]lculos?|pantalla|capturas?(?:\s+de\s+pantalla)?|im[aá]genes?)"
+    r"(?:\s+(?:['\"][^'\"]+['\"]|[\w.\-]+\.(?:txt|md|pdf|docx|doc|csv|json|py|log|xml|yaml|yml|ini|cfg)))?"
+    r"|\s+(?:en\s+(?:[eé]l|ella|disco|el\s+workspace|mi\s+pc|la\s+pc|el\s+archivo|el\s+documento|(?:la\s+|mi\s+)?pantalla)|aqu[ií]|ah[ií]|all[ií])"
+    r"|\s+['\"][^'\"]+['\"]"
+    r"|\s+[\w.\-]+\.(?:txt|md|pdf|docx|doc|csv|json|py|log|xml|yaml|yml|ini|cfg)\b"
+    r")*"
+)
+_NEG_ACTION_ATOM_PAT = (
+    r"(?:(?:me|te|lo|la|los|las|le|les|se)\s+)?"
+    r"(?:"
+    + _NEG_SCREEN_VERB_PAT
+    + "|"
+    + _NEG_OPEN_DOC_PAT
+    + "|"
+    + _NEG_TOUCH_VERB_PAT
+    + "|"
+    + _NEG_EXEC_VERB_PAT
+    + "|"
+    + _NEG_WRITE_VERB_PAT
+    + "|"
+    + _NEG_UI_OPERATE_VERB_PAT
+    + "|"
+    + _NEG_DELETE_VERB_PAT
+    + "|"
+    + _NEG_SEND_VERB_PAT
+    + r")"
+    + _NEG_OBJ_PAT
+)
+_NEG_CHAIN_ATOM_PAT = (
+    r"(?:(?:me|te|lo|la|los|las|le|les|se)\s+)?"
+    r"(?:"
+    + _NEG_SCREEN_VERB_PAT
+    + "|"
+    + _NEG_OPEN_BROWSER_CHAIN_PAT
+    + "|"
+    + _NEG_OPEN_DOC_PAT
+    + "|"
+    + _NEG_TOUCH_VERB_PAT
+    + "|"
+    + _NEG_EXEC_VERB_PAT
+    + "|"
+    + _NEG_WRITE_VERB_PAT
+    + "|"
+    + _NEG_UI_OPERATE_VERB_PAT
+    + "|"
+    + _NEG_DELETE_VERB_PAT
+    + "|"
+    + _NEG_SEND_VERB_PAT
+    + r")"
+    + _NEG_OBJ_PAT
+)
+_NEGATED_ACTION_CLAUSE_RE = re.compile(
+    r"(?:[,;]\s*(?:(?:pero|aunque|y)\s+)?|\s+(?:pero|aunque|y)\s+|\s+)?"
+    r"\b(?:sin|no|ni)\s+"
+    + _NEG_ACTION_ATOM_PAT
+    + r"(?:(?:\s*,\s*|\s+ni\s+)"
+    + _NEG_CHAIN_ATOM_PAT
+    + r")*",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_WRITE_RE = re.compile(
+    r"\b(?:escrib|guard|cre(?:ar|es?|a)|gener|redact|elabor|modifi|edit|cambi|anot|sobrescrib|actuali|toc|toq|hac(?:er|as?)\s+cambios?|hag(?:as?|a)\s+cambios?)",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_MODIFY_RE = re.compile(
+    r"\b(?:modifi|edit|cambi|toc|toq|actuali|sobrescrib|hac(?:er|as?)\s+cambios?|hag(?:as?|a)\s+cambios?)",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_SAVE_RE = re.compile(r"\bguard", flags=re.IGNORECASE)
+_NEG_CAT_DELETE_RE = re.compile(r"\b(?:borr|elimin|quit|suprim)", flags=re.IGNORECASE)
+_NEG_CAT_SEND_RE = re.compile(r"\b(?:envi|mand|publi)", flags=re.IGNORECASE)
+_NEG_CAT_UI_OPERATE_RE = re.compile(
+    r"\b(?:puls|presion|cliqu|clic(?:ar|ques?|que)?|calcul|oper(?:ar|es?|a)|tecl|apret|apriet|multiplic|sum(?:ar|es?|a)|rest(?:ar|es?|a)|divid)",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_SCREEN_RE = re.compile(
+    r"\b(?:pantalla|captur|senal(?:ar|es?|a)|marc(?:ar|ques?|que)|dibuj|resalt)",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_OPEN_DOC_RE = re.compile(
+    r"\babr(?:ir|as?|a)\s+(?:(?:ningun\w*|un[oa]?s?|el|la|los|las|mis?|tus?|ese|esa|este|esta)\s+)?(?:archivos?|documentos?|notas?|textos?)\b",
+    flags=re.IGNORECASE,
+)
+_NEG_CAT_BROWSER_RE = re.compile(r"\b(?:chrome|navegador)\b", flags=re.IGNORECASE)
+_NEG_CAT_ANY_ACTION_RE = re.compile(
+    r"\b(?:ejecut(?:ar|es?|a)(?:\s+(?:acciones?|nada|ningun\w*|comandos?|herramientas?))?|"
+    r"reali(?:zar|ces?|ce)\s+(?:acciones?|nada|ningun\w*)|"
+    r"(?:hacer|hagas?|haga)\s+(?:nada|acciones?|ningun\w*\s+accion))\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_READONLY_CONSULTATION_RE = re.compile(
+    r"\b(?:"
+    r"(?:solo|solamente|unicamente)\s+(?:responde|contesta|dime|explica(?:me)?|comenta|opina|aconseja(?:me)?)\b"
+    r"|responde\s+sin\s+(?:cambiar|modificar|tocar|ejecutar|hacer)\s+(?:nada|cambios?|acciones?)\b"
+    r"|(?:no\s+ejecutes|sin\s+ejecutar)\s+(?:acciones?|nada|ningun\w*)\b"
+    r"|(?:no\s+realices|sin\s+realizar)\s+(?:acciones?|nada|cambios?)\b"
+    r"|(?:no\s+hagas|sin\s+hacer)\s+(?:nada|acciones?)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_SOFT_NO_CHANGE_RE = re.compile(
+    r"\b(?:sin\s+(?:cambiar|modificar|tocar)\s+nada|no\s+(?:cambies|modifiques|toques)\s+nada|"
+    r"sin\s+hacer\s+cambios?|no\s+hagas\s+cambios?)\b",
+    flags=re.IGNORECASE,
+)
+_SELF_INTROSPECTION_CONSULTATION_RE = re.compile(
+    r"(?:"
+    r"\bque\s+capacidades\s+y\s+configuracion\b"
+    r"|\bque\s+(?:capacidades|funciones|funcionalidades|herramientas|configuracion|opciones|modos?|limites?|limitaciones)\b"
+    r".{0,50}\b(?:tienes|posees|soportas|ofreces|incluyes|usas|manejas)\b"
+    r"|\bcomo\s+(?:funciona(?:s)?|opera(?:s)?|trabaja(?:s)?)\s+"
+    r"(?:tu\s+|el\s+)?(?:modo|sistema|voz|vision|pantalla|arquitectura|control|asistente|para\s+ver|para\s+hablar|para\s+controlar)\b"
+    r"|\bcomo\s+funcionas\b"
+    r"|\bque\s+(?:ajustes?|cambios?|mejoras?|configuracion(?:es)?)\s+(?:recomiendas?|sugieres?|propones?|aconsejas?)\b"
+    r"|\bque\s+(?:falta|te\s+falta|se\s+puede\s+mejorar|podrias?\s+mejorar|necesitas?\s+para\s+(?:mejorar|acercarte))\b"
+    r"|^[¿¡\s]*(?:por\s+favor[,\s]+)?(?:(?:nova|jarvis)[,\s]+)?explica(?:me)?\s+(?:como|que|por\s+que|cual\w*)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_AFFIRMATIVE_ACTION_OVERRIDE_RE = re.compile(
+    r"\b(?:abre|abrir|abreme|ejecuta|inicia|enfoca|lanza|"
+    r"busca\s+en\s+(?:la\s+)?(?:web|internet)|investiga\s+en\s+(?:la\s+)?(?:web|internet)|"
+    r"ves\s+en\s+(?:mi\s+|la\s+)?pantalla|que\s+estas\s+viendo|que\s+tengo\s+en\s+la\s+pantalla|"
+    r"(?:analiza|mira|observa|captura|lee)\s+(?:la\s+|mi\s+|esta\s+)?pantalla|"
+    r"senala(?:me)?\s+(?:donde|el|la|en\s+pantalla)|muestrame\s+(?:donde|con\s+una?\s+(?:flecha|circulo|etiqueta))|"
+    r"donde\s+esta\s+(?:el\s+(?:boton|icono|menu|campo)|la\s+(?:barra|opcion|pestana)|guardar|configuracion)|"
+    r"marca\s+con\s+una?\s+(?:circulo|flecha|etiqueta)|pon\s+una\s+etiqueta|"
+    r"usa\s+(?:la\s+)?(?:calculadora|bloc\s+de\s+notas|notepad)|"
+    r"que\s+sabes\s+sobre|que\s+aprendiste|que\s+has\s+aprendido)\b",
+    flags=re.IGNORECASE,
+)
+_LIVE_SCREEN_INSPECT_RE = re.compile(
+    r"\b(?:"
+    r"ves\s+(?:aqui\s+)?en\s+(?:mi\s+|la\s+)?pantalla"
+    r"|que\s+estas\s+viendo"
+    r"|mi\s+pantalla"
+    r"|(?:analiza|mira|observa|revisa|captura|lee|inspecciona)\s+(?:lo\s+que\s+(?:dice|hay|aparece)\s+(?:en\s+)?)?(?:la\s+|esta\s+|mi\s+)?pantalla(?:\s+actual)?"
+    r"|captura\s+de\s+pantalla"
+    r"|que\s+(?:hay|aparece|dice|se\s+ve|texto\s+(?:hay|aparece|dice|tiene))\s+(?:en\s+)?(?:la\s+|esta\s+|mi\s+)?pantalla"
+    r"|que\s+dice\s+la\s+pantalla"
+    r"|(?:lee|leer|(?:dime\s+)?que\s+(?:texto\s+(?:aparece|dice|hay|tiene)|dice|aparece))\s+"
+    r"(?:(?:el\s+texto\s+(?:de|del|en)|en|de|del|tiene)\s+)?(?:el\s+|la\s+|ese\s+|esa\s+)?"
+    r"(?:boton|barra(?:\s+superior|\s+inferior|\s+lateral)?|parte\s+(?:superior|inferior)|esquina\s+(?:superior|inferior)|encabezado|etiqueta|icono|titulo\s+de\s+la\s+ventana)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+# Deterministic desktop app operation (Calculator arithmetic, Notepad typing, generic "Usa <app> para <tarea>")
+_CALC_APP_RE = re.compile(
+    r"\b(?:calculadora(?:\s+de\s+windows(?:\s+(?:11|10))?)?|windows\s+calculator|calculator|calc(?:\.exe)?)\b",
+    flags=re.IGNORECASE,
+)
+_CALC_ACTION_VERB_RE = re.compile(
+    r"\b(?:calcul(?:ar|a|as|an|e|es|en|ando|ame|alo|ala)|"
+    r"multiplic(?:ar|a|as|an|e|es|en|ando|ame|alo|ala)|"
+    r"sum(?:ar|a|as|an|e|es|en|ando|ame|alo|ala)|"
+    r"rest(?:ar|a|as|an|e|es|en|ando|ame|alo|ala)|"
+    r"divid(?:ir|e|es|en|a|as|an|iendo|eme|elo|ela)|"
+    r"oper(?:ar|a|as|an|e|es|en|ando)|"
+    r"resuelv(?:e|es|en|a|as|an)|resolv(?:er|iendo)|"
+    r"obt[eé]n(?:er|ga|gas)?|"
+    r"haz\s+(?:la\s+|una\s+)?(?:cuenta|operaci[oó]n|multiplicaci[oó]n|suma|resta|divisi[oó]n))\b",
+    flags=re.IGNORECASE,
+)
+_MATH_BINARY_EXPR_RE = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:[+\-*/x×÷·]|\b(?:por|mas|m[aá]s|menos|entre|dividido(?:\s+(?:entre|por))?)\b)\s*-?\d+(?:[.,]\d+)?",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_APP_RE = re.compile(r"\b(?:bloc\s+de\s+notas|notepad(?:\.exe)?)\b", flags=re.IGNORECASE)
+_NOTEPAD_TYPE_VERB_RE = re.compile(
+    r"\b(?:escribe|escribir|teclea|teclear|anota|anotar|redacta|redactar|pon|poner)\b",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_TEXT_EXTRACT_RE = re.compile(
+    r"\b(?:escrib(?:e|ir)|tecle(?:a|ar)|anot(?:a|ar)|redact(?:a|ar)|pon(?:er)?)\s+(?:el\s+texto\s+)?(.+)$",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_TEXT_TAIL_APP_RE = re.compile(
+    r"\s+(?:en|con|usando)\s+(?:el\s+|la\s+)?(?:bloc\s+de\s+notas|notepad(?:\.exe)?)\b.*$",
+    flags=re.IGNORECASE,
+)
+_USE_DESKTOP_APP_FOR_TASK_RE = re.compile(
+    r"\b(?:usa|usar|utiliza|utilizar)\s+"
+    r"(?P<qual>(?:la\s+)?(?:app|aplicaci[oó]n)(?:\s+de\s+escritorio)?(?:\s+de)?\s+|"
+    r"(?:el\s+)?(?:programa|aplicativo)(?:\s+de)?\s+)?"
+    r"(?:(?:el|la)\s+)?"
+    r"(?P<app>[A-ZÁÉÍÓÚÑa-záéíóúñ0-9][A-ZÁÉÍÓÚÑa-záéíóúñ0-9 +._\-]{1,34}?)\s+"
+    r"(?:para\s+(?:[a-záéíóúñ]{2,})|y\s+(?:[a-záéíóúñ]{2,}))",
+    flags=re.IGNORECASE,
+)
+_IN_DESKTOP_APP_ACTION_RE = re.compile(
+    r"\b(?:en|dentro\s+de)\s+"
+    r"(?:(?:la\s+)?(?:app|aplicaci[oó]n)(?:\s+de\s+escritorio)?(?:\s+de)?\s+|"
+    r"(?:el\s+)?(?:programa|aplicativo)(?:\s+de)?\s+)?"
+    r"(?:(?:el|la)\s+)?"
+    r"(?P<app>excel|word|powerpoint|outlook|paint|mspaint|libreoffice|obs|photoshop|figma|"
+    r"vscode|vs\s+code|visual\s+studio\s+code|codex|slack|notion|spotify|blender|obsidian|antigravity)\b"
+    r".{0,24}\b(?:ordena\w*|filtra\w*|selecciona\w*|edita\w*|cambia\w*|llena\w*|rellena\w*|"
+    r"completa\w*|formatea\w*|copia\w*|pega\w*|guarda\w*|exporta\w*|calcula\w*|agrega\w*|"
+    r"inserta\w*|busca\w*|revisa\w*|actualiza\w*|crea\w*|dibuja\w*|escribe\w*|pulsa\w*|presiona\w*|haz\s+clic\w*)\b",
+    flags=re.IGNORECASE,
+)
+_KNOWN_DESKTOP_OPERABLE_APPS: dict[str, str] = {
+    "calculadora": "calculadora",
+    "calculadora de windows": "calculadora",
+    "calculator": "calculadora",
+    "windows calculator": "calculadora",
+    "calc": "calculadora",
+    "bloc de notas": "bloc de notas",
+    "notepad": "bloc de notas",
+    "notepad++": "Notepad++",
+    "excel": "Excel",
+    "word": "Word",
+    "powerpoint": "PowerPoint",
+    "outlook": "Outlook",
+    "paint": "Paint",
+    "mspaint": "Paint",
+    "wordpad": "WordPad",
+    "onenote": "OneNote",
+    "libreoffice": "LibreOffice",
+    "obs": "OBS",
+    "photoshop": "Photoshop",
+    "figma": "Figma",
+    "vscode": "VS Code",
+    "vs code": "VS Code",
+    "visual studio code": "Visual Studio Code",
+    "visual studio": "Visual Studio",
+    "codex": "Codex",
+    "chatgpt": "ChatGPT",
+    "claude": "Claude",
+    "slack": "Slack",
+    "teams": "Teams",
+    "zoom": "Zoom",
+    "notion": "Notion",
+    "spotify": "Spotify",
+    "blender": "Blender",
+    "obsidian": "Obsidian",
+    "antigravity": "Antigravity",
+    "vlc": "VLC",
+    "gimp": "GIMP",
+    "audacity": "Audacity",
+    "terminal": "Terminal",
+    "explorador": "Explorador",
+    "explorer": "Explorer",
+}
+_NON_DESKTOP_APP_WORDS = frozenset({
+    "chrome",
+    "google chrome",
+    "navegador",
+    "el navegador",
+    "internet",
+    "web",
+    "la web",
+    "cursor",
+    "tu cursor",
+    "el cursor",
+    "propio cursor",
+    "mouse",
+    "raton",
+    "teclado",
+    "pantalla",
+    "voz",
+    "microfono",
+    "camara",
+    "memoria",
+    "rag",
+    "python",
+    "ejemplo",
+    "un ejemplo",
+    "imaginacion",
+    "tu imaginacion",
+    "criterio",
+    "tu criterio",
+    "sentido comun",
+    "palabras",
+    "herramienta",
+    "herramientas",
+})
+
+
+def _extract_calculator_expression(goal_text: str) -> str:
+    """Extracts and normalizes an arithmetic expression from a Spanish/English Calculator request."""
+    raw = (goal_text or "").strip()
+    if not raw:
+        return ""
+    stripped = _CALC_APP_RE.sub(" ", raw)
+    folded = fold_accents(stripped.lower())
+    lead_op = ""
+    if re.search(r"\bdivid\w*\b", folded):
+        lead_op = "/"
+    elif re.search(r"\bmultiplica\w*\b", folded):
+        lead_op = "*"
+    elif re.search(r"\bsuma\w*\b", folded):
+        lead_op = "+"
+    elif re.search(r"\bresta\w*\b", folded):
+        lead_op = "-"
+
+    norm = folded
+    norm = re.sub(r"(?<=\d),(?=\d)", ".", norm)
+    norm = re.sub(r"\bdividido\s+(?:entre|por)\b", " / ", norm)
+    norm = re.sub(r"\bmultiplicado\s+por\b", " * ", norm)
+    norm = re.sub(r"\bentre\b", " / ", norm)
+    norm = re.sub(r"\bmas\b", " + ", norm)
+    norm = re.sub(r"\bmenos\b", " - ", norm)
+    por_op = " / " if (lead_op == "/" and "/" not in norm) else " * "
+    norm = re.sub(r"\bpor\b", por_op, norm)
+    norm = re.sub(r"[×·]", " * ", norm)
+    norm = re.sub(r"÷", " / ", norm)
+    norm = re.sub(r"(?<=[\d\)])\s*x\s*(?=[\-\d\(])", " * ", norm)
+    if lead_op and not re.search(r"\d\s*[+\-*/]\s*-?\d", norm):
+        norm = re.sub(r"(?<=\d)\s+y\s+(?=-?\d)", f" {lead_op} ", norm)
+
+    expr_re = re.compile(
+        r"\(?\s*-?\d+(?:\.\d+)?(?:\s*[+\-*/]\s*\(?\s*-?\d+(?:\.\d+)?\s*\)?)+\s*\)?"
+    )
+    matches = [m.group(0).strip() for m in expr_re.finditer(norm)]
+    if not matches:
+        return ""
+    best = max(matches, key=len)
+    best = re.sub(r"\s*([+\-*/])\s*", r" \1 ", best)
+    best = re.sub(r"\(\s+", "(", best)
+    best = re.sub(r"\s+\)", ")", best)
+    return re.sub(r"\s{2,}", " ", best).strip()
+
+
+def _parse_desktop_app_operation(
+    goal_text: str,
+    clean_goal_text: str,
+    folded_unquoted: str,
+    negated_categories: frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    """Detects deterministic desktop-app operation intents (Calculator math, Notepad typing, or 'Usa <app> para ...')."""
+    f_unq = (folded_unquoted or "").strip()
+    if not f_unq or "ui_operate" in negated_categories or "any_action" in negated_categories:
+        return None
+    if _VISUAL_EXCLUDE_RE.search(f_unq):
+        return None
+
+    # 1. Windows Calculator arithmetic (requires explicit Calculator app mention + math verb/expression)
+    if _CALC_APP_RE.search(f_unq) and (
+        _CALC_ACTION_VERB_RE.search(f_unq) or _MATH_BINARY_EXPR_RE.search(f_unq)
+    ):
+        expr = _extract_calculator_expression(clean_goal_text or goal_text)
+        return {
+            "kind": "calculate",
+            "app": "calculadora",
+            "expression": expr,
+        }
+
+    # 2. Bloc de notas / Notepad text entry (requires explicit Notepad mention + write verb, not negated)
+    if (
+        "write" not in negated_categories
+        and _NOTEPAD_APP_RE.search(f_unq)
+        and _NOTEPAD_TYPE_VERB_RE.search(f_unq)
+    ):
+        src = clean_goal_text or goal_text
+        m_q = _QUOTED_CAPTURE_RE.search(src)
+        if m_q and m_q.group(1).strip():
+            txt = m_q.group(1).strip()
+        else:
+            m_t = _NOTEPAD_TEXT_EXTRACT_RE.search(src)
+            txt = _NOTEPAD_TEXT_TAIL_APP_RE.sub("", m_t.group(1)).strip(" .,:;\"'") if m_t else ""
+        return {
+            "kind": "type_text",
+            "app": "bloc de notas",
+            "text": txt,
+        }
+
+    # 3. Generic "Usa <app> para <acción>" for known desktop apps or explicitly qualified desktop apps
+    m_use = _USE_DESKTOP_APP_FOR_TASK_RE.search(clean_goal_text or goal_text)
+    if m_use:
+        raw_app = m_use.group("app").strip(" .,:;\"'")
+        raw_app_clean = re.sub(r"\s+de\s+windows(?:\s+(?:11|10))?$", "", raw_app, flags=re.IGNORECASE).strip()
+        app_key = fold_accents(raw_app_clean.lower())
+        if app_key in _NON_DESKTOP_APP_WORDS:
+            return None
+        has_qualifier = bool(m_use.group("qual"))
+        canonical = _KNOWN_DESKTOP_OPERABLE_APPS.get(app_key)
+        if canonical == "calculadora":
+            return {
+                "kind": "calculate",
+                "app": "calculadora",
+                "expression": _extract_calculator_expression(clean_goal_text or goal_text),
+            }
+        if canonical or (has_qualifier and 2 <= len(raw_app_clean) <= 36):
+            return {
+                "kind": "generic_app",
+                "app": canonical or raw_app_clean,
+            }
+
+    # 4. "En <known_desktop_app> <acción>" (e.g. "En Excel ordena esta tabla", "En Paint dibuja un círculo")
+    m_in = _IN_DESKTOP_APP_ACTION_RE.search(f_unq)
+    if m_in:
+        in_key = fold_accents(m_in.group("app").strip().lower())
+        canonical_in = _KNOWN_DESKTOP_OPERABLE_APPS.get(in_key)
+        if canonical_in:
+            return {
+                "kind": "generic_app",
+                "app": canonical_in,
+            }
+
+    return None
+
+
+def has_desktop_app_operation_intent(text: str, folded_text: str | None = None) -> bool:
+    """Fast intent helper: True when `text` explicitly asks to operate a desktop app (e.g. Calculator, Notepad, Excel)."""
+    clean_text, neg_cats = _strip_negated_action_clauses_cached(text or "")
+    if "ui_operate" in neg_cats or "any_action" in neg_cats:
+        return False
+    unq = _QUOTE_SPAN_RE.sub(" ", clean_text) if ("'" in clean_text or '"' in clean_text) else clean_text
+    f_unq = folded_text if folded_text is not None else fold_accents(unq.lower())
+    if _VISUAL_DESKTOP_MANIP_RE.search(f_unq):
+        return True
+    return _parse_desktop_app_operation(text or "", clean_text, f_unq, neg_cats) is not None
+
+
+_EXPLICIT_RESUME_MISSION_RE = re.compile(
+    r"^(?:(?:por\s+favor|nova|jarvis|ok|bueno|ahora|listo)\s*[,:]?\s*)*"
+    r"(?:"
+    r"(?:reanuda(?:r)?|continua(?:r)?|retoma(?:r)?)"
+    r"(?:\s+(?:con\s+)?(?:la\s+|el\s+)?(?:operacion|tarea|mision|ejecucion|accion|ultima\s+(?:operacion|tarea|mision)))?"
+    r"|sigue\s+(?:con\s+)?(?:la\s+)?(?:operacion|tarea|mision|ejecucion|accion|ultima\s+(?:operacion|tarea|mision))"
+    r")"
+    r"(?:\s+(?:ahora|ya|por\s+favor|nova|jarvis))?"
+    r"[\s.!?,;:]*$",
+    flags=re.IGNORECASE,
+)
+
+
+def is_explicit_resume_mission_request(text: str) -> bool:
+    """True for standalone explicit mission/operation resume commands; excludes media, perception, Flow, handoffs, and consultations."""
+    raw = (text or "").strip()
+    if not raw or "?" in raw or "¿" in raw:
+        return False
+    if is_pure_consultation_request(raw):
+        return False
+    _, neg_cats = _strip_negated_action_clauses_cached(raw)
+    if "any_action" in neg_cats:
+        return False
+    folded = fold_accents(raw.lower()).strip()
+    if re.match(r"^(?:no|sin|ni|nunca)\b", folded):
+        return False
+    return bool(_EXPLICIT_RESUME_MISSION_RE.match(folded))
+
+
+_NEGATED_WRITE_TOOLS: frozenset[str] = frozenset({
+    "write_text_file",
+    "generate_document",
+    "organize_directory",
+    "open_workspace_document",
+    "local_edit_text",
+    "local_draft_form",
+    "local_draft_sequence",
+    "local_approved_form",
+    "local_approved_dialog",
+    "local_set_control",
+    "local_temporal",
+    "local_list_reorder",
+})
+_NEGATED_MODIFY_EXTRA_TOOLS: frozenset[str] = frozenset({
+    "delete_file",
+    "operate_desktop_app",
+    "operate_screen_and_web",
+    "interact_with_screen",
+    "send_social_message",
+    "send_whatsapp_voice_note",
+})
+_NEGATED_UI_OPERATE_TOOLS: frozenset[str] = frozenset({
+    "operate_desktop_app",
+    "operate_screen_and_web",
+    "interact_with_screen",
+    "keyboard_mouse_action",
+})
+_NEGATED_SCREEN_TOOLS: frozenset[str] = frozenset({
+    "analyze_screen_and_uia",
+    "capture_screen",
+    "inspect_active_window_uia",
+    "get_digital_context",
+    "find_on_screen",
+    "guide_on_screen",
+})
+_NEGATED_DELETE_TOOLS: frozenset[str] = frozenset({
+    "delete_file",
+    "organize_directory",
+})
+_NEGATED_OPEN_DOC_TOOLS: frozenset[str] = frozenset({
+    "open_workspace_document",
+})
+_NEGATED_SEND_TOOLS: frozenset[str] = frozenset({
+    "send_social_message",
+    "send_whatsapp_voice_note",
+})
+_NEGATED_BROWSER_TOOLS: frozenset[str] = frozenset({
+    "open_browser_url",
+    "control_chrome_tabs",
+})
+
+
+_NEG_QUICK_HINT_RE = re.compile(
+    r"\b(?:sin|no|ni|solo|s[oó]lo|solamente|[uú]nicamente|vez|lugar|fuera)\b",
+    flags=re.IGNORECASE,
+)
+_CONSULT_QUICK_HINT_RE = re.compile(
+    r"\b(?:solo|s[oó]lo|solamente|[uú]nicamente|sin|no|capacidades|funciones|funcionalidades|"
+    r"configuraci[oó]n|configuracion|funciona|funcionas|opera|operas|trabaja|trabajas|"
+    r"ajustes?|recomiendas?|sugieres?|propones?|aconsejas?|falta|mejorar|explica(?:me)?|"
+    r"expl[ií]came|responde)\b",
+    flags=re.IGNORECASE,
+)
+
+
+@lru_cache(maxsize=256)
+def _strip_negated_action_clauses_cached(text: str) -> tuple[str, frozenset[str]]:
+    """Cached core for Spanish negated action clause stripping outside quotes."""
+    raw = text or ""
+    if not raw.strip() or _NEG_QUICK_HINT_RE.search(raw) is None:
+        return raw, frozenset()
+
+    quote_spans = [(m.start(), m.end()) for m in _QUOTE_SPAN_RE.finditer(raw)] if ("'" in raw or '"' in raw) else []
+
+    def _in_quotes(pos: int) -> bool:
+        return any(qs <= pos < qe for qs, qe in quote_spans)
+
+    categories: set[str] = set()
+    kept_parts: list[str] = []
+    last_end = 0
+    matched_any = False
+
+    for m in _NEGATED_ACTION_CLAUSE_RE.finditer(raw):
+        if _in_quotes(m.start()):
+            continue
+        matched_any = True
+        span_folded = fold_accents(m.group(0).lower())
+        if _NEG_CAT_WRITE_RE.search(span_folded):
+            categories.add("write")
+        if _NEG_CAT_MODIFY_RE.search(span_folded):
+            categories.add("modify")
+        if _NEG_CAT_SAVE_RE.search(span_folded):
+            categories.add("save")
+        if _NEG_CAT_DELETE_RE.search(span_folded):
+            categories.add("delete")
+        if _NEG_CAT_SEND_RE.search(span_folded):
+            categories.add("send")
+        if _NEG_CAT_UI_OPERATE_RE.search(span_folded):
+            categories.add("ui_operate")
+        if _NEG_CAT_SCREEN_RE.search(span_folded):
+            categories.add("screen")
+        if _NEG_CAT_OPEN_DOC_RE.search(span_folded):
+            categories.add("open_doc")
+        if _NEG_CAT_BROWSER_RE.search(span_folded):
+            categories.add("browser")
+        if _NEG_CAT_ANY_ACTION_RE.search(span_folded):
+            categories.add("any_action")
+        kept_parts.append(raw[last_end : m.start()])
+        last_end = m.end()
+
+    unq_folded = fold_accents((_QUOTE_SPAN_RE.sub(" ", raw) if quote_spans else raw).lower())
+    if ("chrome" in unq_folded or "navegador" in unq_folded) and _NEGATED_BROWSER_RE.search(unq_folded):
+        categories.add("browser")
+    if _EXPLICIT_READONLY_CONSULTATION_RE.search(unq_folded):
+        categories.add("any_action")
+
+    if not matched_any:
+        return raw, frozenset(categories)
+
+    kept_parts.append(raw[last_end:])
+    cleaned = " ".join(part for part in kept_parts if part)
+    cleaned = re.sub(r"\s+([,.;:?!])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"^[,\s;]+", "", cleaned).strip()
+    if cleaned in (".", ",", ";", ":", "!", "?"):
+        cleaned = ""
+    return cleaned, frozenset(categories)
+
+
+def _strip_negated_action_clauses(text: str) -> tuple[str, set[str]]:
+    """Removes Spanish negated action clauses outside quotes and returns `(cleaned_text, negated_categories)`."""
+    cleaned, cats = _strip_negated_action_clauses_cached(text or "")
+    return cleaned, set(cats)
+
+
+def extract_negated_action_categories(text: str) -> set[str]:
+    """Returns normalized negated action categories detected in `text`."""
+    _, cats = _strip_negated_action_clauses_cached(text or "")
+    return set(cats)
+
+
+@lru_cache(maxsize=256)
+def is_pure_consultation_request(text: str) -> bool:
+    """Returns True for explicit no-action / self-introspection / advisory questions that must not invoke tools."""
+    raw = (text or "").strip()
+    if not raw or _CONSULT_QUICK_HINT_RE.search(raw) is None:
+        return False
+    unq = _QUOTE_SPAN_RE.sub(" ", raw) if ("'" in raw or '"' in raw) else raw
+    folded = fold_accents(unq.lower())
+    if _EXPLICIT_READONLY_CONSULTATION_RE.search(folded):
+        return True
+    cleaned, cats = _strip_negated_action_clauses_cached(unq)
+    if "any_action" in cats:
+        return True
+    cleaned_folded = fold_accents(cleaned.lower()).strip(" .,:;!?¿¡")
+    if _SELF_INTROSPECTION_CONSULTATION_RE.search(cleaned_folded):
+        if not _AFFIRMATIVE_ACTION_OVERRIDE_RE.search(cleaned_folded):
+            return True
+    if _SOFT_NO_CHANGE_RE.search(folded) and not _AFFIRMATIVE_ACTION_OVERRIDE_RE.search(cleaned_folded):
+        if "?" in raw or "¿" in raw or any(
+            k in cleaned_folded for k in ("responde", "explica", "dime", "recomienda", "opina", "mejorar", "falta")
+        ):
+            return True
+    return False
+
+
+def _filter_negated_steps(goal: str, steps: list[Any]) -> list[Any]:
+    """Post-plan negation safety filter that strips tools explicitly forbidden by negated clauses or consultation constraints."""
+    if not steps:
+        return steps
+    _, cats = _strip_negated_action_clauses_cached(goal or "")
+    if "any_action" in cats or is_pure_consultation_request(goal):
+        return []
+    if not cats:
+        return steps
+
+    forbidden: set[str] = set()
+    if "write" in cats or "save" in cats or "modify" in cats:
+        forbidden.update(_NEGATED_WRITE_TOOLS)
+    if "modify" in cats:
+        forbidden.update(_NEGATED_MODIFY_EXTRA_TOOLS)
+    if "delete" in cats:
+        forbidden.update(_NEGATED_DELETE_TOOLS)
+    if "open_doc" in cats:
+        forbidden.update(_NEGATED_OPEN_DOC_TOOLS)
+    if "send" in cats:
+        forbidden.update(_NEGATED_SEND_TOOLS)
+    if "ui_operate" in cats:
+        forbidden.update(_NEGATED_UI_OPERATE_TOOLS)
+    if "screen" in cats:
+        forbidden.update(_NEGATED_SCREEN_TOOLS)
+    if "browser" in cats:
+        forbidden.update(_NEGATED_BROWSER_TOOLS)
+
+    if not forbidden:
+        return steps
+
+    dropped_ids: set[str] = set()
+    kept: list[Any] = []
+    for st in steps:
+        if isinstance(st, dict):
+            tname = str(st.get("tool_name") or "")
+            sid = str(st.get("step_id") or "")
+            st_args = st.get("arguments") or {}
+        else:
+            tname = str(getattr(st, "tool_name", "") or "")
+            sid = str(getattr(st, "step_id", "") or "")
+            st_args = getattr(st, "arguments", None) or {}
+        block_write_typing = (
+            "write" in cats
+            and (
+                (
+                    tname == "operate_desktop_app"
+                    and str(st_args.get("action") or "").strip().lower() in ("type_text", "clear_and_type")
+                )
+                or (
+                    tname == "guide_on_screen"
+                    and str(st_args.get("preferred_shape") or "").strip().lower() == "note"
+                )
+            )
+        )
+        if tname and (tname in forbidden or block_write_typing):
+            if sid:
+                dropped_ids.add(sid)
+            continue
+        kept.append(st)
+
+    if dropped_ids:
+        for st in kept:
+            if isinstance(st, dict) and st.get("depends_on"):
+                st["depends_on"] = [d for d in st["depends_on"] if d not in dropped_ids]
+            elif hasattr(st, "depends_on") and st.depends_on:
+                st.depends_on = [d for d in st.depends_on if d not in dropped_ids]
+    return kept
 
 
 class LocalHeuristicPlannerProvider:
@@ -1453,7 +2480,11 @@ class LocalHeuristicPlannerProvider:
             return [(clean, False)] if clean else []
         if clean and ";" not in clean:
             f_clean = fold_accents(clean.lower())
-            if _RESEARCH_EXPLICIT_HOWTO_ACT_RE.search(f_clean) or _FIND_ON_SCREEN_RE.search(f_clean):
+            if (
+                _RESEARCH_EXPLICIT_HOWTO_ACT_RE.search(f_clean)
+                or _FIND_ON_SCREEN_RE.search(f_clean)
+                or has_desktop_app_operation_intent(clean)
+            ):
                 return [(clean, False)]
 
         # Collect quoted spans so connectors inside literals are never split
@@ -1477,6 +2508,16 @@ class LocalHeuristicPlannerProvider:
         tail = clean[last_idx:].strip(" ,;")
         if tail:
             parts.append((tail, next_is_seq))
+        if len(parts) > 1:
+            merged_parts: list[tuple[str, bool]] = []
+            for chunk, is_seq in parts:
+                stripped_chunk, neg_cats = _strip_negated_action_clauses(chunk)
+                if merged_parts and neg_cats and not stripped_chunk.strip(" .,:;!?¿¡"):
+                    prev_chunk, prev_seq = merged_parts[-1]
+                    merged_parts[-1] = (f"{prev_chunk}, {chunk}", prev_seq)
+                else:
+                    merged_parts.append((chunk, is_seq))
+            parts = merged_parts
         return parts[:6] if parts else ([(clean, False)] if clean else [])
 
     @staticmethod
@@ -1622,9 +2663,12 @@ class LocalHeuristicPlannerProvider:
         return merged_out
 
     def _plan_clauses(self, goal_text: str) -> tuple[list[dict[str, Any]], bool]:
+        if is_pure_consultation_request(goal_text):
+            return [], True
         clauses = self._split_compound_clauses(goal_text)
         if len(clauses) <= 1:
-            return self._plan_single_clause(goal_text, step_prefix="s"), True
+            single_steps = _filter_negated_steps(goal_text, self._plan_single_clause(goal_text, step_prefix="s"))
+            return single_steps, True
 
         all_steps: list[dict[str, Any]] = []
         last_step_ids: list[str] = []
@@ -1669,6 +2713,7 @@ class LocalHeuristicPlannerProvider:
             last_step_ids = [s["step_id"] for s in remapped]
         merged = self._merge_browser_cascade(all_steps)
         merged = self._merge_browser_and_visual_cascade(merged, full_goal=goal_text)
+        merged = _filter_negated_steps(goal_text, merged)
         return merged, complete and len(merged) > 0
 
     def try_fast_plan(self, goal_text: str, registry: Any) -> list[dict[str, Any]] | None:
@@ -1684,8 +2729,13 @@ class LocalHeuristicPlannerProvider:
 
     @classmethod
     def _build_clause_context(cls, goal_text: str, *, step_prefix: str = "s") -> _ClauseContext:
-        # Strip quoted paths/literals before keyword matching so path names (e.g. pytest temp dirs) never hijack intent
-        unquoted_raw = _QUOTE_SPAN_RE.sub(" ", goal_text) if ("'" in goal_text or '"' in goal_text) else goal_text
+        # Strip negated action clauses (outside quotes) and quoted literals before keyword matching
+        clean_goal_text, neg_cats = _strip_negated_action_clauses_cached(goal_text)
+        unquoted_raw = (
+            _QUOTE_SPAN_RE.sub(" ", clean_goal_text)
+            if ("'" in clean_goal_text or '"' in clean_goal_text)
+            else clean_goal_text
+        )
         unquoted_low = unquoted_raw.lower()
         non_url_low = _URL_STRIP_RE.sub(" ", unquoted_low) if ("://" in unquoted_low or "www." in unquoted_low) else unquoted_low
         if "." in non_url_low:
@@ -1700,6 +2750,8 @@ class LocalHeuristicPlannerProvider:
             folded_unquoted=folded_unq,
             folded_non_url=folded_non,
             step_prefix=step_prefix,
+            clean_goal_text=clean_goal_text,
+            negated_categories=neg_cats,
         )
 
     @staticmethod
@@ -2882,6 +3934,64 @@ class LocalHeuristicPlannerProvider:
             if not is_known_domain_dns_link:
                 return _build_research_then_act_plan()
 
+        desktop_op = _parse_desktop_app_operation(
+            goal_text,
+            ctx.clean_goal_text or goal_text,
+            f_unq,
+            ctx.negated_categories,
+        )
+        if desktop_op is not None:
+            op_kind = str(desktop_op.get("kind") or "")
+            op_app = str(desktop_op.get("app") or "").strip()
+            if op_kind == "calculate":
+                expr = str(desktop_op.get("expression") or "").strip()
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Operar la Calculadora de Windows ({expr or 'cálculo'})",
+                    "tool_name": "operate_desktop_app",
+                    "arguments": {
+                        "app": "calculadora",
+                        "action": "calculate",
+                        "expression": expr,
+                        "goal": goal_text,
+                        "launch_if_missing": True,
+                    },
+                    "expected_outcome": "Operación ejecutada en la Calculadora y resultado verificado en pantalla",
+                    "idempotent": False,
+                }]
+            if op_kind == "type_text":
+                txt = str(desktop_op.get("text") or "").strip()
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Escribir texto en {op_app} y verificar en pantalla",
+                    "tool_name": "operate_desktop_app",
+                    "arguments": {
+                        "app": op_app or "bloc de notas",
+                        "action": "type_text",
+                        "text": txt,
+                        "goal": goal_text,
+                        "launch_if_missing": True,
+                    },
+                    "expected_outcome": "Texto escrito y verificado en la aplicación de escritorio",
+                    "idempotent": False,
+                }]
+            if op_kind == "generic_app" and op_app:
+                return [{
+                    "step_id": f"{p}1",
+                    "title": f"Operar app de escritorio ({op_app}) con cursor visual",
+                    "tool_name": "operate_screen_and_web",
+                    "arguments": {
+                        "action": "run",
+                        "goal": goal_text,
+                        "mode": "act",
+                        "speed": "turbo",
+                        "max_steps": 12,
+                        "target_app": op_app,
+                    },
+                    "expected_outcome": f"Tarea ejecutada y verificada dentro de {op_app}",
+                    "idempotent": False,
+                }]
+
         is_media_play = bool(_VISUAL_MEDIA_PLAY_RE.search(f_unq))
         is_media_pause = bool(_VISUAL_MEDIA_PAUSE_RE.search(f_unq))
         is_support_claim = bool(_VISUAL_SUPPORT_CLAIM_RE.search(f_unq))
@@ -2903,10 +4013,10 @@ class LocalHeuristicPlannerProvider:
 
         if "chrome" in f_unq or "navegador" in f_unq:
             f_unq_no_neg, neg_count = _NEGATED_BROWSER_RE.subn(" ", f_unq)
-            has_negated_browser = neg_count > 0
+            has_negated_browser = neg_count > 0 or ("browser" in ctx.negated_categories)
         else:
             f_unq_no_neg = f_unq
-            has_negated_browser = False
+            has_negated_browser = "browser" in ctx.negated_categories
         has_desktop_cue = bool(_DESKTOP_APP_INTENT_RE.search(f_unq_no_neg))
         has_explicit_url = bool(
             ("://" in goal_text and _HTTP_URL_RE.search(goal_text))
@@ -3042,14 +4152,15 @@ class LocalHeuristicPlannerProvider:
         p = ctx.step_prefix
 
         if (
-            any(k in f_unq for k in ("ves en mi pantalla", "que estas viendo", "mi pantalla", "pantalla"))
+            bool(_LIVE_SCREEN_INSPECT_RE.search(f_unq))
             and "que tengo en la pantalla" not in f_unq
+            and "screen" not in ctx.negated_categories
         ):
             return [{
                 "step_id": f"{p}1",
                 "title": "Observar pantalla autorizada con UIA y OCR",
                 "tool_name": "analyze_screen_and_uia",
-                "arguments": {"with_ocr": True},
+                "arguments": {"with_ocr": True, "question": goal_text, "include_screenshot": True},
                 "expected_outcome": "Captura de pantalla y controles reales observados",
                 "idempotent": True,
             }]
@@ -3551,15 +4662,16 @@ class LocalHeuristicPlannerProvider:
     def _plan_browser_and_apps(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
         f_unq = ctx.folded_unquoted
         f_non = ctx.folded_non_url
-        goal_text = ctx.goal_text
+        raw_goal = ctx.clean_goal_text if ctx.clean_goal_text or ctx.negated_categories else ctx.goal_text
+        goal_text = _STRIP_LEAD_BEFORE_OPEN_RE.sub("", raw_goal).strip() or raw_goal
         p = ctx.step_prefix
 
         if "chrome" in f_unq or "navegador" in f_unq:
             f_unq_no_neg, neg_count = _NEGATED_BROWSER_RE.subn(" ", f_unq)
-            has_negated_browser = neg_count > 0
+            has_negated_browser = neg_count > 0 or ("browser" in ctx.negated_categories)
         else:
             f_unq_no_neg = f_unq
-            has_negated_browser = False
+            has_negated_browser = "browser" in ctx.negated_categories
         has_desktop_cue = bool(_DESKTOP_APP_INTENT_RE.search(f_unq_no_neg))
         has_explicit_url = bool(
             ("://" in goal_text and _HTTP_URL_RE.search(goal_text))
@@ -3772,10 +4884,46 @@ class LocalHeuristicPlannerProvider:
 
         return None
 
+    def _plan_screen_guidance(self, ctx: _ClauseContext) -> list[dict[str, Any]] | None:
+        guidance = parse_screen_guidance_request(ctx.goal_text)
+        if guidance is None:
+            return None
+        p = ctx.step_prefix
+        if guidance.get("action") == "clear":
+            return [{
+                "step_id": f"{p}1",
+                "title": "Limpiar guías visuales de la pantalla",
+                "tool_name": "guide_on_screen",
+                "arguments": {"action": "clear"},
+                "expected_outcome": "Anotaciones y flechas de guía eliminadas de la pantalla",
+                "idempotent": True,
+            }]
+        if guidance.get("preferred_shape") == "note":
+            note_preview = str(guidance.get("text") or "").strip()[:32]
+            return [{
+                "step_id": f"{p}1",
+                "title": f"Escribir nota en pantalla («{note_preview}»)" if note_preview else "Escribir nota en pantalla",
+                "tool_name": "guide_on_screen",
+                "arguments": guidance,
+                "expected_outcome": "Nota mostrada en pantalla sin mover ni clicar el mouse",
+                "idempotent": True,
+            }]
+        return [{
+            "step_id": f"{p}1",
+            "title": "Señalar visualmente en pantalla (modo guía Skydive)",
+            "tool_name": "guide_on_screen",
+            "arguments": guidance,
+            "expected_outcome": "Anotaciones de guía mostradas en pantalla sin mover el mouse",
+            "idempotent": True,
+        }]
+
     def _plan_single_clause(self, goal_text: str, *, step_prefix: str = "s") -> list[dict[str, Any]]:
         """Deterministic intent extraction dispatched through cohesive domain helpers in strict priority order."""
+        if is_pure_consultation_request(goal_text):
+            return []
         ctx = self._build_clause_context(goal_text, step_prefix=step_prefix)
         for domain_planner in (
+            self._plan_screen_guidance,
             self._plan_social_and_active_tab,
             self._plan_hermes_and_subagents,
             self._plan_cognitive_and_self_improvement,
@@ -3791,7 +4939,7 @@ class LocalHeuristicPlannerProvider:
         ):
             matched = domain_planner(ctx)
             if matched is not None:
-                return matched
+                return _filter_negated_steps(goal_text, matched)
         return []
 
     def generate(
@@ -3909,18 +5057,25 @@ class GeminiProvider(_LazyHttpClientMixin):
         json_schema: dict[str, Any] | None = None,
         timeout_s: float = 12.0,
         enable_web_search: bool = False,
+        model: str | None = None,
+        thinking_level: str | None = None,
     ) -> dict[str, Any]:
         api_key = self._secrets.get_secret("GEMINI_API_KEY")
         if not api_key:
             return {"ok": False, "error": "GEMINI_API_KEY no configurada"}
 
         t0 = time.perf_counter()
+        eff_model = (model or self.model).strip() or self.model
         full_text = f"{system.strip()}\n\n{prompt}" if system.strip() else prompt
         base_payload: dict[str, Any] = {
-            "model": self.model,
+            "model": eff_model,
             "store": False,
             "input": [{"type": "user_input", "content": [{"type": "text", "text": full_text}]}],
         }
+        if thinking_level:
+            lvl = str(thinking_level).strip().lower()
+            if lvl in ("minimal", "low", "medium", "high"):
+                base_payload["generation_config"] = {"thinking_level": lvl}
         use_search = bool(enable_web_search and json_schema is None)
         try:
             if use_search:
@@ -3982,7 +5137,7 @@ class GeminiProvider(_LazyHttpClientMixin):
             return {
                 "ok": bool(out_txt.strip()),
                 "provider": self.name,
-                "model": self.model,
+                "model": eff_model,
                 "latency_ms": round(elapsed_ms, 2),
                 "text": out_txt.strip(),
                 "json": parsed_json,
@@ -3993,12 +5148,190 @@ class GeminiProvider(_LazyHttpClientMixin):
         except Exception as exc:
             return {"ok": False, "error": f"Error de conexión Gemini: {type(exc).__name__}"}
 
+    def generate_stream(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        on_chunk: Callable[[str, str], Any] | None = None,
+        enable_web_search: bool = False,
+        timeout_s: float = 15.0,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Streams Gemini tokens incrementally via `:streamGenerateContent?alt=sse` with seamless fallback."""
+        api_key = self._secrets.get_secret("GEMINI_API_KEY")
+        if not api_key:
+            return {"ok": False, "error": "GEMINI_API_KEY no configurada"}
+
+        t0 = time.perf_counter()
+        eff_model = (model or self.model).strip() or self.model
+
+        def _fallback() -> dict[str, Any]:
+            if callable(cancel_check) and cancel_check():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "provider": self.name,
+                    "model": eff_model,
+                    "error": "Cancelado por el usuario",
+                }
+            res = self.generate(
+                prompt,
+                system=system,
+                timeout_s=timeout_s,
+                enable_web_search=enable_web_search,
+                model=eff_model,
+                thinking_level=thinking_level,
+            )
+            if res.get("ok"):
+                final_txt = str(res.get("text") or "").strip()
+                lat = float(res.get("latency_ms") or round((time.perf_counter() - t0) * 1000.0, 2))
+                if final_txt and callable(on_chunk) and not (callable(cancel_check) and cancel_check()):
+                    try:
+                        on_chunk(final_txt, final_txt)
+                    except Exception:
+                        pass
+                return {
+                    **res,
+                    "ttft_ms": round(float(res.get("ttft_ms") or lat), 2),
+                    "streamed": False,
+                }
+            return res
+
+        if enable_web_search:
+            return _fallback()
+
+        gen_cfg: dict[str, Any] = {"temperature": 0.2}
+        eff_lvl = str(thinking_level or "").strip().lower()
+        model_low = eff_model.lower()
+        if eff_lvl == "minimal" and ("flash" in model_low or "lite" in model_low):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        if system.strip():
+            payload["systemInstruction"] = {"parts": [{"text": system.strip()}]}
+
+        url = f"{self.api_base}/v1beta/models/{eff_model}:streamGenerateContent?alt=sse"
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+
+        acc_parts: list[str] = []
+        ttft_ms: float | None = None
+        cancelled = False
+        stream_http_failed = False
+
+        try:
+            with self._http.stream(
+                "POST",
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout_s,
+            ) as resp:
+                if int(getattr(resp, "status_code", 0) or 0) != 200:
+                    stream_http_failed = True
+                else:
+                    for raw_line in resp.iter_lines():
+                        if callable(cancel_check) and cancel_check():
+                            cancelled = True
+                            break
+                        line = (
+                            raw_line.decode("utf-8", errors="replace")
+                            if isinstance(raw_line, (bytes, bytearray))
+                            else str(raw_line)
+                        ).strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            chunk_obj = json.loads(data_str)
+                        except Exception:
+                            continue
+                        if not isinstance(chunk_obj, dict):
+                            continue
+                        cands = chunk_obj.get("candidates")
+                        if not isinstance(cands, list) or not cands:
+                            continue
+                        first_cand = cands[0] if isinstance(cands[0], dict) else {}
+                        content = first_cand.get("content") if isinstance(first_cand.get("content"), dict) else {}
+                        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+                        delta_pieces: list[str] = []
+                        for part in parts:
+                            if not isinstance(part, dict):
+                                continue
+                            if part.get("thought") is True:
+                                continue
+                            ptype = str(part.get("type") or "").strip().lower()
+                            if ptype in ("thought", "thinking", "reasoning"):
+                                continue
+                            txt = part.get("text")
+                            if isinstance(txt, str) and txt:
+                                delta_pieces.append(txt)
+                        if not delta_pieces:
+                            continue
+                        delta = "".join(delta_pieces)
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        acc_parts.append(delta)
+                        acc_text = "".join(acc_parts)
+                        if callable(on_chunk) and not (callable(cancel_check) and cancel_check()):
+                            try:
+                                on_chunk(delta, acc_text)
+                            except Exception:
+                                pass
+        except Exception:
+            if not acc_parts:
+                return _fallback()
+
+        if cancelled:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return {
+                "ok": False,
+                "cancelled": True,
+                "provider": self.name,
+                "model": eff_model,
+                "latency_ms": elapsed_ms,
+                "ttft_ms": ttft_ms if ttft_ms is not None else elapsed_ms,
+                "text": "".join(acc_parts).strip(),
+                "streamed": bool(acc_parts),
+                "error": "Cancelado por el usuario",
+            }
+
+        final_text = "".join(acc_parts).strip()
+        if stream_http_failed or not final_text:
+            return _fallback()
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        eff_ttft = round(ttft_ms if ttft_ms is not None else elapsed_ms, 2)
+        if self._metrics:
+            self._metrics.record_latency("llm.gemini", elapsed_ms)
+            self._metrics.record_latency("llm.gemini.ttft", eff_ttft)
+        return {
+            "ok": True,
+            "provider": self.name,
+            "model": eff_model,
+            "latency_ms": elapsed_ms,
+            "ttft_ms": eff_ttft,
+            "text": final_text,
+            "json": None,
+            "citations": [],
+            "web_grounded": False,
+            "streamed": True,
+            "chunks": len(acc_parts),
+            "tokens": 0,
+        }
+
 
 class OpenAICompatibleProvider(_LazyHttpClientMixin):
     """Adapter for local OpenAI-compatible servers (Ollama/LM Studio/llama.cpp) or OpenAI API."""
 
     name = "openai_compatible"
-    kind = "hybrid"
+    kind = "cloud"
 
     def __init__(
         self,
@@ -4009,16 +5342,21 @@ class OpenAICompatibleProvider(_LazyHttpClientMixin):
     ) -> None:
         self._secrets = secrets
         self.api_base = api_base.rstrip("/")
+        try:
+            parsed = urllib.parse.urlsplit(self.api_base)
+            host = parsed.hostname or ""
+            self.kind = "local" if parsed.scheme in ("http", "https") and host in ("localhost", "127.0.0.1", "::1") and parsed.username is None and parsed.password is None else "cloud"
+        except ValueError:
+            self.kind = "cloud"
         self.model = model
         self._http_client = None
         self._http_timeout = 12.0
 
     def is_available(self) -> bool:
-        if "127.0.0.1" in self.api_base or "localhost" in self.api_base:
+        if self.kind == "local":
             try:
-                host_port = self.api_base.split("//", 1)[-1].split("/", 1)[0]
-                host, port_s = host_port.split(":")
-                return _is_port_open(host, int(port_s), timeout=0.2)
+                parsed = urllib.parse.urlsplit(self.api_base)
+                return _is_port_open(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 80), timeout=0.2)
             except Exception:
                 return False
         return bool(self._secrets.get_secret("OPENAI_API_KEY"))

@@ -1,0 +1,32 @@
+{
+  "nova-ruff-post-check": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/post_ruff_check.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "nova-security-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/pre_security_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

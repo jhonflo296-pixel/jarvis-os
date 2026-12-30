@@ -1243,6 +1243,7 @@ def _try_llm_creative_concept(
             json_schema={"type": "object"},
             max_retries_per_provider=1,
             timeout_s=35.0,
+            task_tier="plan",
         )
         payload = _parse_json_from_llm_result(res)
         if not payload or not isinstance(payload.get("beats"), list) or len(payload["beats"]) < min(3, total_shots):

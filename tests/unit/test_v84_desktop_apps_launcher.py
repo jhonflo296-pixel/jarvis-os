@@ -23,6 +23,7 @@ from jarvis.tools.windows_control import (
 
 
 def _isolate_windows_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
+    monkeypatch.setattr(wctrl_mod, "_windows_known_desktop_paths", lambda: [])
     user_dir = tmp_path / "user"
     pub_dir = tmp_path / "public"
     appdata_dir = tmp_path / "appdata"

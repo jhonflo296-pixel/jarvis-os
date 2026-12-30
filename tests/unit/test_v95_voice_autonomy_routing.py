@@ -229,7 +229,7 @@ async def test_v95_mid_task_spoken_redirection_preserves_context_and_v93_same_tu
                 started_1.set()
                 await release_1.wait()
                 return {"ok": True, "status": "stopped_by_user", "summary_es": "Interrumpido por redirección."}
-            return {"ok": True, "status": "completed", "steps_completed": 2, "summary_es": "Correo actualizado."}
+            return {"ok": True, "visual_decision_verified": True, "status": "completed", "steps_completed": 2, "summary_es": "Correo actualizado."}
 
         monkeypatch.setattr(bridge, "_dispatch_delegated_tool", _fake_dispatch)
 

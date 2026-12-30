@@ -541,6 +541,7 @@ class DeepWorldModelEngine:
                 cloud = self.router.route_and_generate(
                     synth_prompt,
                     sensitivity=DataSensitivity.WORKSPACE,
+                    task_tier="plan",
                     system="Eres el módulo de razonamiento causal profundo de JARVIS v3.0. Responde concreto, humano y accionable.",
                 )
                 txt = str(cloud.get("text") or "").strip()

@@ -83,12 +83,12 @@ def test_voice_subsystem_skydive_silent_state_and_bus_events(tmp_path: Path) -> 
         assert rt.voice.set_skydive_silent_mode(True, event_bus=rt.event_bus, source="test") is True
         assert rt.voice.skydive_silent_mode is True
         assert rt.voice.gate.is_speaking is False
-        assert mode_evs[-1] == {"enabled": True, "source": "test"}
+        assert mode_evs[-1] == {"enabled": True, "source": "test", "user_initiated": False}
         assert bar_evs[-1]["action"] == "show"
 
         assert rt.voice.set_skydive_silent_mode(False, event_bus=rt.event_bus, source="test") is False
         assert rt.voice.skydive_silent_mode is False
-        assert mode_evs[-1] == {"enabled": False, "source": "test"}
+        assert mode_evs[-1] == {"enabled": False, "source": "test", "user_initiated": False}
         assert bar_evs[-1] == {"action": "hide"}
     finally:
         rt.event_bus.unsubscribe(s1)
@@ -263,10 +263,13 @@ def test_skydive_floating_bar_events_expiry_and_rendering(tmp_path: Path) -> Non
         rt.event_bus.publish("agent.thinking", {"active": True})
         bar.process_pending_events(now=11.0)
         assert bar.user_text == "¿Qué suscripción tengo?"
-        assert bar.reply_text == "No tienes suscripciones activas."
+        assert bar.last_reply_text == "No tienes suscripciones activas."
+        assert not bar.reply_card_visible
+        assert bar.show_reply_card_now(now=11.0)
+        assert bar.reply_text == bar.last_reply_text
 
         # Finalize reply and render expanded state
-        rt.event_bus.publish("agent.skydive_bar", {"action": "text", "text": "No tienes suscripciones activas.", "streaming": False})
+        rt.event_bus.publish("agent.skydive_bar", {"action": "text", "text": "No tienes suscripciones activas.", "streaming": False, "show_card": True})
         rt.event_bus.publish("agent.cursor", {"state": "click", "label": "Clic en Pagos"})
         rt.event_bus.publish("agent.safety_stop", {"source": "double_escape"})
         bar.process_pending_events(now=12.0)

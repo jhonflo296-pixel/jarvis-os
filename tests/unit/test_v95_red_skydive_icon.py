@@ -105,7 +105,8 @@ def test_collapsed_red_skydive_widget_stop_button_and_themes(tmp_path: Path) -> 
         assert (bar.width(), bar.height()) == (bar.MINIMAL_ICON_WIDTH, bar.MINIMAL_ICON_HEIGHT)
         assert not bar._badge_rect.isEmpty()
         assert not bar._stop_btn_rect.isEmpty()
-        assert bar._collapsed_status_label() == "Escuchando"
+        assert rt.live_voice is None
+        assert bar._collapsed_status_label() == "Solo texto"
 
         # Hovering Stop button stays collapsed and highlights Stop
         stop_c = bar._stop_btn_rect.center()

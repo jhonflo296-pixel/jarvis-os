@@ -291,8 +291,10 @@ def test_focus_target_environment_dual_desktop_and_chrome(
 def test_operate_screen_and_web_desktop_target_app_never_focuses_chrome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v84_desktop"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: "ChatGPT" in title and "Codex" not in title and bool(hwnd_focus_calls) and not chrome_focus_calls)
     try:
         spec = rt.registry.get_spec("operate_screen_and_web")
         assert spec is not None
@@ -391,7 +393,9 @@ def test_operate_screen_and_web_desktop_target_app_never_focuses_chrome(
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_hint.ok and res_hint.output["status"] == "completed"
+        # The capture still belongs to ChatGPT. A claimed Codex action is not proof.
+        assert not res_hint.ok and not res_hint.verified
+        assert res_hint.output["status"] == "unverified"
         assert chrome_focus_calls == []
 
         # 5. interact_with_screen with target_app='ChatGPT' also avoids Chrome
@@ -412,6 +416,7 @@ def test_operate_screen_and_web_desktop_target_app_never_focuses_chrome(
         )
         assert res_int.ok and res_int.output["target_app"] == "ChatGPT"
         assert chrome_focus_calls == []
+        assert decisions == [True, False]
     finally:
         rt.shutdown()
 

@@ -31,6 +31,7 @@ class ContextStore:
     def __init__(self, *, max_events: int = 250) -> None:
         self._lock = threading.RLock()
         self._paused: bool = False
+        self._session_paused = False
         self._announce_changes: bool = False
         self._active_window: dict[str, Any] = {}
         self._open_windows: list[dict[str, Any]] = []
@@ -45,18 +46,23 @@ class ContextStore:
     @property
     def paused(self) -> bool:
         with self._lock:
-            return self._paused
+            return self._paused or self._session_paused
 
     @property
     def announce_changes(self) -> bool:
         with self._lock:
             return self._announce_changes
 
+    def set_session_paused(self, paused: bool) -> None:
+        """Release only the voice/desktop hold, never a manual pause or emergency stop."""
+        with self._lock:
+            self._session_paused = bool(paused)
+
     def set_paused(self, paused: bool) -> bool:
         with self._lock:
             self._paused = bool(paused)
             self.record_event("perception.paused" if self._paused else "perception.resumed", {"paused": self._paused})
-            return self._paused
+            return self._paused or self._session_paused
 
     def set_announce_changes(self, announce: bool) -> bool:
         with self._lock:
@@ -172,7 +178,7 @@ class ContextStore:
             brw = dict(self._active_browser)
             andr = dict(self._android)
             events = list(self._recent_events)[-max(1, min(100, event_limit)) :]
-            paused = self._paused
+            paused = self._paused or self._session_paused
             announce = self._announce_changes
 
         scr_ts = float(scr.get("timestamp") or 0.0)

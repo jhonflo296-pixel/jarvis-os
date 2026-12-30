@@ -253,6 +253,7 @@ def synthesize_scientific_corpus(
             cloud = router.route_and_generate(
                 prompt,
                 sensitivity=DataSensitivity.WORKSPACE,
+                task_tier="plan",
                 system="Eres el especialista en investigación académica avanzada de JARVIS v3.0. Usa citas [n] reales.",
             )
             txt = str(cloud.get("text") or "").strip()

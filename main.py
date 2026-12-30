@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import multiprocessing
 import os
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -18,6 +18,13 @@ REPO_ROOT = Path(__file__).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+from jarvis.core.instance import (  # noqa: E402
+    instance_mutex_name,
+    instance_pid_path,
+    resolve_api_port,
+    startup_shortcut_name,
+)
 
 # Protect windowless `pythonw.exe` runs (where stdout/stderr are None and uvicorn checks .isatty())
 _GUI_LOG_DIR = REPO_ROOT / "logs"
@@ -35,7 +42,7 @@ STARTUP_LNK = (
     / "Start Menu"
     / "Programs"
     / "Startup"
-    / "JARVIS_v2_AutoStart.lnk"
+    / startup_shortcut_name(REPO_ROOT)
 )
 
 
@@ -73,29 +80,7 @@ def handle_autostart(action: str) -> int:
 _SINGLE_INSTANCE_MUTEX: Any = None
 
 
-def _is_pid_running(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
-            return False
-        try:
-            exit_code = ctypes.c_ulong(0)
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == 259  # STILL_ACTIVE
-            return True
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def _is_port_listening(port: int = 8765) -> bool:
+def _is_port_listening(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
             return True
@@ -103,107 +88,49 @@ def _is_port_listening(port: int = 8765) -> bool:
         return False
 
 
-def _bring_existing_jarvis_to_front() -> bool:
-    if os.name != "nt":
-        return False
-    brought = {"ok": False}
-    try:
-        u32 = ctypes.windll.user32
-        enum_cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+def _release_instance_mutex() -> None:
+    global _SINGLE_INSTANCE_MUTEX
+    if _SINGLE_INSTANCE_MUTEX is not None and os.name == "nt":
+        from ctypes import wintypes
 
-        def _on_win(hwnd: int, _lp: int) -> bool:
-            ln = u32.GetWindowTextLengthW(hwnd)
-            if ln <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(ln + 1)
-            u32.GetWindowTextW(hwnd, buf, ln + 1)
-            if any(tok in buf.value for tok in ("NOVA v", "NOVA — Holograma", "NOVA — Orbe", "NOVA — Skydive Bar", "JARVIS v", "JARVIS — Orbe")):
-                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                u32.SetForegroundWindow(hwnd)
-                brought["ok"] = True
-                return False
-            return True
-
-        u32.EnumWindows(enum_cb_t(_on_win), 0)
-    except Exception:
-        pass
-    return brought["ok"]
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(_SINGLE_INSTANCE_MUTEX)
+        _SINGLE_INSTANCE_MUTEX = None
 
 
-def _kill_port_owner(port: int = 8765) -> None:
-    if os.name != "nt":
-        return
-    try:
-        ps = (
-            f"Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {int(port)} -State Listen "
-            "-ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            timeout=4,
-            creationflags=0x08000000,
-        )
-    except Exception:
-        pass
-
-
-def _enforce_single_gui_instance(force_restart: bool = False) -> bool:
+def _enforce_single_gui_instance(force_restart: bool = False, *, port: int | None = None) -> bool:
     global _SINGLE_INSTANCE_MUTEX
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         return True
-    pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
-    my_pid = os.getpid()
-    already_exists = False
     if os.name == "nt":
-        kernel32 = ctypes.windll.kernel32
-        _SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\JARVIS_v4_SingleInstance")
-        already_exists = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+        from ctypes import wintypes
 
-    old_pid: int | None = None
-    if pid_file.exists():
-        try:
-            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        except Exception:
-            old_pid = None
-
-    if not force_restart:
-        active_old = old_pid is not None and old_pid != my_pid and _is_pid_running(old_pid)
-        if (os.name == "nt" and already_exists and (active_old or _is_port_listening(8765))) or _is_port_listening(8765):
-            if _bring_existing_jarvis_to_front():
-                msg = "NOVA ya se encuentra activo; trayendo ventana existente al frente sin reiniciar."
-                print(msg)
-                return False
-            if old_pid is not None and old_pid != my_pid:
-                try:
-                    subprocess.run(
-                        ["taskkill", "/PID", str(old_pid), "/F", "/T"],
-                        capture_output=True,
-                        timeout=4,
-                        creationflags=0x08000000 if os.name == "nt" else 0,
-                    )
-                except Exception:
-                    pass
-            _kill_port_owner(8765)
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _is_port_listening(8765):
-                time.sleep(0.15)
-
-    if force_restart and old_pid is not None and old_pid != my_pid:
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(old_pid), "/F", "/T"],
-                capture_output=True,
-                timeout=4,
-                creationflags=0x08000000 if os.name == "nt" else 0,
-            )
-        except Exception:
-            pass
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and _is_port_listening(8765):
-            time.sleep(0.15)
-
-    pid_file.write_text(str(my_pid), encoding="utf-8")
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, instance_mutex_name(REPO_ROOT))
+        already_exists = ctypes.get_last_error() == 183
+        if not handle:
+            raise OSError("No se pudo asegurar una instancia independiente de NOVA")
+        _SINGLE_INSTANCE_MUTEX = handle
+        if already_exists:
+            _release_instance_mutex()
+            print("Esta copia ya está activa. Ciérrala manualmente antes de reiniciarla.")
+            return False
+    # Never terminate a process based on its PID, caption or a port it owns.
+    if port is not None and _is_port_listening(port):
+        _release_instance_mutex()
+        print(f"El puerto {port} está ocupado. NOVA no cerrará ningún proceso; elige otro puerto.")
+        return False
+    if force_restart:
+        print("Reinicio seguro: no se cerrará ninguna otra instancia ni proceso.")
+    try:
+        instance_pid_path(REPO_ROOT).write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        _release_instance_mutex()
+        raise
     return True
 
 
@@ -223,7 +150,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--doctor", action="store_true", help="Ejecuta autodiagnóstico completo de hardware y servicios.")
     parser.add_argument("--cli", action="store_true", help="Inicia sesión interactiva por línea de comandos.")
     parser.add_argument("--prompt", type=str, default="", help="Ejecuta una misión única verificada por CLI y sale.")
-    parser.add_argument("--compact", action="store_true", help="Inicia GUI en modo Orbe 3D compacto con bandeja.")
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Inicia GUI en modo nube flotante ligera (Skydive) con acceso al Centro de Misión.",
+    )
     parser.add_argument("--offline", action="store_true", help="Fuerza modo estrictamente local sin llamadas externas.")
     parser.add_argument("--no-api", action="store_true", help="Omite el servidor FastAPI loopback en modo GUI.")
     parser.add_argument(
@@ -231,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Expone la API autenticada en la red Wi-Fi local (0.0.0.0) para conexión manual desde NOVA Android.",
     )
-    parser.add_argument("--restart", action="store_true", help="Reinicia cualquier instancia GUI previa de NOVA.")
+    parser.add_argument("--restart", action="store_true", help="Arranca esta copia si no está activa; no termina otros procesos.")
     parser.add_argument("--autostart", choices=["enable", "disable", "status"], help="Gestiona inicio reversible en Windows.")
     args = parser.parse_args(argv)
 
@@ -240,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
 
     gui_mode = not (args.doctor or args.prompt or args.cli)
     if gui_mode:
-        if not _enforce_single_gui_instance(force_restart=args.restart):
+        if not _enforce_single_gui_instance(force_restart=args.restart, port=None if args.no_api else resolve_api_port(REPO_ROOT)):
             return 0
         if not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
@@ -252,8 +183,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.lan_bridge:
         runtime.config.api_host = "0.0.0.0"
     try:
-        if gui_mode and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            runtime.start_live_voice()
         if args.doctor:
             print(json.dumps(runtime.run_doctor(), ensure_ascii=False, indent=2))
             return 0
@@ -334,7 +263,9 @@ def main(argv: list[str] | None = None) -> int:
         return launch_desktop_ui(runtime, compact=args.compact)
     finally:
         runtime.shutdown()
+        _release_instance_mutex()
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

@@ -309,6 +309,7 @@ class SupervisedSelfImprovementEngine:
                 prompt,
                 system="Eres un ingeniero Python senior. Produce un parche mínimo, válido en AST y sin duplicación.",
                 json_schema={"type": "object"},
+                task_tier="execute",
             )
             payload = res.get("json") if isinstance(res, dict) else None
             if isinstance(payload, dict):

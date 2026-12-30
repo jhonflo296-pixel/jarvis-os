@@ -59,7 +59,7 @@ def _make_stub_runtime(tmp_path: Path, *, screen_enabled: bool = True, window_ti
             publish=lambda *_a, **_kw: None,
         ),
         logger=SimpleNamespace(info=lambda *_a, **_kw: None, warning=lambda *_a, **_kw: None),
-        router=SimpleNamespace(offline_only=False),
+        router=SimpleNamespace(offline_only=False, allow_cloud_for_private=True),
         audit=SimpleNamespace(record=lambda *_a, **_kw: None),
     )
 
@@ -357,7 +357,7 @@ async def test_v97_live_dispatch_sanitizes_chrome_target_and_wires_find_and_rese
 
         async def _fake_dispatch(name: str, args: dict[str, Any]) -> dict[str, Any]:
             dispatched.append((name, dict(args)))
-            return {"ok": True, "status": "completed", "steps_completed": 1}
+            return {"ok": True, "visual_decision_verified": True, "status": "completed", "steps_completed": 1}
 
         monkeypatch.setattr(bridge, "_dispatch_delegated_tool", _fake_dispatch)
 

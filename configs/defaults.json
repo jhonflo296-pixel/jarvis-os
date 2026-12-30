@@ -15,6 +15,7 @@
   },
   "vision": {
     "screen_capture_enabled": true,
+    "screen_share_on_startup": true,
     "camera_enabled": false,
     "fps_limit": 1.0,
     "retain_frames_in_memory": 1

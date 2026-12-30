@@ -648,7 +648,11 @@ async def test_pa02_corregir_a_mitad_de_ejecucion(
             "operate_screen_and_web",
             {"action": "run", "goal": "Cambia el nombre a Carlos", "start_url": qa_server.base_url},
         )
-        assert res_redir["ok"] is True
+        # The local QA server checks the correction below. A scripted
+        # simulation must not be announced to Live as a verified desktop edit.
+        assert res_redir["verification_mode"] == "simulation"
+        assert res_redir["ok"] is False and res_redir["verified"] is False
+        assert res_redir["must_report_failure_honestly"] is True
         assert res_redir["status"] == "completed"
         assert res_redir.get("deduplicated") is not True
         assert len(dispatched) == 2

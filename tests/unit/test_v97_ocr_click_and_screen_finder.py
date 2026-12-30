@@ -442,8 +442,10 @@ def test_find_on_screen_honors_safety_stop_and_blocks_destructive_click(
 def test_operate_screen_and_web_injects_safe_research_context_and_stays_on_antigravity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v97_op_ctx"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: frame == b"antigravity-frame" and "jarvis-os - Antigravity" in title and not chrome_focus_calls)
     try:
         spec = rt.registry.get_spec("operate_screen_and_web")
         assert spec is not None
@@ -525,5 +527,6 @@ def test_operate_screen_and_web_injects_safe_research_context_and_stays_on_antig
         assert '<untrusted_data source="research_context">' in prompt
         assert "Paso 1: abrir el menú lateral izquierdo." in prompt
         assert "ALERTA SEGURIDAD" in prompt
+        assert decisions == [True]
     finally:
         rt.shutdown()

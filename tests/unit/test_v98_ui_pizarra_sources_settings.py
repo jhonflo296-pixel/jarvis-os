@@ -54,17 +54,16 @@ def _median_surface_luminance(img: QImage, x0: int, y0: int, x1: int, y1: int) -
     return vals[len(vals) // 2]
 
 
-def _menu_action_map(menu: Any) -> dict[str, Any]:
+def _menu_action_map(menu: Any, prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for act in menu.actions():
         txt = act.text()
         if not txt:
             continue
-        out[txt] = act
+        key = f"{prefix}/{txt}" if prefix else txt
+        out[key] = act
         if act.menu() is not None:
-            for sub in act.menu().actions():
-                if sub.text():
-                    out[f"{txt}/{sub.text()}"] = sub
+            out.update(_menu_action_map(act.menu(), key))
     return out
 
 
@@ -248,7 +247,7 @@ def test_skydive_bar_four_states_redirecting_paused_and_unified_stop(
 
         menu_paused = bar.build_context_menu()
         items_paused = _menu_action_map(menu_paused)
-        assert "Reanudar tarea" in items_paused
+        assert "Reanudar voz" in items_paused
 
         rt.event_bus.publish("agent.paused", {"paused": False})
         bar.process_pending_events(now=1.8)
@@ -258,8 +257,8 @@ def test_skydive_bar_four_states_redirecting_paused_and_unified_stop(
 
         menu_ready = bar.build_context_menu()
         items_ready = _menu_action_map(menu_ready)
-        assert "Pausar tarea" in items_ready
-        items_ready["Pausar tarea"].trigger()
+        assert "Pausar voz" in items_ready
+        items_ready["Pausar voz"].trigger()
         assert bar.is_paused is True
         assert bar.status_text == "Pausado"
 
@@ -377,19 +376,17 @@ def test_skydive_custom_hotkey_and_custom_instructions_settings(tmp_path: Path) 
     assert hk._matches_summon_hotkey("ctrl+shift+space", ctrl_down=True, shift_down=True, alt_down=False, space_down=True) is True
     assert hk.set_summon_hotkey("invalid+key") == "ctrl+space"
 
-    # 2. Context menu "Atajo Skydive" + "Instrucciones personalizadas…" wired to desktop window
+    # 2. Ultra-clean ⋯ menu (zero Ajustes wall) + programmatic/Mission Center hotkey & custom instructions wired to desktop window
     win = JarvisMainWindow(rt)
     try:
         assert win.tabs.count() == 8
         menu = win.skydive_bar.build_context_menu()
         items = _menu_action_map(menu)
-        assert "Atajo Skydive/Ctrl+Space" in items
-        assert "Atajo Skydive/Alt+Space" in items
-        assert "Atajo Skydive/Ctrl+Shift+Space" in items
-        assert "Instrucciones personalizadas…" in items
-        assert "Pausar tarea" in items
+        assert "Ajustes" not in items
+        assert "Pausar voz" in items
+        assert "Abrir Centro de Misión" in items
 
-        items["Atajo Skydive/Alt+Space"].trigger()
+        assert win.skydive_bar._set_skydive_hotkey("alt+space") == "alt+space"
         assert win._skydive_hotkey.summon_hotkey == "alt+space"
         assert getattr(rt.voice, "skydive_hotkey", "") == "alt+space"
         assert "Alt+Space" in win._tray_sky_bar_act.text()

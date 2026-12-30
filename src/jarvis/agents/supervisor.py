@@ -193,14 +193,24 @@ DEFAULT_SPECIALISTS: dict[str, SpecialistSpec] = {
     ),
     "critic": SpecialistSpec(
         role="critic",
-        description="Auditoría crítica de alucinaciones, contradicciones y sesgos experimentales.",
-        allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "evaluate_cognitive_maturity", "diagnose_system_errors"}),
+        description="Auditoría crítica de alucinaciones, contradicciones, revisión cruzada y sesgos experimentales.",
+        allowed_tools=frozenset({
+            "neuro_symbolic_reason_and_verify",
+            "evaluate_cognitive_maturity",
+            "evaluate_calibrated_decision",
+            "diagnose_system_errors",
+        }),
         max_risk=RiskLevel.R0,
     ),
     "verification": SpecialistSpec(
         role="verification",
-        description="Comprobación post-acción basada en evidencia y pruebas automatizadas.",
-        allowed_tools=frozenset({"neuro_symbolic_reason_and_verify", "run_code_checks", "get_instant_active_tab"}),
+        description="Comprobación post-acción basada en evidencia, decisiones calibradas y pruebas automatizadas.",
+        allowed_tools=frozenset({
+            "neuro_symbolic_reason_and_verify",
+            "evaluate_calibrated_decision",
+            "run_code_checks",
+            "get_instant_active_tab",
+        }),
         max_risk=RiskLevel.R0,
     ),
     "debugging": SpecialistSpec(

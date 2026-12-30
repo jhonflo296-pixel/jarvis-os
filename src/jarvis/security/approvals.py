@@ -95,7 +95,7 @@ class ApprovalManager:
     def consume_grant(self, approval_id: str) -> bool:
         with self._lock:
             grant = self._grants.get(approval_id)
-            if not grant or grant.used:
+            if not grant or grant.used or datetime.now(timezone.utc) > grant.expires_at:
                 return False
             grant.used = True
             return True

@@ -71,8 +71,8 @@ def _sample_pixel_counts(pm: QPixmap) -> tuple[int, int, int]:
     opaque = 0
     cyan = 0
     red = 0
-    for y in range(0, img.height(), 4):
-        for x in range(0, img.width(), 4):
+    for y in range(0, img.height(), 2):
+        for x in range(0, img.width(), 2):
             c = img.pixelColor(x, y)
             if c.alpha() > 140:
                 opaque += 1
@@ -201,7 +201,7 @@ def test_vision_prompts_include_uia_and_readonly_account_authorization(monkeypat
         text_part = json["input"][0]["content"][1]["text"]
         prompts_seen.append(text_part)
         if "REGLAS DE GUÍA SKYDIVE" in text_part:
-            payload = '{"summary_es": "Aquí está Messenger.", "annotations": [{"kind": "circle", "x_norm": 845, "y_norm": 36, "label": "Botón Messenger", "note": ""}]}'
+            payload = '{"found": true, "confidence":0.99, "summary_es": "Aquí está Messenger.", "annotations": [{"kind": "circle", "confidence":0.99, "w_norm":30, "h_norm":32, "x_norm": 845, "y_norm": 36, "label": "Botón Messenger", "note": ""}]}'
         else:
             payload = '{"status": "completed", "blocker_type": "none", "action": "done", "thought": "No tienes suscripciones activas en Facebook."}'
         return SimpleNamespace(
@@ -321,7 +321,7 @@ def test_guard_allows_readonly_subscriptions_but_blocks_secrets_and_captcha() ->
     assert _enforce_credential_and_captcha_guard(captcha_step)["blocker_type"] == "captcha_required"
 
 
-def test_guide_auto_focuses_browser_from_nova_and_applies_color(
+def test_guide_never_auto_focuses_browser_from_nova_and_applies_color(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -356,7 +356,7 @@ def test_guide_auto_focuses_browser_from_nova_and_applies_color(
             mode=OperatingMode.COPILOT,
         )
         assert res.ok and res.verified
-        assert focused_calls == [""]
+        assert focused_calls == []
         assert res.output["annotations"][0]["color"] == "#f43f5e"
         assert guidance_events[-1]["annotations"][0]["color"] == "#f43f5e"
     finally:

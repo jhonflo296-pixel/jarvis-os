@@ -114,7 +114,7 @@ async def test_bilingual_es_en_inflight_dedup_via_matching_start_url(
             dispatched.append({"name": name, "args": dict(args)})
             started.set()
             await release.wait()
-            return {"ok": True, "status": "completed", "steps_completed": 1, "summary_es": "YouTube abierto."}
+            return {"ok": True, "visual_decision_verified": True, "status": "completed", "steps_completed": 1, "summary_es": "YouTube abierto."}
 
         monkeypatch.setattr(bridge, "_dispatch_delegated_tool", _fake_dispatch)
 
@@ -180,6 +180,7 @@ async def test_post_completion_rapid_refire_dedup_cooldown_and_new_goal_allowed(
             return {
                 "ok": True,
                 "status": "completed",
+                "visual_decision_verified": True,
                 "steps_completed": 2,
                 "summary_es": "Reproduciendo música variada en YouTube.",
             }
@@ -379,7 +380,7 @@ async def test_suppress_screen_until_bumped_after_successful_visual_run(
         monkeypatch.setattr(live_mod.time, "monotonic", lambda: clock["now"])
 
         results = [
-            {"ok": True, "status": "completed", "steps_completed": 1},
+            {"ok": True, "visual_decision_verified": True, "status": "completed", "steps_completed": 1},
             {"ok": False, "status": "failed", "error": "boom"},
         ]
         idx = {"i": 0}

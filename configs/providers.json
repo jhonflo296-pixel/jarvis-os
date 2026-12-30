@@ -15,7 +15,10 @@
       "kind": "cloud",
       "api_base": "https://generativelanguage.googleapis.com",
       "fast_model": "gemini-3.1-flash-lite",
-      "live_model": "gemini-3.8-live",
+      "execute_model": "gemini-helium",
+      "plan_model": "gemini-4-neon",
+      "decision_model": "gemini-decision-2",
+      "live_model": "gemini-live-1",
       "voice_name": "Kore",
       "thinking_level": "low",
       "env_key": "GEMINI_API_KEY",
@@ -51,6 +54,39 @@
       "kind": "local",
       "fast_model": "deterministic-planner-v2",
       "timeout_s": 2.0
+    }
+  },
+  "tier_routing": {
+    "fast": {
+      "thinking_level": "low",
+      "models": {
+        "gemini": "gemini-3.1-flash-lite"
+      }
+    },
+    "execute": {
+      "thinking_level": "medium",
+      "models": {
+        "gemini": "gemini-helium"
+      }
+    },
+    "plan": {
+      "thinking_level": "high",
+      "models": {
+        "gemini": "gemini-4-neon"
+      }
+    },
+    "critic": {
+      "thinking_level": "high",
+      "priority": [
+        "openai_compatible",
+        "opencode",
+        "anthropic",
+        "gemini",
+        "local_offline"
+      ],
+      "models": {
+        "gemini": "gemini-4-carbon"
+      }
     }
   },
   "circuit_breaker": {

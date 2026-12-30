@@ -552,6 +552,7 @@ def test_decide_next_visual_step_injects_real_wasapi_audio_state(
 def test_detect_physical_keyboard_takeover_and_yield_in_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     # skip=True always returns False
     assert _detect_physical_keyboard_takeover(skip=True, key_state_fn=lambda _vk: 0x8000) is False
@@ -576,6 +577,7 @@ def test_detect_physical_keyboard_takeover_and_yield_in_loop(
 
     # Loop yields immediately when user physically types after a non-keyboard step
     rt = build_runtime(_isolated_repo(tmp_path, "v94_kb_yield"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: typed == ["hola"] and "Editor" in title)
     try:
         monkeypatch.setattr(
             rt.capture,
@@ -595,7 +597,8 @@ def test_detect_physical_keyboard_takeover_and_yield_in_loop(
         monkeypatch.setattr(vis_mod, "_focus_any_browser_or_previous_window", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_get_physical_cursor_pos", lambda: (960, 540))
         monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: (int(x), int(y)))
-        monkeypatch.setattr(vis_mod, "send_unicode_text", lambda txt: len(txt))
+        typed = []
+        monkeypatch.setattr(vis_mod, "send_unicode_text", lambda txt: typed.append(txt) or len(txt))
         monkeypatch.setattr(vis_mod.time, "sleep", lambda _s: None)
         monkeypatch.setattr(vis_mod, "_detect_physical_keyboard_takeover", lambda **_kw: True)
 
@@ -615,16 +618,17 @@ def test_detect_physical_keyboard_takeover_and_yield_in_loop(
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_kb.ok is True
+        assert not res_kb.ok and not res_kb.verified
         assert res_kb.output["status"] == "yielded_to_user"
         assert "teclado" in res_kb.output["summary_es"].lower()
 
         # When the executed step itself is type_text, it must NOT self-yield on keyboard!
+        assert typed == [] and not decisions
         kb_checks = {"n": 0}
 
         def _kb_fn(**_kw: Any) -> bool:
             kb_checks["n"] += 1
-            return True
+            return False
 
         monkeypatch.setattr(vis_mod, "_detect_physical_keyboard_takeover", _kb_fn)
         res_type, _, _ = rt.executor.execute_step(
@@ -645,6 +649,7 @@ def test_detect_physical_keyboard_takeover_and_yield_in_loop(
         )
         assert res_type.ok is True
         assert res_type.output["status"] == "completed"
-        assert kb_checks["n"] == 0
+        assert kb_checks["n"] > 0 and typed == ["hola"]
+        assert decisions == [True]
     finally:
         rt.shutdown()

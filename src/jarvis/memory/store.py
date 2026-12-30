@@ -43,6 +43,10 @@ class SQLiteMemoryStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self.schema_version = run_migrations(self._conn)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_missions_status_updated ON missions(status, updated_at DESC);"
+        )
+        self._conn.commit()
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -349,6 +353,27 @@ class SQLiteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT state_json FROM missions ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        out: list[TaskState] = []
+        for r in rows:
+            try:
+                out.append(TaskState.model_validate_json(r["state_json"]))
+            except Exception:
+                pass
+        return out
+
+    def load_unfinished_tasks(self, limit: int = 10) -> list[TaskState]:
+        """Indexed/filtered read for unfinished missions without deserializing completed rows."""
+        safe_limit = max(1, min(200, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT state_json FROM missions
+                WHERE status IN ('interrupted', 'awaiting_approval')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
             ).fetchall()
         out: list[TaskState] = []
         for r in rows:

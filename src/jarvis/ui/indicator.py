@@ -52,7 +52,7 @@ class DesktopIndicatorWidget(QWidget):
             raw_w = 320
         width = max(120, min(1200, raw_w))
 
-        self.setWindowTitle("NOVA — Indicador de Escritorio")
+        self.setWindowTitle("Nova Agent — Indicador de escritorio")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool

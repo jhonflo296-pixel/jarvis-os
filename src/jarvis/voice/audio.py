@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import base64
 import importlib.util
 import json
 import os
+import queue
+import re
 import subprocess
+import sys
+import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -22,6 +29,7 @@ from jarvis.voice.speech_engine import (
     VoiceLatencyTelemetry,
     VoiceOutputCoordinator,
 )
+from jarvis.voice.stt_worker import _recommended_cpu_threads, resolve_best_cached_whisper_model
 from jarvis.voice.vad import AdaptiveVoiceGate
 
 try:
@@ -130,35 +138,142 @@ def probe_audio_devices() -> dict[str, Any]:
 
 
 class FasterWhisperRecognizer:
-    """Local STT adapter using installed `faster_whisper` (int8 CPU) with graceful degradation."""
+    """Cached offline recognizer in an isolated, bounded helper process.
+
+    The native inference library can deadlock in a Qt GUI process. Audio is
+    passed directly over a private local pipe; never written to disk or uploaded.
+    """
 
     name = "faster_whisper_local"
 
-    def __init__(self, model_size: str = "tiny", metrics: MetricsRegistry | None = None) -> None:
-        self.model_size = model_size
+    def __init__(self, model_size: str | None = None, metrics: MetricsRegistry | None = None) -> None:
+        self.model_size = resolve_best_cached_whisper_model(preferred=model_size)
         self._metrics = metrics
-        self._model: Any = None
+        self._model_lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._messages: queue.Queue = queue.Queue()
+        self._sequence = 0
+        atexit.register(self.close)
 
     def is_available(self) -> bool:
         return importlib.util.find_spec("faster_whisper") is not None
 
-    def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000, language: str = "es") -> str:
-        if not self.is_available() or not pcm_bytes or int(sample_rate or 0) <= 0:
+    @staticmethod
+    def _reader(proc, messages):
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                try:
+                    obj=json.loads(line)
+                    if isinstance(obj,dict):
+                        messages.put_nowait(obj)
+                except (ValueError,queue.Full):
+                    continue
+        finally:
+            try:
+                messages.put_nowait({"eof":True})
+            except queue.Full:
+                pass
+
+    def _close_locked(self):
+        proc,self._proc=self._proc,None
+        if proc is None:
+            return
+        # Terminate a stalled private helper before closing the pipe: its writer
+        # might be blocked because the child is no longer consuming input.
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=0.6)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=0.6)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None and proc.poll() is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        if self._model_lock.acquire(timeout=3.0):
+            try:
+                self._close_locked()
+            finally:
+                self._model_lock.release()
+
+    def _start_locked(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self._close_locked()
+        env=os.environ.copy()
+        env.update(
+            HF_HUB_OFFLINE="1",
+            TRANSFORMERS_OFFLINE="1",
+            OMP_NUM_THREADS=str(_recommended_cpu_threads()),
+            PYTHONIOENCODING="utf-8",
+        )
+        try:
+            self._proc=subprocess.Popen(
+                [sys.executable,"-u","-B",str(Path(__file__).with_name("stt_worker.py")),str(self.model_size)],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                encoding="utf-8",errors="replace",bufsize=1,env=env,
+                creationflags=0x08000000 if os.name=="nt" else 0,
+            )
+            self._messages=queue.Queue(maxsize=8)
+            threading.Thread(target=self._reader,args=(self._proc,self._messages),daemon=True).start()
+            if self._messages.get(timeout=10.0).get("ready") is True:
+                return True
+        except (OSError,queue.Empty):
+            pass
+        self._close_locked()
+        return False
+
+    def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int=16000, language: str="es") -> str:
+        if not isinstance(sample_rate, int) or not 8000 <= sample_rate <= 48000:
             return ""
-        usable = (len(pcm_bytes) // 2) * 2
-        if usable <= 0:
+        if not isinstance(pcm_bytes, bytes) or not pcm_bytes or not self.is_available():
+            return ""
+        usable=(len(pcm_bytes)//2)*2
+        if usable<=0 or usable>sample_rate*2*60 or language not in {"es","en","pt","auto"}:
+            return ""
+        if not self._model_lock.acquire(timeout=2.0):
             return ""
         try:
-            import numpy as np
-            from faster_whisper import WhisperModel
+            if not self._start_locked():
+                return ""
+            proc=self._proc
+            assert proc is not None and proc.stdin is not None
+            self._sequence+=1
+            req={"id":self._sequence,"sample_rate":int(sample_rate),"language":language,
+                 "pcm":base64.b64encode(pcm_bytes[:usable]).decode("ascii")}
+            messages = self._messages
 
-            if self._model is None:
-                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
-            arr = np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-            segments, _info = self._model.transcribe(arr, language=language, vad_filter=False)
-            return " ".join(str(s.text or "").strip() for s in segments).strip()
-        except Exception:
+            def send_request():
+                try:
+                    proc.stdin.write(json.dumps(req)+"\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    try:
+                        messages.put_nowait({"error": "local_pipe_failed"})
+                    except queue.Full:
+                        pass
+
+            threading.Thread(target=send_request, daemon=True).start()
+            seconds=usable/(2*sample_rate)
+            reply=messages.get(timeout=max(12.0,min(45.0,seconds*2.0+5.0)))
+            if reply.get("id")!=self._sequence or reply.get("error") or not isinstance(reply.get("text"),str):
+                self._close_locked()
+                return ""
+            return reply["text"].strip()
+        except (OSError,queue.Empty,ValueError):
+            self._close_locked()
             return ""
+        finally:
+            self._model_lock.release()
 
 
 class EdgeTTSSynthesizer:
@@ -229,6 +344,272 @@ class EdgeTTSSynthesizer:
                 yield bytes(item["data"])
 
 
+_URGENT_CONTROL_RE = re.compile(
+    r"^\s*(?:(?:oye|hey|hola|nova|jarvis|por\s+favor|ok|bueno|ya)[,\s]+)*"
+    r"(?:detente|para(?:\s+ya)?|ya\s+basta|basta|stop|"
+    r"cancela(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
+    r"aborta(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
+    r"frena|alto|"
+    r"pausa(?:r)?(?:\s+(?:la\s+tarea|esto|un\s+momento|por\s+favor|nova|jarvis))?|"
+    r"espera(?:\s+(?:un\s+momento|un\s+segundo|un\s+poco|por\s+favor))?|"
+    r"un\s+momento|aguanta(?:\s+(?:un\s+momento|un\s+segundo|un\s+poco|ah[ií]|por\s+favor))?|"
+    r"contin[uú]a(?:\s+(?:con\s+la\s+tarea|la\s+tarea|con\s+eso|la\s+operaci[oó]n))?|"
+    r"reanuda(?:r)?(?:\s+(?:la\s+tarea|la\s+operaci[oó]n|eso|la\s+escucha))?|"
+    r"retoma(?:r)?(?:\s+(?:la\s+tarea|la\s+operaci[oó]n|eso|la\s+escucha))?|"
+    r"vuelve\s+a\s+escuchar|"
+    r"sigue\s+adelante|sigue(?:\s+(?:con\s+la\s+tarea|con\s+eso|por\s+favor))?|"
+    r"puedes\s+(?:seguir|continuar|reanudar)|"
+    r"calla(?:\s+ya)?|c[aá]llate|silencio|shh+|deja\s+de\s+hablar|basta\s+de\s+hablar)"
+    r"(?:[,\s]+(?:ahora|ya|todo|eso|por\s+favor|un\s+momento|nova|jarvis|skydive))?[.!?,;\s]*$",
+    flags=re.IGNORECASE,
+)
+
+
+class SpeechPauseTurnGate:
+    """Buffers incomplete mid-sentence clauses across brief natural speech pauses and merges them cleanly.
+
+    Urgent short control commands (`detente`, `para`, `pausa`, `reanuda`, `calla`, etc.) always
+    bypass buffering and dispatch immediately.
+    """
+
+    _DANGLING_TAIL_WORDS: frozenset[str] = frozenset(
+        {
+            # Spanish articles, determiners, prepositions, conjunctions, hesitations
+            "el", "la", "los", "las", "un", "una", "unos", "unas",
+            "mi", "mis", "tu", "tus", "su", "sus", "este", "esta", "estos", "estas",
+            "ese", "esa", "esos", "esas", "aquel", "aquella",
+            "en", "de", "del", "al", "a", "con", "por", "para", "sobre", "hacia",
+            "desde", "hasta", "sin", "entre", "contra", "hacia",
+            "que", "como", "cuando", "donde", "dónde", "quien", "quién", "cual", "cuál",
+            "si", "porque", "pero", "sino", "aunque", "mientras", "entonces",
+            "ademas", "además", "pues", "y", "e", "o", "u", "ni",
+            "eh", "emm", "em", "mmm", "digamos", "bueno",
+            # Transitive verb openings expecting an object or subordinate clause
+            "abre", "abrir", "ábreme", "abreme", "busca", "buscar", "búscame", "buscame",
+            "quiero", "necesito", "voy", "puedes", "podrias", "podrías",
+            "dime", "muestrame", "muéstrame", "escribe", "escribir", "pon", "poner",
+            "manda", "envia", "envía", "cambia", "crea", "haz", "dile",
+            # English equivalents
+            "the", "a", "an", "in", "on", "to", "for", "with", "of", "and", "but", "because", "so", "that", "um", "uh",
+        }
+    )
+    _DANGLING_MULTIWORD_TAILS: tuple[str, ...] = (
+        "o sea",
+        "quiero decir",
+        "es decir",
+        "a ver",
+        "por ejemplo",
+        "quiero que",
+        "necesito que",
+        "dime que",
+        "voy a",
+        "vas a",
+        "vamos a",
+        "busca en",
+        "abre la",
+        "abre el",
+        "pon la",
+        "pon el",
+        "escribe en",
+        "entra a",
+        "entra en",
+        "ve a",
+    )
+
+    def __init__(
+        self,
+        *,
+        turn_detector: SemanticTurnDetector | None = None,
+        incomplete_hold_ms: float = 1400.0,
+        merge_window_s: float = 2.8,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._turn_detector = turn_detector
+        self.incomplete_hold_ms = max(400.0, float(incomplete_hold_ms))
+        self.merge_window_s = max(0.8, float(merge_window_s))
+        self._pending_parts: list[str] = []
+        self._last_fragment_ts: float = 0.0
+
+    @property
+    def pending_text(self) -> str:
+        with self._lock:
+            return self._join_parts(self._pending_parts)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._pending_parts.clear()
+            self._last_fragment_ts = 0.0
+
+    @staticmethod
+    def _clean_join_piece(piece: str, *, strip_trailing_pause_punct: bool = False) -> str:
+        txt = re.sub(r"\s+", " ", str(piece or "").strip())
+        if strip_trailing_pause_punct:
+            txt = re.sub(r"(?:\.{2,}|…|,|:)+\s*$", "", txt).strip()
+        return txt
+
+    @classmethod
+    def _join_parts(cls, parts: list[str]) -> str:
+        if not parts:
+            return ""
+        cleaned: list[str] = []
+        for idx, raw in enumerate(parts):
+            piece = cls._clean_join_piece(raw, strip_trailing_pause_punct=(idx < len(parts) - 1))
+            if piece:
+                cleaned.append(piece)
+        return " ".join(cleaned).strip()
+
+    @staticmethod
+    def is_urgent_control(text: str) -> bool:
+        clean = str(text or "").strip()
+        return bool(clean and _URGENT_CONTROL_RE.match(clean))
+
+    @classmethod
+    def is_incomplete_clause(cls, text: str) -> tuple[bool, str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return True, "empty"
+        if cls.is_urgent_control(clean):
+            return False, "urgent_control"
+        if clean.endswith("...") or clean.endswith("…") or clean.endswith(",") or clean.endswith(":"):
+            return True, "trailing_pause_punctuation"
+        if (
+            clean.count("(") > clean.count(")")
+            or clean.count("[") > clean.count("]")
+            or clean.count('"') % 2 == 1
+            or clean.count("¿") > clean.count("?")
+        ):
+            return True, "unclosed_delimiter"
+        lower = clean.lower()
+        for tail in cls._DANGLING_MULTIWORD_TAILS:
+            if tail == "a ver" and (lower == "vamos a ver" or lower.endswith(" vamos a ver")):
+                continue
+            if lower == tail or lower.endswith(" " + tail):
+                return True, f"dangling_phrase:{tail}"
+        words = re.findall(r"[0-9a-záéíóúüñ]+", lower)
+        if not words:
+            return True, "no_words"
+        if words[-1] == "bueno" and len(words) >= 2 and words[-2] in {
+            "esta", "está", "estuvo", "muy", "tan", "que", "qué", "es", "era", "super", "súper", "re", "bien",
+        }:
+            return False, "complete"
+        if words[-1] in cls._DANGLING_TAIL_WORDS:
+            return True, f"dangling_tail:{words[-1]}"
+        return False, "complete"
+
+    def flush_if_expired(self, *, now: float | None = None) -> str:
+        ts = float(now) if now is not None else time.monotonic()
+        with self._lock:
+            if not self._pending_parts:
+                return ""
+            if (ts - self._last_fragment_ts) >= (self.incomplete_hold_ms / 1000.0):
+                out = self._join_parts(self._pending_parts)
+                self._pending_parts.clear()
+                self._last_fragment_ts = 0.0
+                return out
+            return ""
+
+    def evaluate_fragment(
+        self,
+        text: str,
+        *,
+        silence_ms: float = 0.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluates a spoken fragment/turn against mid-sentence pause rules.
+
+        Returns a dict with:
+        - `decision`: `"immediate_control" | "buffering" | "complete"`
+        - `ready`: bool (`True` when safe to dispatch now)
+        - `text`: merged/final text when `ready=True`, else `""`
+        - `buffered_text`: currently buffered incomplete clause when `ready=False`
+        - `merged`: bool (`True` if merged with a previously buffered fragment)
+        """
+        clean = str(text or "").strip()
+        ts = float(now) if now is not None else time.monotonic()
+        sil = max(0.0, float(silence_ms or 0.0))
+
+        if not clean:
+            return {
+                "decision": "buffering",
+                "ready": False,
+                "text": "",
+                "buffered_text": self.pending_text,
+                "merged": False,
+                "reason": "empty",
+            }
+
+        # Explicit short control commands ALWAYS execute immediately (never held/merged).
+        if self.is_urgent_control(clean):
+            with self._lock:
+                self._pending_parts.clear()
+                self._last_fragment_ts = 0.0
+            return {
+                "decision": "immediate_control",
+                "ready": True,
+                "text": clean,
+                "buffered_text": "",
+                "merged": False,
+                "reason": "urgent_control",
+            }
+
+        with self._lock:
+            merged = False
+            if self._pending_parts and (ts - self._last_fragment_ts) <= self.merge_window_s:
+                self._pending_parts.append(clean)
+                candidate = self._join_parts(self._pending_parts)
+                merged = True
+            else:
+                self._pending_parts = [clean]
+                candidate = clean
+            self._last_fragment_ts = ts
+
+            incomplete, reason = self.is_incomplete_clause(candidate)
+            if not incomplete and self._turn_detector is not None:
+                sem = self._turn_detector.evaluate(candidate, sil)
+                if sem.get("decision") == "wait_thinking":
+                    cand_low = candidate.lower().strip()
+                    cand_words = re.findall(r"[0-9a-záéíóúüñ]+", cand_low)
+                    is_complete_spanish_phrase = (
+                        cand_low == "vamos a ver"
+                        or cand_low.endswith(" vamos a ver")
+                        or (
+                            len(cand_words) >= 2
+                            and cand_words[-1] == "bueno"
+                            and cand_words[-2] in {
+                                "esta", "está", "estuvo", "muy", "tan", "que", "qué",
+                                "es", "era", "super", "súper", "re", "bien",
+                            }
+                        )
+                    )
+                    if not is_complete_spanish_phrase:
+                        incomplete = True
+                        reason = str(sem.get("reason") or "wait_thinking")
+
+            if incomplete and sil < self.incomplete_hold_ms:
+                return {
+                    "decision": "buffering",
+                    "ready": False,
+                    "text": "",
+                    "buffered_text": candidate,
+                    "merged": merged,
+                    "reason": reason,
+                    "recommended_wait_ms": max(150.0, self.incomplete_hold_ms - sil),
+                }
+
+            fragments_count = len(self._pending_parts)
+            self._pending_parts.clear()
+            self._last_fragment_ts = 0.0
+            return {
+                "decision": "complete",
+                "ready": True,
+                "text": candidate,
+                "buffered_text": "",
+                "merged": merged,
+                "fragments_merged": fragments_count,
+                "reason": "timeout_flush" if incomplete else "complete_clause",
+            }
+
+
 class VoiceSubsystem:
     """Coordinates audio device state, configurable listen modes (`continuous`, `wakeword`, `push_to_talk`), mute, and fallback."""
 
@@ -255,6 +636,7 @@ class VoiceSubsystem:
         skydive_bar_theme: str = "light",
         skydive_hotkey: str = "ctrl+space",
         skydive_custom_instructions: str = "",
+        passive_listening: bool = True,
     ) -> None:
         self.language = language
         self.save_raw_audio = save_raw_audio  # False by default
@@ -269,6 +651,7 @@ class VoiceSubsystem:
         self.skydive_bar_theme: str = self._normalize_skydive_bar_theme(skydive_bar_theme)
         self.skydive_hotkey: str = self._normalize_skydive_hotkey(skydive_hotkey)
         self.skydive_custom_instructions: str = self._normalize_skydive_custom_instructions(skydive_custom_instructions)
+        self.passive_listening: bool = bool(passive_listening)
         self.mood = self._normalize_mood(mood)
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self.pronunciation = PronunciationDictionary(prefs_path=pronunciation_path)
@@ -320,11 +703,17 @@ class VoiceSubsystem:
                         self.skydive_custom_instructions = self._normalize_skydive_custom_instructions(
                             saved["skydive_custom_instructions"]
                         )
+                    if isinstance(saved.get("passive_listening"), bool):
+                        self.passive_listening = bool(saved["passive_listening"])
             except Exception:
                 pass
         self.voice_name = initial_voice
         self.fallback_voice_name = initial_fallback
+        self.mic_revision = 0
+        self.voice_control_state: str = "listening"  # listening | paused | stopped
+        self.last_control_transition: str = ""
         self.turn_detector = SemanticTurnDetector(sensitivity=loaded_sens)
+        self.speech_turn_gate = SpeechPauseTurnGate(turn_detector=self.turn_detector)
         self.spoken_context = SpokenContextTracker()
         self.deduplicator = ConversationDeduplicator()
         self.latency_telemetry = VoiceLatencyTelemetry()
@@ -376,6 +765,7 @@ class VoiceSubsystem:
                         "skydive_bar_theme": self.skydive_bar_theme,
                         "skydive_hotkey": self.skydive_hotkey,
                         "skydive_custom_instructions": self.skydive_custom_instructions,
+                        "passive_listening": self.passive_listening,
                     },
                 )
             except Exception:
@@ -497,6 +887,8 @@ class VoiceSubsystem:
         event_bus: Any = None,
     ) -> str:
         chosen = self._normalize_skydive_action_mode(mode)
+        if self.skydive_action_mode != chosen and hasattr(self, "desktop_turns"):
+            self.desktop_turns.invalidate()
         self.skydive_action_mode = chosen
         self._save_voice_prefs()
         if event_bus is not None and hasattr(event_bus, "publish"):
@@ -649,29 +1041,83 @@ class VoiceSubsystem:
             self.cognitive_state.update(speaking=False)
         self._save_voice_prefs()
         if event_bus is not None and hasattr(event_bus, "publish"):
+            src = str(source or "manual").strip()
+            src_low = src.lower()
+            is_explicit_summon = src_low in ("ui_summon", "hotkey", "tray", "ui_explicit")
+            if target and self.voice_control_state in ("paused", "stopped") and not is_explicit_summon:
+                # Never pop the floating bar back open or claim "Escuchando" while paused/stopped.
+                return self.skydive_silent_mode
             event_bus.publish(
                 "agent.skydive_mode",
-                {"enabled": target, "source": str(source or "manual")},
+                {
+                    "enabled": target,
+                    "source": src,
+                    "user_initiated": is_explicit_summon,
+                },
             )
             if target:
+                status_lbl = (
+                    "Detenido"
+                    if self.voice_control_state == "stopped"
+                    else ("Pausado" if self.voice_control_state == "paused" else "Escuchando")
+                )
                 event_bus.publish(
                     "agent.skydive_bar",
                     {
                         "action": "show",
-                        "status": "Escuchando",
+                        "status": status_lbl,
                         "text": "",
+                        "user_initiated": is_explicit_summon,
                     },
                 )
             else:
                 event_bus.publish("agent.skydive_bar", {"action": "hide"})
         return self.skydive_silent_mode
 
+    def set_passive_listening(
+        self,
+        enabled: bool,
+        *,
+        event_bus: Any | None = None,
+        source: str = "voice",
+    ) -> bool:
+        """Toggles Skydive-style passive listening mode (quiet on ambient/acknowledgment speech, responsive to commands/questions)."""
+        target = bool(enabled)
+        self.passive_listening = target
+        self._save_voice_prefs()
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            src = str(source or "voice").strip() or "voice"
+            event_bus.publish(
+                "agent.passive_listening",
+                {
+                    "enabled": target,
+                    "source": src,
+                },
+            )
+        return self.passive_listening
+
+    def is_mic_forwarding_allowed(self) -> bool:
+        """True ONLY when microphone audio may be forwarded to Gemini Live (never while paused/stopped/muted)."""
+        if self.voice_control_state in ("paused", "stopped"):
+            return False
+        if bool(getattr(self.gate, "mic_muted", False)) or bool(getattr(self.gate, "muted", False)):
+            return False
+        if bool(getattr(self.cognitive_state, "paused", False)):
+            return False
+        if self.listen_mode == "push_to_talk" and not self.push_to_talk_active:
+            return False
+        return True
+
     def set_muted(self, muted: bool) -> None:
-        self.gate.muted = bool(muted)
+        self.set_mic_muted(muted)
 
     def set_mic_muted(self, muted: bool) -> bool:
         """Independently mutes/unmutes microphone capture without altering speaker playback."""
+        if bool(muted) != self.gate.mic_muted:
+            self.mic_revision += 1
         self.gate.mic_muted = bool(muted)
+        if muted and hasattr(self.gate, "drain_preroll"):
+            self.gate.drain_preroll()
         return self.gate.mic_muted
 
     def set_speaker_muted(self, muted: bool) -> bool:
@@ -684,6 +1130,46 @@ class VoiceSubsystem:
             self.gate.output_level = 0.0
             self.cognitive_state.update(speaking=False)
         return self.gate.speaker_muted
+
+    def set_voice_control_state(self, state: str, *, transition: str | None = None) -> str:
+        """Synchronizes strict voice control state (`listening` | `paused` | `stopped`) with cognitive_state."""
+        norm = str(state or "").strip().lower()
+        if norm not in ("listening", "paused", "stopped"):
+            return self.voice_control_state
+        previous = self.voice_control_state
+        self.voice_control_state = norm
+        if hasattr(self, "set_perception_hold"):
+            self.set_perception_hold(norm != "listening")
+        if hasattr(self, "desktop_turns"):
+            if norm == "stopped":
+                self.desktop_turns.stop()
+            elif norm == "paused":
+                self.desktop_turns.invalidate()
+            elif previous in ("stopped", "paused"):
+                self.desktop_turns.resume()
+        if transition is not None:
+            self.last_control_transition = str(transition)
+        if norm == "paused":
+            self.gate.is_speaking = False
+            self.gate.last_tts_ts = 0.0
+            self.gate.output_level = 0.0
+            self.gate.level = 0.0
+            if hasattr(self.gate, "drain_preroll"):
+                self.gate.drain_preroll()
+            self.speech_turn_gate.reset()
+            self.cognitive_state.update(paused=True, listening=False, speaking=False)
+        elif norm == "stopped":
+            self.gate.is_speaking = False
+            self.gate.last_tts_ts = 0.0
+            self.gate.output_level = 0.0
+            self.gate.level = 0.0
+            if hasattr(self.gate, "drain_preroll"):
+                self.gate.drain_preroll()
+            self.speech_turn_gate.reset()
+            self.cognitive_state.update(paused=False, listening=False, speaking=False, interrupted=True)
+        else:
+            self.cognitive_state.update(paused=False, listening=True)
+        return self.voice_control_state
 
     def set_listen_mode(self, mode: str) -> str:
         norm = str(mode or "").strip().lower()
@@ -710,6 +1196,8 @@ class VoiceSubsystem:
         return {
             "audio_hardware_available": self.devices.get("available", False),
             "listen_mode": self.listen_mode,
+            "voice_control_state": self.voice_control_state,
+            "last_control_transition": self.last_control_transition,
             "call_audio_mode": self.call_audio_mode,
             "voice_name": self.voice_name,
             "voice_gender": self.voice_gender,
@@ -743,6 +1231,7 @@ class VoiceSubsystem:
             "skydive_bar_theme": self.skydive_bar_theme,
             "skydive_hotkey": self.skydive_hotkey,
             "skydive_custom_instructions": self.skydive_custom_instructions,
+            "passive_listening": self.passive_listening,
             "mode": (
                 "skydive_silent"
                 if self.skydive_silent_mode

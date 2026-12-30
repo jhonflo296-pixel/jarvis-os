@@ -435,7 +435,7 @@ def test_cognitive_maturity_robustness_governor_api_and_ui(tmp_path: Path) -> No
         try:
             assert win.tabs.count() == 8
             win._run_cognitive_eval_from_ui()
-            assert "EVALUACIÓN COGNITIVA NOVA v4.0" in win.aud_view.toPlainText()
+            assert "EVALUACIÓN COGNITIVA Nova Agent v4.0" in win.aud_view.toPlainText()
         finally:
             win.close_cleanly()
     finally:

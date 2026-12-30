@@ -320,6 +320,7 @@ def test_vision_guidance_and_operator_snap_with_uia_and_expose_v91_prompts(
 def test_operate_screen_and_web_rejects_hallucinated_done_after_unchanged_click(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     assert _SPEED_WAIT_S["turbo"] == pytest.approx(0.08)
 
@@ -388,6 +389,7 @@ def test_operate_screen_and_web_rejects_hallucinated_done_after_unchanged_click(
     )
 
     rt = build_runtime(_isolated_repo(tmp_path, "v91_anti_halluc"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: len(clicks) == 2 and "Suscripciones y servicios - Google Chrome" in title)
     try:
         clicks: list[tuple[int, int]] = []
         seen_notes: list[str] = []
@@ -520,5 +522,6 @@ def test_operate_screen_and_web_rejects_hallucinated_done_after_unchanged_click(
         # Production calls pass timeout_s=0.65 to UIA snapshot and re-queried on retry
         assert uia_timeouts and all(t == pytest.approx(0.65) for t in uia_timeouts)
         assert len(uia_timeouts) >= 2
+        assert decisions == [True]
     finally:
         rt.shutdown()

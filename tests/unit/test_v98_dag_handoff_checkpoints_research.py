@@ -806,3 +806,133 @@ def test_executor_does_not_flag_clean_visual_output(tmp_path: Path) -> None:
     assert "injection_detected" not in res.output
     assert "injection_warning" not in res.output
     assert not any(e.action == "prompt_injection_detected" for e in audit.list_recent(20))
+
+
+# NOVA-Lab phase 3: interruption safety and durable checkpoints.
+def _lab_task(*steps: PlanStep) -> TaskState:
+    return TaskState(task_id="lab_recovery", correlation_id="lab_c", source="cli", scope="workspace", goal="recovery test",
+                     plan=Plan(task_id="lab_recovery", goal="recovery test", steps=list(steps)))
+
+
+@pytest.mark.parametrize("risk,side_effects,idem", [(RiskLevel.R1, ["external_action"], True),
+                                                 (RiskLevel.R0, ["declared_effect"], True),
+                                                 (RiskLevel.R0, [], False)])
+def test_lab_never_retries_uncertain_side_effects(tmp_path: Path, risk, side_effects, idem) -> None:
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+
+    def uncertain(_args):
+        calls.append("executed")
+        raise RuntimeError("outcome unknown")
+
+    reg.register(ToolSpec(name="uncertain", description="mock", risk_level=risk, side_effects=side_effects), uncertain)
+    task = _lab_task(PlanStep(step_id="s1", title="mock", tool_name="uncertain", idempotent=idem))
+    out = orch.run_mission(UserRequest(text="recovery test"), existing_task=task)
+    assert out.status == TaskStatus.FAILED and calls == ["executed"]
+
+
+def test_lab_checkpoint_before_effect_prevents_execution_if_storage_failed(tmp_path: Path) -> None:
+    def persist(t: TaskState):
+        if t.plan and any(s.status == TaskStatus.RUNNING for s in t.plan.steps):
+            raise OSError("storage unavailable")
+
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path, task_persister=persist)
+    calls = []
+    reg.register(ToolSpec(name="mock_effect", description="mock", risk_level=RiskLevel.R1), lambda _a: calls.append(1))
+    task = _lab_task(PlanStep(step_id="s1", title="mock", tool_name="mock_effect"))
+    out = orch.run_mission(UserRequest(text="recovery test"), existing_task=task)
+    assert out.status == TaskStatus.INTERRUPTED and out.error.code == "CHECKPOINT_FAILED"
+    assert calls == []
+
+
+def test_lab_failed_postcondition_checkpoint_stops_next_wave_and_resumes_safe_steps(tmp_path: Path) -> None:
+    storage = {"available": False}
+    def persist(t: TaskState):
+        if "s1" in t.completed_steps and not storage["available"]:
+            raise OSError("storage unavailable")
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path, task_persister=persist)
+    calls = []
+    reg.register(ToolSpec(name="one", description="one", risk_level=RiskLevel.R0), lambda _a: calls.append("s1") or {"ok": True})
+    reg.register(ToolSpec(name="two", description="two", risk_level=RiskLevel.R0), lambda _a: calls.append("s2") or {"ok": True})
+    task = _lab_task(PlanStep(step_id="s1", title="one", tool_name="one"), PlanStep(step_id="s2", title="two", tool_name="two", depends_on=["s1"]))
+    out = orch.run_mission(UserRequest(text="recovery test"), existing_task=task)
+    assert out.status == TaskStatus.INTERRUPTED and out.completed_steps == ["s1"]
+    assert calls == ["s1"]
+    storage["available"] = True
+    resumed = orch.resume_interrupted_task(task.task_id)
+    assert resumed.status == TaskStatus.SUCCEEDED and calls == ["s1", "s2"]
+
+
+def test_lab_startup_requires_confirmation_for_effect_even_if_plan_claims_idempotent(tmp_path: Path) -> None:
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+    reg.register(ToolSpec(name="mock_effect", description="mock", risk_level=RiskLevel.R1), lambda _a: calls.append(1))
+    task = _lab_task(PlanStep(step_id="s1", title="mock", tool_name="mock_effect", idempotent=True))
+    task.status = TaskStatus.RUNNING
+    report = orch.startup_reconcile([task])
+    assert report[0]["safe_to_auto_resume"] is False
+    out = orch.resume_interrupted_task(task.task_id)
+    assert out.status == TaskStatus.INTERRUPTED and out.error.code == "CONFIRM_NON_IDEMPOTENT_REQUIRED"
+    assert calls == []
+
+
+def test_lab_pause_stops_future_waves_after_retaining_current_result(tmp_path: Path) -> None:
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+    def pause_after_step(_args):
+        calls.append("s1")
+        orch.session.pause_active_for_interrupt()
+        return {"ok": True}
+    reg.register(ToolSpec(name="one", description="one", risk_level=RiskLevel.R0), pause_after_step)
+    reg.register(ToolSpec(name="two", description="two", risk_level=RiskLevel.R0), lambda _a: calls.append("s2") or {"ok": True})
+    task = _lab_task(PlanStep(step_id="s1", title="one", tool_name="one"), PlanStep(step_id="s2", title="two", tool_name="two", depends_on=["s1"]))
+    out = orch.run_mission(UserRequest(text="recovery test"), existing_task=task)
+    assert out.status == TaskStatus.INTERRUPTED and out.completed_steps == ["s1"]
+    assert calls == ["s1"]
+    assert orch.resume_interrupted_task(task.task_id).status == TaskStatus.SUCCEEDED
+    assert calls == ["s1", "s2"]
+
+
+def test_lab_parallel_failure_does_not_replay_successful_sibling(tmp_path: Path) -> None:
+    orch, reg, exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+    for name in ("one", "two"):
+        reg.register(ToolSpec(name=name, description=name, risk_level=RiskLevel.R0), lambda _a: {"ok": True})
+    original = exe.execute_step
+    def spy(**kwargs):
+        calls.append(kwargs["tool_name"])
+        if kwargs["tool_name"] == "two":
+            raise RuntimeError("uncertain worker outcome")
+        return original(**kwargs)
+    exe.execute_step = spy
+    task = _lab_task(PlanStep(step_id="s1", title="one", tool_name="one"), PlanStep(step_id="s2", title="two", tool_name="two"))
+    out = orch.run_mission(UserRequest(text="recovery test"), existing_task=task)
+    assert out.status == TaskStatus.FAILED and out.completed_steps == ["s1"]
+    assert calls.count("one") == 1 and calls.count("two") == 1
+
+
+def test_lab_read_cache_is_scoped_and_honors_changed_permissions(tmp_path: Path) -> None:
+    _orch, reg, exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+    reg.register(ToolSpec(name="echo_lab", description="echo", risk_level=RiskLevel.R0), lambda a: calls.append(a["v"]) or {"v": a["v"]})
+    def execute(v, task_id="task1"):
+        return exe.execute_step(task_id=task_id, step_id="s1", correlation_id="c1", tool_name="echo_lab", arguments={"v": v},
+                                mode=OperatingMode.OPERATOR, idempotency_key="same_key")[0]
+    assert execute(1).output == {"v": 1}
+    assert execute(1).output == {"v": 1} and calls == [1]
+    assert execute(2).output == {"v": 2} and calls == [1, 2]
+    assert execute(1, "task2").output == {"v": 1} and calls == [1, 2, 1]
+    exe.policy.risk_overrides["echo_lab"] = RiskLevel.R3
+    assert not execute(1).ok and calls == [1, 2, 1]
+
+
+def test_lab_resume_does_not_duplicate_a_live_task(tmp_path: Path) -> None:
+    orch, reg, _exe, _audit, _store = _make_orchestrator(tmp_path)
+    calls = []
+    reg.register(ToolSpec(name="one", description="one", risk_level=RiskLevel.R0), lambda _a: calls.append(1))
+    task = _lab_task(PlanStep(step_id="s1", title="one", tool_name="one"))
+    task.status = TaskStatus.RUNNING
+    orch.session.tasks[task.task_id] = task
+    token = orch._get_or_create_token(task.task_id)
+    assert orch.resume_interrupted_task(task.task_id) is task and calls == []
+    assert orch._get_or_create_token(task.task_id) is token

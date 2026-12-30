@@ -1007,7 +1007,11 @@ class AutonomousEvolutionEngine:
             "Devuelve SOLO el bloque de código Python sin explicaciones."
         )
         try:
-            res = self.router.route_and_generate(prompt, system="Experto en síntesis Python pura y verificable.")
+            res = self.router.route_and_generate(
+                prompt,
+                system="Experto en síntesis Python pura y verificable.",
+                task_tier="execute",
+            )
             txt = str(res.get("text") or "").strip()
             m = re.search(r"```(?:python)?\s*(.*?)```", txt, flags=re.DOTALL | re.IGNORECASE)
             code = (m.group(1) if m else txt).strip()

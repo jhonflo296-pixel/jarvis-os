@@ -85,7 +85,7 @@ def test_voice_gate_output_level_and_desktop_minimal_orb_widget(tmp_path: Path) 
         win = JarvisMainWindow(rt)
         try:
             assert isinstance(win.compact_orb, MinimalistOrbWidget)
-            assert "NOVA" in win.compact_orb.windowTitle()
+            assert win.compact_orb.windowTitle() == "Nova Agent — Orbe compacto"
 
             win.switch_to_compact()
             assert win.compact_orb.isVisible() is True

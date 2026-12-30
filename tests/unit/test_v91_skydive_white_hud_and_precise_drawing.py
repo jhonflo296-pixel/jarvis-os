@@ -69,6 +69,7 @@ def test_skydive_white_hud_frosted_luminance_gap_and_compact_card(tmp_path: Path
                 "action": "text",
                 "text": "Listo: revisé tu cuenta y no tienes suscripciones activas.",
                 "streaming": False,
+                "show_card": True,
             },
         )
         bar.process_pending_events(now=10.0)
@@ -141,10 +142,9 @@ def test_skydive_drag_before_paint_pill_and_card_header_composer_follow(tmp_path
         # Even BEFORE any paintEvent/render_bar, layout rects must be populated deterministically
         assert not bar._pill_rect.isEmpty()
         assert not bar._wave_rect.isEmpty()
-        assert not bar._mode_btn_rect.isEmpty()
-        assert not bar._type_btn_rect.isEmpty()
+        assert not bar._inline_input_rect.isEmpty()
         assert not bar._stop_btn_rect.isEmpty()
-        assert not bar._exit_btn_rect.isEmpty()
+        assert not bar._menu_btn_rect.isEmpty()
         assert not bar._close_btn_rect.isEmpty()
 
         rt.event_bus.publish("agent.skydive_mode", {"enabled": True, "source": "test"})
@@ -152,8 +152,8 @@ def test_skydive_drag_before_paint_pill_and_card_header_composer_follow(tmp_path
         assert bar.toggle_quick_composer() is True
         assert bar.composer.isVisible() is True
 
-        # Hover over draggable label area in pill -> OpenHandCursor
-        drag_pill_local = QPointF(bar._pill_rect.left() + 86.0, bar._pill_rect.center().y())
+        # Hover over draggable handle area in pill -> OpenHandCursor
+        drag_pill_local = QPointF(bar._wave_rect.right() + 8.0, bar._pill_rect.center().y())
         bar.mouseMoveEvent(
             _make_mouse_event(
                 QEvent.Type.MouseMove,
@@ -188,12 +188,13 @@ def test_skydive_drag_before_paint_pill_and_card_header_composer_follow(tmp_path
 
         dragged_y = bar.y()
 
-        # Transition compact -> expanded preserves custom vertical anchor and updates card rects without paint
+        # Transition compact -> expanded on demand preserves custom vertical anchor and updates card rects without paint
         rt.event_bus.publish(
             "agent.skydive_bar",
             {"action": "text", "text": "Respuesta en tarjeta blanca compacta.", "streaming": False},
         )
         bar.process_pending_events(now=2.0)
+        assert bar.show_reply_card_now(now=2.1) is True
         assert bar.y() == dragged_y
         assert not bar._card_rect.isEmpty()
         assert not bar._card_header_rect.isEmpty()
@@ -244,6 +245,7 @@ def test_skydive_card_dismiss_button_collapses_reply_without_closing_bar(tmp_pat
             {"action": "text", "text": "Puedes cerrar solo esta tarjeta con la ×.", "streaming": False},
         )
         bar.process_pending_events(now=5.0)
+        assert bar.show_reply_card_now(now=5.1) is True
         assert bar.is_active is True
         assert bar.reply_text != ""
         assert not bar._card_dismiss_rect.isEmpty()

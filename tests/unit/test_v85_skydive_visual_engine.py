@@ -112,7 +112,7 @@ def test_locate_guidance_targets_validation_and_http_contract(monkeypatch: pytes
                         "content": [
                             {
                                 "type": "text",
-                                "text": '{"summary_es": "Haz clic en Añadir.", "annotations": [{"kind": "box", "x_norm": 400, "y_norm": 500, "label": "Añadir", "note": "Botón azul", "step_number": 1}]}',
+                                "text": '{"found":true, "confidence":0.98, "summary_es": "Haz clic en Añadir.", "annotations": [{"kind": "box", "w_norm":60, "h_norm":28, "confidence":0.98, "x_norm": 400, "y_norm": 500, "label": "Añadir", "note": "Botón azul", "step_number": 1}]}',
                             }
                         ],
                     }
@@ -206,13 +206,12 @@ def test_guide_on_screen_show_clear_and_zero_clicks(tmp_path: Path, monkeypatch:
             mode=OperatingMode.COPILOT,
         )
         assert res_clear.ok and res_clear.verified
-        assert res_clear.output == {
-            "ok": True,
-            "mode": "guide_cleared",
-            "cleared": True,
-            "summary_es": "Guías visuales limpiadas de la pantalla.",
-        }
-        assert guidance_events[-1] == {"action": "clear"}
+        cleared = res_clear.output
+        assert cleared["ok"] and cleared["cleared"] and cleared["mode"] == "guide_cleared"
+        assert cleared["marks_drawn"] == 0 and cleared["annotations"] == []
+        assert not cleared["capture_performed"] and cleared["status"] == "cleared"
+        assert "quité las marcas" in cleared["summary_es"]
+        assert guidance_events[-1] == {"action": "clear", "reason": "user_clear"}
         assert win32_calls == []
     finally:
         rt.event_bus.unsubscribe(sub)
@@ -404,7 +403,7 @@ def test_operate_steer_redirects_paused_session(tmp_path: Path, monkeypatch: pyt
         rt.shutdown()
 
 
-def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic_verifier) -> None:
     assert "drag_drop" in _VALID_OPERATOR_ACTIONS
     parsed_drag = parse_visual_operator_step(
         {
@@ -425,7 +424,7 @@ def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.M
     assert (parsed_drag["end_px"], parsed_drag["end_py"]) == (1344, 648)
     assert parsed_drag["has_end_coords"] is True
 
-    # HTTP prompt exposes drag_drop and end_x_norm/end_y_norm
+    # Generic drag may be parsed for a dry run but must not be proposed for real execution.
     captured_prompts: list[str] = []
     monkeypatch.setattr(
         vis_mod._VISION_HTTP,
@@ -452,9 +451,10 @@ def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.M
     )
     res_http = decide_next_visual_step(b"fake", 1920, 1080, "Arrastrar tarjeta", api_key="k")
     assert res_http["action"] == "drag_drop" and res_http["has_end_coords"] is True
-    assert "drag_drop" in captured_prompts[0] and "end_x_norm" in captured_prompts[0]
+    assert "drag_drop" not in captured_prompts[0] and "end_x_norm" in captured_prompts[0]
 
     rt = build_runtime(_isolated_repo(tmp_path, "v85_drag"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: "click" in win32_calls and "App" in title)
     cursor_events: list[dict[str, Any]] = []
     sub = rt.event_bus.subscribe("agent.cursor", lambda _t, p: cursor_events.append(p))
     win32_calls: list[str] = []
@@ -462,7 +462,7 @@ def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.M
     try:
         monkeypatch.setattr(vis_mod, "perform_click_at", lambda *_a, **_kw: win32_calls.append("click") or (0, 0))
         monkeypatch.setattr(vis_mod, "smooth_move_cursor", lambda *_a, **_kw: win32_calls.append("move") or (0, 0))
-        monkeypatch.setattr(vis_mod.time, "sleep", lambda s: sleeps.append(float(s)))
+        monkeypatch.setattr(vis_mod, "_visual_interruptible_wait", lambda s: sleeps.append(float(s)) or True)
 
         # 1. drag_drop in dry_run emits move -> click -> move and makes zero Win32 calls
         _make_fake_capture(monkeypatch, rt, window_title="Kanban", screen_changed=True)
@@ -557,6 +557,7 @@ def test_speed_turbo_and_drag_drop_dry_run(tmp_path: Path, monkeypatch: pytest.M
         )
         assert res_bad.ok is False
         assert "drag_drop" in res_bad.output["error"]
+        assert decisions == [True, True]
     finally:
         rt.event_bus.unsubscribe(sub)
         rt.shutdown()
@@ -587,7 +588,7 @@ def test_human_mouse_takeover_yields_immediately(tmp_path: Path, monkeypatch: py
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_yield.ok and res_yield.verified
+        assert not res_yield.ok and not res_yield.verified
         out = res_yield.output
         assert out["status"] == "yielded_to_user"
         assert out["can_resume"] is True
@@ -645,7 +646,7 @@ def test_safety_stop_event_bus_and_trigger_helper(tmp_path: Path, monkeypatch: p
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_stop.ok and res_stop.verified
+        assert not res_stop.ok and not res_stop.verified
         out = res_stop.output
         assert out["status"] == "stopped_by_user"
         assert out["can_resume"] is True

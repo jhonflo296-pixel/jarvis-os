@@ -231,7 +231,7 @@ def test_operate_screen_and_web_multistep_pause_resume_and_stuck_guard(
             arguments={"action": "cancel"},
             mode=OperatingMode.OPERATOR,
         )
-        assert res_cancel.ok and res_cancel.output["status"] == "cancelled"
+        assert not res_cancel.ok and not res_cancel.verified and res_cancel.output["status"] == "cancelled"
 
         # 3. Stuck-loop detection when 3 consecutive identical actions yield screen_changed=False
         _make_fake_capture(monkeypatch, rt, screen_changed=False)

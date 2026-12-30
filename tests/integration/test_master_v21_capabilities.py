@@ -163,8 +163,9 @@ def test_vision_change_detection_privacy_boundary_and_tool_gate() -> None:
     assert ver.verified is False and ver.strategy == "privacy_gate"
 
 
-def test_advanced_files_organize_windows_diag_and_dynamic_app_permission() -> None:
-    repo = Path(__file__).resolve().parents[2]
+def test_advanced_files_organize_windows_diag_and_dynamic_app_permission(tmp_path: Path) -> None:
+    repo = tmp_path
+    shutil.copytree(Path(__file__).resolve().parents[2] / "configs", repo / "configs")
     perm_file = repo / "data" / "permissions_state.json"
     saved_perm = _snapshot_file(perm_file)
     rt = build_runtime(repo, offline=True)
@@ -219,11 +220,17 @@ def test_advanced_files_organize_windows_diag_and_dynamic_app_permission() -> No
         # Approved PowerShell/CMD command execution with explicit grant -> verifies real exit_code=0
         rt.persistent_permissions.set_resource_permission("shell_commands", True)
         rt.persistent_permissions.grant_tool_permission("run_approved_shell", ttl_minutes=5)
-        r_sh, _, _ = rt.executor.execute_step(
-            task_id="t_sh1", step_id="s1", correlation_id="csh",
-            tool_name="run_approved_shell", arguments={"command": "echo JARVIS_CMD_OK", "interpreter": "cmd"},
-            mode=OperatingMode.OPERATOR,
-        )
+        request = {"task_id": "t_sh1", "step_id": "s1", "correlation_id": "csh",
+                   "tool_name": "run_approved_shell",
+                   "arguments": {"command": "echo JARVIS_CMD_OK", "interpreter": "cmd"},
+                   "mode": OperatingMode.OPERATOR}
+        denied, _, approval = rt.executor.execute_step(**request)
+        assert not denied.ok and approval and denied.error.code == "AWAITING_APPROVAL"
+        grant = rt.approvals.decide(approval.approval_id, approve=True)
+        assert grant
+        r_sh, _, _ = rt.executor.execute_step(**request, approval_id=grant.approval_id)
+        replay, _, _ = rt.executor.execute_step(**request, approval_id=grant.approval_id)
+        assert not replay.ok and not replay.verified
         assert r_sh.ok and r_sh.verified and r_sh.output["exit_code"] == 0
         assert "JARVIS_CMD_OK" in r_sh.output["stdout"]
     finally:
@@ -233,7 +240,21 @@ def test_advanced_files_organize_windows_diag_and_dynamic_app_permission() -> No
         _restore_file(perm_file, saved_perm)
 
 
-def test_playwright_chrome_dom_analysis_steps_and_captcha_detection(tmp_path: Path) -> None:
+def test_playwright_chrome_dom_analysis_steps_and_captcha_detection(tmp_path: Path, monkeypatch) -> None:
+    # CI may supply Chrome for Testing when the desktop Chrome profile is restricted.
+    import os
+
+    from playwright.sync_api import BrowserType
+
+    binary = os.environ.get("NOVA_TEST_CHROME")
+    if binary:
+        launch = BrowserType.launch
+
+        def launch_isolated(self, **kwargs):
+            assert kwargs.pop("channel") == "chrome" and kwargs["headless"]
+            return launch(self, executable_path=binary, **kwargs)
+
+        monkeypatch.setattr(BrowserType, "launch", launch_isolated)
     sandbox = PathSandbox([tmp_path])
     reg = InMemoryToolRegistry()
     register_browser_tools(reg, sandbox=sandbox)

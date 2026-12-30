@@ -6,7 +6,6 @@ import json
 import os
 import queue
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -41,6 +41,8 @@ from PySide6.QtWidgets import (
 from jarvis.api.routes import _discover_local_lan_ips
 from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import OperatingMode, UserRequest
+from jarvis.core.desktop_turn import bind_turn, guide_only
+from jarvis.core.instance import instance_pid_path
 from jarvis.tools.browser import list_chrome_profiles
 from jarvis.tools.hardware import collect_real_hardware_telemetry
 from jarvis.tools.trading import (
@@ -168,7 +170,8 @@ class JarvisMainWindow(QMainWindow):
         self._resources_released = False
         self._si_busy = False
 
-        self.setWindowTitle("NOVA v4.0 — Operador Digital Autónomo")
+        self.setWindowTitle("Nova Agent — Centro de Misión")
+        self.setAccessibleName(self.windowTitle())
         self.setWindowIcon(_build_orb_icon())
         self.resize(1180, 760)
         self._apply_theme()
@@ -344,7 +347,7 @@ class JarvisMainWindow(QMainWindow):
         row_brand = QHBoxLayout()
         row_brand.setSpacing(8)
 
-        title_lbl = QLabel("◈ NOVA v4.0")
+        title_lbl = QLabel("◈ Nova Agent")
         title_lbl.setStyleSheet("color: #38bdf8; font-size: 16px; font-weight: 700; letter-spacing: 0.4px;")
         row_brand.addWidget(title_lbl)
 
@@ -415,12 +418,12 @@ class JarvisMainWindow(QMainWindow):
         top_bar.addWidget(self.btn_noise_suppress)
 
         self.btn_skydive_silent = QPushButton(
-            "⚡ SKYDIVE: SOLO TEXTO"
+            "Nova Agent · SOLO TEXTO"
             if bool(getattr(runtime.voice, "skydive_silent_mode", False))
-            else "⚡ SKYDIVE: VOZ"
+            else "Nova Agent · VOZ"
         )
         self.btn_skydive_silent.setToolTip(
-            "Activa o desactiva Modo Skydive silencioso: NOVA escucha continuamente sin hablar y responde con texto flotante arriba en pantalla."
+            "Nova Agent responde por texto. Usa el botón de micrófono para controlar la escucha."
         )
         self.btn_skydive_silent.clicked.connect(self._toggle_skydive_silent_mode)
         top_bar.addWidget(self.btn_skydive_silent)
@@ -437,15 +440,20 @@ class JarvisMainWindow(QMainWindow):
         self.btn_screen.clicked.connect(self._toggle_screen)
         top_bar.addWidget(self.btn_screen)
 
+        self.btn_cloud_screen = QPushButton("PANTALLA IA: OFF")
+        self.btn_cloud_screen.setToolTip("Autoriza enviar imágenes de la pantalla al proveedor IA solo durante esta sesión.")
+        self.btn_cloud_screen.clicked.connect(self._toggle_cloud_screen)
+        top_bar.addWidget(self.btn_cloud_screen)
+
         self.btn_perc_pause = QPushButton(
             "▶ PERCEPCIÓN ACTIVA" if not runtime.perception.context_store.paused else "⏸ PERCEPCIÓN PAUSADA"
         )
         self.btn_perc_pause.clicked.connect(self._toggle_perception_pause)
         top_bar.addWidget(self.btn_perc_pause)
 
-        self.btn_compact = QPushButton("◉ ORBE LIGERO")
-        self.btn_compact.setToolTip("Muestra a NOVA como orbe minimalista ligero en tu escritorio sin consumir recursos.")
-        self.btn_compact.clicked.connect(self.switch_to_compact)
+        self.btn_compact = QPushButton("☁ MODO NUBE")
+        self.btn_compact.setToolTip("Contrae el Centro de Misión a la nube flotante de Nova Agent.")
+        self.btn_compact.clicked.connect(lambda: self.switch_to_compact(force_skydive=True))
         top_bar.addWidget(self.btn_compact)
 
         self.btn_mobile = QPushButton("📱 Celular")
@@ -458,8 +466,8 @@ class JarvisMainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self._trigger_stop)
         top_bar.addWidget(self.btn_stop)
 
-        self.btn_close_total = QPushButton("⏻ CERRAR NOVA")
-        self.btn_close_total.setToolTip("Detiene voz, percepción y cierra NOVA por completo sin quedar en segundo plano.")
+        self.btn_close_total = QPushButton("⏻ Cerrar Nova Agent")
+        self.btn_close_total.setToolTip("Detiene voz, percepción y cierra Nova Agent por completo sin quedar en segundo plano.")
         self.btn_close_total.setStyleSheet("background: #450a0a; border: 1px solid #f87171; color: #fecaca; font-weight: bold;")
         self.btn_close_total.clicked.connect(self.close_cleanly)
         top_bar.addWidget(self.btn_close_total)
@@ -537,7 +545,7 @@ class JarvisMainWindow(QMainWindow):
         orb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.flow_orb_preview = _StudioOrbPreviewWidget(orb_card)
         orb_lay.addWidget(self.flow_orb_preview, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.flow_orb_state_lbl = QLabel("Orbe NOVA · En espera")
+        self.flow_orb_state_lbl = QLabel("Orbe Nova Agent · En espera")
         self.flow_orb_state_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 600; background: transparent;")
         self.flow_orb_state_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         orb_lay.addWidget(self.flow_orb_state_lbl)
@@ -702,7 +710,7 @@ class JarvisMainWindow(QMainWindow):
         input_row = QHBoxLayout()
         self.prompt_input = QLineEdit()
         self.prompt_input.setPlaceholderText(
-            "Escribe una orden o pregunta para NOVA (ej. 'Estado del hardware' o 'Abre notepad')..."
+            "Escribe una orden o pregunta para Nova Agent (ej. 'Estado del hardware' o 'Abre notepad')..."
         )
         self.prompt_input.returnPressed.connect(self._send_prompt)
         input_row.addWidget(self.prompt_input)
@@ -757,7 +765,7 @@ class JarvisMainWindow(QMainWindow):
         self.learn_topic_in = QLineEdit()
         self.learn_topic_in.setPlaceholderText("Tema (ej. Regla Trading)")
         self.learn_text_in = QLineEdit()
-        self.learn_text_in.setPlaceholderText("Enséñale a NOVA una nueva regla, dato o procedimiento...")
+        self.learn_text_in.setPlaceholderText("Enséñale a Nova Agent una nueva regla, dato o procedimiento...")
         b_learn_add = QPushButton("Aprender y Captar")
         b_learn_add.clicked.connect(self._learn_from_ui)
         b_deep_learn = QPushButton("Auto-Aprendizaje Profundo")
@@ -909,7 +917,7 @@ class JarvisMainWindow(QMainWindow):
         perm_lay.addLayout(app_row)
 
         skydive_cfg_row = QHBoxLayout()
-        skydive_cfg_row.addWidget(QLabel("Atajo Skydive:"))
+        skydive_cfg_row.addWidget(QLabel("Atajo de Nova Agent"))
         self.skydive_hotkey_combo = QComboBox()
         for hk_key, hk_lbl in (
             ("ctrl+space", "Ctrl+Space"),
@@ -930,7 +938,7 @@ class JarvisMainWindow(QMainWindow):
             str(getattr(runtime.voice, "skydive_custom_instructions", "") or "").strip()[:600]
         )
         self.skydive_instructions_input.setPlaceholderText(
-            "Instrucciones personalizadas de Skydive (ej. 'Responde ultra breve en español')..."
+            "Instrucciones de Nova Agent (ej. 'Responde ultra breve en español')..."
         )
         skydive_cfg_row.addWidget(self.skydive_instructions_input, 2)
         b_save_instr = QPushButton("Guardar instrucciones")
@@ -974,9 +982,9 @@ class JarvisMainWindow(QMainWindow):
         meet_bar = QHBoxLayout()
         self.meet_link_in = QLineEdit()
         self.meet_link_in.setPlaceholderText("Enlace o código Meet / Zoom / Teams / Jitsi (ej. abc-defg-hij)...")
-        b_meet_join = QPushButton("Unir NOVA como Participante")
+        b_meet_join = QPushButton("Unir Nova Agent como Participante")
         b_meet_join.clicked.connect(self._join_meeting_from_ui)
-        b_meet_acct = QPushButton("Cuenta Propia NOVA (Login)")
+        b_meet_acct = QPushButton("Cuenta Propia Nova Agent (Login)")
         b_meet_acct.clicked.connect(self._setup_agent_meet_account_from_ui)
         b_meet_mic = QPushButton("Alternar Mic")
         b_meet_mic.clicked.connect(self._toggle_meeting_mic_from_ui)
@@ -1009,7 +1017,10 @@ class JarvisMainWindow(QMainWindow):
             on_stop=self._trigger_stop,
         )
         self.agent_cursor = JarvisAgentCursorWidget(runtime)
-        self.guidance_overlay = ScreenGuidanceOverlayWidget(runtime)
+        self.guidance_overlay = ScreenGuidanceOverlayWidget(
+            runtime,
+            ignored_hwnds_provider=self._nova_window_hwnds,
+        )
         self.skydive_bar = SkydiveFloatingBarWidget(
             runtime,
             minimal_dock=bool(getattr(runtime.voice, "skydive_minimal_icon", True)),
@@ -1018,19 +1029,23 @@ class JarvisMainWindow(QMainWindow):
             on_open_panel=self.restore_from_compact,
             on_hotkey_changed=self._on_skydive_hotkey_changed,
             on_edit_instructions=self._show_skydive_instructions_dialog,
+            on_toggle_cloud_screen=self._toggle_cloud_screen,
+            on_quick_toggle_screen_ai=self._quick_toggle_screen_ai,
+            on_cloud_screen_changed=self._refresh_cloud_screen_ui,
         )
         init_hotkey = str(getattr(runtime.voice, "skydive_hotkey", "ctrl+space") or "ctrl+space")
         self._skydive_hotkey = GlobalSkydiveHotkeyListener(self, summon_hotkey=init_hotkey)
         self._skydive_hotkey.triggered.connect(self._on_global_skydive_hotkey, Qt.ConnectionType.QueuedConnection)
+        self._skydive_hotkey.double_escape.connect(self._stop_visible_session, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.stop_triggered.connect(self._trigger_stop, Qt.ConnectionType.QueuedConnection)
         self._skydive_hotkey.toggle_input_triggered.connect(
-            self.skydive_bar.toggle_quick_composer, Qt.ConnectionType.QueuedConnection
+            self.summon_skydive_bar, Qt.ConnectionType.QueuedConnection
         )
         self._skydive_hotkey.clear_guidance_triggered.connect(
-            self.guidance_overlay.clear_guidance, Qt.ConnectionType.QueuedConnection
+            self._clear_guidance_marks, Qt.ConnectionType.QueuedConnection
         )
         self._skydive_hotkey.start()
-        self._esc_stop_detector = DoubleEscapeStopDetector()
+        self._esc_stop_detector = DoubleEscapeStopDetector(window_s=1.0)
         self.indicator: DesktopIndicatorWidget | None = (
             DesktopIndicatorWidget(runtime) if indicator_enabled() else None
         )
@@ -1040,7 +1055,10 @@ class JarvisMainWindow(QMainWindow):
         self.tray = self._setup_tray()
         if silent_boot:
             self._sync_skydive_silent_ui(True)
-            runtime.event_bus.publish("agent.skydive_bar", {"action": "show", "status": "Escuchando", "text": ""})
+            runtime.event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "show", "status": "Escuchando", "text": "", "user_initiated": True, "force_show": True},
+            )
             self.skydive_bar.process_pending_events()
 
         self._voice_q: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -1127,30 +1145,35 @@ class JarvisMainWindow(QMainWindow):
                 col = "#38bdf8" if spk == "Tú" else "#fbbf24"
                 ch = str(t.get("channel") or "voice")
                 tag = "voz" if ch == "voice" else ch
-                self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {html.escape(txt)}")
+                self.chat_log.append(f"<b style='color:{col}'>{'Nova Agent' if spk == 'NOVA' else html.escape(spk)} ({html.escape(tag)}):</b> {html.escape(txt)}")
 
     def _setup_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(_build_orb_icon(), self)
-        tray.setToolTip("NOVA v4.0 — Agente Autónomo (Clic para abrir y configurar)")
+        tray.setToolTip("Nova Agent — Abrir el Centro de Misión")
         menu = QMenu(self)
         act_show = menu.addAction("Abrir Centro de Mando")
         hk_label = self._format_hotkey_label(self._skydive_hotkey.summon_hotkey)
-        act_sky_bar = menu.addAction(f"⚡ Mostrar / Escribir en Skydive ({hk_label})")
+        act_sky_bar = menu.addAction(f"Escribir en Nova Agent ({hk_label})")
         self._tray_sky_bar_act = act_sky_bar
-        act_sky_mode = menu.addAction("⚡ Alternar Skydive Silencioso / Voz")
+        act_sky_mode = menu.addAction("Alternar texto y voz en Nova Agent")
         act_cfg = menu.addAction("Configurar Permisos y Visión")
-        act_orb = menu.addAction("Modo Orbe Ligero")
+        self._tray_cloud_screen_act = menu.addAction("Compartir pantalla con IA: OFF")
+        self._tray_cloud_screen_act.triggered.connect(self._toggle_cloud_screen)
+        act_orb = menu.addAction("☁ Modo Nube Flotante")
+        act_show_bar = menu.addAction("Mostrar barra")
+        self._tray_show_bar_act = act_show_bar
         act_mute = menu.addAction("Silenciar / Activar Voz")
         act_noise = menu.addAction("🎧 Alternar Supresor de Ruido")
         act_ind = menu.addAction("Mostrar/Ocultar Rayita de Escritorio")
-        act_cur = menu.addAction("Mostrar/Ocultar Cursor de NOVA")
+        act_cur = menu.addAction("Mostrar/Ocultar Cursor de Nova Agent")
         act_stop = menu.addAction("STOP de Emergencia")
-        act_quit = menu.addAction("⏻ Cerrar NOVA por completo")
+        act_quit = menu.addAction("⏻ Cerrar Nova Agent por completo")
         act_show.triggered.connect(self.restore_from_compact)
         act_sky_bar.triggered.connect(self._on_global_skydive_hotkey)
         act_sky_mode.triggered.connect(self._toggle_skydive_silent_mode)
         act_cfg.triggered.connect(self._open_permissions_tab)
-        act_orb.triggered.connect(self.switch_to_compact)
+        act_orb.triggered.connect(lambda: self.switch_to_compact(force_skydive=True))
+        act_show_bar.triggered.connect(self.summon_skydive_bar)
         act_mute.triggered.connect(self._toggle_mute)
         act_noise.triggered.connect(self._toggle_noise_suppression)
         act_ind.triggered.connect(self._toggle_indicator)
@@ -1175,25 +1198,42 @@ class JarvisMainWindow(QMainWindow):
         if hasattr(self, "_tab_perm"):
             self.tabs.setCurrentWidget(self._tab_perm)
 
+    def summon_skydive_bar(self) -> bool:
+        """Explicit user-initiated summon of the clean floating bar without reactivating revoked Screen AI."""
+        self.compact_orb.hide()
+        if getattr(self, "indicator", None) is not None:
+            self.indicator.hide()
+        ok = self.skydive_bar.summon_bar(user_initiated=True)
+        self.skydive_bar.focus_inline_input()
+        self._refresh_cloud_screen_ui()
+        return ok
+
     def switch_to_compact(self, _checked: bool = False, *, force_skydive: bool = False) -> None:
         self.hide()
         if (
-            bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
-            and (force_skydive or os.environ.get("QT_QPA_PLATFORM") != "offscreen")
+            force_skydive
+            or (
+                bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
+                and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            )
         ):
             self.compact_orb.hide()
             if getattr(self, "indicator", None) is not None:
                 self.indicator.hide()
-            self.runtime.event_bus.publish("agent.skydive_bar", {"action": "show", "status": "Escuchando", "text": ""})
+            status = self.skydive_bar.live_state_label if hasattr(self, "skydive_bar") else "Escuchando"
+            self.skydive_bar.summon_bar(user_initiated=True)
+            self.runtime.event_bus.publish(
+                "agent.skydive_bar",
+                {"action": "show", "status": status, "text": "", "user_initiated": True, "force_show": True},
+            )
             self.skydive_bar.process_pending_events()
+            self._refresh_cloud_screen_ui()
             return
         self.compact_orb.show()
         self.compact_orb.raise_()
 
     def _on_global_skydive_hotkey(self) -> None:
-        if not bool(getattr(self.runtime.voice, "skydive_silent_mode", False)):
-            self._set_skydive_silent_mode(True)
-        self.skydive_bar.toggle_quick_composer()
+        self.summon_skydive_bar()
 
     @staticmethod
     def _format_hotkey_label(combo: str) -> str:
@@ -1215,7 +1255,7 @@ class JarvisMainWindow(QMainWindow):
                 self.skydive_hotkey_combo.blockSignals(False)
         if hasattr(self, "_tray_sky_bar_act") and self._tray_sky_bar_act is not None:
             self._tray_sky_bar_act.setText(
-                f"⚡ Mostrar / Escribir en Skydive ({self._format_hotkey_label(chosen)})"
+                f"Escribir en Nova Agent ({self._format_hotkey_label(chosen)})"
             )
         return chosen
 
@@ -1248,9 +1288,9 @@ class JarvisMainWindow(QMainWindow):
     def _save_skydive_instructions_from_ui(self) -> str:
         saved = self.set_skydive_custom_instructions(self.skydive_instructions_input.text())
         self.chat_log.append(
-            "<i>[Skydive] Instrucciones personalizadas actualizadas.</i>"
+            "<i>[Nova Agent] Instrucciones personalizadas actualizadas.</i>"
             if saved
-            else "<i>[Skydive] Instrucciones personalizadas limpiadas.</i>"
+            else "<i>[Nova Agent] Instrucciones personalizadas limpiadas.</i>"
         )
         return saved
 
@@ -1261,10 +1301,10 @@ class JarvisMainWindow(QMainWindow):
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return cur
         dlg = QDialog(self)
-        dlg.setWindowTitle("Instrucciones personalizadas — Skydive")
+        dlg.setWindowTitle("Instrucciones — Nova Agent")
         dlg.setMinimumWidth(460)
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("Indicaciones permanentes para NOVA en modo Skydive (máx. 600 caracteres):"))
+        lay.addWidget(QLabel("Indicaciones permanentes para Nova Agent (máx. 600 caracteres):"))
         editor = QTextEdit(dlg)
         editor.setPlainText(cur)
         editor.setMaximumHeight(140)
@@ -1282,35 +1322,86 @@ class JarvisMainWindow(QMainWindow):
             return self.set_skydive_custom_instructions(editor.toPlainText())
         return cur
 
-    def _submit_skydive_bar_text(self, text: str) -> None:
-        clean = str(text or "").strip()
+    @staticmethod
+    def _clear_stale_visual_stop_for_fresh_prompt(text: str) -> None:
+        """Clears stale prior STOP/pause flags when the user explicitly submits a new non-stop GUI/Skydive prompt."""
+        clean = str(text or "").strip().lower()
         if not clean:
             return
-        self.chat_log.append(f"<b style='color:#38bdf8'>Tú (Skydive):</b> {html.escape(clean)}")
+        first_tok = clean.split()[0].rstrip(".,!?;:")
+        if first_tok in {"detente", "para", "stop", "cancela", "aborta", "pausa", "pausar", "espera"}:
+            return
+        try:
+            from jarvis.tools.visual_agent import clear_visual_pause, clear_visual_safety_stop
+
+            clear_visual_safety_stop()
+            clear_visual_pause()
+        except Exception:
+            pass
+
+    def _submit_skydive_bar_text(self, text: str) -> dict[str, Any] | None:
+        clean = str(text or "").strip()
+        if not clean:
+            return {"ok": False}
         lv = getattr(self.runtime, "live_voice", None)
         if lv is not None and hasattr(lv, "submit_text_command"):
-            lv.submit_text_command(clean)
-            return
+            result = lv.submit_text_command(clean)
+            if isinstance(result, dict) and not result.get("ok"):
+                return result
+            self.chat_log.append(f"<b>Tú</b> {html.escape(clean)}")
+            return result
+
+        bar = self.skydive_bar
+        command = clean.casefold().strip(" .!?¡¿")
+        if command in ("stop", "para", "detente", "cancela", "cancelar"):
+            bar._trigger_stop_action()
+            return {"ok": True}
+        if command in ("pausa", "pausar", "espera"):
+            if not bar.is_paused and bar.live_state != "stopped":
+                bar._toggle_pause_task_action()
+            return {"ok": True}
+        if bar.is_paused or bar.live_state == "stopped":
+            if command in ("reanuda", "continúa", "continuar"):
+                bar._toggle_pause_task_action()
+                return {"ok": True}
+            return {"ok": False, "paused": True}
+        self.chat_log.append(f"<b>Tú</b> {html.escape(clean)}")
+        self._clear_stale_visual_stop_for_fresh_prompt(clean)
+        turn = self.runtime.desktop_turns.begin(guide_only(self.runtime.voice))
         req = UserRequest(text=clean, source="skydive_bar", mode=self.runtime.session.mode)
         self.runtime.event_bus.publish("agent.skydive_bar", {"action": "user", "text": clean[-90:]})
         self.runtime.event_bus.publish("agent.thinking", {"active": True})
+
+        def run():
+            with bind_turn(turn):
+                return self.runtime.orchestrator.run_mission(req)
+
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            task = self.runtime.orchestrator.run_mission(req)
-            self.runtime.event_bus.publish("agent.thinking", {"active": False})
-            self._apply_chat_task_result(task)
-            return
-        fut = self._chat_pool.submit(self.runtime.orchestrator.run_mission, req)
+            try:
+                task = run()
+                if not turn.cancelled():
+                    self._apply_chat_task_result(task)
+            finally:
+                self.runtime.event_bus.publish("agent.thinking", {"active": False})
+            return {"ok": True}
+        fut = self._chat_pool.submit(run)
         self._pending_chat_futures.add(fut)
 
         def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
             self._pending_chat_futures.discard(done_fut)
+            if turn.cancelled():
+                return
             self.runtime.event_bus.publish("agent.thinking", {"active": False})
             try:
-                self._chat_result_q.put({"kind": "task", "task": done_fut.result()})
-            except Exception as exc:
-                self._chat_result_q.put({"kind": "error", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+                self._chat_result_q.put({"kind": "task", "task": done_fut.result(), "turn": turn})
+            except Exception:
+                self.runtime.event_bus.publish("agent.skydive_bar", {
+                    "action": "text", "show_card": True,
+                    "text": "No pude verificar la orden. Revisa el último cambio antes de repetirla.",
+                })
 
         fut.add_done_callback(_on_done)
+        return {"ok": True}
 
     def _show_mobile_bridge_dialog(self) -> None:
         lan_ips = _discover_local_lan_ips()
@@ -1381,11 +1472,13 @@ class JarvisMainWindow(QMainWindow):
         try:
             while True:
                 item = self._chat_result_q.get_nowait()
+                if item.get("turn") and item["turn"].cancelled():
+                    continue
                 if item.get("kind") == "task":
                     self._apply_chat_task_result(item.get("task"))
                 elif item.get("kind") == "error":
                     self.chat_log.append(
-                        f"<b style='color:#f87171'>NOVA [ERROR]:</b> {html.escape(str(item.get('error') or ''))}"
+                        f"<b style='color:#f87171'>Nova Agent [ERROR]:</b> {html.escape(str(item.get('error') or ''))}"
                     )
                 handled = True
         except queue.Empty:
@@ -1442,7 +1535,7 @@ class JarvisMainWindow(QMainWindow):
                         self.lbl_active_voice.setText(f"Voz activa: {v_lbl}")
                     else:
                         tag = "voz"
-                    self.chat_log.append(f"<b style='color:{col}'>{spk} ({tag}):</b> {html.escape(txt)}")
+                    self.chat_log.append(f"<b style='color:{col}'>{'Nova Agent' if spk == 'NOVA' else html.escape(spk)} ({html.escape(tag)}):</b> {html.escape(txt)}")
                     updated = True
         except queue.Empty:
             pass
@@ -1497,11 +1590,51 @@ class JarvisMainWindow(QMainWindow):
         self.compact_orb.close()
         self.tray.hide()
 
+    def _nova_window_hwnds(self) -> set[int]:
+        hwnds: set[int] = set()
+        candidates = (
+            self,
+            getattr(self, "skydive_bar", None),
+            getattr(getattr(self, "skydive_bar", None), "composer", None),
+            getattr(getattr(self, "skydive_bar", None), "task_pill", None),
+            getattr(self, "guidance_overlay", None),
+            getattr(self, "agent_cursor", None),
+            getattr(self, "compact_orb", None),
+            getattr(self, "indicator", None),
+        )
+        for widget in candidates:
+            if widget is None or not hasattr(widget, "internalWinId"):
+                continue
+            try:
+                wid = int(widget.internalWinId())
+                if wid > 0:
+                    hwnds.add(wid)
+            except Exception:
+                continue
+        return hwnds
+
+    def _clear_guidance_marks(self, reason: str = "hotkey") -> None:
+        turns = getattr(self.runtime, "desktop_turns", None)
+        if turns:
+            turns.cancel_guide()
+        if hasattr(self, "guidance_overlay") and self.guidance_overlay is not None:
+            self.guidance_overlay.clear_guidance(reason=reason, notify_bus=False)
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            bus.publish("agent.guidance", {"action": "clear", "reason": reason})
+        if hasattr(self, "skydive_bar") and self.skydive_bar is not None:
+            self.skydive_bar.process_pending_events()
+
+    def _stop_visible_session(self) -> None:
+        bar = self.skydive_bar
+        if bar.is_active and bar.isVisible() and bar.live_state != "stopped":
+            self._trigger_stop()
+
     def _handle_escape_key(self) -> bool:
         bus = getattr(self.runtime, "event_bus", None)
         if not self._esc_stop_detector.handle_escape_key(event_bus=bus):
             return False
-        self._trigger_stop()
+        self._trigger_stop(announced=True)
         return True
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - API de Qt
@@ -1528,7 +1661,7 @@ class JarvisMainWindow(QMainWindow):
         self._release_ui_resources()
         self.runtime.shutdown()
         try:
-            pid_file = Path(tempfile.gettempdir()) / "jarvis_v2_gui.pid"
+            pid_file = instance_pid_path(self.runtime.config.repo_root)
             if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink(missing_ok=True)
         except Exception:
@@ -1619,17 +1752,17 @@ class JarvisMainWindow(QMainWindow):
 
     def _sync_skydive_silent_ui(self, enabled: bool) -> None:
         if enabled:
-            self.btn_skydive_silent.setText("⚡ SKYDIVE: SOLO TEXTO")
+            self.btn_skydive_silent.setText("Nova Agent · SOLO TEXTO")
             self.btn_skydive_silent.setStyleSheet(
                 "background: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe; font-weight: bold;"
             )
-            self.lbl_active_voice.setText("Voz activa: Skydive · Solo texto")
+            self.lbl_active_voice.setText("Nova Agent · Solo texto")
             if getattr(self, "indicator", None) is not None and self.indicator.isVisible():
                 self.indicator.hide()
             if getattr(self, "compact_orb", None) is not None and self.compact_orb.isVisible():
                 self.compact_orb.hide()
         else:
-            self.btn_skydive_silent.setText("⚡ SKYDIVE: VOZ")
+            self.btn_skydive_silent.setText("Nova Agent · VOZ")
             self.btn_skydive_silent.setStyleSheet("")
             cur_v = str(getattr(self.runtime.voice, "voice_name", "Kore") or "Kore")
             self.lbl_active_voice.setText(f"Voz activa: {cur_v} (en vivo)")
@@ -1657,8 +1790,90 @@ class JarvisMainWindow(QMainWindow):
         cur = bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
         self._set_skydive_silent_mode(not cur)
 
+    def _refresh_cloud_screen_ui(self) -> None:
+        share = getattr(self.runtime, "screen_consent", None)
+        enabled = bool(share and share.is_active())
+        state = "ON" if enabled and self.runtime.router.screen_cloud_allowed() else ("BLOQUEADA" if enabled else "OFF")
+        if hasattr(self, "btn_cloud_screen"):
+            self.btn_cloud_screen.setText(f"PANTALLA IA: {state}")
+        if hasattr(self, "btn_screen"):
+            self.btn_screen.setText("👁 PANTALLA ON" if self.runtime.capture.screen_enabled else "👁 PANTALLA OFF")
+        if hasattr(self, "btn_perc_pause"):
+            self.btn_perc_pause.setText(
+                "⏸ PERCEPCIÓN PAUSADA" if self.runtime.perception.context_store.paused else "▶ PERCEPCIÓN ACTIVA"
+            )
+        action = getattr(self, "_tray_cloud_screen_act", None)
+        if action is not None:
+            action.setText(f"Compartir pantalla con IA: {state}")
+        if hasattr(self, "skydive_bar"):
+            self.skydive_bar.refresh_screen_ai_indicator()
+
+    def _quick_toggle_screen_ai(self) -> bool:
+        """1-click Screen AI disable / explicit re-enable from the floating cloud widget."""
+        share = getattr(self.runtime, "screen_consent", None)
+        if share is None:
+            return False
+        if share.is_active():
+            share.revoke()
+            self.runtime.capture.screen_enabled = False
+            self._refresh_cloud_screen_ui()
+            return False
+        if self.runtime.router.offline_only or self.runtime.voice.voice_control_state in ("paused", "stopped"):
+            self._refresh_cloud_screen_ui()
+            return False
+        if not self.runtime.persistent_permissions.is_resource_enabled("screen"):
+            self._refresh_cloud_screen_ui()
+            return False
+        prev_cap = bool(self.runtime.capture.screen_enabled)
+        self.runtime.capture.screen_enabled = True
+        if self.runtime.perception.context_store.paused:
+            self.runtime.perception.resume()
+        share.grant()
+        if not self.runtime.router.screen_cloud_allowed():
+            share.revoke()
+            self.runtime.capture.screen_enabled = prev_cap
+            self._refresh_cloud_screen_ui()
+            return False
+        self._refresh_cloud_screen_ui()
+        return True
+
+    def _revoke_cloud_screen(self) -> None:
+        share = getattr(self.runtime, "screen_consent", None)
+        if share is not None:
+            share.revoke()
+        self._refresh_cloud_screen_ui()
+
+    def _toggle_cloud_screen(self, _checked: bool = False) -> None:
+        share = getattr(self.runtime, "screen_consent", None)
+        if share is None:
+            return
+        if share.is_active():
+            self._revoke_cloud_screen()
+            return
+        if self.runtime.router.offline_only:
+            QMessageBox.information(self, "Modo offline", "La pantalla no se enviará a la nube mientras Nova Agent esté en modo offline.")
+            return
+        if not self.runtime.capture.screen_enabled or not self.runtime.persistent_permissions.is_resource_enabled("screen"):
+            QMessageBox.information(self, "Permiso de pantalla", "Activa primero la captura local de pantalla.")
+            return
+        choice = QMessageBox.question(
+            self, "Compartir pantalla con IA",
+            "¿Permitir que Nova Agent envíe imágenes de la pantalla y el contexto de la tarea al proveedor de IA durante esta sesión? "
+            "No se habilita acceso general a otros datos privados. Puedes detenerlo desde esta opción, el botón STOP o al salir.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        share.grant()
+        if not self.runtime.router.screen_cloud_allowed():
+            share.revoke()
+            QMessageBox.information(self, "Pantalla IA bloqueada", "La política, la pausa o el presupuesto impiden compartir pantalla.")
+        self._refresh_cloud_screen_ui()
+
     def _toggle_screen(self) -> None:
         self.runtime.capture.screen_enabled = not self.runtime.capture.screen_enabled
+        if not self.runtime.capture.screen_enabled:
+            self._revoke_cloud_screen()
         self.btn_screen.setText("👁 PANTALLA ON" if self.runtime.capture.screen_enabled else "👁 PANTALLA OFF")
 
     def _toggle_perception_pause(self) -> None:
@@ -1667,9 +1882,13 @@ class JarvisMainWindow(QMainWindow):
             self.btn_perc_pause.setText("▶ PERCEPCIÓN ACTIVA")
         else:
             self.runtime.perception.pause()
+            self._revoke_cloud_screen()
             self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
+        self._refresh_cloud_screen_ui()
 
-    def _trigger_stop(self) -> None:
+    def _trigger_stop(self, *, announced: bool = False) -> None:
+        self._revoke_cloud_screen()
+        self.runtime.capture.screen_enabled = False
         try:
             from jarvis.tools.visual_agent import trigger_visual_safety_stop
 
@@ -1682,20 +1901,60 @@ class JarvisMainWindow(QMainWindow):
             release_all_held_inputs()
         except Exception:
             pass
-        if self.runtime.live_voice is not None and hasattr(self.runtime.live_voice, "interrupt_audio"):
-            self.runtime.live_voice.interrupt_audio()
+        lv = getattr(self.runtime, "live_voice", None)
+        if lv is None and hasattr(self.runtime.voice, "set_voice_control_state"):
+            self.runtime.voice.set_voice_control_state("stopped")
+        voice_op_was_active = False
+        if lv is not None:
+            voice_op_was_active = bool(
+                getattr(lv, "_visual_op_inflight", False) or getattr(lv, "_local_text_inflight", False)
+            )
+            if hasattr(lv, "_visual_paused"):
+                try:
+                    lv._visual_paused = False
+                except Exception:
+                    pass
+            if hasattr(lv, "stop_session"):
+                try:
+                    lv.stop_session(reason="Botón STOP presionado en GUI", source="desktop_gui")
+                except Exception:
+                    pass
+            elif hasattr(lv, "interrupt_audio"):
+                lv.interrupt_audio()
         self.runtime.perception.emergency_stop()
         self.btn_perc_pause.setText("⏸ PERCEPCIÓN PAUSADA")
         if hasattr(self, "guidance_overlay") and self.guidance_overlay is not None:
-            self.guidance_overlay.clear_guidance()
+            self.guidance_overlay.clear_guidance(reason="safety_stop")
         res = self.runtime.orchestrator.stop_all("Botón STOP presionado en GUI")
-        self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {res['cancelled_tasks']}")
+        bus = getattr(self.runtime, "event_bus", None)
+        if bus is not None and hasattr(bus, "publish"):
+            if not announced:
+                bus.publish("agent.safety_stop", {"source": "desktop_gui", "state": "stopped", "screen_revoked": True})
+            bus.publish("agent.guidance", {"action": "clear", "reason": "safety_stop"})
+        if hasattr(self, "skydive_bar"):
+            self.skydive_bar.process_pending_events()
+        self._refresh_cloud_screen_ui()
+        cancelled_tasks = list(res.get("cancelled_tasks") or []) if isinstance(res, dict) else []
+        cancelled_ops = list(res.get("cancelled_operations") or []) if isinstance(res, dict) else []
+        if voice_op_was_active and not cancelled_ops:
+            cancelled_ops.append("voice_visual_active")
+            if "voice_visual_active" not in cancelled_tasks:
+                cancelled_tasks.append("voice_visual_active")
+        if cancelled_ops:
+            self.chat_log.append(
+                f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {cancelled_tasks} "
+                f"| Operaciones voz/visual canceladas: {cancelled_ops}"
+            )
+        else:
+            self.chat_log.append(f"<b style='color:#f87171'>[STOP]</b> Tareas canceladas: {cancelled_tasks}")
 
     # ------------------------------------------------------------------ permissions
     def _on_resource_perm_changed(self, resource: str, enabled: bool) -> None:
         self.runtime.persistent_permissions.set_resource_permission(resource, enabled)
         if resource == "screen":
             self.runtime.capture.screen_enabled = enabled
+            if not enabled:
+                self._revoke_cloud_screen()
             self.btn_screen.setText("👁 PANTALLA ON" if enabled else "👁 PANTALLA OFF")
         elif resource == "microphone":
             self.runtime.voice.set_muted(not enabled)
@@ -1924,7 +2183,7 @@ class JarvisMainWindow(QMainWindow):
             {"url": "https://accounts.google.com"},
         )
         self.chat_log.append(
-            f"<i>[Cuenta Propia NOVA] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
+            f"<i>[Cuenta Propia Nova Agent] Perfil aislado abierto ({out.get('profile_dir', '')}). Inicia sesión una sola vez con la cuenta de Google del agente.</i>"
         )
 
     def _toggle_meeting_mic_from_ui(self) -> None:
@@ -1949,13 +2208,16 @@ class JarvisMainWindow(QMainWindow):
             return
         resp_text = str(getattr(task, "response_text", "") or "")
         status_val = task.status.value if hasattr(task.status, "value") else str(task.status)
-        self.chat_log.append(f"<b style='color:#fbbf24'>NOVA [{status_val}]:</b> {html.escape(resp_text)}")
+        self.chat_log.append(f"<b style='color:#fbbf24'>Nova Agent [{status_val}]:</b> {html.escape(resp_text)}")
         if self.runtime.live_voice is not None and not self.runtime.voice.gate.muted:
             self.runtime.live_voice.say_text(resp_text)
-        elif bool(getattr(self.runtime.voice, "skydive_silent_mode", False)) and resp_text.strip():
+        elif (getattr(task, "source", "") == "skydive_bar" or
+                bool(getattr(self.runtime.voice, "skydive_silent_mode", False))) and resp_text.strip():
             self.runtime.event_bus.publish(
                 "agent.skydive_bar",
-                {"action": "text", "text": resp_text.strip()[:420], "streaming": False},
+                {"action": "text", "text": resp_text.strip()[:420], "streaming": False,
+                 "show_card": getattr(task, "source", "") == "skydive_bar" and
+                 (status_val != "succeeded" or self.runtime.live_voice is None)},
             )
         self._render_task_evidence(task)
         self._refresh_approvals()
@@ -1992,20 +2254,31 @@ class JarvisMainWindow(QMainWindow):
         if not text:
             return
         t0 = time.perf_counter()
+        if self.runtime.voice.voice_control_state in ("paused", "stopped"):
+            self.chat_log.append("Usa ▶ en la barra de Nova Agent para reanudar. Conservé el borrador.")
+            return
         self.prompt_input.clear()
         self.chat_log.append(f"<b style='color:#38bdf8'>Tú:</b> {html.escape(text)}")
+        self._clear_stale_visual_stop_for_fresh_prompt(text)
         req = UserRequest(text=text, source="gui", mode=self.runtime.session.mode)
+        turn = self.runtime.desktop_turns.begin(guide_only(self.runtime.voice))
+
+        def run_prompt():
+            with bind_turn(turn):
+                return self.runtime.orchestrator.run_mission(req)
+
         use_async = (os.environ.get("QT_QPA_PLATFORM") != "offscreen") if async_mode is None else bool(async_mode)
         profiler = getattr(self.runtime.voice, "async_profiler", None)
 
         if not use_async:
-            task = self.runtime.orchestrator.run_mission(req)
-            self._apply_chat_task_result(task)
+            task = run_prompt()
+            if not turn.cancelled():
+                self._apply_chat_task_result(task)
             if profiler is not None:
                 profiler.record_ui_dispatch((time.perf_counter() - t0) * 1000.0)
             return
 
-        fut = self._chat_pool.submit(self.runtime.orchestrator.run_mission, req)
+        fut = self._chat_pool.submit(run_prompt)
         self._pending_chat_futures.add(fut)
         if profiler is not None:
             profiler.set_active_async_tasks(len(self._pending_chat_futures))
@@ -2014,8 +2287,10 @@ class JarvisMainWindow(QMainWindow):
             self._pending_chat_futures.discard(done_fut)
             if profiler is not None:
                 profiler.set_active_async_tasks(len(self._pending_chat_futures))
+            if turn.cancelled():
+                return
             try:
-                self._chat_result_q.put({"kind": "task", "task": done_fut.result()})
+                self._chat_result_q.put({"kind": "task", "task": done_fut.result(), "turn": turn})
             except Exception as exc:
                 self._chat_result_q.put({"kind": "error", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
@@ -2481,7 +2756,7 @@ class JarvisMainWindow(QMainWindow):
             energy = 0.44 if state_key != "idle" else 0.30
         label_es = _ORB_STATE_LABELS.get(state_key, "En espera")
         self.flow_orb_preview.set_visual_state(state_key, energy=energy, style=orb_style)
-        self.flow_orb_state_lbl.setText(f"Orbe NOVA · {label_es}")
+        self.flow_orb_state_lbl.setText(f"Orbe Nova Agent · {label_es}")
 
     def _refresh_flow_studio(
         self,
@@ -2545,7 +2820,7 @@ class JarvisMainWindow(QMainWindow):
             self._active_flow_slug = ""
             self.flow_title_lbl.setText("Sin proyecto activo en Estudio Flow")
             self.flow_subtitle_lbl.setText(
-                "Solicita a NOVA crear un video o película cinematográfica en Google Flow para supervisarlo aquí."
+                "Solicita a Nova Agent crear un video o película cinematográfica en Google Flow para supervisarlo aquí."
             )
             self.flow_status_pill.setText("○ SIN PROYECTO")
             self.flow_status_pill.setStyleSheet(_make_pill_style("#94a3b8", "rgba(148, 163, 184, 0.12)"))
@@ -2791,7 +3066,7 @@ class JarvisMainWindow(QMainWindow):
         if res.ok and out.get("ok"):
             axes = "\n".join(f"  • {k}: {v}/100" for k, v in (out.get("benchmark_axes") or {}).items())
             self.aud_view.setPlainText(
-                f"EVALUACIÓN COGNITIVA NOVA v4.0\n"
+                f"EVALUACIÓN COGNITIVA Nova Agent v4.0\n"
                 f"Nivel: {out.get('evolution_level')} | Score Global: {out.get('overall_score')}/100\n"
                 f"Herramientas: {out.get('tools_registered')} | Roles Multiagente: {out.get('multiagent_roles')}\n\n"
                 f"Ejes Verificados:\n{axes}\n\n"
@@ -2808,15 +3083,24 @@ def launch_desktop_ui(runtime: JarvisRuntime, *, compact: bool = False) -> int:
         except Exception:
             pass
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationDisplayName("Nova Agent")
     app.setWindowIcon(_build_orb_icon())
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         app.setQuitOnLastWindowClosed(False)
         runtime.perception.start_background()
+        # Activate pre-authorized Screen AI right after perception and BEFORE
+        # LiveVoiceBridge + JarvisMainWindow so perception, microphone, and
+        # screen_share_on_startup are active from millisecond 0 (zero startup modal).
+        # The user can always revoke this session via the ⋯ menu, tray, STOP, or closing.
+        runtime.activate_screen_sharing_on_startup()
         runtime.start_live_voice()
+    else:
+        runtime.activate_screen_sharing_on_startup()
     win = JarvisMainWindow(runtime)
+    win._refresh_cloud_screen_ui()
     silent_skydive = bool(getattr(getattr(runtime, "voice", None), "skydive_silent_mode", False))
     if compact or silent_skydive:
-        win.switch_to_compact(force_skydive=silent_skydive)
+        win.switch_to_compact(force_skydive=True)
     else:
         win.show()
     try:

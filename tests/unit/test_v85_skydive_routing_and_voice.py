@@ -169,7 +169,7 @@ def test_heuristic_routes_show_me_to_guide_on_screen(goal: str) -> None:
     assert complete is True
     assert len(steps) == 1
     assert steps[0]["tool_name"] == "guide_on_screen"
-    assert steps[0]["arguments"] == {"action": "show", "goal": goal}
+    assert steps[0]["arguments"] == {"action": "show", "goal": goal, "preferred_shape": "circle"}
 
 
 def test_heuristic_preserves_v84_v83_and_web_non_regressions() -> None:
@@ -251,11 +251,11 @@ def test_orchestrator_formats_skydive_guide_yield_and_safety_stop() -> None:
                 ],
                 "summary_es": "Señalé el botón Enviar en la esquina inferior.",
             },
-            ("Guía visual", "2 marcas", "Enviar", "botón Enviar"),
+            ("Señalé", "«Enviar»", "«Paso 2»", "círculo", "quita las marcas"),
         ),
         (
             {"ok": True, "mode": "guide_cleared", "cleared": True},
-            ("Guía visual limpiada",),
+            ("quité las marcas de la pantalla",),
         ),
         (
             {
@@ -335,7 +335,8 @@ def test_live_voice_skydive_budgets_schemas_and_instructions() -> None:
         "como inteligencia artificial no puedo dar opiniones",
         "No tengo la capacidad de reír",
         "operate_screen_and_web",
-        "no tengo cursor",
+        "no oficial ni paridad probada",
+        "Sólo confirma capacidades y acciones verificadas",
     )
     for phrase in mandatory_phrases:
         assert phrase in VOICE_LIVE_COMPACT_INSTRUCTION, f"Missing mandatory phrase: {phrase}"
@@ -486,6 +487,8 @@ async def test_stream_screen_adaptive_skydive_boost_vs_idle(
     import jarvis.voice.live_session as live_mod
 
     rt = build_runtime(_isolated_repo(tmp_path, "v85_stream"), offline=True)
+    rt.router.offline_only = False
+    rt.screen_consent.grant()  # mock transport only; generic private data remains blocked
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")
     try:
         cap_calls: list[tuple[int, int, int]] = []

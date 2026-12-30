@@ -338,7 +338,7 @@ async def test_redirect_emits_agent_redirecting_not_safety_stop_and_two_correcti
         if idx == 0:
             await run_events[0].wait()
             return {"ok": False, "status": "stopped_by_user", "steps_completed": 2}
-        return {"ok": True, "status": "completed", "steps_completed": 1}
+        return {"ok": True, "status": "completed", "steps_completed": 1, "visual_decision_verified": True}
 
     monkeypatch.setattr(bridge, "_dispatch_delegated_tool", _fake_dispatch)
 
@@ -530,6 +530,7 @@ async def test_research_context_forwarding_audio_priority_and_strict_budgets(tmp
     # 3) Audio priority: _stream_screen / _push_fresh_screen_frame_now defers JPEG send when audio_in_q.qsize() >= 6
     rt, _bus, _stops = _make_stub_runtime(tmp_path)
     sent_videos: list[bytes] = []
+    rt.router = SimpleNamespace(offline_only=False, allow_cloud_for_private=True)  # mock session only
     rt.capture = SimpleNamespace(
         screen_enabled=True,
         is_window_excluded=lambda _t: False,

@@ -49,6 +49,7 @@ def test_detached_card_has_transparent_8px_gap_below_capsule(tmp_path: Path) -> 
                 "action": "text",
                 "text": "Abrí la carpeta de Descargas y ordené los archivos por fecha.",
                 "streaming": True,
+                "show_card": True,
             },
         )
         bar.process_pending_events(now=10.0)
@@ -184,7 +185,7 @@ def test_capsule_controls_stop_exit_close_and_drag_position(
         painter.end()
 
         assert not bar._stop_btn_rect.isEmpty()
-        assert not bar._exit_btn_rect.isEmpty()
+        assert not bar._menu_btn_rect.isEmpty()
         assert not bar._close_btn_rect.isEmpty()
 
         # 1. Click ■ Stop button -> publishes agent.safety_stop & trips visual safety stop
@@ -193,13 +194,20 @@ def test_capsule_controls_stop_exit_close_and_drag_position(
         assert len(visual_stop_calls) == 1
         assert "Detenido" in bar.status_text
 
-        # 2. Click 🔊 Exit button -> triggers on_exit_silent callback
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._exit_btn_rect.center()))
+        # 2. Exit silent callback via clean programmatic/menu action
+        bar._trigger_exit_silent_action()
         assert exit_calls == ["exit"]
 
-        # 3. Drag the capsule pill body -> updates custom position and preserves it on expand
+        # 3. Drag the capsule pill handle -> updates custom position and preserves it on expand
+        # A late reply cannot resurrect a stopped session. Resume explicitly
+        # before the independent drag and manual reply-history assertions.
+        rt.event_bus.publish("agent.skydive_bar", {"action": "text", "text": "Tardía"})
+        bar.process_pending_events(now=1.5)
+        assert bar.last_reply_text != "Tardía"
+        bar._toggle_pause_task_action()
+        bar.process_pending_events(now=1.6)
         start_pos = QPoint(bar.pos())
-        drag_local = QPointF(bar._pill_rect.left() + 80.0, bar._pill_rect.center().y())
+        drag_local = QPointF(bar._wave_rect.right() + 8.0, bar._pill_rect.center().y())
         start_global = QPointF(float(start_pos.x()) + drag_local.x(), float(start_pos.y()) + drag_local.y())
         end_global = QPointF(start_global.x() + 90.0, start_global.y() + 28.0)
 
@@ -217,12 +225,13 @@ def test_capsule_controls_stop_exit_close_and_drag_position(
         dragged_x, dragged_y = bar.custom_position
         assert dragged_x != start_pos.x() or dragged_y != start_pos.y()
 
-        # Expanding for a reply preserves the custom vertical anchor
+        # Expanding for an on-demand reply preserves the custom vertical anchor
         rt.event_bus.publish(
             "agent.skydive_bar",
             {"action": "text", "text": "Respuesta en tarjeta flotante separada.", "streaming": False},
         )
         bar.process_pending_events(now=2.0)
+        assert bar.show_reply_card_now(now=2.1) is True
         assert bar.pos().y() == dragged_y
 
         # 4. Click ✕ Close button -> hides/deactivates bar cleanly
@@ -256,7 +265,7 @@ def test_exit_button_fallback_calls_voice_subsystem_when_no_callback() -> None:
         bar.render_bar(p, float(bar.width()), float(bar.height()), phase=0.5)
         p.end()
 
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._exit_btn_rect.center()))
+        bar._trigger_exit_silent_action()
         assert calls == [(False, None, "bar_click")]
     finally:
         bar.close()

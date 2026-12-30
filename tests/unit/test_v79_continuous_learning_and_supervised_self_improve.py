@@ -31,6 +31,9 @@ def _isolated_repo(tmp_path: Path, name: str = "jarvis_v79") -> Path:
 def _seed_sample_module(repo_root: Path) -> tuple[Path, Path]:
     mod_path = repo_root / "src" / "jarvis" / "tools" / "sample_calc.py"
     mod_path.parent.mkdir(parents=True, exist_ok=True)
+    # A real package must win over any existing jarvis on the parent PYTHONPATH.
+    (mod_path.parent.parent / "__init__.py").touch()
+    (mod_path.parent / "__init__.py").touch()
     mod_path.write_text(
         "def compute_total(a: int, b: int) -> int:\n"
         "    return a + b\n",

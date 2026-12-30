@@ -132,7 +132,11 @@ def test_live_voice_skydive_silent_startup_instruction_and_text_composer(
         # Typed stop command cancels immediately without waiting
         stop_res = bridge.submit_text_command("detente")
         assert stop_res["ok"] is True and stop_res["action"] == "stopped"
-        assert any(e.get("text") == "Detenido." for e in bar_evs)
+        assert bridge.voice_control_state == "stopped"
+        assert not rt.capture.screen_enabled and not rt.screen_consent.is_active()
+        assert not bridge.submit_text_command("Abre el bloc de notas")["ok"]
+        bridge.resume_session(source="ui")
+        assert bridge.voice_control_state == "listening" and not rt.screen_consent.is_active()
 
         # Typed command toggles voice mode back on when requested
         toggle_res = bridge.submit_text_command("activa el modo voz")
@@ -177,7 +181,7 @@ def test_skydive_hud_mode_toggle_mic_mute_composer_and_hover_pause(tmp_path: Pat
         rt.event_bus.publish("agent.skydive_mode", {"enabled": True, "source": "test"})
         rt.event_bus.publish(
             "agent.skydive_bar",
-            {"action": "text", "text": "Respuesta de prueba en tarjeta flotante.", "streaming": False},
+            {"action": "text", "text": "Respuesta de prueba en tarjeta flotante.", "streaming": False, "show_card": True},
         )
         bar.process_pending_events(now=10.0)
 
@@ -188,41 +192,35 @@ def test_skydive_hud_mode_toggle_mic_mute_composer_and_hover_pause(tmp_path: Pat
         painter.end()
 
         assert not bar._wave_rect.isEmpty()
-        assert not bar._mode_btn_rect.isEmpty()
-        assert not bar._type_btn_rect.isEmpty()
-        assert not bar._stop_btn_rect.isEmpty()
-        assert not bar._exit_btn_rect.isEmpty()
-        assert not bar._close_btn_rect.isEmpty()
-
-        # Mode badge toggles act -> guide -> act
-        assert bar.action_mode == "act"
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._mode_btn_rect.center()))
-        assert bar.action_mode == "guide"
-        assert rt.voice.skydive_action_mode == "guide"
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._mode_btn_rect.center()))
-        assert bar.action_mode == "act"
-
-        # Clicking waveform toggles mic mute cleanly
-        assert rt.voice.gate.muted is False
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._wave_rect.center()))
-        assert rt.voice.gate.muted is True
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._wave_rect.center()))
-        assert rt.voice.gate.muted is False
-
-        # Hovering over response card pauses TTL expiry
+        controls = bar.visible_bar_controls
+        assert {"voice_pause", "inline_input", "stop", "menu", "close"} <= controls.keys()
+        assert all(not rect.isEmpty() for rect in controls.values())
+        assert bar.reply_card_visible
         bar.mouseMoveEvent(_make_mouse_event(QEvent.Type.MouseMove, bar._card_rect.center(), buttons=Qt.MouseButton.NoButton))
         assert bar.expire_reply_if_needed(now=50.0) is False
         bar.leaveEvent(QEvent(QEvent.Type.Leave))
         assert bar.expire_reply_if_needed(now=50.0) is True
 
-        # Clicking ⌨ button opens detached composer and submitting dispatches text cleanly
-        bar.mousePressEvent(_make_mouse_event(QEvent.Type.MouseButtonPress, bar._type_btn_rect.center()))
-        assert bar.composer.isVisible() is True
-        assert bool(bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
-        bar.composer.input.setText("¿Qué hay en mi pantalla?")
-        bar.composer._handle_submit()
+        bar.focus_inline_input()
+        _app.processEvents()
+        assert bar.controls.isVisible() and bar.inline_input.isVisible()
+        assert bar.action_mode == "act"
+        bar.controls.mode.click()
+        assert bar.action_mode == rt.voice.skydive_action_mode == "guide"
+        bar.controls.mode.click()
+        assert bar.action_mode == "act"
+
+        before = rt.voice.gate.mic_muted
+        bar.controls.mic.click()
+        assert rt.voice.gate.mic_muted != before
+        bar.controls.mic.click()
+        assert rt.voice.gate.mic_muted == before
+        assert not bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+        bar.inline_input.setText("¿Qué hay en mi pantalla?")
+        bar.inline_input.returnPressed.emit()
         assert submitted == ["¿Qué hay en mi pantalla?"]
-        assert bar.composer.isVisible() is False
+        assert not bar.controls.isVisible() and not bar.inline_input.text()
+        assert bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
     finally:
         bar.close()
         rt.shutdown()
@@ -257,9 +255,12 @@ def test_desktop_window_auto_activates_silent_skydive_on_persisted_pref(tmp_path
         rt.shutdown()
 
 
-def test_operate_screen_silent_status_and_awaiting_user_prompt(tmp_path: Path) -> None:
+def test_operate_screen_silent_status_and_awaiting_user_prompt(tmp_path: Path, monkeypatch) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v90_vis"), offline=True)
     rt.voice.set_skydive_silent_mode(True, source="test")
+    monkeypatch.setattr(rt.capture, "capture_screen", lambda **kw: {
+        "ok": True, "width": 800, "height": 600, "window_title": "Login", "jpeg_bytes": b"login-fixture"
+    })
     rt.voice.set_skydive_speed("turbo")
     bar_evs: list[dict[str, Any]] = []
     sub = rt.event_bus.subscribe("agent.skydive_bar", lambda _t, p: bar_evs.append(dict(p)))
@@ -303,3 +304,82 @@ def test_v90_live_voice_budgets_unchanged() -> None:
     assert len(VOICE_LIVE_COMPACT_INSTRUCTION) <= 3920
     assert len(VOICE_LIVE_COMPACT_INSTRUCTION) < 3970
     assert len(VOICE_LIVE_COMPACT_INSTRUCTION) * 3 < len(VOICE_SYSTEM_INSTRUCTION)
+
+def test_live_typed_deterministic_local_route_never_sends_to_model(tmp_path, monkeypatch):
+    import threading
+
+    rt = build_runtime(_isolated_repo(tmp_path, "local_typed"), offline=True)
+    rt.orchestrator.fact_provider = lambda: []
+    bridge = LiveVoiceBridge(rt, model="synthetic-only")
+    submitted = []
+    sent = []
+    post_review = []
+    ran = threading.Event()
+    tool = rt.registry.get("local_edit_text")
+    assert tool is not None
+    def local_handler(args):
+        submitted.append(args["goal"])
+        ran.set()
+        return {"ok": True, "status": "completed", "visual_decision_verified": True,
+                "verification_mode": "local_uia_value", "summary_es": "Texto probado."}
+    monkeypatch.setattr(tool, "handler", local_handler)
+    monkeypatch.setattr(rt.router, "route_and_generate", lambda *_a, **_kw: pytest.fail("No model call"))
+    if rt.hermes is not None:
+        monkeypatch.setattr(rt.hermes, "review_and_crystallize_mission", lambda *_a: post_review.append(True))
+
+    class FakeLive:
+        async def send_realtime_input(self, **kwargs):
+            sent.append(kwargs)
+
+    async def exercise():
+        bridge._loop = asyncio.get_running_loop()
+        bridge._send_lock = asyncio.Lock()
+        bridge._session = FakeLive()
+        out = bridge.submit_text_command("Escribe: NOVA 123")
+        assert out["ok"] and out["route"] == "local_deterministic"
+        for _ in range(200):
+            if ran.is_set() and not bridge._local_text_inflight:
+                break
+            await asyncio.sleep(0.02)
+        assert ran.is_set() and not bridge._local_text_inflight
+        assert submitted == ["Escribe: NOVA 123"]
+        assert sent == [] and post_review == []
+        assert not bridge._screen_force_push_evt.is_set()
+        # A concurrent local write is refused. A visual run can be redirected.
+        bridge._local_text_inflight = True
+        busy = bridge.submit_text_command("Escribe: NOVA 456")
+        assert not busy["ok"] and busy["error"] == "visual_operation_busy"
+        bridge._local_text_inflight = False
+        bridge._visual_op_inflight = True
+        bridge._visual_owner = rt.desktop_turns.begin()
+        redirected = bridge.submit_text_command("Escribe: NOVA 456")
+        assert redirected["ok"] and redirected["redirected"] and bridge._visual_owner.cancelled()
+        bridge._visual_op_inflight = False
+        for _ in range(200):
+            if not bridge._local_text_inflight:
+                break
+            await asyncio.sleep(0.02)
+        assert sent == [] and submitted == ["Escribe: NOVA 123", "Escribe: NOVA 456"]
+        bridge._local_text_inflight = True
+        blocked = await bridge._run_voice_tool_body("operate_screen_and_web", {"goal": "Prueba"})
+        assert blocked["ok"] is False and blocked["retry_safe"] is False
+        bridge._local_text_inflight = False
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        bridge._session = None
+        bridge.stop()
+        rt.shutdown()
+
+
+def test_local_source_fails_closed_without_supported_plan(tmp_path, monkeypatch):
+    from jarvis.core.contracts import UserRequest
+
+    rt = build_runtime(_isolated_repo(tmp_path, "local_missing"), offline=True)
+    try:
+        monkeypatch.setattr(rt.router, "route_and_generate", lambda *_a, **_kw: pytest.fail("No model fallback"))
+        out = rt.orchestrator.run_mission(UserRequest(text="Instrucción no soportada", source="skydive_local", mode=rt.session.mode))
+        assert out.status.value == "failed" and "no envié" in out.response_text
+    finally:
+        rt.shutdown()

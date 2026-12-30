@@ -143,8 +143,10 @@ def test_parse_visual_operator_step_new_form_primitives_and_batch_cap() -> None:
 def test_batch_actions_fills_three_fields_in_one_burst_and_halts_on_safety_stop_or_takeover(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v95_batch_exec"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: [v for k, v in events if k == "type"] == ["Carlos Pérez", "carlos@mail.com", "Paquete incompleto"])
     try:
         monkeypatch.setattr(
             rt.capture,
@@ -258,7 +260,7 @@ def test_batch_actions_fills_three_fields_in_one_burst_and_halts_on_safety_stop_
             mode=OperatingMode.OPERATOR,
         )
         clear_visual_safety_stop()
-        assert res_stop.ok is True
+        assert not res_stop.ok and not res_stop.verified
         assert res_stop.output["status"] == "stopped_by_user"
         assert res_stop.output["steps_completed"] == 1
         assert [val for kind, val in events if kind == "type"] == ["Uno"]
@@ -294,10 +296,11 @@ def test_batch_actions_fills_three_fields_in_one_burst_and_halts_on_safety_stop_
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_takeover.ok is True
+        assert not res_takeover.ok and not res_takeover.verified
         assert res_takeover.output["status"] == "yielded_to_user"
         assert res_takeover.output["steps_completed"] == 1
         assert [val for kind, val in events if kind == "type"] == ["Primero"]
+        assert decisions == [True]
     finally:
         clear_visual_safety_stop()
         rt.shutdown()
@@ -603,6 +606,7 @@ def test_resolve_support_portal_url_spanish_and_non_support_guards(goal: str, ex
 def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_frames(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     same_jpeg = _make_solid_jpeg((24, 32, 48))
     diff_jpeg = _make_solid_jpeg((220, 230, 240))
@@ -613,6 +617,7 @@ def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_fr
     assert h1 == h2 and h1 != h3
 
     rt = build_runtime(_isolated_repo(tmp_path, "v95_stagnation"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: frame == diff_jpeg)
     try:
         # All captures return identical real JPEG pixels even if screen_changed wasn't False
         monkeypatch.setattr(
@@ -675,12 +680,14 @@ def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_fr
         )
         # Step 1 (click 1) -> stagnant=1 (no diagnostic yet)
         # Step 2 (click 2) -> stagnant=2 -> STAGNATION_DETECTED injected into step_entry["diagnostic"] & VLM prompt #3!
-        assert res.ok is True
+        # A stationary screen cannot substantiate a recovery, even when the model says done.
+        assert not res.ok and not res.verified and res.output["status"] == "unverified"
         assert any(st.get("stagnation_detected") is True for st in res.output["steps_log"])
         assert len(prompts_seen) >= 3
         assert "STAGNATION_DETECTED" not in prompts_seen[1]
         assert "STAGNATION_DETECTED" in prompts_seen[2]
         assert "cookies/modal" in prompts_seen[2]
+        assert decisions == [False]
     finally:
         rt.shutdown()
 
@@ -688,8 +695,10 @@ def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_fr
 def test_operate_screen_and_web_auto_opens_resolved_support_portal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v95_support_auto"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: "Ayuda de Mercado Libre" in title)
     try:
         opened_urls: list[str] = []
         monkeypatch.setattr(
@@ -739,5 +748,6 @@ def test_operate_screen_and_web_auto_opens_resolved_support_portal(
         assert res.ok is True
         assert res.output["status"] == "completed"
         assert opened_urls == ["https://www.mercadolibre.com/ayuda"]
+        assert decisions == []
     finally:
         rt.shutdown()

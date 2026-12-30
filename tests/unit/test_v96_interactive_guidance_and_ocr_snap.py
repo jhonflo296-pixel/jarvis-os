@@ -161,7 +161,17 @@ def test_interactive_guidance_overlay_hover_click_complete_and_window_switch(tmp
         assert hasattr(hk, "clear_guidance_triggered")
         menu = bar.build_context_menu()
         labels = [a.text() for a in menu.actions() if a.text()]
-        assert any("Limpiar pizarra" in lbl for lbl in labels)
+        assert "Quitar marcas" not in labels
+        rt.event_bus.publish("agent.guidance", {
+            "action": "show", "annotations": [{"kind": "circle", "x": 100, "y": 80, "r": 15}]
+        })
+        bar.process_pending_events()
+        ov.process_pending_events()
+        assert bar.has_active_annotations and ov.active_annotations_count == 1
+        menu = bar.build_context_menu()
+        next(a for a in menu.actions() if a.text() == "Quitar marcas").trigger()
+        ov.process_pending_events()
+        assert not bar.has_active_annotations and not ov.active_annotations_count
     finally:
         ov.close()
         bar.close()

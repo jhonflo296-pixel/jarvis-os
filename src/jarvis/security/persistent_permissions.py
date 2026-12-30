@@ -25,6 +25,9 @@ class PersistentPermissionManager:
         "send_external_message",
         "place_real_trade_order",
         "configure_autostart",
+        "local_approved_action",
+        "local_approved_form",
+        "local_approved_dialog",
     })
 
     def __init__(self, state_path: Path, *, default_apps: list[str] | None = None) -> None:

@@ -254,6 +254,7 @@ def test_open_chrome_for_social_reuses_existing_window_without_second_chrome(
 def test_should_reject_unchanged_action_done_catches_missed_click_after_open_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     # Unit contract: open_url(True) followed by click(False) MUST still reject hallucinated done!
     open_plus_missed = [
@@ -295,6 +296,7 @@ def test_should_reject_unchanged_action_done_catches_missed_click_after_open_url
 
     # End-to-end operate_screen_and_web with start_url + missed click + extra 0.28s SPA settle check
     rt = build_runtime(_isolated_repo(tmp_path, "v92_start_url_missed"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: len(clicks) == 2 and "Add a site | Cloudflare" in title)
     try:
         sleeps: list[float] = []
         clicks: list[tuple[int, int]] = []
@@ -310,7 +312,7 @@ def test_should_reject_unchanged_action_done_catches_missed_click_after_open_url
         monkeypatch.setattr(vis_mod, "_focus_any_browser_or_previous_window", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_get_physical_cursor_pos", lambda: None)
         monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: clicks.append((int(x), int(y))) or (int(x), int(y)))
-        monkeypatch.setattr(vis_mod.time, "sleep", lambda s: sleeps.append(float(s)))
+        monkeypatch.setattr(vis_mod, "_visual_interruptible_wait", lambda s: sleeps.append(float(s)) or True)
 
         cap_seq = [
             ("Overview | Cloudflare - Google Chrome", True),  # step 1 pre
@@ -372,6 +374,7 @@ def test_should_reject_unchanged_action_done_catches_missed_click_after_open_url
         assert clicks == [(576, 216), (595, 227)]
         assert "cambio_pantalla=False" in notes[2]
         assert sleeps[:3] == [pytest.approx(0.08), pytest.approx(0.10), pytest.approx(0.28)]
+        assert decisions == [True]
     finally:
         rt.shutdown()
 
@@ -379,6 +382,7 @@ def test_should_reject_unchanged_action_done_catches_missed_click_after_open_url
 def test_youtube_and_multiplatform_media_playback_guards_and_prompt_rules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     # Keep test_v89 contract intact: build_direct_media_search_url returns None for Spotify
     assert build_direct_media_search_url("pon una música relajante en Spotify") is None
@@ -486,6 +490,7 @@ def test_youtube_and_multiplatform_media_playback_guards_and_prompt_rules(
 
     # End-to-end Spotify play rejects premature done after open_url, clicks Play, then completes
     rt = build_runtime(_isolated_repo(tmp_path, "v92_spotify"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: sp_clicks == [(806, 389)] and "Spotify" in title)
     try:
         sp_clicks: list[tuple[int, int]] = []
         sp_notes: list[str] = []
@@ -544,6 +549,7 @@ def test_youtube_and_multiplatform_media_playback_guards_and_prompt_rules(
         assert res_sp.ok and res_sp.output["status"] == "completed"
         assert sp_clicks == [(806, 389)]
         assert "REPRODUCCIÓN" in sp_notes[1]
+        assert decisions == [True]
     finally:
         rt.shutdown()
 
@@ -551,8 +557,10 @@ def test_youtube_and_multiplatform_media_playback_guards_and_prompt_rules(
 def test_os_clamped_cursor_does_not_false_yield_while_real_takeover_still_yields(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v92_cursor_clamp"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: p_idx["i"] >= 2 and "Panel" in title)
     try:
         monkeypatch.setattr(
             rt.capture,
@@ -627,7 +635,8 @@ def test_os_clamped_cursor_does_not_false_yield_while_real_takeover_still_yields
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_yield.ok and res_yield.output["status"] == "yielded_to_user"
+        assert not res_yield.ok and not res_yield.verified and res_yield.output["status"] == "yielded_to_user"
+        assert decisions == [True]
     finally:
         rt.shutdown()
 
@@ -635,8 +644,11 @@ def test_os_clamped_cursor_does_not_false_yield_while_real_takeover_still_yields
 def test_clean_step_free_autonomous_cursor_and_default_live_overlay_false(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v92_clean_cursor"), offline=True)
+    clicks = []
+    decisions = synthetic_verifier(rt, lambda frame, title: clicks == [(960, 540)])
     cursor_events: list[dict[str, Any]] = []
     guidance_events: list[dict[str, Any]] = []
     sub_c = rt.event_bus.subscribe("agent.cursor", lambda _t, p: cursor_events.append(dict(p)))
@@ -665,7 +677,7 @@ def test_clean_step_free_autonomous_cursor_and_default_live_overlay_false(
         monkeypatch.setattr(vis_mod, "_focus_target_environment", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_focus_any_browser_or_previous_window", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_get_physical_cursor_pos", lambda: None)
-        monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: (int(x), int(y)))
+        monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: clicks.append((int(x), int(y))) or (int(x), int(y)))
         monkeypatch.setattr(vis_mod.time, "sleep", lambda _s: None)
 
         res, _, _ = rt.executor.execute_step(
@@ -696,6 +708,7 @@ def test_clean_step_free_autonomous_cursor_and_default_live_overlay_false(
         assert thinking_labels
         assert all(lbl == "" for lbl in thinking_labels), thinking_labels
         assert not any("Paso " in str(e.get("label") or "") for e in cursor_events)
+        assert decisions == [True]
     finally:
         rt.event_bus.unsubscribe(sub_c)
         rt.event_bus.unsubscribe(sub_g)

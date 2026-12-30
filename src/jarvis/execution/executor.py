@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 from jarvis.core.contracts import (
     AuditEvent,
@@ -15,9 +17,11 @@ from jarvis.core.contracts import (
     ToolRequest,
     ToolResult,
 )
+from jarvis.core.desktop_turn import GUIDE_NOTICE, GUIDE_TOOLS, current_turn, stale_turn
 from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager
 from jarvis.execution.verification import verify_tool_execution
 from jarvis.observability.metrics import MetricsRegistry
+from jarvis.security.approved_context import consumed_r2_scope
 from jarvis.security.audit import AuditLog
 from jarvis.security.policy import DeterministicPolicyEngine
 from jarvis.security.sandbox import PromptInjectionGuard
@@ -135,7 +139,7 @@ class SafeToolExecutor:
             approval_id=approval_id,
         )
 
-        if cancel_token and cancel_token.is_cancelled():
+        if stale_turn() or (cancel_token and cancel_token.is_cancelled()):
             res = ToolResult(
                 request_id=req.request_id,
                 tool_name=tool_name,
@@ -143,13 +147,6 @@ class SafeToolExecutor:
                 error=JarvisError(code="CANCELLED", message="Ejecución cancelada por STOP.", recoverable=False),
             )
             return res, TaskStatus.CANCELLED, None
-
-        if idempotency_key:
-            with self._cache_lock:
-                cached = self._idempotency_cache.get(idempotency_key)
-                if cached is not None:
-                    self._idempotency_cache.move_to_end(idempotency_key)
-                    return cached, None, None
 
         reg = self.registry.get(tool_name)
         if reg is None:
@@ -161,6 +158,13 @@ class SafeToolExecutor:
             )
             return res, TaskStatus.FAILED, None
 
+        turn = current_turn() or getattr(cancel_token, "turn", None)
+        if turn and turn.guide and (tool_name not in GUIDE_TOOLS or reg.spec.side_effects
+                                  or reg.spec.risk_level != RiskLevel.R0):
+            return ToolResult(
+                request_id=req.request_id, tool_name=tool_name, ok=False,
+                error=JarvisError(code="GUIDE_ONLY", message=GUIDE_NOTICE, recoverable=False),
+            ), TaskStatus.FAILED, None
         decision = self.policy.evaluate(reg.spec, req)
         self.audit.record(
             AuditEvent(
@@ -201,8 +205,30 @@ class SafeToolExecutor:
             )
             return res, TaskStatus.FAILED, None
 
-        # Consume single-use approval grant BEFORE running side effects
-        if approval_id and decision.risk_level in (RiskLevel.R1, RiskLevel.R2):
+        # Cache only successful, read-only results scoped to this request. Always re-evaluate permission first.
+        cache_key = None
+        if idempotency_key and decision.risk_level == RiskLevel.R0 and reg.spec.risk_level == RiskLevel.R0 and not reg.spec.side_effects:
+            try:
+                payload = json.dumps([task_id, step_id, tool_name, idempotency_key, arguments], sort_keys=True, default=str)
+                cache_key = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            except (TypeError, ValueError):
+                pass
+            if cache_key is not None:
+                with self._cache_lock:
+                    cached = self._idempotency_cache.get(cache_key)
+                    if cached is not None:
+                        self._idempotency_cache.move_to_end(cache_key)
+                        return cached, None, None
+
+        # Consume R2 grants atomically BEFORE side effects; a losing replay must not execute.
+        r2_consumed = False
+        if decision.risk_level == RiskLevel.R2:
+            r2_consumed = bool(approval_id and self.policy.approvals.consume_grant(approval_id))
+            if not r2_consumed:
+                res = ToolResult(request_id=req.request_id, tool_name=tool_name, ok=False,
+                                 error=JarvisError(code="APPROVAL_CONSUMPTION_FAILED", message="Aprobación vencida o ya consumida.", recoverable=False))
+                return res, TaskStatus.FAILED, None
+        elif approval_id and decision.risk_level == RiskLevel.R1:
             self.policy.approvals.consume_grant(approval_id)
 
         lock_key = resource_key or str(arguments.get("path") or tool_name)
@@ -210,7 +236,7 @@ class SafeToolExecutor:
 
         t0 = time.perf_counter()
         with lk:
-            if cancel_token and cancel_token.is_cancelled():
+            if stale_turn() or (cancel_token and cancel_token.is_cancelled()):
                 res = ToolResult(
                     request_id=req.request_id,
                     tool_name=tool_name,
@@ -219,7 +245,8 @@ class SafeToolExecutor:
                 )
                 return res, TaskStatus.CANCELLED, None
             try:
-                raw_out = reg.handler(arguments)
+                with consumed_r2_scope(tool_name, arguments, r2_consumed):
+                    raw_out = reg.handler(arguments)
             except Exception as exc:
                 dur = round((time.perf_counter() - t0) * 1000.0, 2)
                 self.metrics.incr("tool.error")
@@ -231,7 +258,7 @@ class SafeToolExecutor:
                     error=JarvisError(
                         code="TOOL_EXECUTION_ERROR",
                         message=f"{type(exc).__name__}: {exc}",
-                        recoverable=True,
+                        recoverable=decision.risk_level == RiskLevel.R0 and reg.spec.risk_level == RiskLevel.R0 and not reg.spec.side_effects,
                     ),
                 )
                 return res, TaskStatus.FAILED, None
@@ -285,6 +312,11 @@ class SafeToolExecutor:
                 )
                 raw_out["wrapped_content"] = PromptInjectionGuard.wrap_untrusted(tool_name, wrap_source_blob)
 
+        if stale_turn() or (cancel_token and cancel_token.is_cancelled()):
+            return ToolResult(
+                request_id=req.request_id, tool_name=tool_name, ok=False,
+                error=JarvisError(code="CANCELLED", message="Interrumpido. Revisa el último cambio.", recoverable=False),
+            ), TaskStatus.CANCELLED, None
         verification = verify_tool_execution(reg, arguments, raw_out)
         ok_flag = bool(verification.verified) if reg.verifier is not None else True
         verify_err = (
@@ -309,10 +341,10 @@ class SafeToolExecutor:
             error=verify_err,
             duration_ms=dur,
         )
-        if idempotency_key and ok_flag and not reg.spec.side_effects:
+        if cache_key is not None and ok_flag:
             with self._cache_lock:
-                self._idempotency_cache[idempotency_key] = res
-                self._idempotency_cache.move_to_end(idempotency_key)
+                self._idempotency_cache[cache_key] = res
+                self._idempotency_cache.move_to_end(cache_key)
                 while len(self._idempotency_cache) > self._max_idempotency_cache:
                     self._idempotency_cache.popitem(last=False)
 
@@ -330,7 +362,7 @@ class SafeToolExecutor:
         return res, None, None
 
 
-def reconcile_interrupted_tasks(tasks: list[TaskState]) -> list[dict[str, Any]]:
+def reconcile_interrupted_tasks(tasks: list[TaskState], *, can_reexecute: Callable[[Any], bool] | None = None) -> list[dict[str, Any]]:
     """
     On startup recovery:
     - Marks running/verifying tasks interrupted by unexpected crash/reboot as INTERRUPTED.
@@ -343,7 +375,8 @@ def reconcile_interrupted_tasks(tasks: list[TaskState]) -> list[dict[str, Any]]:
             pending_non_idem = []
             if task.plan:
                 for step in task.plan.steps:
-                    if step.step_id not in task.completed_steps and not step.idempotent:
+                    safe = can_reexecute(step) if can_reexecute is not None else step.idempotent
+                    if step.step_id not in task.completed_steps and not safe:
                         pending_non_idem.append(step.step_id)
             actions.append({
                 "task_id": task.task_id,

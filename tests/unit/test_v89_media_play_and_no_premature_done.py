@@ -77,8 +77,10 @@ def test_should_reject_premature_done_helper_rules() -> None:
 def test_operate_screen_and_web_rejects_premature_done_and_executes_real_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     rt = build_runtime(_isolated_repo(tmp_path, "v89_no_premature_done"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: clicks == [(960, 486)] and "YouTube" in title)
     try:
         clicks: list[tuple[int, int]] = []
         seen_resume_notes: list[str] = []
@@ -158,6 +160,7 @@ def test_operate_screen_and_web_rejects_premature_done_and_executes_real_pause(
         )
         assert res_ov.ok and res_ov.output["status"] == "completed"
         assert res_ov.output["steps_completed"] == 0
+        assert decisions == [True]
     finally:
         rt.shutdown()
 
@@ -165,6 +168,7 @@ def test_operate_screen_and_web_rejects_premature_done_and_executes_real_pause(
 def test_build_direct_media_search_url_and_start_url_auto_upgrade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    synthetic_verifier,
 ) -> None:
     u_relax = build_direct_media_search_url("pon una música relajante en YouTube")
     assert u_relax is not None
@@ -201,6 +205,7 @@ def test_build_direct_media_search_url_and_start_url_auto_upgrade(
 
     # Verify operate_screen_and_web upgrades empty & bare YouTube start_url and clicks first video before finishing
     rt = build_runtime(_isolated_repo(tmp_path, "v89_yt_upgrade"), offline=True)
+    decisions = synthetic_verifier(rt, lambda frame, title: clicked_xy == [(672, 346)] and opened_urls == [u_relax])
     try:
         opened_urls: list[str] = []
         clicked_xy: list[tuple[int, int]] = []
@@ -278,6 +283,7 @@ def test_build_direct_media_search_url_and_start_url_auto_upgrade(
         )
         assert res2.ok
         assert opened_urls == ["https://www.youtube.com/results?search_query=lo-fi"]
+        assert decisions == [True]
     finally:
         rt.shutdown()
 

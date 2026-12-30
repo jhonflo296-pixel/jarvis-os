@@ -10,10 +10,12 @@ from jarvis.agents.supervisor import SupervisorAgent
 from jarvis.automation.scheduler import PersistentScheduler
 from jarvis.core.config import JarvisConfig, load_config
 from jarvis.core.contracts import WorldFact
+from jarvis.core.desktop_turn import DesktopTurns
 from jarvis.core.orchestrator import MissionOrchestrator
 from jarvis.core.planner import CognitivePlanner
 from jarvis.core.resource_governor import HardwareAndCostGovernor
 from jarvis.core.router import ModelRouter
+from jarvis.core.screen_consent import ScreenShareConsent
 from jarvis.core.state import BoundedEventBus, CancellationToken, ResourceLockManager, SessionState
 from jarvis.execution.batch import register_batch_tools
 from jarvis.execution.executor import SafeToolExecutor
@@ -32,6 +34,7 @@ from jarvis.memory.store import SQLiteMemoryStore
 from jarvis.observability.logging import configure_logging
 from jarvis.observability.metrics import MetricsRegistry
 from jarvis.perception import PerceptionSupervisor, register_perception_tools
+from jarvis.providers.decision import GeminiDecisionProvider, register_decision_tools
 from jarvis.providers.llm import (
     AnthropicProvider,
     GeminiProvider,
@@ -74,13 +77,16 @@ class JarvisRuntime:
 
     def __init__(self, config: JarvisConfig) -> None:
         self.config = config
+        self.desktop_turns = DesktopTurns()
+        self.screen_consent = ScreenShareConsent(on_revoke=self._screen_revoked)
+        self._startup_screen_permission_applied = False
         self.data_dir = config.repo_root / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.logger = configure_logging(config.repo_root / "logs" / "jarvis.jsonl")
         self.metrics = MetricsRegistry()
         self.event_bus = BoundedEventBus()
         self.locks = ResourceLockManager()
-        self.cancel_token = CancellationToken()
+        self.cancel_token = CancellationToken(on_cancel=self.desktop_turns.stop)
 
         self.secrets = DPAPISecretStore(self.data_dir / "secrets.dpapi")
         self.api_token = self._ensure_api_token()
@@ -130,6 +136,9 @@ class JarvisRuntime:
             pronunciation_path=self.data_dir / "pronunciation_dict.json",
         )
         self.live_voice: Any = None
+        self.voice.desktop_turns = self.desktop_turns
+        if not self.persistent_permissions.is_resource_enabled("microphone"):
+            self.voice.set_mic_muted(True)
 
         # Register all typed tools
         register_file_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
@@ -145,14 +154,6 @@ class JarvisRuntime:
             self.registry,
             workspace_root=config.repo_root,
             event_bus=self.event_bus,
-        )
-        register_visual_agent_tools(
-            self.registry,
-            capture_service=self.capture,
-            secrets=self.secrets,
-            event_bus=self.event_bus,
-            data_dir=self.data_dir,
-            voice=self.voice,
         )
         register_browser_tools(self.registry, sandbox=self.sandbox)
         register_research_solver_tools(self.registry, event_bus=self.event_bus)
@@ -179,6 +180,7 @@ class JarvisRuntime:
             cancel_token=self.cancel_token,
             logger=self.logger,
         )
+        self.voice.set_perception_hold = self.perception.context_store.set_session_paused
         register_perception_tools(self.registry, supervisor=self.perception)
         register_system_control_tools(
             self.registry,
@@ -212,6 +214,13 @@ class JarvisRuntime:
             "local_offline": LocalHeuristicPlannerProvider(),
         }
         cb_cfg = config.providers_raw.get("circuit_breaker", {})
+        gem_cfg = p_cfg.get("gemini", {})
+        self.decision_provider = GeminiDecisionProvider(
+            secrets=self.secrets,
+            model=gem_cfg.get("decision_model", "gemini-decision-2"),
+            api_base=gem_cfg.get("api_base", "https://generativelanguage.googleapis.com"),
+            metrics=self.metrics,
+        )
         self.governor = HardwareAndCostGovernor(data_dir=self.data_dir)
         self.router = ModelRouter(
             providers,
@@ -221,6 +230,25 @@ class JarvisRuntime:
             failure_threshold=int(cb_cfg.get("failure_threshold", 3)),
             cooldown_seconds=float(cb_cfg.get("cooldown_seconds", 30.0)),
             governor=self.governor,
+            decision_provider=self.decision_provider,
+            tier_routing=dict(config.providers_raw.get("tier_routing") or {}),
+            screen_consent=self.screen_consent,
+            screen_permission_check=lambda: bool(self.capture.screen_enabled
+                and self.persistent_permissions.is_resource_enabled("screen")
+                and not self.perception.context_store.paused
+                and self.voice.voice_control_state not in ("paused", "stopped")),
+        )
+        register_decision_tools(self.registry, router=self.router)
+        register_visual_agent_tools(
+            self.registry,
+            capture_service=self.capture,
+            secrets=self.secrets,
+            event_bus=self.event_bus,
+            data_dir=self.data_dir,
+            voice=self.voice,
+            persistent_permissions=self.persistent_permissions,
+            decision_router=self.router,
+            cancel_token=self.desktop_turns,
         )
         register_document_tools(
             self.registry,
@@ -384,14 +412,45 @@ class JarvisRuntime:
             "reconciled_tasks": self.reconcile_report,
         }
 
+    def _screen_revoked(self) -> None:
+        self.desktop_turns.invalidate()
+        self.event_bus.publish("agent.guidance", {"action": "clear", "reason": "screen_revoked"})
+
+    def activate_screen_sharing_on_startup(self) -> bool:
+        """Apply the explicitly saved preference once, only during a GUI launch."""
+        if self._startup_screen_permission_applied:
+            return self.screen_consent.is_active()
+        self._startup_screen_permission_applied = True
+        try:
+            if (not self.config.screen_share_on_startup or self.config.offline_only
+                    or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+                    or not self.capture.screen_enabled
+                    or not self.persistent_permissions.is_resource_enabled("screen")
+                    or self.perception.context_store.paused
+                    or self.governor.is_budget_exceeded()):
+                return False
+            self.screen_consent.grant()
+            if self.router.screen_cloud_allowed():
+                return True
+        except Exception:
+            # Startup must still work when a permission/budget probe fails.
+            pass
+        self.screen_consent.revoke()
+        return False
+
     def start_live_voice(self) -> bool:
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            from jarvis.tools.visual_agent import enable_persistent_uia_worker
+            enable_persistent_uia_worker()
             self.perception.start_background()
         if (
             not self.config.voice_enabled
             or self.config.offline_only
             or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
         ):
+            return False
+        if not self.persistent_permissions.is_resource_enabled("microphone"):
+            self.voice.set_mic_muted(True)
             return False
         if not self.voice.devices.get("available"):
             return False
@@ -406,13 +465,22 @@ class JarvisRuntime:
 
         p_cfg = self.config.providers_raw.get("providers", {})
         gem_cfg = p_cfg.get("gemini", {})
-        live_model = gem_cfg.get("live_model", "gemini-3.8-live")
+        live_model = gem_cfg.get("live_model", "gemini-live-1")
         thinking_level = gem_cfg.get("thinking_level", "low")
         self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
         self.live_voice.start()
         return True
 
     def shutdown(self) -> None:
+        from jarvis.tools.visual_agent import close_persistent_uia_worker
+        close_persistent_uia_worker()
+        self.screen_consent.revoke()
+        try:
+            close_stt = getattr(getattr(self.voice,"stt",None),"close",None)
+            if callable(close_stt):
+                close_stt()
+        except Exception:
+            pass
         if getattr(self, "google_flow_manager", None) is not None:
             try:
                 self.google_flow_manager.shutdown()
@@ -448,6 +516,11 @@ class JarvisRuntime:
                     prov.close()
                 except Exception:
                     pass
+        if getattr(self, "decision_provider", None) is not None:
+            try:
+                self.decision_provider.close()
+            except Exception:
+                pass
         self.store.close()
 
 

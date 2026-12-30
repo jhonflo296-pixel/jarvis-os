@@ -7,21 +7,26 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from jarvis.core.contracts import OperatingMode, TaskState, TaskStatus, WorldFact
+from jarvis.core.desktop_turn import current_turn
 
 
 class CancellationToken:
     """Thread-safe cooperative cancellation token + child process registry for STOP."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_cancel: Callable[[], None] | None = None) -> None:
+        self._on_cancel = on_cancel
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._pids: set[int] = set()
+        self.turn = current_turn()
 
     def cancel(self) -> None:
         self._event.set()
+        if self._on_cancel is not None:
+            self._on_cancel()
 
     def is_cancelled(self) -> bool:
-        return self._event.is_set()
+        return self._event.is_set() or (self.turn is not None and self.turn.cancelled())
 
     def register_pid(self, pid: int) -> None:
         with self._lock:
@@ -143,11 +148,13 @@ class SessionState:
                 self.objective_stack.remove(task.task_id)
             self.objective_stack.append(task.task_id)
 
-    def pause_active_for_interrupt(self) -> TaskState | None:
+    def pause_active_for_interrupt(self, *, exclude_task_id: str | None = None) -> TaskState | None:
         with self._lock:
             if not self.objective_stack:
                 return None
             top_id = self.objective_stack[-1]
+            if top_id == exclude_task_id:
+                return None
             t = self.tasks.get(top_id)
             if t and t.status in (TaskStatus.RUNNING, TaskStatus.PLANNING, TaskStatus.QUEUED):
                 t.status = TaskStatus.INTERRUPTED

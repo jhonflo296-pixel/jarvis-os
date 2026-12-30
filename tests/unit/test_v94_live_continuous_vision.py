@@ -58,7 +58,7 @@ def _make_stub_runtime(tmp_path: Path, *, screen_enabled: bool = False) -> Any:
             publish=lambda *_a, **_kw: None,
         ),
         logger=SimpleNamespace(info=lambda *_a, **_kw: None, warning=lambda *_a, **_kw: None),
-        router=SimpleNamespace(offline_only=False),
+        router=SimpleNamespace(offline_only=False, allow_cloud_for_private=True),
         audit=SimpleNamespace(record=lambda *_a, **_kw: None),
     )
 
@@ -142,12 +142,12 @@ async def test_stream_screen_boost_960x540_ignores_recent_speech_and_respects_bu
                 bridge._pending_user_speech_since = clock["now"]
                 screen_changed_box["val"] = False
             elif n == 4:
-                # Phase 4: paused while _active_tool_calls > 0
+                # Phase 4: active visual session continues during tool calls
                 clock["now"] = 105.0
                 bridge._active_tool_calls = 1
                 screen_changed_box["val"] = True
             elif n == 5:
-                # Phase 5: paused while _model_turn_active is True
+                # Phase 5: active visual session continues during model turn
                 clock["now"] = 106.5
                 bridge._active_tool_calls = 0
                 bridge._model_turn_active = True
@@ -184,6 +184,8 @@ async def test_stream_screen_boost_960x540_ignores_recent_speech_and_respects_bu
             (100.0, 768, 432, 54),   # initial connect frame
             (100.75, 960, 540, 60),  # boost frame despite recent user speech & thinking
             (103.85, 960, 540, 60),  # boost 3.0s heartbeat with screen_changed=False
+            (105.0, 960, 540, 60),   # continuous visual stream during tool call
+            (106.5, 960, 540, 60),   # continuous visual stream during model turn
             (130.0, 640, 360, 44),   # idle frame once speech quiet
         ]
     finally:
@@ -225,7 +227,7 @@ async def test_push_fresh_screen_frame_now_after_visual_tool_and_short_suppress_
             return live_mod.types.FunctionResponse(
                 id=getattr(fc, "id", None),
                 name=fc.name,
-                response={"result": {"ok": True, "status": "completed"}},
+                response={"result": {"ok": True, "verified": True, "status": "completed"}},
             )
 
         rt.capture.capture_stream_jpeg = _fake_capture
@@ -262,7 +264,8 @@ async def test_push_fresh_screen_frame_now_after_visual_tool_and_short_suppress_
             asyncio.Lock(),
             [SimpleNamespace(id="c3", name="open_or_focus_app", args={"app_name": "Chrome"})],
         )
-        assert events == ["tool_response"]
+        assert events == []  # No data or commands go to a superseded session.
+        assert cap_args == []
 
         # Capture error must be swallowed cleanly without breaking _handle_tool_batch
         events.clear()
@@ -284,7 +287,7 @@ async def test_push_fresh_screen_frame_now_after_visual_tool_and_short_suppress_
         monkeypatch.setattr(live_mod.time, "monotonic", lambda: clock["now"])
 
         async def _fake_dispatch(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
-            return {"ok": True, "status": "completed", "steps_completed": 1}
+            return {"ok": True, "visual_decision_verified": True, "status": "completed", "steps_completed": 1}
 
         monkeypatch.setattr(bridge, "_dispatch_delegated_tool", _fake_dispatch)
         bridge._suppress_screen_until = 0.0
@@ -394,3 +397,95 @@ def test_is_same_platform_media_goal_deduplicates_mute_unmute_oscillation() -> N
     # Negative guards across different platforms / non-media apps
     assert same("Mute YouTube", "", "Unmute Spotify", "") is False
     assert same("Mute YouTube", "", "Open Gmail inbox", "") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_by", ["offline", "privacy", "screen", "paused", "budget"])
+async def test_lab_screen_stream_never_captures_when_policy_blocks(tmp_path: Path, blocked_by: str) -> None:
+    rt = _make_stub_runtime(tmp_path, screen_enabled=True)
+    bridge = LiveVoiceBridge(rt)
+    captures, sends = [], []
+    rt.capture.capture_stream_jpeg = lambda *_a: captures.append(1) or {"ok": True, "jpeg_bytes": _FAKE_JPEG}
+    if blocked_by == "offline":
+        rt.router.offline_only = True
+    elif blocked_by == "privacy":
+        rt.router.allow_cloud_for_private = False
+    elif blocked_by == "screen":
+        rt.persistent_permissions = SimpleNamespace(is_resource_enabled=lambda _r: False)
+    elif blocked_by == "paused":
+        rt.perception = SimpleNamespace(context_store=SimpleNamespace(paused=True))
+    else:
+        rt.router.governor = SimpleNamespace(is_budget_exceeded=lambda: True)
+    class Session:
+        async def send_realtime_input(self, **kw):
+            sends.append(kw)
+    try:
+        assert not await bridge._push_fresh_screen_frame_now(Session(), asyncio.Lock())
+        assert captures == [] and sends == []
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_lab_screen_revoked_during_capture_is_never_transmitted(tmp_path: Path) -> None:
+    rt = _make_stub_runtime(tmp_path, screen_enabled=True)
+    bridge = LiveVoiceBridge(rt)
+    sends = []
+    def capture(*_a):
+        rt.router.allow_cloud_for_private = False
+        return {"ok": True, "jpeg_bytes": _FAKE_JPEG}
+    rt.capture.capture_stream_jpeg = capture
+    class Session:
+        async def send_realtime_input(self, **kw):
+            sends.append(kw)
+    try:
+        assert not await bridge._push_fresh_screen_frame_now(Session(), asyncio.Lock())
+        assert sends == []
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_lab_screen_never_waits_behind_audio_send_lock(tmp_path: Path) -> None:
+    rt = _make_stub_runtime(tmp_path, screen_enabled=True)
+    bridge = LiveVoiceBridge(rt)
+    captures, sends = [], []
+    rt.capture.capture_stream_jpeg = lambda *_a: captures.append(1) or {"ok": True, "jpeg_bytes": _FAKE_JPEG}
+    class Session:
+        async def send_realtime_input(self, **kw):
+            sends.append(kw)
+    lock = asyncio.Lock()
+    try:
+        async with lock:
+            assert not await asyncio.wait_for(bridge._push_fresh_screen_frame_now(Session(), lock), timeout=0.25)
+        assert captures == [] and sends == []
+        assert await bridge._push_fresh_screen_frame_now(Session(), lock)
+        assert captures == [1] and len(sends) == 1
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_lab_revoke_then_regrant_discards_frame_captured_under_old_consent(tmp_path: Path) -> None:
+    from jarvis.core.router import ModelRouter
+    from jarvis.core.screen_consent import ScreenShareConsent
+
+    rt = _make_stub_runtime(tmp_path, screen_enabled=True)
+    consent = ScreenShareConsent()
+    consent.grant()
+    rt.router = ModelRouter({}, priority=[], screen_consent=consent)
+    bridge = LiveVoiceBridge(rt)
+    sent = []
+    def capture(*_a):
+        consent.revoke()
+        consent.grant()
+        return {"ok": True, "jpeg_bytes": _FAKE_JPEG}
+    rt.capture.capture_stream_jpeg = capture
+    class Session:
+        async def send_realtime_input(self, **kw):
+            sent.append(kw)
+    try:
+        assert not await bridge._push_fresh_screen_frame_now(Session(), asyncio.Lock())
+        assert sent == []
+    finally:
+        bridge.stop()

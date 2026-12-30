@@ -53,17 +53,16 @@ def _median_surface_luminance(img: QImage, x0: int, y0: int, x1: int, y1: int) -
     return vals[len(vals) // 2]
 
 
-def _menu_action_map(menu: Any) -> dict[str, Any]:
+def _menu_action_map(menu: Any, prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for act in menu.actions():
         txt = act.text()
         if not txt:
             continue
-        out[txt] = act
+        key = f"{prefix}/{txt}" if prefix else txt
+        out[key] = act
         if act.menu() is not None:
-            for sub in act.menu().actions():
-                if sub.text():
-                    out[f"{txt}/{sub.text()}"] = sub
+            out.update(_menu_action_map(act.menu(), key))
     return out
 
 
@@ -241,12 +240,12 @@ def test_skydive_minimal_icon_boots_compact_renders_clean_and_preserves_anchor(t
         assert bar.toggle_quick_composer() is False
         assert bar.composer.isVisible() is False
 
-        # Collapse, then verify action="text" expands and keeps transparent 8px card gap
+        # Collapse, then verify action="text" stores reply and explicit show_card expands with 8px gap
         assert bar.expire_collapse_if_needed(now=bar._hover_collapse_deadline + 0.1) is True
         assert bar.is_collapsed is True
         rt.event_bus.publish(
             "agent.skydive_bar",
-            {"action": "text", "text": "Respuesta desde icono minimalista.", "streaming": False},
+            {"action": "text", "text": "Respuesta desde icono minimalista.", "streaming": False, "show_card": True},
         )
         bar.process_pending_events(now=50.0)
         assert bar.is_collapsed is False
@@ -297,57 +296,51 @@ def test_skydive_context_menu_options_and_actions(tmp_path: Path) -> None:
 
         menu = bar.build_context_menu()
         items = _menu_action_map(menu)
+        assert all(a.menu() is None for a in menu.actions())
         for expected in (
-            "Modo/Actuar",
-            "Modo/Guía",
-            "Velocidad/Normal",
-            "Velocidad/Rápido",
-            "Velocidad/Turbo",
             "Silenciar micrófono",
-            "Barra siempre visible",
-            "Activar voz hablada",
-            "Abrir panel completo NOVA",
-            "Detener acción (Esc×2 · Ctrl+Shift+X)",
+            "Abrir Centro de Misión",
+            "Detener todo (STOP)",
         ):
             assert expected in items, f"Missing menu item: {expected}"
+        assert "Ajustes" not in items
 
-        assert items["Modo/Actuar"].isChecked() is True
-        assert items["Velocidad/Turbo"].isChecked() is True
+        assert bar.action_mode == "act"
+        assert bar.skydive_speed == "turbo"
 
-        items["Modo/Guía"].trigger()
+        bar._set_action_mode("guide")
         assert rt.voice.skydive_action_mode == "guide"
 
-        items["Velocidad/Normal"].trigger()
+        bar._set_skydive_speed("normal")
         assert rt.voice.skydive_speed == "normal"
 
         items["Silenciar micrófono"].trigger()
         assert rt.voice.gate.muted is True
 
-        items["Barra siempre visible"].trigger()
+        bar._set_minimal_dock_pref(False)
         assert rt.voice.skydive_minimal_icon is False
         assert bar.minimal_dock is False
         assert (bar.width(), bar.height()) == (bar.COMPACT_WIDTH, bar.COMPACT_HEIGHT)
 
-        items["Abrir panel completo NOVA"].trigger()
+        items["Abrir Centro de Misión"].trigger()
         assert panel_opened == [True]
 
-        items["Activar voz hablada"].trigger()
+        bar._toggle_spoken_voice_mode()
         assert exit_called == [True]
 
-        items["Detener acción (Esc×2 · Ctrl+Shift+X)"].trigger()
+        items["Detener todo (STOP)"].trigger()
         assert bar.status_text == "Detenido"
 
-        # Menu labels dynamically reflect updated state
+        # Menu labels dynamically reflect updated state (and programmatic helpers preserve prefs)
         rt.voice.set_skydive_silent_mode(False, source="test")
         menu2 = bar.build_context_menu()
         items2 = _menu_action_map(menu2)
         assert "Activar micrófono" in items2
-        assert "Icono mínimo" in items2
-        assert "Desactivar voz hablada" in items2
-        assert items2["Modo/Guía"].isChecked() is True
-        assert items2["Velocidad/Normal"].isChecked() is True
+        assert "Reactivar todo" in items2
+        assert bar.action_mode == "guide"
+        assert bar.skydive_speed == "normal"
 
-        items2["Desactivar voz hablada"].trigger()
+        bar._toggle_spoken_voice_mode()
         assert rt.voice.skydive_silent_mode is True
     finally:
         bar.close()

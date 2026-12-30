@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from jarvis.core.contracts import OperatingMode, RiskLevel
+from jarvis.core.instance import resolve_api_port
 
 
 class JarvisConfig(BaseModel):
@@ -22,6 +23,7 @@ class JarvisConfig(BaseModel):
     voice_enabled: bool = False
     save_raw_audio: bool = False
     screen_capture_enabled: bool = True
+    screen_share_on_startup: bool = False
     camera_enabled: bool = False
     allowed_roots: list[Path] = Field(default_factory=list)
     excluded_roots: list[Path] = Field(default_factory=list)
@@ -75,6 +77,7 @@ def load_config(repo_root: Path | None = None, *, offline_override: bool | None 
         voice_enabled=bool(defaults.get("voice", {}).get("enabled", False)),
         save_raw_audio=bool(defaults.get("voice", {}).get("save_raw_audio", False)),
         screen_capture_enabled=bool(defaults.get("vision", {}).get("screen_capture_enabled", True)),
+        screen_share_on_startup=bool(defaults.get("vision", {}).get("screen_share_on_startup", False)),
         camera_enabled=bool(defaults.get("vision", {}).get("camera_enabled", False)),
         allowed_roots=allowed_roots,
         excluded_roots=excluded_roots,
@@ -84,7 +87,7 @@ def load_config(repo_root: Path | None = None, *, offline_override: bool | None 
         tool_risk_overrides=risk_overrides,
         approval_ttl_seconds=int(perms.get("approval_ttl_seconds", 180)),
         api_host=os.environ.get("JARVIS_API_HOST", "127.0.0.1"),
-        api_port=int(os.environ.get("JARVIS_API_PORT", "8765")),
+        api_port=resolve_api_port(root),
         providers_raw=providers,
         quiet_hours=dict(defaults.get("quiet_hours", {})),
     )

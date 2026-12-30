@@ -455,6 +455,7 @@ async def test_stream_screen_delivers_rapid_chrome_tab_switches_and_1fps_without
             "jpeg_bytes": b"\xff\xd8\xff" + (b"x" * 600),
         },
     )
+    rt.router = SimpleNamespace(offline_only=False, allow_cloud_for_private=True)  # mock session only
     bridge = LiveVoiceBridge(rt, model="gemini-3.8-live")  # type: ignore[arg-type]
     bridge.running = True
 
@@ -530,7 +531,7 @@ def test_tray_menu_retention_tooltip_and_permissions_shortcut_offscreen(tmp_path
     try:
         win = JarvisMainWindow(rt)
         assert hasattr(win, "_tray_menu") and win.tray.contextMenu() is win._tray_menu
-        assert "NOVA v4.0" in win.tray.toolTip()
+        assert "Nova Agent" in win.tray.toolTip()
         action_texts = [a.text() for a in win._tray_menu.actions()]
         assert "Configurar Permisos y Visión" in action_texts
         assert hasattr(win, "voice_combo") and win.voice_combo.count() >= 6

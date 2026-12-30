@@ -37,6 +37,7 @@ MIN_ACTION_STEPS = 3
 
 _EXTRA_IGNORED_WINDOW_MARKERS: tuple[str, ...] = (
     "skydive",
+    "nova agent —",
     "nova —",
     "nova -",
     "jarvis —",

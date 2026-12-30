@@ -42,10 +42,86 @@ APP_ALIASES: dict[str, str] = {
 }
 
 
+_INTERACTIVE_UIA_TYPES: frozenset[str] = frozenset({
+    "ControlType.Button",
+    "ControlType.Edit",
+    "ControlType.MenuItem",
+    "ControlType.TabItem",
+    "ControlType.Hyperlink",
+    "ControlType.CheckBox",
+    "ControlType.RadioButton",
+    "ControlType.ComboBox",
+    "ControlType.ListItem",
+    "ControlType.SplitButton",
+    "ControlType.Slider",
+    "ControlType.Document",
+})
+
+_CONTAINER_UIA_TYPES: frozenset[str] = frozenset({
+    "ControlType.Pane",
+    "ControlType.Group",
+    "ControlType.Custom",
+    "ControlType.ScrollBar",
+    "ControlType.Thumb",
+    "ControlType.Separator",
+})
+
+
+def _prioritize_uia_controls(raw_controls: Any, *, max_controls: int = 35) -> list[dict[str, Any]]:
+    """
+    Normalizes UIA controls, preserves all password fields (with masked text & `is_password=True`),
+    skips unnamed empty container nodes, and prioritizes interactive controls before non-interactive ones.
+    """
+    if isinstance(raw_controls, dict):
+        items = [raw_controls]
+    elif isinstance(raw_controls, list):
+        items = [c for c in raw_controls if isinstance(c, dict)]
+    else:
+        return []
+
+    pw_list: list[dict[str, Any]] = []
+    interactive_list: list[dict[str, Any]] = []
+    other_list: list[dict[str, Any]] = []
+
+    for ctrl in items:
+        ctype = str(ctrl.get("control_type") or "").strip()
+        name = str(ctrl.get("name") or "").strip()
+        aid = str(ctrl.get("automation_id") or "").strip()
+        is_pw = bool(ctrl.get("is_password") or ctrl.get("IsPassword"))
+        is_interactive = bool(ctrl.get("is_interactive")) or (ctype in _INTERACTIVE_UIA_TYPES)
+        if not is_pw and not is_interactive and ctype in _CONTAINER_UIA_TYPES and not name and not aid:
+            continue
+        norm = dict(ctrl)
+        norm["name"] = "[campo sensible oculto]" if is_pw else name
+        norm["automation_id"] = aid
+        norm["control_type"] = ctype
+        norm["is_password"] = is_pw
+        norm["is_interactive"] = is_interactive
+        if is_pw:
+            pw_list.append(norm)
+        elif is_interactive:
+            interactive_list.append(norm)
+        else:
+            other_list.append(norm)
+
+    limit = max(1, int(max_controls))
+    out: list[dict[str, Any]] = list(pw_list)
+    for item in interactive_list:
+        if len(out) >= limit:
+            break
+        out.append(item)
+    for item in other_list:
+        if len(out) >= limit:
+            break
+        out.append(item)
+    return out
+
+
 def inspect_window_uia_tree(window_hint: str = "", max_controls: int = 35) -> dict[str, Any]:
     """
     Uses Windows UI Automation (`System.Windows.Automation`) via fixed parameterized script (no model-generated code)
-    to extract semantic UI controls (`Name`, `AutomationId`, `ControlType`, `BoundingRectangle`).
+    to extract semantic UI controls (`Name`, `AutomationId`, `ControlType`, `IsPassword`, `BoundingRectangle`),
+    prioritizing password and interactive controls over empty structural containers.
     """
     if os.name != "nt":
         return {"found": False, "controls": []}
@@ -70,20 +146,65 @@ if (-not $targetWin) {{
     exit 0
 }}
 $ctrls = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-$list = @()
+$interactiveTypes = @(
+    'ControlType.Button','ControlType.Edit','ControlType.MenuItem',
+    'ControlType.TabItem','ControlType.Hyperlink','ControlType.CheckBox',
+    'ControlType.RadioButton','ControlType.ComboBox','ControlType.ListItem',
+    'ControlType.SplitButton','ControlType.Slider','ControlType.Document'
+)
+$containerTypes = @(
+    'ControlType.Pane','ControlType.Group','ControlType.Custom',
+    'ControlType.ScrollBar','ControlType.Thumb','ControlType.Separator'
+)
+$pwList = @()
+$interactiveList = @()
+$otherList = @()
 $limit = {limit_val}
+$maxScan = [Math]::Max($limit * 12, 400)
+$scanned = 0
 foreach ($c in $ctrls) {{
-    if ($list.Count -ge $limit) {{ break }}
-    $rect = $c.Current.BoundingRectangle
-    if ($rect.Width -le 0 -or $rect.Height -le 0) {{ continue }}
-    $list += @{{
-        name = $c.Current.Name
-        automation_id = $c.Current.AutomationId
-        control_type = $c.Current.ControlType.ProgrammaticName
+    $scanned++
+    if ($scanned -gt $maxScan) {{ break }}
+    try {{
+        $rect = $c.Current.BoundingRectangle
+        if ($rect.Width -le 0 -or $rect.Height -le 0) {{ continue }}
+        $ctype = [string]$c.Current.ControlType.ProgrammaticName
+        $cname = [string]$c.Current.Name
+        $caid = [string]$c.Current.AutomationId
+        $isPw = [bool]$c.Current.IsPassword
+    }} catch {{ continue }}
+    $isInteractive = $interactiveTypes -contains $ctype
+    if (-not $isPw -and -not $isInteractive -and ($containerTypes -contains $ctype) -and [string]::IsNullOrWhiteSpace($cname) -and [string]::IsNullOrWhiteSpace($caid)) {{
+        continue
+    }}
+    $safeName = if ($isPw) {{ '[campo sensible oculto]' }} else {{ $cname }}
+    $item = @{{
+        name = $safeName
+        automation_id = $caid
+        control_type = $ctype
+        is_password = $isPw
+        is_interactive = $isInteractive
         rect = @{{ x = [int]$rect.X; y = [int]$rect.Y; w = [int]$rect.Width; h = [int]$rect.Height }}
     }}
+    if ($isPw) {{
+        $pwList += $item
+    }} elseif ($isInteractive) {{
+        if ($interactiveList.Count -lt $limit) {{ $interactiveList += $item }}
+    }} else {{
+        if ($otherList.Count -lt $limit) {{ $otherList += $item }}
+    }}
 }}
-@{{ found = $true; window_title = $targetWin.Current.Name; controls = $list }} | ConvertTo-Json -Depth 5
+$list = @()
+foreach ($x in $pwList) {{ $list += $x }}
+foreach ($x in $interactiveList) {{
+    if ($list.Count -ge $limit) {{ break }}
+    $list += $x
+}}
+foreach ($x in $otherList) {{
+    if ($list.Count -ge $limit) {{ break }}
+    $list += $x
+}}
+@{{ found = $true; window_title = $targetWin.Current.Name; controls = @($list) }} | ConvertTo-Json -Depth 5
 """
     try:
         p = subprocess.run(
@@ -102,9 +223,81 @@ foreach ($c in $ctrls) {{
 
     try:
         parsed = json.loads(p.stdout or "{}")
-        return parsed if isinstance(parsed, dict) else {"found": False, "controls": []}
+        if not isinstance(parsed, dict):
+            return {"found": False, "controls": []}
+        if "controls" in parsed:
+            parsed["controls"] = _prioritize_uia_controls(parsed.get("controls"), max_controls=limit_val)
+        return parsed
     except Exception:
         return {"found": False, "controls": [], "raw": (p.stdout or "")[:500]}
+
+
+def _poll_spawned_process(
+    proc: Any,
+    *,
+    max_wait_s: float = 0.25,
+    poll_interval_s: float = 0.02,
+) -> tuple[bool, int | None]:
+    """Bounded fast poll after `Popen`: returns `(pid_alive, exit_code)` as soon as confirmed.
+
+    Polls in ~20ms steps up to `max_wait_s` instead of sleeping an unconditional 0.25s floor,
+    while catching immediate crashes / non-zero exit codes reliably.
+    """
+    pid = int(getattr(proc, "pid", 0) or 0)
+    poll_fn = getattr(proc, "poll", None)
+    deadline = time.monotonic() + max(0.0, float(max_wait_s))
+    step = max(0.005, min(0.025, float(poll_interval_s)))
+    settled = False
+
+    while True:
+        rc: int | None = None
+        if callable(poll_fn):
+            try:
+                rc = poll_fn()
+            except Exception:
+                rc = None
+        if rc is not None:
+            return False, int(rc)
+        alive = pid > 0 and psutil.pid_exists(pid)
+        if alive and settled:
+            return True, None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            if callable(poll_fn):
+                try:
+                    rc = poll_fn()
+                except Exception:
+                    rc = None
+                if rc is not None:
+                    return False, int(rc)
+            return (pid > 0 and psutil.pid_exists(pid)), None
+        time.sleep(min(step, remaining))
+        settled = True
+
+
+def _poll_process_by_name(
+    exe_name: str,
+    *,
+    max_wait_s: float = 0.35,
+    poll_interval_s: float = 0.025,
+) -> int:
+    """Bounded fast poll for ShellExecute-launched processes returning first matching PID."""
+    target = str(exe_name or "").strip().lower()
+    if not target:
+        return 0
+    deadline = time.monotonic() + max(0.0, float(max_wait_s))
+    step = max(0.005, min(0.03, float(poll_interval_s)))
+    while True:
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                if (p.info.get("name") or "").lower() == target:
+                    return int(p.info["pid"])
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return 0
+        time.sleep(min(step, remaining))
 
 
 def register_windows_tools(
@@ -141,15 +334,7 @@ def register_windows_tools(
         except OSError as exc:
             if os.name == "nt" and (getattr(exc, "winerror", None) == 740 or exe_name == "taskmgr.exe"):
                 os.startfile(target)
-                time.sleep(0.35)
-                found_pid = 0
-                for p in psutil.process_iter(["pid", "name"]):
-                    try:
-                        if (p.info.get("name") or "").lower() == exe_name:
-                            found_pid = int(p.info["pid"])
-                            break
-                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                        continue
+                found_pid = _poll_process_by_name(exe_name, max_wait_s=0.35, poll_interval_s=0.025)
                 return {
                     "app": raw,
                     "executable": target,
@@ -160,13 +345,36 @@ def register_windows_tools(
             raise
         if cancel_token:
             cancel_token.register_pid(proc.pid)
-        time.sleep(0.25)
-        alive = psutil.pid_exists(proc.pid)
-        return {"app": raw, "executable": target, "pid": proc.pid, "pid_alive": alive}
+        alive, exit_code = _poll_spawned_process(proc, max_wait_s=0.25, poll_interval_s=0.02)
+        out: dict[str, Any] = {
+            "app": raw,
+            "executable": target,
+            "pid": proc.pid,
+            "pid_alive": alive,
+        }
+        if exit_code is not None:
+            out["exit_code"] = exit_code
+            if exit_code != 0:
+                out["ok"] = False
+                out["error"] = f"La aplicación '{raw}' terminó inmediatamente con código de salida {exit_code}."
+        return out
 
     def verify_open_app(_args: dict[str, Any], out: Any) -> VerificationResult:
         if not isinstance(out, dict):
             return VerificationResult(verified=False, strategy="pid_exists")
+        exit_code = out.get("exit_code")
+        if exit_code is not None and int(exit_code) != 0:
+            return VerificationResult(
+                verified=False,
+                strategy="process_exit_code",
+                evidence={
+                    "pid": int(out.get("pid") or 0),
+                    "pid_alive": False,
+                    "exit_code": int(exit_code),
+                    "process_present": False,
+                },
+                message=str(out.get("error") or f"El proceso finalizó con código {exit_code}."),
+            )
         pid = int(out.get("pid") or 0)
         exe = Path(str(out.get("executable") or "")).stem.lower()
         pid_live = pid > 0 and psutil.pid_exists(pid)
