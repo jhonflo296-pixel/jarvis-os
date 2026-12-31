@@ -1051,6 +1051,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
             desired = cur_style | CLICK_THROUGH_WIN32_EX_STYLE | WS_EX_TOOLWINDOW
             if desired != cur_style:
                 set_fn(hwnd, GWL_EXSTYLE, desired)
+                set_pos_fn = getattr(user32, "SetWindowPos", None)
+                if callable(set_pos_fn):
+                    # SWP_NOSIZE(1) | SWP_NOMOVE(2) | SWP_NOZORDER(4) | SWP_NOACTIVATE(0x10) | SWP_FRAMECHANGED(0x20)
+                    set_pos_fn(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
             return desired
         except Exception:
             return None
@@ -1630,9 +1634,6 @@ class ScreenGuidanceOverlayWidget(QWidget):
                  *self._last_checklist_rects.values(), *self._last_scoreboard_rects.values()]
         for step in self._last_walkthrough_rects:
             rects.extend((step["pill_rect"], step["badge_rect"]))
-        cursor = self._poll_physical_cursor_logical()
-        if cursor is not None:
-            rects.append(QRectF(cursor[0] - 65, cursor[1] - 45, 130, 90))
         if QGuiApplication.instance() is not None and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             try:
                 own_handle = self.windowHandle()
@@ -1962,9 +1963,25 @@ class ScreenGuidanceOverlayWidget(QWidget):
             )
             if not improved:
                 continue
-            ann["_anim_from_rect"] = QRectF(old_rect)
+            # Keep current interpolated rect when already mid-glide to avoid snapping backwards.
+            if ann.get("_anim_from_rect") is not None and ann.get("_anim_start_ts") is not None:
+                a_age = eff_now - _safe_float(ann.get("_anim_start_ts"), eff_now)
+                if 0.0 <= a_age < GLIDE_ANIM_SECONDS:
+                    a_t = _ease_out_cubic(a_age / GLIDE_ANIM_SECONDS)
+                    fr = ann["_anim_from_rect"]
+                    ann["_anim_from_rect"] = QRectF(
+                        fr.left() + (old_rect.left() - fr.left()) * a_t,
+                        fr.top() + (old_rect.top() - fr.top()) * a_t,
+                        fr.width() + (old_rect.width() - fr.width()) * a_t,
+                        fr.height() + (old_rect.height() - fr.height()) * a_t,
+                    )
+                else:
+                    ann["_anim_from_rect"] = QRectF(old_rect)
+            else:
+                ann["_anim_from_rect"] = QRectF(old_rect)
             ann["_anim_start_ts"] = eff_now
             ann["_anim_synthetic_clock"] = (now is not None) or bool(ann.get("_synthetic_clock", False))
+            ann["reveal_underneath"] = False
             ann["layout_rect"] = new_rect
             ann["locked_left"] = float(new_rect.left())
             ann["locked_top"] = float(new_rect.top())
@@ -2075,6 +2092,10 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 parsed_mb = dict(self._monitor_bounds)
             if parsed_scale is None and self._dpi_scale is not None:
                 parsed_scale = self._dpi_scale
+            if parsed_hwnd is None and self._anchor_hwnd is not None:
+                parsed_hwnd = self._anchor_hwnd
+            if parsed_rect is None and self._anchor_rect is not None:
+                parsed_rect = dict(self._anchor_rect)
         all_existing_ids = {str(a.get("note_id")) for a in self._annotations if a.get("note_id") and a.get("layout_rect") and a["expires_at"] > ts}
         is_pure_inplace_update = (
             automatic
@@ -2118,10 +2139,11 @@ class ScreenGuidanceOverlayWidget(QWidget):
                         self._resolve_note_theme(ann, refresh=True)
         self._timing_ms = dict(timing_ms) if isinstance(timing_ms, dict) else {}
         self._last_clear_reason = ""
-        self._hovered_step = None
-        self._pressed_step = None
-        is_down, _was_pressed = self._poll_primary_button_state()
-        self._prev_left_down = is_down
+        if not is_pure_inplace_update:
+            self._hovered_step = None
+            self._pressed_step = None
+            is_down, _was_pressed = self._poll_primary_button_state()
+            self._prev_left_down = is_down
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -4516,8 +4538,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
         for ann in self._annotations:
             if ann.get("layout_rect") is not None:
-                # A newly opened menu or button must remain visible under the pointer.
-                ann["reveal_underneath"] = ann["layout_rect"].contains(pt)
+                # Skydive-style persistence: overlay is WS_EX_TRANSPARENT click-through,
+                # so moving the mouse over written text must never hide or flicker it.
+                ann["reveal_underneath"] = False
             if ann.get("completed") or ann.get("direct_note"):
                 ann["hovered"] = False
                 continue
@@ -4825,22 +4848,46 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
     # ------------------------------------------------------------------ Qt lifecycle
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
         self._apply_win32_click_through()
         if not self._closed and not self._timer.isActive():
             self._timer.start(self.TICK_MS)
-        super().showEvent(event)
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._timer.stop()
         super().hideEvent(event)
 
+    def _has_active_animation(self, now: float) -> bool:
+        if self._cursor_timer_active():
+            t = self._cursor_timer or {}
+            if not bool(t.get("paused", False)):
+                return True
+        for ann in self._annotations:
+            if bool(ann.get("streaming", False)):
+                return True
+            if ann.get("kind") in ("circle", "arrow", "box", "highlight"):
+                return True
+            if ann.get("_anim_from_rect") is not None and ann.get("_anim_start_ts") is not None:
+                if (now - _safe_float(ann.get("_anim_start_ts"), now)) < GLIDE_ANIM_SECONDS + 0.08:
+                    return True
+            created_at = _safe_float(ann.get("created_at"), -1.0)
+            if created_at >= 0.0 and not bool(ann.get("_synthetic_clock", False)):
+                if 0.0 <= (now - created_at) < max(ENTRANCE_ANIM_SECONDS, self.DRAW_DURATION_S) + 0.08:
+                    return True
+            exp_at = _safe_float(ann.get("expires_at"), math.inf)
+            if math.isfinite(exp_at) and not bool(ann.get("_synthetic_clock", False)):
+                if (exp_at - now) <= 0.75:
+                    return True
+        return False
+
     def _tick(self) -> None:
         self._phase = (self._phase + 0.18) % (math.tau * 100.0)
-        self.process_pending_events()
+        dirty = bool(self.process_pending_events())
         if self._closed or not self.isVisible():
             self._timer.stop()
             return
-        self.advance_temporal_ticks()
+        if self.advance_temporal_ticks():
+            dirty = True
         if not self._has_any_visual_content():
             self.clear_guidance()
             return
@@ -4850,20 +4897,26 @@ class ScreenGuidanceOverlayWidget(QWidget):
             cur_pt = self._poll_physical_cursor_logical()
             if cur_pt is not None and self._annotations:
                 is_down, was_pressed = self._poll_primary_button_state()
-                self.update_cursor_interaction(
+                prev_hov = self._hovered_step
+                res_i = self.update_cursor_interaction(
                     cur_pt[0],
                     cur_pt[1],
                     is_down,
                     was_pressed=was_pressed,
                     complete_on_release=True,
                 )
-            self.prune_expired()
-            if self._annotations:
-                self.reposition_obstructed_notes()
+                if res_i.get("hovered") != prev_hov or res_i.get("completed") is not None:
+                    dirty = True
+            if self.prune_expired():
+                dirty = True
+            if self._annotations and self.reposition_obstructed_notes():
+                dirty = True
         elif self._walkthrough_steps:
-            self.prune_expired()
+            if self.prune_expired():
+                dirty = True
         if self.isVisible() and self._has_any_visual_content():
-            self.update()
+            if dirty or self._has_active_animation(time.monotonic()):
+                self.update()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         if not self._closed:
@@ -4907,10 +4960,13 @@ class ScreenGuidanceOverlayWidget(QWidget):
 
     # ------------------------------------------------------------------ rendering
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
-        if not self._has_any_visual_content():
-            return
         p = QPainter(self)
+        self._in_paint_event = True
         try:
+            if not self._has_any_visual_content():
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+                return
             self.render_annotations(
                 p,
                 self.width(),
@@ -4920,6 +4976,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 now=time.monotonic(),
             )
         finally:
+            self._in_paint_event = False
             p.end()
 
     def render_annotations(
@@ -6124,15 +6181,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
         if abs(entrance_dy) > 0.01:
             draw_rect.translate(0.0, entrance_dy)
         exp_at = float(ann.get("expires_at", math.inf))
-        if math.isfinite(exp_at) and not bool(ann.get("streaming", False)):
-            if now is not None:
-                remaining = exp_at - _safe_float(now, exp_at)
-                if remaining < 0.6:
-                    fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
-            elif not bool(ann.get("_synthetic_clock", False)):
-                remaining = exp_at - time.monotonic()
-                if remaining < 0.6:
-                    fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
+        skip_synth_fade = bool(ann.get("_synthetic_clock", False)) and (
+            now is None or bool(getattr(self, "_in_paint_event", False))
+        )
+        if math.isfinite(exp_at) and not bool(ann.get("streaming", False)) and not skip_synth_fade:
+            t_exp = _safe_float(now, time.monotonic()) if now is not None else time.monotonic()
+            remaining = exp_at - t_exp
+            if remaining < 0.6:
+                fade_scale = _clamp(remaining / 0.6, 0.0, 1.0)
         opacity = _clamp(progress / 0.65, 0.30, 1.0) * entrance_scale * fade_scale
         is_plain_note = bool(ann.get("auto_note") or ann.get("direct_note"))
         if is_plain_note:

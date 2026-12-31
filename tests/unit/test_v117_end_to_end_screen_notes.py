@@ -561,13 +561,13 @@ def test_e2e_hover_to_peek_and_stop_pause_dismiss_persistence(e2e_env) -> None:
     r_note = QRectF(overlay.last_note_rect)
     assert _opaque_pixel_count(img_visible, r_note, min_alpha=180) > 100
 
-    # 1) Hover over note -> reveal_underneath=True -> note hides so user sees UI underneath
+    # 1) Hover over note -> v159 Skydive persistence: overlay stays visible and steady under mouse pointer
     overlay.update_cursor_interaction(r_note.center().x(), r_note.center().y(), left_down=False, now=1.1)
-    assert overlay._annotations[0]["reveal_underneath"] is True
-    img_peek = _render_image(overlay)
-    assert _opaque_pixel_count(img_peek, r_note, min_alpha=1) == 0
+    assert overlay._annotations[0]["reveal_underneath"] is False
+    img_hover = _render_image(overlay)
+    assert _opaque_pixel_count(img_hover, r_note, min_alpha=180) > 100
 
-    # Move pointer away -> note reappears
+    # Move pointer away -> note remains rock-steady
     away_x = 10.0 if r_note.left() > 40.0 else 1270.0
     overlay.update_cursor_interaction(away_x, 10.0, left_down=False, now=1.2)
     assert overlay._annotations[0]["reveal_underneath"] is False

@@ -478,6 +478,7 @@ class SkydiveTaskStatusPillWidget(QWidget):
         kind: str = "task",
         verified: bool | None = None,
         theme: str | None = None,
+        resize_now: bool = True,
     ) -> None:
         self._text = str(text or "").strip()[:44]
         self._state = str(state or "idle").strip().lower()
@@ -486,11 +487,12 @@ class SkydiveTaskStatusPillWidget(QWidget):
         if theme is not None:
             self._theme = "dark" if str(theme).strip().lower() == "dark" else "light"
         self._sync_mouse_interactivity()
-        w = self._compute_width(self._text)
-        if self.width() != w or self.height() != self.HEIGHT:
-            self.resize(w, self.HEIGHT)
-        self._layout_stop_btn_rect(float(self.width()), float(self.height()))
-        self.update()
+        if resize_now:
+            w = self._compute_width(self._text)
+            if self.width() != w or self.height() != self.HEIGHT:
+                self.resize(w, self.HEIGHT)
+            self._layout_stop_btn_rect(float(self.width()), float(self.height()))
+            self.update()
 
     def clear(self) -> None:
         self._text = ""
@@ -843,6 +845,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._task_pill_task_id: str = ""
         self._task_pill_expires_at: float = 0.0
         self._task_pill_owned_ids: set[str] = set()
+        self._active_task_pills: dict[str, dict[str, Any]] = {}
         self._hover_btn: str | None = None
         self._dragging = False
         self._pressed_on_collapsed = False
@@ -1146,7 +1149,7 @@ class SkydiveFloatingBarWidget(QWidget):
             return "Pensando"
         if self._state == "acting":
             raw_act = str(self._status or "").strip()
-            return raw_act if raw_act and "redirig" in raw_act.lower() else "Actuando"
+            return raw_act or "Actuando"
         if self._state == "writing":
             return "Escribiendo"
         if self._state == "reply":
@@ -1696,10 +1699,13 @@ class SkydiveFloatingBarWidget(QWidget):
             kind=self._task_pill_kind,
             verified=self._task_pill_verified,
             theme=self._bar_theme(),
+            resize_now=False,
         )
         anchor_x, anchor_y, anchor_w, anchor_h = self.x(), self.y(), self.width(), self.height()
         if self.composer.isVisible():
+            anchor_x = self.composer.x()
             anchor_y = self.composer.y()
+            anchor_w = self.composer.width()
             anchor_h = self.composer.height()
         self.task_pill.reposition_below(
             anchor_x,
@@ -1708,6 +1714,7 @@ class SkydiveFloatingBarWidget(QWidget):
             anchor_h,
             gap=self.TASK_PILL_GAP,
         )
+        self.task_pill.update()
         if self._active and not self._closed and not self._user_dismissed:
             if not self.task_pill.isVisible():
                 self.task_pill.show()
@@ -1729,39 +1736,95 @@ class SkydiveFloatingBarWidget(QWidget):
 
     def _apply_task_pill_event(self, ev: dict[str, Any], *, ts: float, from_primary: bool = True) -> None:
         phase = str(ev.get("phase") or "").strip().lower()
+        task_id = str(ev.get("task_id") or "").strip()
         if phase == "clear":
+            if task_id:
+                self._active_task_pills.pop(task_id, None)
+                if self._task_pill_task_id and task_id != self._task_pill_task_id:
+                    return
+                if self._active_task_pills:
+                    fb_id, fb = next(reversed(self._active_task_pills.items()))
+                    self._task_pill_task_id = fb_id
+                    self._task_pill_state = fb["state"]
+                    self._task_pill_kind = fb["kind"]
+                    self._task_pill_verified = None
+                    self._task_pill_text = fb["label"]
+                    self._task_pill_expires_at = 0.0
+                    self._task_pill_visible = True
+                    self._sync_task_pill_position()
+                    return
+            else:
+                self._active_task_pills.clear()
             self.clear_task_pill()
             return
         if self._user_dismissed or self._closed:
+            self._active_task_pills.clear()
             self.clear_task_pill()
             return
 
-        task_id = str(ev.get("task_id") or "").strip()
-        if self._state in ("paused", "stopped") and ev.get("status") not in ("paused", "cancelled", "stopped"):
+        if self._state in ("paused", "stopped") and ev.get("status") not in (
+            "paused",
+            "cancelled",
+            "stopped",
+            "failed",
+            "blocked",
+            "error",
+            "unverified",
+            "waiting_approval",
+        ):
             return
-        if (phase == "done" and task_id and self._task_pill_task_id and task_id != self._task_pill_task_id
-                and task_id in self._task_pill_owned_ids):
+        raw_status = str(ev.get("status") or ("running" if phase == "running" else "")).strip().lower()
+        is_terminal = (phase == "done") or raw_status in (
+            "cancelled",
+            "stopped",
+            "paused",
+            "interrupted",
+            "paused_human_takeover",
+            "waiting_approval",
+            "uncertain",
+            "failed",
+            "blocked",
+            "error",
+            "unverified",
+            "verification_failed",
+            "succeeded",
+        )
+        if is_terminal and task_id and self._task_pill_state == "running" and self._task_pill_task_id and task_id != self._task_pill_task_id:
+            self._active_task_pills.pop(task_id, None)
+            if task_id in self._task_pill_owned_ids or not self._active_task_pills:
+                return
+            return
+        if (
+            is_terminal
+            and task_id
+            and self._task_pill_task_id
+            and task_id != self._task_pill_task_id
+            and task_id in self._task_pill_owned_ids
+        ):
             return
         if from_primary and task_id:
             self._task_pill_owned_ids.add(task_id)
-            if len(self._task_pill_owned_ids) > 64:
-                self._task_pill_owned_ids = {task_id}
+            if len(self._task_pill_owned_ids) > 128:
+                keep = set(self._active_task_pills.keys()) | {task_id}
+                self._task_pill_owned_ids = keep
 
-        kind = str(ev.get("kind") or self._task_pill_kind or "task").strip().lower()
+        kind = str(ev.get("kind") or ("task" if not self._task_pill_visible else self._task_pill_kind) or "task").strip().lower()
         if kind not in ("query", "task", "guidance"):
             kind = "task"
-        raw_status = str(ev.get("status") or ("running" if phase == "running" else "")).strip().lower()
         verified = ev.get("verified", None)
         ok = ev.get("ok", None)
         raw_label = str(ev.get("label") or "").strip()[:44]
 
         if phase == "running" or raw_status in ("running", "in_progress", "executing", "planning"):
             default_run = "Consultando..." if kind == "query" else "Ejecutando tarea..."
+            eff_label = raw_label or default_run
+            if task_id:
+                self._active_task_pills[task_id] = {"label": eff_label, "kind": kind, "state": "running"}
             self._task_pill_state = "running"
             self._task_pill_kind = kind
             self._task_pill_verified = None
             self._task_pill_task_id = task_id
-            self._task_pill_text = raw_label or default_run
+            self._task_pill_text = eff_label
             self._task_pill_expires_at = 0.0
             self._task_pill_visible = True
             if self._auto_collapse_on_work and self._active and not self.is_collapsed:
@@ -1769,7 +1832,23 @@ class SkydiveFloatingBarWidget(QWidget):
             self._sync_task_pill_position()
             return
 
+        if task_id:
+            self._active_task_pills.pop(task_id, None)
+        # If another tracked task is still actively running, fall back to it instead of hiding the cloud!
+        if self._active_task_pills and raw_status not in ("cancelled", "stopped", "paused", "waiting_approval"):
+            fb_id, fb = next(reversed(self._active_task_pills.items()))
+            self._task_pill_task_id = fb_id
+            self._task_pill_state = fb["state"]
+            self._task_pill_kind = fb["kind"]
+            self._task_pill_verified = None
+            self._task_pill_text = fb["label"]
+            self._task_pill_expires_at = 0.0
+            self._task_pill_visible = True
+            self._sync_task_pill_position()
+            return
+
         # Terminal phase: strictly enforce truthful non-success states!
+        keep_persistent = False
         if raw_status in ("cancelled", "stopped"):
             norm_state = "cancelled"
             norm_verified = False
@@ -1779,12 +1858,14 @@ class SkydiveFloatingBarWidget(QWidget):
             norm_state = "paused"
             norm_verified = False
             final_label = self._sanitize_non_success_label(raw_label, "Pausado")
-            ttl = self.TASK_PILL_ERROR_TTL_S
+            ttl = 0.0
+            keep_persistent = True
         elif raw_status == "waiting_approval":
             norm_state = "waiting_approval"
             norm_verified = False
             final_label = self._sanitize_non_success_label(raw_label, "Esperando aprobación")
-            ttl = self.TASK_PILL_ERROR_TTL_S
+            ttl = 0.0
+            keep_persistent = True
         elif raw_status == "uncertain":
             norm_state = "uncertain"
             norm_verified = False
@@ -1822,7 +1903,7 @@ class SkydiveFloatingBarWidget(QWidget):
         self._task_pill_verified = norm_verified
         self._task_pill_task_id = task_id
         self._task_pill_text = final_label
-        self._task_pill_expires_at = ts + ttl
+        self._task_pill_expires_at = 0.0 if keep_persistent else (ts + ttl)
         self._task_pill_visible = True
         self._sync_task_pill_position()
 
@@ -2547,8 +2628,13 @@ class SkydiveFloatingBarWidget(QWidget):
                 origin = ev.pop("_origin_turn", None)
                 if origin and origin.cancelled() and topic in (
                     "agent.guidance", "agent.task_pill", "agent.thinking", "agent.skydive_bar", "agent.acting"
-                ) and ev.get("action") != "clear":
-                    continue
+                ):
+                    is_clearing_or_terminal = (
+                        ev.get("action") in ("clear", "hide", "stop", "delete", "remove")
+                        or (topic == "agent.task_pill" and str(ev.get("phase") or "").strip().lower() in ("done", "clear"))
+                    )
+                    if not is_clearing_or_terminal:
+                        continue
                 changed = True
                 explicit_summon = self._is_explicit_user_summon(ev)
 
@@ -2724,6 +2810,15 @@ class SkydiveFloatingBarWidget(QWidget):
                             st_lbl = str(ev.get("status") or "").strip()[:48]
                             if st_lbl:
                                 self._status = st_lbl
+                                if (
+                                    self._task_pill_visible
+                                    and self._task_pill_state == "running"
+                                    and st_lbl.lower() not in ("escuchando", "listo", "silenciado")
+                                ):
+                                    self._task_pill_text = st_lbl[:44]
+                                    if self._task_pill_task_id in self._active_task_pills:
+                                        self._active_task_pills[self._task_pill_task_id]["label"] = st_lbl[:44]
+                                    self._sync_task_pill_position()
                             self._sync_geometry_and_visibility(should_show=True)
                     elif action == "mode":
                         if self._active and not self._user_dismissed:
@@ -2879,10 +2974,14 @@ class SkydiveFloatingBarWidget(QWidget):
                     st_name = str(ev.get("state") or "idle").strip().lower()
                     if st_name not in ("idle", "hide"):
                         self._state = "acting"
-                        self._status = "Actuando"
+                        c_lbl = str(ev.get("label") or "").strip()[:48]
+                        if c_lbl and c_lbl.lower() not in ("move", "click", "idle"):
+                            self._status = c_lbl
+                        elif not str(self._status or "").strip() or str(self._status or "").strip().lower() in ("escuchando", "listo", "pensando"):
+                            self._status = "Actuando"
                         self.skydive_session_state.apply_bar_state(
                             "acting",
-                            reason=str(ev.get("label") or st_name),
+                            reason=c_lbl or st_name,
                         )
                         self.update()
                     elif self._state == "acting":
@@ -2958,6 +3057,19 @@ class SkydiveFloatingBarWidget(QWidget):
                         )
                         had_marks = self._active_annotations_count > 0
                         self._active_annotations_count = 0
+                        if self._task_pill_visible and self._task_pill_state == "running":
+                            self._apply_task_pill_event(
+                                {
+                                    "phase": "done",
+                                    "task_id": self._task_pill_task_id,
+                                    "status": "cancelled",
+                                    "verified": False,
+                                    "ok": False,
+                                    "label": "Detenido",
+                                },
+                                ts=ts,
+                                from_primary=True,
+                            )
                         if self._on_cloud_screen_changed is not None:
                             self._on_cloud_screen_changed()
                     elif v_state == "paused":
@@ -2973,6 +3085,19 @@ class SkydiveFloatingBarWidget(QWidget):
                         )
                         had_marks = self._active_annotations_count > 0
                         self._active_annotations_count = 0
+                        if self._task_pill_visible and self._task_pill_state == "running":
+                            self._apply_task_pill_event(
+                                {
+                                    "phase": "done",
+                                    "task_id": self._task_pill_task_id,
+                                    "status": "paused",
+                                    "verified": False,
+                                    "ok": False,
+                                    "label": "Pausado",
+                                },
+                                ts=ts,
+                                from_primary=True,
+                            )
                     elif v_state in ("listening", "resumed"):
                         self._state = "listening"
                         self._paused = False
@@ -3086,6 +3211,8 @@ class SkydiveFloatingBarWidget(QWidget):
             or self.inline_input.hasFocus()
             or bool(self.inline_input.text().strip())
             or self._pinned_open
+            or self._task_pill_state == "running"
+            or self._state in ("thinking", "acting", "writing")
         ):
             return False
         if self._hover_collapse_deadline <= 0.0:
@@ -4348,9 +4475,7 @@ class SkydiveFloatingBarWidget(QWidget):
             return "Pausado"
         if self._state == "acting":
             raw_act = str(self._status or "").strip()
-            if "redirig" in raw_act.lower():
-                return raw_act
-            return "Actuando"
+            return raw_act or "Actuando"
         if self._state == "thinking":
             return "Pensando"
         if self._state == "writing":

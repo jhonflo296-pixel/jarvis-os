@@ -13237,11 +13237,8 @@ def register_visual_agent_tools(
         is_ambiguous = isinstance(hit, dict) and bool(hit.get("ambiguous"))
         if hit is None or is_ambiguous:
             _emit_cursor("idle", label="")
-            if highlight and event_bus is not None:
-                event_bus.publish(
-                    "agent.guidance",
-                    {"action": "clear", "reason": "needs_clarification" if is_ambiguous else "not_found"},
-                )
+            if highlight and event_bus is not None and scrolls_performed == 0:
+                pass  # Do not wipe unrelated active screen notes when find_on_screen misses without drawing a mark.
             miss_summary = (
                 _build_clarification_message_es(query, reason=str((hit or {}).get("reason") or "ambiguous"))
                 if is_ambiguous
@@ -13866,6 +13863,14 @@ def register_visual_agent_tools(
                             release_all_held_inputs()
                             break
 
+                    if event_bus is not None and (s_idx == 1 or s_idx == strokes_total or s_idx % 2 == 0):
+                        event_bus.publish(
+                            "agent.skydive_bar",
+                            {
+                                "action": "status",
+                                "status": f"Dibujando {subject_display[:18]} ({s_idx}/{strokes_total})"[:48],
+                            },
+                        )
                     st_res = perform_canvas_stroke(
                         stroke_pts,
                         window_bounds=canvas_bounds,
@@ -16122,7 +16127,7 @@ def register_visual_agent_tools(
                     live_overlay_shown = True
 
                 pre_phys = _get_physical_cursor_pos() if (not dry_run and cursor_pos_fn is None) else None
-                if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
+                if event_bus is not None:
                     lbl_step = str(decision.get("element_label") or decision.get("app_name") or "")[:24]
                     if act_name in ("click", "double_click", "right_click"):
                         st_txt = f"Clic: {lbl_step}" if lbl_step else "Haciendo clic"

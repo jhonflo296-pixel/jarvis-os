@@ -6657,24 +6657,25 @@ class LiveVoiceBridge:
         }
         canonical = str((res or {}).get("action") or media_action)
         tid = f"media_{uuid.uuid4().hex[:8]}"
-        self._publish_task_pill(
-            phase="running",
-            task_id=tid,
-            kind="task",
-            label=pill_labels.get(canonical, "Control multimedia"),
-            status="running",
-            verified=None,
-            ok=None,
-        )
-        self._publish_task_pill(
-            phase="done",
-            task_id=tid,
-            kind="task",
-            label="Completado" if ok_flag else "No completado",
-            status="succeeded" if ok_flag else "failed",
-            verified=ok_flag,
-            ok=ok_flag,
-        )
+        if not self._visual_op_inflight:
+            self._publish_task_pill(
+                phase="running",
+                task_id=tid,
+                kind="task",
+                label=pill_labels.get(canonical, "Control multimedia"),
+                status="running",
+                verified=None,
+                ok=None,
+            )
+            self._publish_task_pill(
+                phase="done",
+                task_id=tid,
+                kind="task",
+                label="Completado" if ok_flag else "No completado",
+                status="succeeded" if ok_flag else "failed",
+                verified=ok_flag,
+                ok=ok_flag,
+            )
         if ok_flag and not self._is_passive_listening():
             self._publish_skydive_bar_text(
                 done_labels.get(canonical, str((res or {}).get("summary_es") or "Listo.")),
@@ -15060,7 +15061,7 @@ class LiveVoiceBridge:
                             in self._OWN_PILL_TOOLS
                             for fc in batch_calls
                         )
-                        if batch_has_own_pill and self._active_live_query_pill_id and str(self._active_live_query_pill_id).startswith("live_cmd_"):
+                        if batch_has_own_pill and self._active_live_query_pill_id and str(self._active_live_query_pill_id).startswith(("live_cmd_", "live_query_")):
                             self._active_live_query_pill_id = None
                             turn_command_pill_id = None
                             turn_command_pill_turn_seq = -1

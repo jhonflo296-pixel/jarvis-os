@@ -155,7 +155,8 @@ def test_scene_changes_side_no_repeated_sampling_and_no_app_edits(session, monke
         assert image.pixelColor(int(pos.left() + 9), int(pos.center().y())).lightness() < 45
         point = pos.center().toPoint()
         view.update_cursor_interaction(point.x(), point.y(), True)
-        assert render(view).pixelColor(point).alpha() == 0
+        # v159: overlay is WS_EX_TRANSPARENT click-through — moving/hovering cursor never hides written notes.
+        assert render(view).pixelColor(point).alpha() > 200
         view.update_cursor_interaction(0, 0, False, complete_on_release=True)
         assert render(view).pixelColor(point).alpha() > 200
         for _ in range(4):
