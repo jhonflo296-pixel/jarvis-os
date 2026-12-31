@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
+import subprocess
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 import psutil
 
@@ -650,6 +654,432 @@ def set_app_audio_state(
     }
 
 
+_PLAY_EXCLUDE_PHRASES: tuple[str, ...] = (
+    "reproducir en tv",
+    "play on tv",
+    "transmitir",
+    "reproducir siguiente",
+    "play next",
+    "reproduccion automatica",
+    "autoplay",
+    "reproducir todo",
+    "play all",
+    "lista de reproduccion",
+    "playlist",
+    "mix",
+    "cast",
+    "next",
+    "siguiente",
+)
+_YT_PLAY_LABELS = frozenset({"reproducir", "play", "volver a reproducir", "replay", "reanudar", "resume"})
+_YT_PAUSE_LABELS = frozenset({"pausa", "pausar", "pause"})
+_YT_UNMUTE_LABELS = frozenset(
+    {"activar sonido", "activar el sonido", "quitar silencio", "unmute", "desilenciar"}
+)
+_YT_MUTE_LABELS = frozenset({"silenciar", "desactivar sonido", "desactivar el sonido", "mute"})
+_YT_SKIP_AD_EXACT = frozenset(
+    {
+        "omitir",
+        "omitir anuncio",
+        "omitir anuncios",
+        "saltar anuncio",
+        "saltar anuncios",
+        "skip",
+        "skip ad",
+        "skip ads",
+    }
+)
+_YT_SHORTCUT_SUFFIX_RE = re.compile(r"\s*\([a-z0-9]{1,3}\)\s*$")
+_PCT_NUMBER_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+
+
+def _norm_ui_label(text: str) -> str:
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(text))
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", stripped.lower()).strip()
+
+
+def _strip_shortcut_suffix(norm_label: str) -> str:
+    return _YT_SHORTCUT_SUFFIX_RE.sub("", norm_label).strip()
+
+
+def _parse_volume_slider_pct(ctrl: dict[str, Any]) -> int | None:
+    raw = ctrl.get("range_value")
+    if raw is None or raw == "":
+        raw = ctrl.get("value")
+    if raw is None or raw == "":
+        m = _PCT_NUMBER_RE.search(str(ctrl.get("name") or ctrl.get("label") or ""))
+        if not m:
+            return None
+        raw = m.group(1)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if 0.0 < val <= 1.0 and str(ctrl.get("max_value") or "") in ("", "1", "1.0"):
+            # Only scale 0..1 when explicitly a unit range
+            if ctrl.get("max_value") in (1, 1.0, "1", "1.0"):
+                val *= 100.0
+        return _clamp_pct(val)
+    text = str(raw).strip().replace(",", ".")
+    m = _PCT_NUMBER_RE.search(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if "%" not in text and ctrl.get("max_value") in (1, 1.0, "1", "1.0") and 0.0 <= val <= 1.0:
+        val *= 100.0
+    return _clamp_pct(val)
+
+
+def _select_preferred_control(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not candidates:
+        return None
+    visible = [c for c in candidates if not bool(c.get("offscreen", False))]
+    pool = visible if visible else candidates
+
+    def _area(c: dict[str, Any]) -> float:
+        w = float(c.get("width") or c.get("w") or 0.0)
+        h = float(c.get("height") or c.get("h") or 0.0)
+        return w * h
+
+    return max(pool, key=_area)
+
+
+def parse_youtube_player_uia_controls(controls: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministically infer YouTube player paused/muted/volume/skip-ad state from UIA controls."""
+    play_matches: list[dict[str, Any]] = []
+    pause_matches: list[dict[str, Any]] = []
+    unmute_matches: list[dict[str, Any]] = []
+    mute_matches: list[dict[str, Any]] = []
+    skip_matches: list[dict[str, Any]] = []
+    volume_pct: int | None = None
+
+    for raw in controls or ():
+        if not isinstance(raw, dict):
+            continue
+        raw_name = str(raw.get("name") or raw.get("label") or "").strip()
+        if not raw_name:
+            continue
+        ctrl_type = _norm_ui_label(str(raw.get("control_type") or raw.get("role") or ""))
+        norm_full = _norm_ui_label(raw_name)
+        base = _strip_shortcut_suffix(norm_full)
+        is_slider = "slider" in ctrl_type
+        is_button = ("button" in ctrl_type) or (not ctrl_type)
+
+        if is_slider and ("volumen" in norm_full or "volume" in norm_full):
+            parsed_vol = _parse_volume_slider_pct(raw)
+            if parsed_vol is not None:
+                if volume_pct is None or not bool(raw.get("offscreen", False)):
+                    volume_pct = parsed_vol
+            continue
+
+        if not is_button:
+            continue
+
+        excluded_for_play = any(phrase in base for phrase in _PLAY_EXCLUDE_PHRASES)
+        if not excluded_for_play:
+            if base in _YT_PLAY_LABELS:
+                play_matches.append(raw)
+            elif base in _YT_PAUSE_LABELS:
+                pause_matches.append(raw)
+
+        if base in _YT_UNMUTE_LABELS:
+            unmute_matches.append(raw)
+        elif base in _YT_MUTE_LABELS:
+            mute_matches.append(raw)
+
+        if not bool(raw.get("offscreen", False)) and (
+            base in _YT_SKIP_AD_EXACT
+            or base.startswith("omitir ")
+            or base.startswith("saltar anuncio")
+            or base.startswith("skip ad")
+        ):
+            skip_matches.append(raw)
+
+    paused: bool | None = None
+    play_ctrl: dict[str, Any] | None = None
+    vis_play = [c for c in play_matches if not bool(c.get("offscreen", False))]
+    vis_pause = [c for c in pause_matches if not bool(c.get("offscreen", False))]
+    if vis_play and not vis_pause:
+        paused = True
+        play_ctrl = _select_preferred_control(vis_play)
+    elif vis_pause and not vis_play:
+        paused = False
+    elif play_matches and not pause_matches:
+        paused = True
+        play_ctrl = _select_preferred_control(play_matches)
+    elif pause_matches and not play_matches:
+        paused = False
+
+    muted: bool | None = None
+    unmute_ctrl: dict[str, Any] | None = None
+    vis_unmute = [c for c in unmute_matches if not bool(c.get("offscreen", False))]
+    vis_mute = [c for c in mute_matches if not bool(c.get("offscreen", False))]
+    if vis_unmute and not vis_mute:
+        muted = True
+        unmute_ctrl = _select_preferred_control(vis_unmute)
+    elif vis_mute and not vis_unmute:
+        muted = False
+    elif unmute_matches and not mute_matches:
+        muted = True
+        unmute_ctrl = _select_preferred_control(unmute_matches)
+    elif mute_matches and not unmute_matches:
+        muted = False
+
+    skip_ctrl = _select_preferred_control(skip_matches)
+    detected = (paused is not None) or (muted is not None) or (volume_pct is not None) or (skip_ctrl is not None)
+    return {
+        "detected": detected,
+        "paused": paused,
+        "muted": muted,
+        "volume_pct": volume_pct,
+        "play_control": play_ctrl,
+        "unmute_control": unmute_ctrl,
+        "skip_ad_control": skip_ctrl,
+    }
+
+
+def _empty_player_state() -> dict[str, Any]:
+    return {
+        "detected": False,
+        "paused": None,
+        "muted": None,
+        "volume_pct": None,
+        "play_control": None,
+        "unmute_control": None,
+        "skip_ad_control": None,
+    }
+
+
+def _run_ps_uia(script: str, *, env_extra: dict[str, str], timeout_s: float) -> str:
+    env = os.environ.copy()
+    env.update(env_extra)
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=max(0.5, float(timeout_s)),
+        env=env,
+        creationflags=flags,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def probe_youtube_player_uia_state(
+    window_title_hint: str = "YouTube",
+    *,
+    timeout_s: float = 1.8,
+) -> dict[str, Any]:
+    """Read YouTube player state (paused/muted/volume/skip_ad) via bounded UIA query."""
+    if os.name != "nt":
+        return _empty_player_state()
+    ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$hint = [string]$env:NOVA_UIA_HINT
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+$target = $null
+foreach ($w in $wins) {
+    $wn = [string]$w.Current.Name
+    if ([string]::IsNullOrWhiteSpace($wn)) { continue }
+    if ($wn -match '(?i)(chrome|edge|firefox|brave|opera)' -and ($hint -eq '' -or $wn.ToLower().Contains($hint.ToLower()))) {
+        $target = $w
+        break
+    }
+}
+if ($null -eq $target) { '[]'; exit 0 }
+$ct = [System.Windows.Automation.ControlType]
+$cond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Button)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Slider))
+)
+$els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$re = '(?i)(reproducir|pausa|pausar|play|pause|silenciar|activar(\s+el)?\s+sonido|quitar\s+silencio|desactivar(\s+el)?\s+sonido|mute|unmute|volumen|volume|omitir|saltar\s+anuncio|skip)'
+$valPat = [System.Windows.Automation.ValuePattern]::Pattern
+$rngPat = [System.Windows.Automation.RangeValuePattern]::Pattern
+$out = New-Object System.Collections.Generic.List[object]
+foreach ($e in $els) {
+    $cur = $e.Current
+    $en = [string]$cur.Name
+    if ([string]::IsNullOrWhiteSpace($en) -or ($en -notmatch $re)) { continue }
+    $r = $cur.BoundingRectangle
+    $w = if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width)) { 0 } else { [int]$r.Width }
+    $h = if ([double]::IsInfinity($r.Height) -or [double]::IsNaN($r.Height)) { 0 } else { [int]$r.Height }
+    $val = ''
+    $rval = $null
+    $rmax = $null
+    $vp = $null
+    if ($e.TryGetCurrentPattern($valPat, [ref]$vp) -and $null -ne $vp) { $val = [string]$vp.Current.Value }
+    $rp = $null
+    if ($e.TryGetCurrentPattern($rngPat, [ref]$rp) -and $null -ne $rp) {
+        $rval = [double]$rp.Current.Value
+        $rmax = [double]$rp.Current.Maximum
+    }
+    $out.Add([pscustomobject]@{
+        name = $en
+        control_type = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+        offscreen = [bool]$cur.IsOffscreen
+        width = $w
+        height = $h
+        value = $val
+        range_value = $rval
+        max_value = $rmax
+    })
+}
+if ($out.Count -eq 0) { '[]' } else { $out | ConvertTo-Json -Compress -Depth 3 }
+"""
+    try:
+        raw = _run_ps_uia(
+            ps_script,
+            env_extra={"NOVA_UIA_HINT": str(window_title_hint or "YouTube")},
+            timeout_s=timeout_s,
+        )
+        if not raw:
+            return _empty_player_state()
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        if not isinstance(parsed, list):
+            return _empty_player_state()
+        return parse_youtube_player_uia_controls(parsed)
+    except Exception:
+        return _empty_player_state()
+
+
+def invoke_youtube_player_uia_action(
+    action: str,
+    window_title_hint: str = "YouTube",
+    *,
+    timeout_s: float = 1.8,
+) -> bool:
+    """Invoke a safe, state-checked YouTube player action via UIA (never toggles blindly)."""
+    if os.name != "nt":
+        return False
+    clean_action = str(action or "").strip().lower()
+    if clean_action not in ("unmute", "play", "skip_ad", "raise_volume"):
+        return False
+    ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$hint = [string]$env:NOVA_UIA_HINT
+$act = [string]$env:NOVA_UIA_ACTION
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+$target = $null
+foreach ($w in $wins) {
+    $wn = [string]$w.Current.Name
+    if ([string]::IsNullOrWhiteSpace($wn)) { continue }
+    if ($wn -match '(?i)(chrome|edge|firefox|brave|opera)' -and ($hint -eq '' -or $wn.ToLower().Contains($hint.ToLower()))) {
+        $target = $w
+        break
+    }
+}
+if ($null -eq $target) { 'false'; exit 0 }
+$ct = [System.Windows.Automation.ControlType]
+$invPat = [System.Windows.Automation.InvokePattern]::Pattern
+$rngPat = [System.Windows.Automation.RangeValuePattern]::Pattern
+if ($act -eq 'raise_volume') {
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Slider)
+    $els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    foreach ($e in $els) {
+        $n = [string]$e.Current.Name
+        if ($n -notmatch '(?i)(volumen|volume)') { continue }
+        $rp = $null
+        if ($e.TryGetCurrentPattern($rngPat, [ref]$rp) -and $null -ne $rp -and -not $rp.Current.IsReadOnly) {
+            $maxV = [double]$rp.Current.Maximum
+            $minV = [double]$rp.Current.Minimum
+            if ($maxV -gt $minV) {
+                $dest = $minV + 0.8 * ($maxV - $minV)
+                if ([double]$rp.Current.Value -lt $dest) {
+                    $rp.SetValue($dest)
+                    'true'; exit 0
+                }
+            }
+        }
+    }
+    'false'; exit 0
+}
+$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct::Button)
+$els = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$matchRe = switch ($act) {
+    'unmute' { '(?i)^(activar(\s+el)?\s+sonido|quitar\s+silencio|unmute|desilenciar)(\s*\([a-z0-9]{1,3}\))?$' }
+    'play' { '(?i)^(reproducir|play|volver\s+a\s+reproducir|replay|reanudar|resume)(\s*\([a-z0-9]{1,3}\))?$' }
+    'skip_ad' { '(?i)^(omitir(\s+anuncios?)?|saltar\s+anuncios?|skip(\s+ads?)?)(\s*\([a-z0-9]{1,3}\))?$' }
+    default { '' }
+}
+if ($matchRe -eq '') { 'false'; exit 0 }
+$best = $null
+$bestVis = $false
+foreach ($e in $els) {
+    $cur = $e.Current
+    $n = ([string]$cur.Name).Trim()
+    if ([string]::IsNullOrWhiteSpace($n) -or ($n -notmatch $matchRe)) { continue }
+    $isVis = -not [bool]$cur.IsOffscreen
+    if ($act -eq 'skip_ad' -and -not $isVis) { continue }
+    if ($null -eq $best -or ($isVis -and -not $bestVis)) {
+        $best = $e
+        $bestVis = $isVis
+        if ($isVis) { break }
+    }
+}
+if ($null -eq $best) { 'false'; exit 0 }
+$ip = $null
+if ($best.TryGetCurrentPattern($invPat, [ref]$ip) -and $null -ne $ip) {
+    $ip.Invoke()
+    'true'; exit 0
+}
+'false'
+"""
+    try:
+        raw = _run_ps_uia(
+            ps_script,
+            env_extra={
+                "NOVA_UIA_HINT": str(window_title_hint or "YouTube"),
+                "NOVA_UIA_ACTION": clean_action,
+            },
+            timeout_s=timeout_s,
+        )
+        return raw.strip().lower().endswith("true")
+    except Exception:
+        return False
+
+
+def _safe_probe_player(
+    probe_player_state_fn: Callable[[], dict[str, Any] | None],
+) -> dict[str, Any]:
+    try:
+        res = probe_player_state_fn()
+    except Exception:
+        return _empty_player_state()
+    if not isinstance(res, dict):
+        return _empty_player_state()
+    out = _empty_player_state()
+    out.update(res)
+    out["detected"] = bool(res.get("detected"))
+    return out
+
+
+def _safe_invoke_player(
+    invoke_player_action_fn: Callable[[str], bool] | None,
+    action: str,
+) -> bool:
+    if invoke_player_action_fn is None:
+        return False
+    try:
+        return bool(invoke_player_action_fn(action))
+    except Exception:
+        return False
+
+
 def ensure_media_audible(
     *,
     process_names: tuple[str, ...] = DEFAULT_MEDIA_PROCESSES,
@@ -660,8 +1090,12 @@ def ensure_media_audible(
     sample_ms: int = 240,
     step_wait_s: float = 0.45,
     dry_run: bool = False,
+    initial_wait_s: float = 0.0,
+    probe_player_state_fn: Callable[[], dict[str, Any] | None] | None = None,
+    invoke_player_action_fn: Callable[[str], bool] | None = None,
+    restore_on_failure: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically ensure media audio is audible using WASAPI peak checks (zero oscillation)."""
+    """Deterministically ensure media audio is audible using WASAPI peak checks and optional UIA state."""
     actions: list[str] = []
     before = probe_windows_audio_state(process_names, sample_ms=sample_ms)
     if not before.get("ok"):
@@ -713,8 +1147,29 @@ def ensure_media_audible(
             ),
         }
 
+    def _wait_for_audible(max_wait_s: float) -> dict[str, Any]:
+        if max_wait_s <= 0.0 or step_wait_s <= 0.0:
+            return probe_windows_audio_state(process_names, sample_ms=sample_ms)
+        deadline = time.monotonic() + float(max_wait_s)
+        latest = current
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining > 0.0:
+                time.sleep(min(0.30, remaining))
+            latest = probe_windows_audio_state(process_names, sample_ms=sample_ms)
+            if latest.get("media_audible") or time.monotonic() >= deadline:
+                return latest
+
     current = before
     changed = False
+    focused_once = False
+
+    def _ensure_focus() -> None:
+        nonlocal focused_once
+        if not focused_once and focus_browser_fn is not None:
+            focus_browser_fn()
+            actions.append("focus_browser")
+            focused_once = True
 
     # Step 0b: fix OS master mute/low volume and matching app session mute/low volume
     need_master_unmute = bool(before.get("master_muted"))
@@ -765,6 +1220,244 @@ def ensure_media_audible(
                 ),
             }
 
+    remaining_initial = max(0.0, float(initial_wait_s))
+
+    # Step 1 (UIA-guided): read real YouTube player state so we NEVER toggle 'm'/'k' blindly
+    uia_state = _empty_player_state()
+    if probe_player_state_fn is not None:
+        uia_state = _safe_probe_player(probe_player_state_fn)
+        if not uia_state.get("detected") and remaining_initial > 0.0:
+            if step_wait_s > 0.0:
+                pause_s = min(0.35, remaining_initial)
+                time.sleep(pause_s)
+                remaining_initial = max(0.0, remaining_initial - pause_s)
+            current = probe_windows_audio_state(process_names, sample_ms=sample_ms)
+            if current.get("media_audible"):
+                return {
+                    "ok": True,
+                    "audible": True,
+                    "changed": changed,
+                    "actions": actions,
+                    "before": before,
+                    "after": current,
+                    "summary_es": (
+                        f"El audio empezó a sonar tras esperar al reproductor "
+                        f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
+                    ),
+                }
+            uia_state = _safe_probe_player(probe_player_state_fn)
+
+        if uia_state.get("detected"):
+            acted_mute = False
+            acted_play = False
+            acted_vol = False
+            acted_hotkey_m = False
+            acted_hotkey_k = False
+
+            if uia_state.get("skip_ad_control") and _safe_invoke_player(invoke_player_action_fn, "skip_ad"):
+                actions.append("uia:skip_ad")
+                changed = True
+
+            if uia_state.get("muted") is True:
+                if _safe_invoke_player(invoke_player_action_fn, "unmute"):
+                    actions.append("uia:unmute")
+                    changed = True
+                    acted_mute = True
+                elif send_hotkey_fn is not None:
+                    _ensure_focus()
+                    send_hotkey_fn("m")
+                    actions.append("hotkey:m")
+                    changed = True
+                    acted_mute = True
+                    acted_hotkey_m = True
+
+            if uia_state.get("paused") is True:
+                if _safe_invoke_player(invoke_player_action_fn, "play"):
+                    actions.append("uia:play")
+                    changed = True
+                    acted_play = True
+                elif send_hotkey_fn is not None:
+                    _ensure_focus()
+                    send_hotkey_fn("k")
+                    actions.append("hotkey:k")
+                    changed = True
+                    acted_play = True
+                    acted_hotkey_k = True
+
+            vol_pct = uia_state.get("volume_pct")
+            if vol_pct is not None and int(vol_pct) < 15:
+                if _safe_invoke_player(invoke_player_action_fn, "raise_volume"):
+                    actions.append("uia:raise_volume")
+                    changed = True
+                    acted_vol = True
+                elif send_hotkey_fn is not None:
+                    _ensure_focus()
+                    for _ in range(6):
+                        send_hotkey_fn("up")
+                    actions.append("hotkey:up:x6")
+                    changed = True
+                    acted_vol = True
+
+            if acted_mute or acted_play or acted_vol:
+                wait_budget = max(step_wait_s, min(remaining_initial, 1.5))
+            else:
+                wait_budget = remaining_initial
+            current = _wait_for_audible(wait_budget)
+            if current.get("media_audible"):
+                return {
+                    "ok": True,
+                    "audible": True,
+                    "changed": changed,
+                    "actions": actions,
+                    "before": before,
+                    "after": current,
+                    "summary_es": (
+                        f"Audio verificado y sonando (volumen maestro {current['master_volume_pct']}%, "
+                        f"pico {float(current['media_peak']):.4f})."
+                    ),
+                }
+
+            # Re-verify UIA state once before deciding any hotkey fallback
+            uia_state2 = _safe_probe_player(probe_player_state_fn)
+            retry_sent = False
+            if send_hotkey_fn is not None:
+                if uia_state2.get("muted") is True and not acted_hotkey_m and (acted_mute or uia_state.get("muted") is None):
+                    _ensure_focus()
+                    send_hotkey_fn("m")
+                    actions.append("hotkey:m")
+                    changed = True
+                    acted_hotkey_m = True
+                    retry_sent = True
+                if uia_state2.get("paused") is True and not acted_hotkey_k and (acted_play or uia_state.get("paused") is None):
+                    _ensure_focus()
+                    send_hotkey_fn("k")
+                    actions.append("hotkey:k")
+                    changed = True
+                    acted_hotkey_k = True
+                    retry_sent = True
+            if retry_sent:
+                current = _wait_for_audible(step_wait_s)
+                if current.get("media_audible"):
+                    return {
+                        "ok": True,
+                        "audible": True,
+                        "changed": changed,
+                        "actions": actions,
+                        "before": before,
+                        "after": current,
+                        "summary_es": (
+                            f"Audio restaurado tras confirmar estado del reproductor "
+                            f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
+                        ),
+                    }
+
+            known_paused = (
+                uia_state2.get("paused")
+                if uia_state2.get("detected") and uia_state2.get("paused") is not None
+                else uia_state.get("paused")
+            )
+            known_muted = (
+                uia_state2.get("muted")
+                if uia_state2.get("detected") and uia_state2.get("muted") is not None
+                else uia_state.get("muted")
+            )
+
+            # Strict invariant: never send blind 'm'/'k' when UIA confirmed playing/unmuted
+            if (known_paused is False and known_muted is False) or (
+                known_paused is not None and known_muted is not None
+            ):
+                return {
+                    "ok": True,
+                    "audible": False,
+                    "changed": changed,
+                    "actions": actions,
+                    "before": before,
+                    "after": current,
+                    "summary_es": (
+                        f"El reproductor está activo y sin silencio confirmado, pero aún no detecto audio "
+                        f"(volumen maestro {current['master_volume_pct']}%, silenciado={current['master_muted']}, "
+                        f"pico {float(current['media_peak']):.4f})."
+                    ),
+                }
+
+            # Partial UIA state: only touch the unknown side once, never the confirmed side
+            if send_hotkey_fn is not None:
+                if known_muted is False and known_paused is None:
+                    _ensure_focus()
+                    send_hotkey_fn("k")
+                    actions.append("hotkey:k")
+                    changed = True
+                    current = _wait_for_audible(step_wait_s)
+                    if current.get("media_audible"):
+                        return {
+                            "ok": True,
+                            "audible": True,
+                            "changed": changed,
+                            "actions": actions,
+                            "before": before,
+                            "after": current,
+                            "summary_es": (
+                                f"Audio restaurado tras reanudar la reproducción "
+                                f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
+                            ),
+                        }
+                    if restore_on_failure:
+                        send_hotkey_fn("k")
+                        actions.append("hotkey:k:restore")
+                elif known_paused is False and known_muted is None:
+                    _ensure_focus()
+                    send_hotkey_fn("m")
+                    actions.append("hotkey:m")
+                    changed = True
+                    current = _wait_for_audible(step_wait_s)
+                    if current.get("media_audible"):
+                        return {
+                            "ok": True,
+                            "audible": True,
+                            "changed": changed,
+                            "actions": actions,
+                            "before": before,
+                            "after": current,
+                            "summary_es": (
+                                f"Audio activado tras quitar silencio del reproductor "
+                                f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
+                            ),
+                        }
+                    if restore_on_failure:
+                        send_hotkey_fn("m")
+                        actions.append("hotkey:m:restore")
+
+            return {
+                "ok": True,
+                "audible": False,
+                "changed": changed,
+                "actions": actions,
+                "before": before,
+                "after": current,
+                "summary_es": (
+                    f"No se detectó audio real tras verificar el reproductor "
+                    f"(volumen maestro {current['master_volume_pct']}%, silenciado={current['master_muted']}, "
+                    f"pico {float(current['media_peak']):.4f})."
+                ),
+            }
+
+    # No UIA player state available: wait for buffering BEFORE any blind hotkeys
+    if remaining_initial > 0.0:
+        current = _wait_for_audible(remaining_initial)
+        if current.get("media_audible"):
+            return {
+                "ok": True,
+                "audible": True,
+                "changed": changed,
+                "actions": actions,
+                "before": before,
+                "after": current,
+                "summary_es": (
+                    f"El audio empezó a sonar tras esperar al buffering "
+                    f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
+                ),
+            }
+
     if send_hotkey_fn is None:
         return {
             "ok": True,
@@ -780,9 +1473,7 @@ def ensure_media_audible(
         }
 
     # Step 1: focus browser and toggle player mute ('m')
-    if focus_browser_fn is not None:
-        focus_browser_fn()
-        actions.append("focus_browser")
+    _ensure_focus()
     send_hotkey_fn("m")
     actions.append("hotkey:m")
     changed = True
@@ -863,6 +1554,11 @@ def ensure_media_audible(
                 f"(volumen maestro {current['master_volume_pct']}%, pico {float(current['media_peak']):.4f})."
             ),
         }
+
+    # Undo the odd 'k' toggle so a buffering/silent video is not left paused
+    if restore_on_failure:
+        send_hotkey_fn("k")
+        actions.append("hotkey:k:restore")
 
     return {
         "ok": True,

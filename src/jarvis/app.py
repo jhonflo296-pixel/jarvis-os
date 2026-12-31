@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -250,6 +251,31 @@ class JarvisRuntime:
             decision_router=self.router,
             cancel_token=self.desktop_turns,
         )
+        if (
+            os.name == "nt"
+            and not config.offline_only
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            def _prewarm_vision_workers() -> None:
+                try:
+                    from jarvis.vision.ocr import prewarm_ocr_worker
+
+                    prewarm_ocr_worker()
+                except Exception:
+                    pass
+                try:
+                    from jarvis.tools.visual_agent import enable_persistent_uia_worker
+
+                    enable_persistent_uia_worker(background=True)
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_prewarm_vision_workers,
+                daemon=True,
+                name="nova-vision-prewarm",
+            ).start()
         register_document_tools(
             self.registry,
             sandbox=self.sandbox,

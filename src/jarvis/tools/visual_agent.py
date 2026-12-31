@@ -1987,14 +1987,15 @@ def _query_guidance_uia_controls(
         try:
             from jarvis.perception.uia_worker import WORKER
 
-            tree_res = WORKER.desktop_action(hwnd, {"action": "inspect_tree", "max_controls": 60}, timeout_s=timeout_s)
+            worker_timeout = min(float(timeout_s), 0.22)
+            tree_res = WORKER.desktop_action(hwnd, {"action": "inspect_tree", "max_controls": 60}, timeout_s=worker_timeout)
             if isinstance(tree_res, dict) and isinstance(tree_res.get("controls"), list) and tree_res["controls"]:
                 raw_controls = list(tree_res["controls"])
                 if tree_res.get("window_title"):
                     meta["window_title"] = str(tree_res["window_title"]).strip()
                 meta["source"] = "persistent_uia_tree"
-            if not raw_controls:
-                q_res = WORKER.query(hwnd, mw, mh, ox, oy, 60, timeout_s=timeout_s)
+            elif tree_res is not None and not raw_controls:
+                q_res = WORKER.query(hwnd, mw, mh, ox, oy, 60, timeout_s=worker_timeout)
                 if isinstance(q_res, list) and q_res:
                     raw_controls = list(q_res)
                     meta["source"] = "persistent_uia_query"
@@ -2002,7 +2003,7 @@ def _query_guidance_uia_controls(
             pass
 
     snapshot_patched = _snapshot_foreground_uia_controls is not _DEFAULT_SNAPSHOT_FOREGROUND_UIA
-    if not raw_controls and (hwnd > 0 or snapshot_patched):
+    if not raw_controls and snapshot_patched:
         try:
             snap = _snapshot_foreground_uia_controls(
                 mw,
@@ -2021,8 +2022,7 @@ def _query_guidance_uia_controls(
             pass
 
     inspect_patched = inspect_window_uia_tree is not _DEFAULT_INSPECT_WINDOW_UIA_TREE
-    in_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
-    if not raw_controls and (inspect_patched or not in_offscreen):
+    if not raw_controls and inspect_patched:
         try:
             hint = str(window_hint or ctx.get("anchor_title") or "").strip()
             tree = inspect_window_uia_tree(hint, max_controls=60)
@@ -2050,6 +2050,9 @@ def _query_guidance_uia_controls(
                 _GUIDE_UIA_CACHE.pop(oldest_k, None)
             _GUIDE_UIA_CACHE[cache_key] = (stored_ts, [dict(c) for c in normalized], dict(meta))
     return normalized, meta
+
+
+_DEFAULT_QUERY_GUIDANCE_UIA_CONTROLS = _query_guidance_uia_controls
 
 
 def _match_guidance_target_in_uia(
@@ -2529,6 +2532,29 @@ def _extract_ocr_word_span_candidates(
                 score = _score_guidance_text_match(m_target, target_phrase, span_text)
                 if score < 0.78:
                     continue
+                left_attached = False
+                if i > 0:
+                    left_w = row[i - 1]
+                    if not _word_is_delimiter(left_w):
+                        left_gap = row[i]["x1"] - left_w["x2"]
+                        left_avg_h = (left_w["h"] + row[i]["h"]) / 2.0
+                        left_max_gap = min(max(left_avg_h * 1.45, 18.0 * scale), 36.0 * scale)
+                        if left_gap <= left_max_gap:
+                            left_attached = True
+                right_attached = False
+                if j < n:
+                    right_w = row[j]
+                    if not _word_is_delimiter(right_w):
+                        right_gap = right_w["x1"] - row[j - 1]["x2"]
+                        right_avg_h = (row[j - 1]["h"] + right_w["h"]) / 2.0
+                        right_max_gap = min(max(right_avg_h * 1.45, 18.0 * scale), 36.0 * scale)
+                        if right_gap <= right_max_gap:
+                            right_attached = True
+                is_standalone = not left_attached and not right_attached
+                if len(m_target) <= 3 and not is_standalone:
+                    score = max(0.0, score - 0.10)
+                    if score < 0.78:
+                        continue
                 ux1 = min(sw["x1"] for sw in slice_words)
                 uy1 = min(sw["y1"] for sw in slice_words)
                 ux2 = max(sw["x2"] for sw in slice_words)
@@ -2563,6 +2589,7 @@ def _extract_ocr_word_span_candidates(
                         "w_norm": max(1, min(1000, int(round((uw / float(target_w)) * 1000.0)))),
                         "h_norm": max(1, min(1000, int(round((uh / float(target_h)) * 1000.0)))),
                         "from_word_span": True,
+                        "is_standalone": is_standalone,
                     },
                 ))
 
@@ -2723,6 +2750,23 @@ def _match_guidance_target_in_ocr(
                 "reason": "oversized_ocr_line",
             }
         return {"matched": False, "ambiguous": False, "confidence": 0.0, "reason": "no_ocr_match"}
+
+    if (
+        region_rect is None
+        and isinstance(anchor_rect, dict)
+        and int(anchor_rect.get("w") or 0) > 0
+        and int(anchor_rect.get("h") or 0) > 0
+    ):
+        ax0 = float(anchor_rect.get("x") or 0) - 8.0
+        ay0 = float(anchor_rect.get("y") or 0) - 8.0
+        ax1 = float(anchor_rect.get("x") or 0) + float(anchor_rect.get("w") or 0) + 8.0
+        ay1 = float(anchor_rect.get("y") or 0) + float(anchor_rect.get("h") or 0) + 8.0
+        in_anchor = [
+            item for item in scored
+            if ax0 <= float(item[1]["px"]) <= ax1 and ay0 <= float(item[1]["py"]) <= ay1
+        ]
+        if in_anchor:
+            scored = in_anchor
 
     scored.sort(key=lambda item: (item[0], -(item[1]["w"] * item[1]["h"])), reverse=True)
     top_score, top_box = scored[0]
@@ -10272,6 +10316,209 @@ def _window_title_matches_app(window_title: str, app_name: str) -> bool:
     return ap in wt
 
 
+def _refine_wide_uia_annotation_with_ocr(
+    uia_ann: dict[str, Any],
+    goal: str,
+    ocr_boxes: dict[str, Any] | None,
+    mon_bounds: dict[str, int],
+    *,
+    preferred_shape: str = "",
+    color: str = "",
+    dpi_scale: float = 1.0,
+    target_hint: str = "",
+    anchor_rect: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
+    """Tightens a wide UIA container/control bbox to the exact OCR word-span inside it."""
+    if not isinstance(uia_ann, dict) or not isinstance(ocr_boxes, dict) or not ocr_boxes.get("ok"):
+        return None
+    uw = int(uia_ann.get("w") or 0)
+    uh = int(uia_ann.get("h") or 0)
+    if uw <= 220 and uh <= 64:
+        return None
+    raw_bbox = uia_ann.get("bbox")
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        rx0, ry0, rx1, ry1 = (int(round(float(v))) for v in raw_bbox)
+        region = {"x": rx0, "y": ry0, "w": max(1, rx1 - rx0), "h": max(1, ry1 - ry0)}
+    else:
+        px = int(uia_ann.get("px") or uia_ann.get("x") or 0)
+        py = int(uia_ann.get("py") or uia_ann.get("y") or 0)
+        region = {
+            "x": int(round(px - uw / 2.0)),
+            "y": int(round(py - uh / 2.0)),
+            "w": max(1, uw),
+            "h": max(1, uh),
+        }
+    refined = _match_guidance_target_in_ocr(
+        goal,
+        ocr_boxes,
+        int(mon_bounds.get("width") or 1920),
+        int(mon_bounds.get("height") or 1080),
+        offset_x=int(mon_bounds.get("left") or 0),
+        offset_y=int(mon_bounds.get("top") or 0),
+        preferred_shape=preferred_shape,
+        color=color,
+        min_confidence=0.85,
+        region_rect=region,
+        dpi_scale=dpi_scale,
+        target_hint=target_hint,
+        anchor_rect=anchor_rect,
+    )
+    if refined.get("matched") and isinstance(refined.get("annotation"), dict):
+        ann = dict(refined["annotation"])
+        rw = int(ann.get("w") or 0)
+        rh = int(ann.get("h") or 0)
+        if rw > 0 and rh > 0 and (rw * rh) < (uw * uh):
+            ann["localization_source"] = "uia+ocr"
+            ann["grounded_by"] = "uia+ocr"
+            return ann
+    return None
+
+
+def _run_guide_tier1_tier2_parallel(
+    *,
+    goal: str,
+    win_ctx: dict[str, Any],
+    mon_bounds: dict[str, int],
+    window_hint: str,
+    preferred_shape: str,
+    color: str,
+    dpi_scale: float,
+    anchor_rect: dict[str, int] | None,
+    target_hint: str,
+    uia_fn: Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]],
+    capture_ocr_fn: Callable[[], tuple[dict[str, Any], dict[str, Any] | None, float, float]],
+    ocr_wait_timeout_s: float = 2.2,
+    uia_wait_timeout_s: float = 0.25,
+) -> dict[str, Any]:
+    """Races Tier-1 UIA and Tier-2 capture+OCR concurrently so neither stalls the other."""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="nova-guide-par")
+    try:
+        t_start = time.perf_counter()
+        fut_uia = pool.submit(uia_fn)
+        fut_ocr = pool.submit(capture_ocr_fn)
+
+        uia_controls: list[dict[str, Any]] = []
+        uia_meta: dict[str, Any] = {"source": "none", "window_title": str(win_ctx.get("anchor_title") or ""), "cache_hit": False}
+        uia_match: dict[str, Any] = {"matched": False, "confidence": 0.0, "reason": "uia_pending"}
+        uia_done = False
+        uia_ms = 0.0
+
+        ocr_awaited = False
+        cap_res: dict[str, Any] | None = None
+        ocr_boxes: dict[str, Any] | None = None
+        capture_ms = 0.0
+        ocr_ms = 0.0
+
+        def _consume_uia(wait_s: float) -> None:
+            nonlocal uia_controls, uia_meta, uia_match, uia_done, uia_ms
+            if uia_done:
+                return
+            try:
+                u_res = fut_uia.result(timeout=max(0.0, wait_s))
+                uia_done = True
+                uia_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                if isinstance(u_res, tuple) and len(u_res) == 2:
+                    uia_controls, uia_meta = u_res
+                    uia_match = _match_guidance_target_in_uia(
+                        goal,
+                        uia_controls,
+                        mon_bounds,
+                        preferred_shape=preferred_shape,
+                        color=color,
+                        dpi_scale=dpi_scale,
+                        anchor_rect=anchor_rect,
+                        target_hint=target_hint,
+                    )
+            except Exception:
+                uia_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+
+        def _consume_ocr(wait_s: float) -> None:
+            nonlocal ocr_awaited, cap_res, ocr_boxes, capture_ms, ocr_ms
+            if ocr_awaited:
+                return
+            ocr_awaited = True
+            try:
+                c_res = fut_ocr.result(timeout=max(0.05, wait_s))
+                if isinstance(c_res, tuple) and len(c_res) == 4:
+                    cap_res, ocr_boxes, capture_ms, ocr_ms = c_res
+            except Exception as exc:
+                cap_res = {"ok": False, "reason": f"Error en captura/OCR paralelo: {type(exc).__name__}"}
+
+        done_set, _pending = concurrent.futures.wait(
+            {fut_uia, fut_ocr},
+            timeout=max(0.05, float(ocr_wait_timeout_s)),
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+
+        # Case A: UIA finished first -> return immediately if compact hit, else wait for OCR.
+        if fut_uia in done_set:
+            _consume_uia(0.0)
+            if uia_match.get("matched") and isinstance(uia_match.get("annotation"), dict):
+                u_ann = uia_match["annotation"]
+                if int(u_ann.get("w") or 0) <= 220 and int(u_ann.get("h") or 0) <= 64:
+                    return {
+                        "uia_controls": uia_controls,
+                        "uia_meta": uia_meta,
+                        "uia_match": uia_match,
+                        "uia_ms": uia_ms,
+                        "ocr_awaited": False,
+                        "cap": None,
+                        "ocr_boxes": None,
+                        "capture_ms": 0.0,
+                        "ocr_ms": 0.0,
+                    }
+            _consume_ocr(max(0.2, float(ocr_wait_timeout_s) - (time.perf_counter() - t_start)))
+            return {
+                "uia_controls": uia_controls,
+                "uia_meta": uia_meta,
+                "uia_match": uia_match,
+                "uia_ms": uia_ms,
+                "ocr_awaited": ocr_awaited,
+                "cap": cap_res,
+                "ocr_boxes": ocr_boxes,
+                "capture_ms": capture_ms,
+                "ocr_ms": ocr_ms,
+            }
+
+        # Case B: Capture+OCR finished first -> give UIA at most a short bounded grace window so a
+        # hung Chromium UIA worker never stalls a ready OCR mark.
+        if fut_ocr in done_set:
+            _consume_ocr(0.0)
+            remaining_uia = max(0.0, float(uia_wait_timeout_s) - (time.perf_counter() - t_start))
+            if fut_uia.done():
+                _consume_uia(0.0)
+            elif remaining_uia > 0.0:
+                _consume_uia(min(remaining_uia, 0.05))
+            return {
+                "uia_controls": uia_controls,
+                "uia_meta": uia_meta,
+                "uia_match": uia_match,
+                "uia_ms": uia_ms,
+                "ocr_awaited": ocr_awaited,
+                "cap": cap_res,
+                "ocr_boxes": ocr_boxes,
+                "capture_ms": capture_ms,
+                "ocr_ms": ocr_ms,
+            }
+
+        # Case C: Timed out waiting for both.
+        _consume_uia(0.0)
+        _consume_ocr(0.05)
+        return {
+            "uia_controls": uia_controls,
+            "uia_meta": uia_meta,
+            "uia_match": uia_match,
+            "uia_ms": uia_ms,
+            "ocr_awaited": ocr_awaited,
+            "cap": cap_res,
+            "ocr_boxes": ocr_boxes,
+            "capture_ms": capture_ms,
+            "ocr_ms": ocr_ms,
+        }
+    finally:
+        pool.shutdown(wait=False)
+
+
 def register_visual_agent_tools(
     registry: InMemoryToolRegistry,
     *,
@@ -11581,7 +11828,7 @@ def register_visual_agent_tools(
                 with_local_ocr=False,
                 max_w=1920,
                 max_h=1080,
-                quality=92,
+                quality=86,
             )
             timing_ms["capture_ms"] = round((time.perf_counter() - t_cap) * 1000.0, 2)
             capture_performed = True
@@ -11596,8 +11843,196 @@ def register_visual_agent_tools(
                     anchor_title = str(cap["window_title"]).strip()
             return cap
 
-        # Tier 1: Ultra-Fast Warm UIA Localization (0 screenshot encode, 0 cloud RTT)
-        if override_guidance is None:
+        # Tier 1 + Tier 2: Check warm UIA cache first; in live unpatched mode run UIA and Capture+OCR in parallel.
+        in_offscreen_live = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        snapshot_patched_live = _snapshot_foreground_uia_controls is not _DEFAULT_SNAPSHOT_FOREGROUND_UIA
+        inspect_patched_live = inspect_window_uia_tree is not _DEFAULT_INSPECT_WINDOW_UIA_TREE
+        ocr_patched_live = recognize_ocr_boxes_windows is not _DEFAULT_RECOGNIZE_OCR_BOXES
+        uia_query_patched_live = _query_guidance_uia_controls is not _DEFAULT_QUERY_GUIDANCE_UIA_CONTROLS
+
+        _cache_key_pre = _guidance_uia_cache_key(win_ctx, window_hint or target_app)
+        _uia_cache_warm = False
+        if _cache_key_pre[0] > 0 or _cache_key_pre[1] or _cache_key_pre[3]:
+            _now_pre = time.monotonic()
+            with _GUIDE_UIA_CACHE_LOCK:
+                _entry_pre = _GUIDE_UIA_CACHE.get(_cache_key_pre)
+                if _entry_pre is not None and 0.0 <= _now_pre - _entry_pre[0] <= _GUIDE_UIA_CACHE_TTL_S:
+                    _uia_cache_warm = True
+
+        use_parallel_t1_t2 = (
+            override_guidance is None
+            and not in_offscreen_live
+            and not snapshot_patched_live
+            and not inspect_patched_live
+            and not ocr_patched_live
+            and not uia_query_patched_live
+            and not hints["is_visual_only"]
+            and not _uia_cache_warm
+        )
+        parallel_ocr_consumed = False
+
+        if use_parallel_t1_t2:
+            def _par_uia_call() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                return _query_guidance_uia_controls(
+                    win_ctx,
+                    window_hint=window_hint or target_app,
+                    timeout_s=0.22,
+                )
+
+            def _par_cap_ocr_call() -> tuple[dict[str, Any], dict[str, Any] | None, float, float]:
+                t_c = time.perf_counter()
+                c_res = _capture_screen_for_monitor(
+                    capture_service,
+                    monitor_index=resolved_mon_idx,
+                    with_local_ocr=False,
+                    max_w=1920,
+                    max_h=1080,
+                    quality=86,
+                )
+                c_ms = round((time.perf_counter() - t_c) * 1000.0, 2)
+                c_dict = c_res if isinstance(c_res, dict) else {"ok": False, "reason": "Respuesta de captura inválida."}
+                o_boxes: dict[str, Any] | None = None
+                o_ms = 0.0
+                if c_dict.get("ok"):
+                    j_ram = c_dict.get("jpeg_bytes") or b""
+                    if j_ram:
+                        t_o = time.perf_counter()
+                        try:
+                            o_res = recognize_ocr_boxes_windows(
+                                j_ram,
+                                "es-MX",
+                                timeout_s=2.0,
+                                upscale_min_short_edge=1080,
+                            )
+                            if isinstance(o_res, dict) and o_res.get("ok"):
+                                o_boxes = o_res
+                        except Exception:
+                            o_boxes = None
+                        o_ms = round((time.perf_counter() - t_o) * 1000.0, 2)
+                return c_dict, o_boxes, c_ms, o_ms
+
+            par = _run_guide_tier1_tier2_parallel(
+                goal=goal,
+                win_ctx=win_ctx,
+                mon_bounds=mon_bounds,
+                window_hint=window_hint or target_app,
+                preferred_shape=preferred_shape,
+                color=raw_req_color,
+                dpi_scale=dpi_scale,
+                anchor_rect=anchor_rect,
+                target_hint=raw_query_arg,
+                uia_fn=_par_uia_call,
+                capture_ocr_fn=_par_cap_ocr_call,
+            )
+            uia_controls = list(par["uia_controls"])
+            uia_meta = dict(par["uia_meta"])
+            uia_match = dict(par["uia_match"])
+            timing_ms["uia_ms"] = float(par["uia_ms"])
+            if uia_meta.get("window_title") and not anchor_title:
+                anchor_title = str(uia_meta["window_title"])
+            if par["ocr_awaited"]:
+                parallel_ocr_consumed = True
+                capture_performed = True
+                cap = par["cap"] if isinstance(par["cap"], dict) else {"ok": False, "reason": "Respuesta de captura inválida."}
+                timing_ms["capture_ms"] = float(par["capture_ms"])
+                timing_ms["ocr_ms"] = float(par["ocr_ms"])
+                if cap.get("ok"):
+                    cw = int(cap.get("width") or mon_bounds["width"] or 1920)
+                    ch = int(cap.get("height") or mon_bounds["height"] or 1080)
+                    cl = int(cap.get("monitor_left") if cap.get("monitor_left") is not None else mon_bounds["left"])
+                    ct = int(cap.get("monitor_top") if cap.get("monitor_top") is not None else mon_bounds["top"])
+                    mon_bounds = {"left": cl, "top": ct, "width": cw, "height": ch}
+                    if cap.get("window_title"):
+                        anchor_title = str(cap["window_title"]).strip()
+                if isinstance(par["ocr_boxes"], dict) and par["ocr_boxes"].get("ok"):
+                    collected_ocr_boxes = par["ocr_boxes"]
+
+            best_confidence = max(best_confidence, float(uia_match.get("confidence") or 0.0))
+            visual_cue_requires_vlm = bool(uia_match.get("visual_cue_requires_vlm", False))
+            if uia_match.get("matched") and isinstance(uia_match.get("annotation"), dict):
+                chosen_ann = uia_match["annotation"]
+                refined_ann = _refine_wide_uia_annotation_with_ocr(
+                    chosen_ann,
+                    goal,
+                    collected_ocr_boxes,
+                    mon_bounds,
+                    preferred_shape=preferred_shape,
+                    color=raw_req_color,
+                    dpi_scale=dpi_scale,
+                    target_hint=raw_query_arg,
+                    anchor_rect=anchor_rect,
+                )
+                if refined_ann is not None:
+                    annotations = [refined_ann]
+                    localization_source = "uia+ocr"
+                else:
+                    annotations = [chosen_ann]
+                    localization_source = "uia"
+                lbl = str(annotations[0].get("label") or goal)
+                sh_es = shape_names_es.get(str(annotations[0].get("shape") or "circle"), "una marca")
+                win_suffix = f" en «{anchor_title}»" if anchor_title else ""
+                summary_es = f"Señalé «{lbl}»{win_suffix} con {sh_es}."
+            elif uia_match.get("oversized_container"):
+                uncertain_reason = str(uia_match.get("reason") or "oversized_uia_container")
+                if isinstance(uia_match.get("container_rect"), dict):
+                    oversized_container_rect = dict(uia_match["container_rect"])
+            elif uia_match.get("needs_clarification") or uia_match.get("ambiguous"):
+                uncertain_reason = str(uia_match.get("reason") or "ambiguous_uia_candidates")
+                if uia_match.get("ambiguous") and not visual_cue_requires_vlm and not hints["visual_cues"]:
+                    confirmed_ambiguous = True
+
+            if not annotations and parallel_ocr_consumed and not visual_cue_requires_vlm and not confirmed_ambiguous:
+                if cap is not None and cap.get("blocked"):
+                    msg = str(cap.get("reason") or "Captura bloqueada por privacidad.")
+                    return _finish(
+                        {
+                            "ok": False,
+                            "mode": "guide",
+                            "status": "privacy_blocked",
+                            "blocked": True,
+                            "found": False,
+                            "uncertain": False,
+                            "needs_clarification": False,
+                            "marks_drawn": 0,
+                            "count": 0,
+                            "annotations": [],
+                            "capture_performed": capture_performed,
+                            "can_escalate": False,
+                            "reason": msg,
+                            "summary_es": msg,
+                            "error": msg,
+                        }
+                    )
+                if collected_ocr_boxes is not None:
+                    ocr_match = _match_guidance_target_in_ocr(
+                        goal,
+                        collected_ocr_boxes,
+                        mon_bounds["width"],
+                        mon_bounds["height"],
+                        offset_x=mon_bounds["left"],
+                        offset_y=mon_bounds["top"],
+                        preferred_shape=preferred_shape,
+                        color=raw_req_color,
+                        region_rect=oversized_container_rect,
+                        dpi_scale=dpi_scale,
+                        target_hint=raw_query_arg,
+                        anchor_rect=anchor_rect,
+                    )
+                    best_confidence = max(best_confidence, float(ocr_match.get("confidence") or 0.0))
+                    if ocr_match.get("matched") and isinstance(ocr_match.get("annotation"), dict):
+                        annotations = [ocr_match["annotation"]]
+                        localization_source = "uia+ocr" if oversized_container_rect is not None else "ocr"
+                        if oversized_container_rect is not None:
+                            annotations[0] = {**annotations[0], "localization_source": "uia+ocr"}
+                        lbl = str(annotations[0].get("label") or goal)
+                        sh_es = shape_names_es.get(str(annotations[0].get("shape") or "circle"), "una marca")
+                        win_suffix = f" en «{anchor_title}»" if anchor_title else ""
+                        summary_es = f"Señalé «{lbl}»{win_suffix} con {sh_es}."
+                    elif ocr_match.get("needs_clarification") or ocr_match.get("ambiguous"):
+                        uncertain_reason = str(ocr_match.get("reason") or "ambiguous_ocr_candidates")
+                        if ocr_match.get("ambiguous") and not visual_cue_requires_vlm and not hints["visual_cues"]:
+                            confirmed_ambiguous = True
+        elif override_guidance is None:
             t_uia = time.perf_counter()
             uia_controls, uia_meta = _query_guidance_uia_controls(
                 win_ctx,
@@ -11663,7 +12098,7 @@ def register_visual_agent_tools(
                     confirmed_ambiguous = True
 
         # Tier 2: Fast Local OCR-Box Fallback (in-RAM capture + local OCR, tight word-span union, no disk writes)
-        if not annotations and override_guidance is None and not visual_cue_requires_vlm and not confirmed_ambiguous:
+        if not annotations and not parallel_ocr_consumed and override_guidance is None and not visual_cue_requires_vlm and not confirmed_ambiguous:
             cap_t2 = _ensure_capture()
             if cap_t2.get("blocked"):
                 msg = str(cap_t2.get("reason") or "Captura bloqueada por privacidad.")
@@ -13650,11 +14085,20 @@ def register_visual_agent_tools(
                     "risk_probe_v127": dict(risk_probe_v127),
                 }
                 if audio_cmd == "unmute":
-                    res_aud = audio_control.ensure_media_audible(
-                        focus_browser_fn=focus_chrome_foreground,
-                        send_hotkey_fn=send_vk_combo,
-                        dry_run=dry_run,
-                    )
+                    probe_fn = getattr(audio_control, "probe_youtube_player_uia_state", None)
+                    invoke_fn = getattr(audio_control, "invoke_youtube_player_uia_action", None)
+                    unmute_kwargs: dict[str, Any] = {
+                        "focus_browser_fn": focus_chrome_foreground,
+                        "send_hotkey_fn": send_vk_combo,
+                        "dry_run": dry_run,
+                    }
+                    if not dry_run and callable(probe_fn):
+                        unmute_kwargs["probe_player_state_fn"] = probe_fn
+                    if not dry_run and callable(invoke_fn):
+                        unmute_kwargs["invoke_player_action_fn"] = invoke_fn
+                    if not dry_run:
+                        unmute_kwargs["restore_on_failure"] = True
+                    res_aud = audio_control.ensure_media_audible(**unmute_kwargs)
                     after = res_aud.get("after") if isinstance(res_aud.get("after"), dict) else {}
                     audible = bool(res_aud.get("audible"))
                     actions_list = list(res_aud.get("actions") or [])
@@ -14067,11 +14511,21 @@ def register_visual_agent_tools(
                     try:
                         from jarvis.tools import audio_control
 
-                        aud = audio_control.ensure_media_audible(
-                            focus_browser_fn=focus_chrome_foreground,
-                            send_hotkey_fn=send_vk_combo,
-                            dry_run=dry_run,
-                        )
+                        probe_fn = getattr(audio_control, "probe_youtube_player_uia_state", None)
+                        invoke_fn = getattr(audio_control, "invoke_youtube_player_uia_action", None)
+                        aud_kwargs: dict[str, Any] = {
+                            "focus_browser_fn": focus_chrome_foreground,
+                            "send_hotkey_fn": send_vk_combo,
+                            "dry_run": dry_run,
+                        }
+                        if not dry_run:
+                            aud_kwargs["initial_wait_s"] = 2.4
+                            aud_kwargs["restore_on_failure"] = True
+                            if callable(probe_fn):
+                                aud_kwargs["probe_player_state_fn"] = probe_fn
+                            if callable(invoke_fn):
+                                aud_kwargs["invoke_player_action_fn"] = invoke_fn
+                        aud = audio_control.ensure_media_audible(**aud_kwargs)
                     except Exception:
                         aud = None
                     if isinstance(aud, dict):
@@ -14079,6 +14533,7 @@ def register_visual_agent_tools(
                         is_audible = bool(aud.get("audible"))
                         direct_done_state["audio_verified"] = is_audible
                         direct_done_state["audio_state"] = aud_after
+                        direct_done_state["audio_actions"] = list(aud.get("actions") or [])
                         if not is_audible:
                             vol = aud_after.get("master_volume_pct")
                             muted_flag = aud_after.get("master_muted")
@@ -14950,6 +15405,44 @@ def register_visual_agent_tools(
                         "steps_completed": len(steps_log), "steps_log": steps_log,
                         **_visual_completion_fields(reported_summary, decision_verify, simulated=simulated),
                     }
+                    if (
+                        not simulated
+                        and _is_media_play_goal(goal)
+                        and "youtube" in (win_title or "").lower()
+                        and not (isinstance(live_audio_state, dict) and live_audio_state.get("media_audible"))
+                    ):
+                        try:
+                            from jarvis.tools import audio_control
+
+                            probe_fn = getattr(audio_control, "probe_youtube_player_uia_state", None)
+                            invoke_fn = getattr(audio_control, "invoke_youtube_player_uia_action", None)
+                            loop_aud_kwargs: dict[str, Any] = {
+                                "focus_browser_fn": focus_chrome_foreground,
+                                "send_hotkey_fn": send_vk_combo,
+                                "initial_wait_s": 2.0,
+                                "restore_on_failure": True,
+                                "dry_run": False,
+                            }
+                            if callable(probe_fn):
+                                loop_aud_kwargs["probe_player_state_fn"] = probe_fn
+                            if callable(invoke_fn):
+                                loop_aud_kwargs["invoke_player_action_fn"] = invoke_fn
+                            loop_aud = audio_control.ensure_media_audible(**loop_aud_kwargs)
+                        except Exception:
+                            loop_aud = None
+                        if isinstance(loop_aud, dict):
+                            loop_aud_after = loop_aud.get("after") if isinstance(loop_aud.get("after"), dict) else {}
+                            loop_audible = bool(loop_aud.get("audible"))
+                            done_payload["audio_verified"] = loop_audible
+                            done_payload["audio_state"] = loop_aud_after
+                            done_payload["audio_actions"] = list(loop_aud.get("actions") or [])
+                            if not loop_audible:
+                                vol = loop_aud_after.get("master_volume_pct")
+                                muted_flag = loop_aud_after.get("master_muted")
+                                done_payload["summary_es"] = (
+                                    f"{done_payload['summary_es']} "
+                                    f"(Sin audio confirmado aún: volumen {vol}%, silenciado={muted_flag}.)"
+                                ).strip()
                     done_msg = done_payload["summary_es"]
                     done_state = _attach_meta(done_payload)
                     _save_session_preserving_guide(done_state, clear_guide=escalated_from_guide)

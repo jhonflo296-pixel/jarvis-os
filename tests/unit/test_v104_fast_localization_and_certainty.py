@@ -352,7 +352,12 @@ def test_tier2_local_ocr_box_fallback_and_ambiguity_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spies = _patch_input_spies(monkeypatch)
-    _patch_window_context(monkeypatch, hwnd=7001, title="Dashboard Web - Chrome")
+    _patch_window_context(
+        monkeypatch,
+        hwnd=7001,
+        title="Dashboard Web - Chrome",
+        rect={"x": 0, "y": 0, "w": 1920, "h": 1080},
+    )
     monkeypatch.setattr(vis_mod, "_snapshot_foreground_uia_controls", lambda *_a, **_kw: [])
 
     ocr_payload = {
