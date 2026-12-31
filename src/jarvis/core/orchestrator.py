@@ -25,6 +25,7 @@ from jarvis.core.contracts import (
     utc_now,
 )
 from jarvis.core.desktop_turn import bind_turn, current_turn, stale_turn
+from jarvis.core.fast_workflow import FastWorkflowRunner, WorkflowNode, WorkflowRunResult
 from jarvis.core.planner import CognitivePlanner
 from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, SessionState
@@ -3017,6 +3018,17 @@ class MissionOrchestrator:
             "agent.task_pill",
             _compute_task_pill_finish(task, initial_kind=initial_kind),
         )
+
+    def run_parallel_steps(
+        self,
+        nodes: list[WorkflowNode],
+        *,
+        max_workers: int = 4,
+        cancel_event: threading.Event | None = None,
+    ) -> WorkflowRunResult:
+        """Executes independent DAG workflow steps concurrently using ``FastWorkflowRunner``."""
+        runner = FastWorkflowRunner(max_workers=max(1, int(max_workers or 1)))
+        return runner.run(nodes, cancel_event=cancel_event)
 
     def run_mission(
         self,
