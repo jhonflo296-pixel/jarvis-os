@@ -10721,6 +10721,33 @@ def assess_active_system_dialog(
         return empty
 
 
+def build_shortcut_suggestion_hint(
+    learner: Any,
+    *,
+    goal: str,
+    window_title: str = "",
+    process_name: str = "",
+    target_app: str = "",
+    min_confidence: float = 0.75,
+) -> str:
+    """Returns a concise Spanish shortcut hint from ShortcutAutoLearner (v153) when confident."""
+    if learner is None or not str(goal or "").strip():
+        return ""
+    try:
+        sugg = learner.suggest(
+            goal=str(goal),
+            window_title=str(window_title or ""),
+            process_name=str(process_name or ""),
+            target_app=str(target_app or ""),
+            min_confidence=min_confidence,
+        )
+        if sugg is None:
+            return ""
+        return str(getattr(sugg, "hint_es", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def register_visual_agent_tools(
     registry: InMemoryToolRegistry,
     *,
@@ -10745,6 +10772,14 @@ def register_visual_agent_tools(
         else (Path("data") / "workspace" / "visual_sessions" / "latest_session.json")
     )
     sessions_index_path = visual_session_path.parent / "sessions_index.json"
+    shortcut_learner: Any = None
+    try:
+        from jarvis.core.shortcut_learner import ShortcutAutoLearner
+
+        shortcut_db = (Path(data_dir) / "learned_shortcuts.json") if data_dir is not None else None
+        shortcut_learner = ShortcutAutoLearner(storage_path=shortcut_db)
+    except Exception:
+        shortcut_learner = None
 
     def _check_resource_permission(resource: str) -> dict[str, Any] | None:
         if persistent_permissions is None:
@@ -15270,6 +15305,20 @@ def register_visual_agent_tools(
                             if effective_resume_note
                             else dlg_hint
                         )
+                    if idx <= 2 and shortcut_learner is not None:
+                        hk_hint = build_shortcut_suggestion_hint(
+                            shortcut_learner,
+                            goal=goal,
+                            window_title=win_title,
+                            process_name=cur_proc_name,
+                            target_app=target_app,
+                        )
+                        if hk_hint:
+                            effective_resume_note = (
+                                f"{effective_resume_note} | {hk_hint}".strip(" |")
+                                if effective_resume_note
+                                else hk_hint
+                            )
                 live_audio_state: dict[str, Any] | None = None
                 if _is_media_play_goal(goal) and not dry_run and step_ov is None:
                     try:
@@ -16268,6 +16317,20 @@ def register_visual_agent_tools(
                     step_entry["local_tab"] = True
                     last_uia_win_title = None
                 steps_log.append(step_entry)
+                if act_name == "hotkey" and not dry_run and step_ov is None and shortcut_learner is not None:
+                    hk_sent = str(decision.get("hotkey") or "").strip()
+                    if hk_sent:
+                        try:
+                            from jarvis.core.shortcut_learner import normalize_app_key
+
+                            shortcut_learner.record_outcome(
+                                app_key=normalize_app_key(win_title, cur_proc_name, target_app),
+                                intent=goal,
+                                hotkey=hk_sent,
+                                succeeded=bool(post_changed),
+                            )
+                        except Exception:
+                            pass
 
                 if is_visual_pause_set():
                     return _handle_user_pause(post_title)
