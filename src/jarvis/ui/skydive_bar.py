@@ -752,6 +752,7 @@ class SkydiveFloatingBarWidget(QWidget):
         on_quick_toggle_screen_ai: Callable[[], bool] | None = None,
         on_cloud_screen_changed: Callable[[], None] | None = None,
         backdrop_luminance_probe: Callable[[], float | None] | None = None,
+        keep_visible_in_voice_mode: Callable[[], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -766,6 +767,8 @@ class SkydiveFloatingBarWidget(QWidget):
         self._pinned_open: bool = False
         self._user_dismissed: bool = False
         self._stopped_dismissed: bool = False
+        self._suppress_mode_hide_until: float = 0.0
+        self._keep_visible_in_voice_mode = keep_visible_in_voice_mode
         self._on_exit_silent = on_exit_silent
         self._on_submit_text = on_submit_text
         self._on_new_note = on_new_note
@@ -2498,6 +2501,17 @@ class SkydiveFloatingBarWidget(QWidget):
             self._hover_collapse_deadline = 0.0
         self._sync_geometry_and_visibility(should_show=True)
 
+    def _should_stay_visible_in_voice_mode(self) -> bool:
+        if self._closed or self._user_dismissed:
+            return False
+        cb = self._keep_visible_in_voice_mode
+        if cb is None:
+            return False
+        try:
+            return bool(cb())
+        except Exception:
+            return False
+
     def _deactivate(self, *, preserve_state: bool = False) -> None:
         self._active = False
         if not preserve_state:
@@ -2544,7 +2558,16 @@ class SkydiveFloatingBarWidget(QWidget):
                             continue
                         self._activate(now=ts, user_initiated=explicit_summon)
                     else:
-                        self._deactivate(preserve_state=True)
+                        if self._should_stay_visible_in_voice_mode():
+                            self._suppress_mode_hide_until = ts + 1.5
+                            if self._active:
+                                if self._state not in ("paused", "stopped"):
+                                    self._status = "Escuchando"
+                                self._sync_geometry_and_visibility(should_show=True)
+                            else:
+                                self._activate(status="Escuchando", now=ts, user_initiated=False)
+                        else:
+                            self._deactivate(preserve_state=True)
                     continue
 
                 if topic == "agent.skydive_bar":
@@ -2552,7 +2575,20 @@ class SkydiveFloatingBarWidget(QWidget):
                     if action in ("text", "sources") and self._state in ("paused", "stopped") and not explicit_summon:
                         continue
                     if action == "hide":
-                        self.dismiss_bar(reason=str(ev.get("reason") or "bus_hide"))
+                        reason = str(ev.get("reason") or "bus_hide").strip() or "bus_hide"
+                        is_explicit_user_hide = bool(ev.get("user_initiated", False)) or reason in (
+                            "user_close",
+                            "bar_close_button",
+                            "menu_hide",
+                        )
+                        if not is_explicit_user_hide and (
+                            ts <= self._suppress_mode_hide_until or self._should_stay_visible_in_voice_mode()
+                        ):
+                            continue
+                        if is_explicit_user_hide:
+                            self.dismiss_bar(reason=reason)
+                        else:
+                            self._deactivate(preserve_state=True)
                     elif action == "show":
                         raw_txt = str(ev.get("text") or "")
                         if raw_txt.strip():

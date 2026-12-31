@@ -103,7 +103,12 @@ _SKYDIVE_SILENT_OFF_RE = re.compile(
     r"apaga(?:r)?\s+(?:el\s+)?modo\s+sky\s*(?:dive|drive|dibi|divi|deep)|"
     r"modo\s+voz\s+normal|vuelve\s+a\s+hablar|habla\s+normal(?!\s+conmigo)|"
     r"activa(?:r)?\s+(?:el\s+)?modo\s+(?:de\s+)?voz|"
+    r"(?:pon(?:er|me)?|cambia(?:r)?\s+a|pasa(?:r)?\s+a|usa(?:r)?|habla(?:r)?\s+(?:en|por))\s+(?:el\s+)?modo\s+(?:de\s+)?voz|"
     r"activa(?:r)?\s+(?:tu\s+|la\s+)?voz)\b",
+    flags=re.IGNORECASE,
+)
+_SKYDIVE_SILENT_OFF_STANDALONE_RE = re.compile(
+    r"^\s*(?:(?:oye|hey|nova|jarvis|por\s+favor)[,\s]+)*(?:(?:en|por|el)\s+)?modo\s+(?:de\s+)?voz(?:\s+por\s+favor)?[.!?,;\s]*$",
     flags=re.IGNORECASE,
 )
 _SKYDIVE_SILENCE_TURN_RE = re.compile(
@@ -1141,6 +1146,8 @@ def detect_skydive_silent_voice_toggle(text: str) -> bool | None:
         return False
     if _SKYDIVE_SILENT_ON_RE.search(clean) and not _SKYDIVE_GUIDANCE_TASK_CUE_RE.search(clean):
         return True
+    if _SKYDIVE_SILENT_OFF_STANDALONE_RE.match(clean):
+        return False
     return None
 
 
@@ -10822,18 +10829,89 @@ class LiveVoiceBridge:
                     sub_args[bool_k] = raw_b.strip().lower() in ("1", "true", "yes", "si", "sí")
             sub_args.setdefault("return_to_origin", True)
         elif target == "set_skydive_silent_mode":
-            raw_act = str(sub_args.get("action") or args.get("action") or sub_args.get("query") or "").strip().lower()
-            sub_args.pop("query", None)
-            if raw_act in ("on", "true", "1", "activar", "activa", "enable", "si", "sí"):
+            raw_act = ""
+            for key in ("action", "mode", "state", "value", "query"):
+                val = sub_args.get(key)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    val = args.get(key)
+                if isinstance(val, bool):
+                    raw_act = "on" if val else "off"
+                    break
+                txt = str(val or "").strip().lower()
+                if txt:
+                    raw_act = txt
+                    break
+            for drop_k in ("query", "mode", "state", "value"):
+                sub_args.pop(drop_k, None)
+            on_tokens = (
+                "on",
+                "true",
+                "1",
+                "activar",
+                "activa",
+                "enable",
+                "enabled",
+                "si",
+                "sí",
+                "silent",
+                "silencioso",
+                "silencio",
+                "solo_texto",
+                "solo texto",
+                "text_only",
+                "text",
+                "texto",
+                "skydive_silent",
+            )
+            off_tokens = (
+                "off",
+                "false",
+                "0",
+                "desactivar",
+                "desactiva",
+                "disable",
+                "disabled",
+                "salir",
+                "no",
+                "voice",
+                "voz",
+                "modo_voz",
+                "modo voz",
+                "normal",
+                "hablar",
+                "habla",
+                "audible",
+                "unmute",
+            )
+            raw_enabled = sub_args.get("enabled")
+            if raw_enabled is None:
+                raw_enabled = args.get("enabled")
+            if raw_act in on_tokens:
                 sub_args["action"] = "on"
-            elif raw_act in ("off", "false", "0", "desactivar", "desactiva", "disable", "salir", "no"):
+            elif raw_act in off_tokens:
                 sub_args["action"] = "off"
             elif raw_act in ("toggle", "status"):
                 sub_args["action"] = raw_act
-            elif isinstance(sub_args.get("enabled"), bool):
-                sub_args["action"] = "on" if sub_args["enabled"] else "off"
-            elif isinstance(args.get("enabled"), bool):
-                sub_args["action"] = "on" if args["enabled"] else "off"
+            elif raw_act:
+                parsed_toggle = detect_skydive_silent_voice_toggle(raw_act)
+                if parsed_toggle is False:
+                    sub_args["action"] = "off"
+                elif parsed_toggle is True:
+                    sub_args["action"] = "on"
+                elif isinstance(raw_enabled, bool):
+                    sub_args["action"] = "on" if raw_enabled else "off"
+                elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in off_tokens:
+                    sub_args["action"] = "off"
+                elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in on_tokens:
+                    sub_args["action"] = "on"
+                else:
+                    sub_args["action"] = "on"
+            elif isinstance(raw_enabled, bool):
+                sub_args["action"] = "on" if raw_enabled else "off"
+            elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in off_tokens:
+                sub_args["action"] = "off"
+            elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in on_tokens:
+                sub_args["action"] = "on"
             else:
                 sub_args["action"] = "on"
         elif target == "interact_with_screen":
@@ -13270,6 +13348,12 @@ class LiveVoiceBridge:
                         ok=p_ok,
                     )
             delegated_res = await self._dispatch_delegated_tool(name, args)
+            if (
+                name == "set_skydive_silent_mode"
+                and isinstance(delegated_res, dict)
+                and delegated_res.get("skydive_silent_mode") is False
+            ):
+                self._suppress_playback_until = 0.0
             return self._annotate_auto_send_suppressed(
                 delegated_res,
                 suppressed=auto_send_suppressed,

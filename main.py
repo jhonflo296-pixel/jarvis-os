@@ -178,11 +178,12 @@ def main(argv: list[str] | None = None) -> int:
     if gui_mode:
         if not _enforce_single_gui_instance(force_restart=args.restart, port=None if args.no_api else resolve_api_port(REPO_ROOT)):
             return 0
-        if not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
 
     from jarvis.app import build_runtime  # noqa: E402
     from jarvis.core.contracts import UserRequest  # noqa: E402
+
+    if gui_mode and not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     if args.lan_bridge:

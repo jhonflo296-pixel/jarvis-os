@@ -17903,7 +17903,16 @@ def register_visual_agent_tools(
 
     def set_skydive_silent_mode(args: dict[str, Any]) -> dict[str, Any]:
         """Toggles listen-only Skydive mode (zero voice output, live written text on floating top bar)."""
-        raw_action = str(args.get("action") or "").strip().lower()
+        raw_action = ""
+        for key in ("action", "mode", "state", "value", "query"):
+            val = args.get(key)
+            if isinstance(val, bool):
+                raw_action = "on" if val else "off"
+                break
+            txt = str(val or "").strip().lower()
+            if txt:
+                raw_action = txt
+                break
         cur = bool(getattr(voice, "skydive_silent_mode", False)) if voice is not None else False
         if raw_action == "status":
             return {
@@ -17915,14 +17924,63 @@ def register_visual_agent_tools(
                     else "Modo de voz normal activo."
                 ),
             }
+        on_tokens = (
+            "on",
+            "true",
+            "1",
+            "activar",
+            "activa",
+            "enable",
+            "enabled",
+            "si",
+            "sí",
+            "silent",
+            "silencioso",
+            "silencio",
+            "solo_texto",
+            "solo texto",
+            "text_only",
+            "text",
+            "texto",
+            "skydive_silent",
+        )
+        off_tokens = (
+            "off",
+            "false",
+            "0",
+            "desactivar",
+            "desactiva",
+            "disable",
+            "disabled",
+            "salir",
+            "no",
+            "voice",
+            "voz",
+            "modo_voz",
+            "modo voz",
+            "normal",
+            "hablar",
+            "habla",
+            "audible",
+            "unmute",
+        )
+        raw_enabled = args.get("enabled")
         if raw_action == "toggle":
             target = not cur
-        elif raw_action in ("on", "enable", "true", "1", "activar", "activa"):
+        elif raw_action in on_tokens:
             target = True
-        elif raw_action in ("off", "disable", "false", "0", "desactivar", "desactiva", "salir"):
+        elif raw_action in off_tokens:
             target = False
-        elif isinstance(args.get("enabled"), bool):
-            target = bool(args["enabled"])
+        elif isinstance(raw_enabled, bool):
+            target = raw_enabled
+        elif isinstance(raw_enabled, str) and raw_enabled.strip():
+            en_low = raw_enabled.strip().lower()
+            if en_low in off_tokens:
+                target = False
+            elif en_low in on_tokens:
+                target = True
+            else:
+                target = True
         else:
             target = True
 

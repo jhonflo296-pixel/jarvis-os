@@ -169,6 +169,7 @@ class JarvisMainWindow(QMainWindow):
         self._force_quit = False
         self._closing = False
         self._resources_released = False
+        self._compact_skydive_mode = False
         self._si_busy = False
 
         self.setWindowTitle("Nova Agent — Centro de Misión")
@@ -1141,6 +1142,7 @@ class JarvisMainWindow(QMainWindow):
             on_toggle_cloud_screen=self._toggle_cloud_screen,
             on_quick_toggle_screen_ai=self._quick_toggle_screen_ai,
             on_cloud_screen_changed=self._refresh_cloud_screen_ui,
+            keep_visible_in_voice_mode=self._should_keep_skydive_bar_visible_in_voice_mode,
         )
         init_hotkey = str(getattr(runtime.voice, "skydive_hotkey", "ctrl+space") or "ctrl+space")
         self._skydive_hotkey = GlobalSkydiveHotkeyListener(self, summon_hotkey=init_hotkey)
@@ -1308,8 +1310,18 @@ class JarvisMainWindow(QMainWindow):
         if hasattr(self, "_tab_perm"):
             self.tabs.setCurrentWidget(self._tab_perm)
 
+    def _should_keep_skydive_bar_visible_in_voice_mode(self) -> bool:
+        return bool(
+            self._compact_skydive_mode
+            and not self.isVisible()
+            and not self._closing
+            and not self._resources_released
+        )
+
     def summon_skydive_bar(self) -> bool:
         """Explicit user-initiated summon of the clean floating bar without reactivating revoked Screen AI."""
+        if not self.isVisible():
+            self._compact_skydive_mode = True
         self.compact_orb.hide()
         if getattr(self, "indicator", None) is not None:
             self.indicator.hide()
@@ -1327,6 +1339,7 @@ class JarvisMainWindow(QMainWindow):
                 and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
             )
         ):
+            self._compact_skydive_mode = True
             self.compact_orb.hide()
             if getattr(self, "indicator", None) is not None:
                 self.indicator.hide()
@@ -1339,6 +1352,7 @@ class JarvisMainWindow(QMainWindow):
             self.skydive_bar.process_pending_events()
             self._refresh_cloud_screen_ui()
             return
+        self._compact_skydive_mode = False
         self.compact_orb.show()
         self.compact_orb.raise_()
 
@@ -1609,6 +1623,7 @@ class JarvisMainWindow(QMainWindow):
         self.agent_cursor.set_manual_visible(not self.agent_cursor.isVisible())
 
     def restore_from_compact(self) -> None:
+        self._compact_skydive_mode = False
         self.compact_orb.hide()
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.showNormal()
@@ -1915,6 +1930,18 @@ class JarvisMainWindow(QMainWindow):
             self.btn_skydive_silent.setStyleSheet("")
             cur_v = str(getattr(self.runtime.voice, "voice_name", "Kore") or "Kore")
             self.lbl_active_voice.setText(f"Voz activa: {cur_v} (en vivo)")
+            bar = getattr(self, "skydive_bar", None)
+            if bar is not None:
+                bar.process_pending_events()
+            if self._should_keep_skydive_bar_visible_in_voice_mode():
+                if getattr(self, "indicator", None) is not None and self.indicator.isVisible():
+                    self.indicator.hide()
+                if bar is not None and not bar.is_user_dismissed:
+                    if not bar.is_active:
+                        bar._activate(status="Escuchando", user_initiated=False)
+                    elif not bar.isVisible():
+                        bar._sync_geometry_and_visibility(should_show=True)
+                return
             if (
                 getattr(self, "indicator", None) is not None
                 and indicator_enabled()
@@ -1922,6 +1949,15 @@ class JarvisMainWindow(QMainWindow):
                 and not self._resources_released
             ):
                 self.indicator.show()
+            if (
+                not self.isVisible()
+                and not self._closing
+                and not self._resources_released
+                and getattr(self, "compact_orb", None) is not None
+                and (bar is None or (not bar.isVisible() and not bar.is_user_dismissed))
+            ):
+                self.compact_orb.show()
+                self.compact_orb.raise_()
 
     def _set_skydive_silent_mode(self, enabled: bool) -> None:
         lv = getattr(self.runtime, "live_voice", None)
