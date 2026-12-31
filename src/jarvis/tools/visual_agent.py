@@ -7816,6 +7816,95 @@ def decide_next_visual_step(
 
 _DEFAULT_DECIDE_NEXT_VISUAL_STEP = decide_next_visual_step
 
+_PASSIVE_STALL_ACTIONS: frozenset[str] = frozenset({"wait", "done", "reevaluate"})
+_STALL_XY_TOLERANCE_PX: float = 48.0
+
+
+def _extract_step_xy_pair(step: dict[str, Any]) -> tuple[float, float] | None:
+    raw = step.get("target_xy")
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            x, y = float(raw[0]), float(raw[1])
+            if math.isfinite(x) and math.isfinite(y):
+                return (x, y)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def _are_visual_steps_similar(steps: list[dict[str, Any]]) -> bool:
+    if not steps:
+        return False
+    ref = steps[0]
+    ref_action = str(ref.get("action") or "").strip().lower()
+    if not ref_action:
+        return False
+    ref_xy = _extract_step_xy_pair(ref)
+    ref_label = str(ref.get("element_label") or "").strip().casefold()
+    ref_url = str(ref.get("url") or "").strip().casefold()
+    ref_app = str(ref.get("app_name") or "").strip().casefold()
+    ref_has_target = bool(ref_xy is not None or ref_label or ref_url or ref_app)
+
+    for step in steps[1:]:
+        act = str(step.get("action") or "").strip().lower()
+        if act != ref_action:
+            return False
+        cur_xy = _extract_step_xy_pair(step)
+        cur_label = str(step.get("element_label") or "").strip().casefold()
+        cur_url = str(step.get("url") or "").strip().casefold()
+        cur_app = str(step.get("app_name") or "").strip().casefold()
+        cur_has_target = bool(cur_xy is not None or cur_label or cur_url or cur_app)
+
+        if ref_xy is not None and cur_xy is not None:
+            if math.hypot(cur_xy[0] - ref_xy[0], cur_xy[1] - ref_xy[1]) > _STALL_XY_TOLERANCE_PX:
+                return False
+        elif ref_label and cur_label:
+            if cur_label != ref_label:
+                return False
+        elif ref_url and cur_url:
+            if cur_url != ref_url:
+                return False
+        elif ref_app and cur_app:
+            if cur_app != ref_app:
+                return False
+        elif ref_has_target != cur_has_target:
+            return False
+    return True
+
+
+def compute_visual_stall_hint(
+    steps_log: list[dict[str, Any]],
+    *,
+    screen_changed: bool = True,
+    threshold: int = 2,
+) -> str:
+    """Devuelve una nota concisa en ES para replanificar visualmente cuando hay estancamiento real."""
+    if screen_changed:
+        return ""
+    req = int(threshold)
+    if req <= 0 or not steps_log:
+        return ""
+    active_steps = [
+        item
+        for item in steps_log
+        if isinstance(item, dict)
+        and str(item.get("action") or "").strip().lower() not in _PASSIVE_STALL_ACTIONS
+    ]
+    if len(active_steps) < req:
+        return ""
+    recent = active_steps[-req:]
+    if any(item.get("screen_changed") is True for item in recent[:-1]):
+        return ""
+    if not _are_visual_steps_similar(recent):
+        return ""
+    action = str(recent[-1].get("action") or "").strip().lower()
+    return (
+        f"ESTANCAMIENTO_VISUAL: las últimas {req} acciones similares ('{action}') "
+        "no cambiaron la pantalla. Reevalúa la pantalla completa y cambia de enfoque visual "
+        "(otro control visible, atajo de teclado, scroll o enfoque alternativo; "
+        "sin depender de selectores rígidos)."
+    )
+
 
 def _scale_guidance_size(norm_val: Any, px_val: Any, dim: int, default_px: int, *, min_px: int = 8) -> int:
     floor = max(4, int(min_px))
@@ -14480,6 +14569,26 @@ def register_visual_agent_tools(
 
                 effective_resume_note = retry_hint if retry_hint else (resume_note if idx == 1 else "")
                 retry_hint = ""
+                last_step_screen_changed = (
+                    bool(steps_log[-1].get("screen_changed", True))
+                    if steps_log and isinstance(steps_log[-1], dict)
+                    else True
+                )
+                stall_hint = (
+                    compute_visual_stall_hint(
+                        steps_log,
+                        screen_changed=last_step_screen_changed,
+                        threshold=2,
+                    )
+                    if step_ov is None
+                    else ""
+                )
+                if stall_hint:
+                    effective_resume_note = (
+                        f"{effective_resume_note} | {stall_hint}".strip(" |")
+                        if effective_resume_note
+                        else stall_hint
+                    )
                 live_audio_state: dict[str, Any] | None = None
                 if _is_media_play_goal(goal) and not dry_run and step_ov is None:
                     try:

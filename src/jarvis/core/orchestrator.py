@@ -26,6 +26,11 @@ from jarvis.core.contracts import (
 )
 from jarvis.core.desktop_turn import bind_turn, current_turn, stale_turn
 from jarvis.core.fast_workflow import FastWorkflowRunner, WorkflowNode, WorkflowRunResult
+from jarvis.core.multiapp_orchestrator import (
+    AppStepSpec,
+    MultiAppOrchestrator,
+    MultiAppWorkflowResult,
+)
 from jarvis.core.planner import CognitivePlanner
 from jarvis.core.router import ModelRouter
 from jarvis.core.state import BoundedEventBus, CancellationToken, SessionState
@@ -3029,6 +3034,26 @@ class MissionOrchestrator:
         """Executes independent DAG workflow steps concurrently using ``FastWorkflowRunner``."""
         runner = FastWorkflowRunner(max_workers=max(1, int(max_workers or 1)))
         return runner.run(nodes, cancel_event=cancel_event)
+
+    def run_multiapp_workflow(
+        self,
+        steps: list[AppStepSpec],
+        *,
+        focus_app_fn: Callable[[str], dict[str, Any]] | None = None,
+        initial_context: dict[str, Any] | None = None,
+        enforce_confirmation_gate: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> MultiAppWorkflowResult:
+        """Chains dependent tasks across multiple apps while preserving context and safety gates."""
+        orchestrator = MultiAppOrchestrator(
+            focus_app_fn=focus_app_fn,
+            enforce_confirmation_gate=enforce_confirmation_gate,
+        )
+        return orchestrator.run(
+            steps,
+            initial_context=initial_context,
+            cancel_event=cancel_event,
+        )
 
     def run_mission(
         self,

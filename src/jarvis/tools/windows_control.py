@@ -968,26 +968,44 @@ def select_dropdown_option(
     }
 
 
+def clamp_to_virtual_screen(x: int, y: int) -> tuple[int, int]:
+    """Clamps physical screen coordinates inside the active multi-monitor virtual desktop."""
+    bounds = get_virtual_screen_bounds()
+    left = int(bounds.get("left", 0))
+    top = int(bounds.get("top", 0))
+    width = max(1, int(bounds.get("width", 1920)))
+    height = max(1, int(bounds.get("height", 1080)))
+    cx = max(left, min(left + width - 1, int(x)))
+    cy = max(top, min(top + height - 1, int(y)))
+    return cx, cy
+
+
 def smooth_move_cursor(
     tx: int,
     ty: int,
     *,
     event_bus: Any = None,
     label: str = "",
-    steps: int = 8,
-    duration_s: float = 0.085,
+    steps: int | None = None,
+    duration_s: float | None = None,
 ) -> tuple[int, int]:
-    """Moves cursor with an ease-out cubic trajectory while broadcasting JARVIS visual pointer."""
+    """Moves cursor with an ease-out cubic trajectory (respecting speed preset & multi-monitor bounds)."""
     tx_i, ty_i = int(tx), int(ty)
     if os.name != "nt":
         return tx_i, ty_i
     _ensure_dpi_awareness()
+    tx_i, ty_i = clamp_to_virtual_screen(tx_i, ty_i)
     user32 = ctypes.windll.user32
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
     sx, sy = int(pt.x), int(pt.y)
-    steps_n = max(1, int(steps))
-    delay = max(0.004, float(duration_s) / steps_n)
+    preset = get_mouse_speed_preset()
+    default_steps = 4 if preset == "fast" else (10 if preset == "slow" else 8)
+    steps_n = max(1, int(default_steps if steps is None else steps))
+    if duration_s is None:
+        delay = max(0.002, mouse_step_delay_seconds(preset))
+    else:
+        delay = max(0.002, float(duration_s) / steps_n)
     for i in range(1, steps_n + 1):
         if visual_input_cancelled():
             break
@@ -1006,7 +1024,14 @@ def smooth_move_cursor(
     ok_after = user32.GetCursorPos(ctypes.byref(after_pt))
     if ok_after == 0 and ok_after is not None:
         return tx_i, ty_i
-    return int(after_pt.x), int(after_pt.y)
+    ax, ay = int(after_pt.x), int(after_pt.y)
+    # 1-step precision re-snap across mixed-DPI monitors when pointer settled > 2px off target.
+    if not visual_input_cancelled() and (abs(ax - tx_i) > 2 or abs(ay - ty_i) > 2):
+        user32.SetCursorPos(tx_i, ty_i)
+        resnap_pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(resnap_pt)):
+            ax, ay = int(resnap_pt.x), int(resnap_pt.y)
+    return ax, ay
 
 
 def _send_mouse_click_pulse(
@@ -1076,7 +1101,99 @@ def perform_click_at(
                 time.sleep(0.035)
     elif action == "right_click":
         _send_mouse_click_pulse(user32, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, hold_s=0.018)
+    elif action == "middle_click":
+        _send_mouse_click_pulse(user32, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, hold_s=0.018)
+    elif action == "hover":
+        pass
     return ax, ay
+
+
+def perform_precision_drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    *,
+    steps: int = 12,
+    duration_s: float = 0.14,
+    expected_hwnd: int = 0,
+    event_bus: Any = None,
+    label: str = "Arrastrando",
+) -> dict[str, Any]:
+    """Executes a precision bounded Win32 SendInput drag across any OS window with guaranteed release."""
+    sx, sy = clamp_to_virtual_screen(int(start_x), int(start_y))
+    ex, ey = clamp_to_virtual_screen(int(end_x), int(end_y))
+    if os.name != "nt":
+        return {"ok": False, "error": "win32_unavailable", "start_xy": [sx, sy], "end_xy": [sx, sy], "released": True}
+    _ensure_dpi_awareness()
+    if expected_hwnd > 0 and not verify_foreground_hwnd(expected_hwnd):
+        return {"ok": False, "error": "focus_lost", "start_xy": [sx, sy], "end_xy": [sx, sy], "released": True}
+
+    ax, ay = smooth_move_cursor(sx, sy, event_bus=event_bus, label=label)
+    if visual_input_cancelled():
+        return {"ok": False, "error": "cancelled", "start_xy": [ax, ay], "end_xy": [ax, ay], "released": True}
+
+    user32 = ctypes.windll.user32
+    send_input_fn = getattr(user32, "SendInput", None)
+    bounds = get_virtual_screen_bounds()
+    vx = int(bounds.get("left", 0))
+    vy = int(bounds.get("top", 0))
+    vw = max(2, int(bounds.get("width", 1920)))
+    vh = max(2, int(bounds.get("height", 1080)))
+
+    def _mouse_input(dx: int, dy: int, flags: int) -> bool:
+        if callable(send_input_fn):
+            inp = _INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dx, dy, 0, flags, 0, 0)))
+            return int(send_input_fn(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)) or 0) > 0
+        return False
+
+    if not _mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN):
+        mouse_event_fn = getattr(user32, "mouse_event", None)
+        if callable(mouse_event_fn):
+            mouse_event_fn(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        else:
+            return {"ok": False, "error": "mouse_down_failed", "start_xy": [ax, ay], "end_xy": [ax, ay], "released": True}
+
+    aborted = ""
+    last_x, last_y = sx, sy
+    n_steps = max(2, int(steps))
+    step_delay = max(0.002, float(duration_s) / n_steps)
+    try:
+        for idx in range(1, n_steps + 1):
+            if visual_input_cancelled():
+                aborted = "cancelled"
+                break
+            if expected_hwnd > 0 and not verify_foreground_hwnd(expected_hwnd):
+                aborted = "focus_lost"
+                break
+            t = idx / n_steps
+            ease = 1.0 - ((1.0 - t) ** 3)
+            ix = ex if idx == n_steps else int(round(sx + (ex - sx) * ease))
+            iy = ey if idx == n_steps else int(round(sy + (ey - sy) * ease))
+            xnorm = max(0, min(65535, int(round((ix - vx) * 65535 / (vw - 1)))))
+            ynorm = max(0, min(65535, int(round((iy - vy) * 65535 / (vh - 1)))))
+            moved = _mouse_input(xnorm, ynorm, MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE)
+            if not moved:
+                user32.SetCursorPos(ix, iy)
+            last_x, last_y = ix, iy
+            if event_bus is not None and (idx == 1 or idx % 3 == 0 or idx == n_steps):
+                event_bus.publish("agent.cursor", {"state": "move", "x": ix, "y": iy, "label": label})
+            time.sleep(step_delay)
+    finally:
+        released = _mouse_input(0, 0, MOUSEEVENTF_LEFTUP)
+        if not released:
+            mouse_event_fn = getattr(user32, "mouse_event", None)
+            if callable(mouse_event_fn):
+                mouse_event_fn(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                released = True
+
+    return {
+        "ok": not aborted,
+        "error": aborted,
+        "start_xy": [sx, sy],
+        "end_xy": [last_x, last_y],
+        "released": released,
+    }
 
 
 def _get_foreground_window_center() -> tuple[int, int] | None:
@@ -5227,6 +5344,12 @@ def register_advanced_windows_tools(
         text = str(args.get("text") or "")
         scroll_delta = int(args.get("scroll_delta") or -360)
         label = str(args.get("label") or action)
+        window_hint = str(args.get("window_hint") or "").strip()
+        expected_hwnd = 0
+        if window_hint:
+            foc = focus_window_by_query(window_hint)
+            if isinstance(foc, dict) and foc.get("ok") and foc.get("hwnd"):
+                expected_hwnd = int(foc["hwnd"])
 
         user32 = ctypes.windll.user32
         pt = wintypes.POINT()
@@ -5236,10 +5359,25 @@ def register_advanced_windows_tools(
         extra_result: dict[str, Any] | None = None
 
         try:
-            if action == "move":
+            if action in ("move", "hover"):
                 smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
-            elif action in ("click", "double_click", "right_click"):
+            elif action in ("click", "double_click", "right_click", "middle_click"):
                 perform_click_at(tx, ty, action=action, event_bus=event_bus, label=label)
+            elif action == "drag":
+                to_x = args.get("to_x")
+                to_y = args.get("to_y")
+                if to_x is None or to_y is None:
+                    raise ValueError("La acción 'drag' requiere 'to_x' y 'to_y'.")
+                extra_result = perform_precision_drag(
+                    tx,
+                    ty,
+                    int(to_x),
+                    int(to_y),
+                    expected_hwnd=expected_hwnd,
+                    event_bus=event_bus,
+                    label=label or "Arrastrando",
+                )
+                tx, ty = int(to_x), int(to_y)
             elif action == "scroll":
                 send_mouse_wheel(
                     scroll_delta,
