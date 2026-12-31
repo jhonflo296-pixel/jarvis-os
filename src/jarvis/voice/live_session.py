@@ -13010,11 +13010,18 @@ class LiveVoiceBridge:
                 return {"ok": False, "error": "Hay una orden local en ejecución; espera o detén la tarea.", "retry_safe": False}
         adapter = getattr(self.runtime, "realtime_adapter", None)
         resilience = getattr(adapter, "resilience", None) if adapter is not None else None
-        if resilience is not None and name != "realtime_behavior_adaptation" and resilience.is_circuit_open(name):
+        # v141: Key circuit breakers by the real target tool (never the shared 'run_jarvis_tool' multiplexer)
+        # so failures in one tool cannot block unrelated apps or canvas drawing across NOVA.
+        cb_tool_name = (
+            (str(args.get("tool_name") or "").strip() or name)
+            if name == "run_jarvis_tool"
+            else name
+        )
+        if resilience is not None and cb_tool_name != "realtime_behavior_adaptation" and resilience.is_circuit_open(cb_tool_name):
             return {
                 "ok": False,
                 "circuit_open": True,
-                "error": f"Circuito de resiliencia abierto temporalmente para '{name}' tras fallos repetidos.",
+                "error": f"Circuito de resiliencia abierto temporalmente para '{cb_tool_name}' tras fallos repetidos.",
             }
         if name in self._VISUAL_BOOST_TOOLS:
             self._emit_speculative_action_readiness(name, args)
@@ -13186,7 +13193,7 @@ class LiveVoiceBridge:
             self._release_held_inputs_safe()
             res = {"ok": False, "retry_safe": False, "error": f"Tiempo de espera agotado en {call.name}"}
         except Exception as exc:
-            res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+            res = {"ok": False, "unhandled_exception": True, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             telemetry = getattr(self.runtime.voice, "latency_telemetry", None)
@@ -13201,10 +13208,17 @@ class LiveVoiceBridge:
         adapter = getattr(self.runtime, "realtime_adapter", None)
         resilience = getattr(adapter, "resilience", None) if adapter is not None else None
         if resilience is not None and not (isinstance(res, dict) and res.get("circuit_open")):
-            tool_ok = isinstance(res, dict) and bool(res.get("ok", True)) and not bool(res.get("error"))
+            should_fail = (
+                resilience.should_count_as_circuit_failure(effective_tool_name, res)
+                if hasattr(resilience, "should_count_as_circuit_failure")
+                else not (isinstance(res, dict) and bool(res.get("ok", True)) and not bool(res.get("error")))
+            )
             err_msg = str(res.get("error") or "") if isinstance(res, dict) else ""
             try:
-                resilience.record_tool_outcome(str(call.name), tool_ok, error=err_msg)
+                if should_fail:
+                    resilience.record_tool_outcome(effective_tool_name, False, error=err_msg)
+                elif isinstance(res, dict) and bool(res.get("ok", True)) and not err_msg:
+                    resilience.record_tool_outcome(effective_tool_name, True, error="")
             except Exception:
                 pass
 

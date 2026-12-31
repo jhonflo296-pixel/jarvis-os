@@ -169,6 +169,88 @@ class EmotionalToneAdapter:
 class ResilienceGuard:
     """Monitors prompt injections, per-tool circuit breakers, and rate abuse deterministically."""
 
+    NON_FAULT_STATUSES: frozenset[str] = frozenset(
+        {
+            "stopped",
+            "stopped_by_user",
+            "paused",
+            "cancelled",
+            "canceled",
+            "yielded_to_user",
+            "interrupted",
+            "awaiting_user_input",
+            "uncertain",
+            "needs_clarification",
+            "stale_target",
+            "blocked",
+            "privacy_blocked",
+            "screen_disabled",
+            "not_found",
+            "verification_required",
+            "busy",
+            "deferred",
+            "skipped",
+        }
+    )
+
+    _NON_FAULT_ERROR_MARKERS: tuple[str, ...] = (
+        "orden local en ejecución",
+        "orden local en ejecucion",
+        "stop activo",
+        "en pausa",
+        "detenido",
+        "detenida",
+        "cancelad",
+        "cedido al usuario",
+        "tiempo de espera",
+    )
+
+    # Interactive canvas/desktop/guidance tools should only trip circuits on hard crashes,
+    # never on partial strokes, mid-task stops, or UI localization misses.
+    INTERACTIVE_TOOLS: frozenset[str] = frozenset(
+        {
+            "draw_on_canvas",
+            "guide_on_screen",
+            "find_on_screen",
+            "interact_with_screen",
+            "operate_desktop_app",
+            "operate_screen_and_web",
+        }
+    )
+
+    @classmethod
+    def should_count_as_circuit_failure(cls, tool_name: str, res: Any) -> bool:
+        """Returns True only when a tool outcome represents a genuine fault that should trip a circuit."""
+        if not isinstance(res, dict):
+            return False
+        if res.get("circuit_open"):
+            return False
+        ok = bool(res.get("ok", True))
+        err_raw = str(res.get("error") or "").strip()
+        if ok and not err_raw:
+            return False
+        if res.get("cancelled") or res.get("blocked") or res.get("stopped"):
+            return False
+        status = str(res.get("status") or "").strip().lower()
+        if status in cls.NON_FAULT_STATUSES:
+            return False
+        err_low = err_raw.lower()
+        if err_low and any(marker in err_low for marker in cls._NON_FAULT_ERROR_MARKERS):
+            return False
+        if (tool_name or "").strip() in cls.INTERACTIVE_TOOLS:
+            # Interactive tools only trip on explicit unhandled exception markers, never partial UI states.
+            return bool(res.get("unhandled_exception") or res.get("fatal_error"))
+        return True
+
+    def reset_circuit(self, tool_name: str | None = None) -> None:
+        """Clears a specific tool circuit breaker, or all tracked circuits when ``tool_name`` is None."""
+        with self._lock:
+            if tool_name is None:
+                self._circuits.clear()
+                return
+            name = (tool_name or "").strip()
+            self._circuits.pop(name, None)
+
     def __init__(
         self,
         *,
