@@ -197,14 +197,15 @@ def _is_live_reply_note(ann: dict[str, Any]) -> bool:
 
 
 def format_overlay_checklist(checklist: OverlayChecklist) -> str:
-    """Formats an OverlayChecklist as a compact single-note body with progress."""
+    """Formats an OverlayChecklist as a compact single-note body with progress and Skydive checkmarks."""
     done, total = checklist.progress()
     title = str(checklist.title or "Checklist").strip() or "Checklist"
     header = f"{title} ({done}/{total})"
-    lines = checklist.render_lines()
-    if not lines:
+    items = checklist.items
+    if not items:
         return header
-    return "\n".join([header, *lines])
+    rendered = [f"✔ {item.label}" if item.done else f"○ {item.label}" for item in items]
+    return "\n".join([header, *rendered])
 
 
 def _safe_color(raw: Any, default: str = DEFAULT_GUIDE_COLOR) -> QColor:
@@ -6030,9 +6031,26 @@ class ScreenGuidanceOverlayWidget(QWidget):
                 draw_y = single_text_y if (len(lines) == 1 and not has_eyebrow and not has_title) else (
                     band_r.top() + (band_r.height() - lh) * 0.5
                 )
-                p.setFont(body_font)
-                p.setPen(fg_col)
-                p.drawText(QRectF(text_x, draw_y, max(24.0, inner_max_w + 4.0), lh + 2.0), _ALIGN_LEFT_VCENTER, tag)
+                line_rect = QRectF(text_x, draw_y, max(24.0, inner_max_w + 4.0), lh + 2.0)
+                if tag.startswith("✔ "):
+                    p.setFont(body_font)
+                    p.setPen(QColor("#10B981"))
+                    check_w = float(QFontMetricsF(body_font).horizontalAdvance("✔ "))
+                    p.drawText(line_rect, _ALIGN_LEFT_VCENTER, "✔ ")
+                    strike_font = QFont(body_font)
+                    strike_font.setStrikeOut(True)
+                    p.setFont(strike_font)
+                    muted_fg = QColor(fg_col.red(), fg_col.green(), fg_col.blue(), 175)
+                    p.setPen(muted_fg)
+                    p.drawText(
+                        QRectF(text_x + check_w, draw_y, max(16.0, inner_max_w + 4.0 - check_w), lh + 2.0),
+                        _ALIGN_LEFT_VCENTER,
+                        tag[2:],
+                    )
+                else:
+                    p.setFont(body_font)
+                    p.setPen(fg_col)
+                    p.drawText(line_rect, _ALIGN_LEFT_VCENTER, tag)
                 last_body_right = min(rect.right() - 6.0, text_x + lw)
                 last_body_cy = draw_y + lh * 0.5
                 body_y_cursor = draw_y + lh
@@ -6189,7 +6207,9 @@ class ScreenGuidanceOverlayWidget(QWidget):
             src_font = self._cached_font("Segoe UI", max(8, eff_fs - 4), QFont.Weight.DemiBold)
             p.setFont(src_font)
             p.setPen(QColor(_CYAN_HEADER_COLOR))
-            src_rect = QRectF(draw_rect.left() + 10.0, draw_rect.bottom() - 16.0, max(20.0, draw_rect.width() - 20.0), 14.0)
+            # Draw source label cleanly beneath single-line capsules so it never overlaps body text.
+            src_y = (draw_rect.bottom() - 16.0) if draw_rect.height() >= 54.0 else (draw_rect.bottom() + 2.0)
+            src_rect = QRectF(draw_rect.left() + 10.0, src_y, max(20.0, draw_rect.width() - 20.0), 14.0)
             p.drawText(src_rect, _ALIGN_LEFT_VCENTER, source_label)
         p.restore()
         ann["rendered_surface"] = rendered_mode
@@ -6212,9 +6232,14 @@ class ScreenGuidanceOverlayWidget(QWidget):
         view_h: float,
         multi_step: bool,
     ) -> QRectF | None:
+        kind = str(ann.get("kind") or "circle").strip().lower()
         label = (ann["label"] or self._goal or "Aquí").strip()
         raw_note = (ann["note"] or "").strip()
         note = raw_note[:90] if (raw_note and raw_note.lower() != label.lower()) else ""
+        # v140 Skydive parity: for standalone circle/box/highlight marks without a distinct instructional
+        # note or multi-step tutorial, draw ONLY the clean tight mark (no redundant card + arrow).
+        if kind in ("circle", "box", "highlight", "underline") and not multi_step and not note:
+            return None
         if not label and not note:
             return None
 

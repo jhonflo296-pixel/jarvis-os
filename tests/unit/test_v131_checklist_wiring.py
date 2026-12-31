@@ -41,7 +41,7 @@ class TestFormatOverlayChecklist:
     def test_blank_title_falls_back_to_default(self) -> None:
         cl = OverlayChecklist(title="   ")
         cl.add("Abrir app")
-        assert format_overlay_checklist(cl) == "Checklist (0/1)\n[ ] Abrir app"
+        assert format_overlay_checklist(cl) == "Checklist (0/1)\n○ Abrir app"
 
     def test_formats_title_progress_and_lines(self) -> None:
         cl = OverlayChecklist(title="Illustrator")
@@ -50,8 +50,8 @@ class TestFormatOverlayChecklist:
         cl.mark_done(a.item_id, now=1.0)
         assert format_overlay_checklist(cl) == (
             "Illustrator (1/2)\n"
-            "[x] Dibujar círculo\n"
-            "[ ] Agregar manecillas"
+            "✔ Dibujar círculo\n"
+            "○ Agregar manecillas"
         )
 
 
@@ -71,8 +71,8 @@ class TestShowChecklistInPlace:
             assert note_ref["auto_note"] is True
             assert note_ref["localization_source"] == "skydive_checklist"
             assert "Tarea (0/2)" in note_ref["text"]
-            assert "[ ] Paso 1" in note_ref["text"]
-            assert "[ ] Paso 2" in note_ref["text"]
+            assert "○ Paso 1" in note_ref["text"]
+            assert "○ Paso 2" in note_ref["text"]
             initial_left = note_ref["locked_left"]
             initial_top = note_ref["locked_top"]
 
@@ -83,16 +83,16 @@ class TestShowChecklistInPlace:
             assert note_ref["locked_left"] == pytest.approx(initial_left)
             assert note_ref["locked_top"] == pytest.approx(initial_top)
             assert "Tarea (1/2)" in note_ref["text"]
-            assert "[x] Paso 1" in note_ref["text"]
-            assert "[ ] Paso 2" in note_ref["text"]
+            assert "✔ Paso 1" in note_ref["text"]
+            assert "○ Paso 2" in note_ref["text"]
 
             cl.mark_done(b.item_id, now=13.0)
             assert overlay.show_checklist(cl, now=14.0) == 1
             assert overlay.active_annotations_count == 1
             assert overlay._annotations[0] is note_ref
             assert "Tarea (2/2)" in note_ref["text"]
-            assert "[x] Paso 1" in note_ref["text"]
-            assert "[x] Paso 2" in note_ref["text"]
+            assert "✔ Paso 1" in note_ref["text"]
+            assert "✔ Paso 2" in note_ref["text"]
 
             assert overlay.clear_screen_notes("skydive_checklist") == 1
             assert overlay.active_annotations_count == 0

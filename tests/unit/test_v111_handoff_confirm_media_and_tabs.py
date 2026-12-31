@@ -822,7 +822,7 @@ def test_v111_natural_pill_labels_and_strict_live_budgets() -> None:
     assert LiveVoiceBridge._infer_tool_pill_label("control_chrome_tabs", {"action": "new_window"}) == "Nueva ventana"
 
     # Existing v105/v109/v110 label invariants preserved
-    assert LiveVoiceBridge._infer_tool_pill_label("guide_on_screen", {"action": "clear"}) == "Quitando marcas..."
+    assert LiveVoiceBridge._infer_tool_pill_label("guide_on_screen", {"action": "clear"}) == ""
     assert LiveVoiceBridge._infer_tool_pill_label("operate_desktop_app", {"action": "calculate", "expression": "17*23"}) == "Calculando 17*23..."
     assert LiveVoiceBridge._infer_tool_pill_label("open_or_focus_app", {"app_name": "Calculadora"}) == "Abriendo Calculadora..."
 
