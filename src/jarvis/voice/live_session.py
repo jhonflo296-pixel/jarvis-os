@@ -3795,8 +3795,30 @@ class LiveVoiceBridge:
         self._active_call_app: str = ""
         self._last_call_probe_ts: float = 0.0
         self._call_probe_inflight: bool = False
+        self._skydive_v139_router: Any = None
         bus = getattr(self.runtime, "event_bus", None)
         self._meet_sub_id = bus.subscribe("meet.participant_event", self._on_meet_participant_event) if bus is not None else None
+
+    @property
+    def skydive_v139_router(self) -> Any:
+        router = getattr(self, "_skydive_v139_router", None)
+        if router is None:
+            from jarvis.core.skydive_v139_voice_router import SkydiveVoiceBridgeRouter
+
+            runtime = getattr(self, "runtime", None)
+            overlay = getattr(runtime, "guidance_overlay", None) if runtime is not None else None
+            if overlay is not None and callable(getattr(overlay, "show_checklist", None)):
+                from jarvis.core.skydive_v132_room import LiveRoomAwareness
+
+                router = SkydiveVoiceBridgeRouter(room=LiveRoomAwareness(overlay=overlay))
+            else:
+                router = SkydiveVoiceBridgeRouter()
+            self._skydive_v139_router = router
+        return router
+
+    def route_skydive_v132_intent(self, text: str, **kwargs: Any) -> Any:
+        """Deterministically route an utterance to Skydive v132 bridges without altering live flow."""
+        return self.skydive_v139_router.route(text, **kwargs)
 
     @property
     def _http(self) -> httpx.Client:

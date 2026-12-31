@@ -305,6 +305,29 @@ def evaluate_action_risk_v127(
     }
 
 
+def check_irreversible_gate_v139(
+    goal: str,
+    *,
+    user_confirmed: bool = False,
+    enforce: bool = False,
+    gate: IrreversibleActionGate | None = None,
+) -> dict[str, Any]:
+    """Evaluate irreversible action risk and optionally enforce a confirmation pause (v139)."""
+    text = str(goal or "").strip()
+    risk = evaluate_action_risk_v127(text, gate=gate)
+    needs_confirmation = bool(risk.get("requires_confirmation"))
+    confirmed = bool(user_confirmed)
+    paused = bool(enforce) and needs_confirmation and not confirmed
+    prompt_es = str(risk.get("prompt_es") or "").strip() if paused else ""
+    return {
+        "paused": paused,
+        "allowed": not paused,
+        "blocker_type": "irreversible_confirmation" if paused else "none",
+        "user_action_prompt": prompt_es,
+        "risk_probe_v127": dict(risk),
+    }
+
+
 def resolve_dom_and_session_v132(
     url_or_origin: str,
     elements: Sequence[DomElementRef],
@@ -4905,6 +4928,7 @@ _VALID_BLOCKER_TYPES = frozenset(
         "2fa_required",
         "payment_required",
         "confirmation_required",
+        "irreversible_confirmation",
         "sensitive_window_blocked",
         "user_checkpoint_reached",
         "prompt_injection_blocked",
@@ -13389,8 +13413,39 @@ def register_visual_agent_tools(
             return {"ok": False, "status": "failed", "error": "Falta describir el objetivo ('goal') a ejecutar en pantalla."}
 
         session_id = f"vis_{int(time.time() * 1000)}"
-        risk_probe_v127 = evaluate_action_risk_v127(goal)
+        gate_check_v139 = check_irreversible_gate_v139(
+            goal,
+            user_confirmed=bool(args.get("user_confirmed")),
+            enforce=args.get("enforce_confirmation_gate") is True,
+        )
+        risk_probe_v127 = dict(gate_check_v139["risk_probe_v127"])
         steps_log: list[dict[str, Any]] = list(prior_steps)
+        if gate_check_v139["paused"]:
+            confirm_prompt_es = str(gate_check_v139["user_action_prompt"] or "").strip()
+            paused_state: dict[str, Any] = {
+                "ok": True,
+                "session_id": session_id,
+                "goal": goal,
+                "start_url": start_url,
+                "profile_hint": profile_hint,
+                "status": "awaiting_user_input",
+                "blocker_type": "irreversible_confirmation",
+                "can_resume": True,
+                "user_action_prompt": confirm_prompt_es,
+                "summary_es": confirm_prompt_es,
+                "steps_completed": len(steps_log),
+                "steps_log": steps_log,
+                "speed": speed,
+                "risk_probe_v127": dict(risk_probe_v127),
+                "updated_at": time.time(),
+            }
+            if target_app:
+                paused_state["target_app"] = target_app
+            if research_context:
+                paused_state["research_context"] = research_context
+            _save_session_preserving_guide(paused_state)
+            _emit_cursor("idle", label="")
+            return paused_state
         has_desktop_target_pre = bool(target_app) and not _is_browser_target_app(target_app)
         audio_cmd = _classify_media_audio_command(goal)
         if (
