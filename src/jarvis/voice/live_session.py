@@ -8226,39 +8226,43 @@ class LiveVoiceBridge:
                 def _run_direct_guide() -> None:
                     pill_id = f"voice_guide_{uuid.uuid4().hex[:8]}"
                     pill_label = self._infer_tool_pill_label("guide_on_screen", dict(guidance_req))
-                    self._publish_task_pill(
-                        phase="running",
-                        task_id=pill_id,
-                        kind="task",
-                        label=pill_label,
-                        status="running",
-                        verified=None,
-                        ok=None,
-                    )
+                    if pill_label:
+                        self._publish_task_pill(
+                            phase="running",
+                            task_id=pill_id,
+                            kind="task",
+                            label=pill_label,
+                            status="running",
+                            verified=None,
+                            ok=None,
+                        )
                     gated_g: Any = None
                     try:
                         if self.voice_control_state in ("paused", "stopped") or self._control_epoch != cmd_epoch:
                             return
-                        self._publish_skydive_bar({"action": "status", "status": "Señalando…"})
                         raw_g = handler_g(dict(guidance_req))
                         gated_g = self._apply_truthful_verification_gate("guide_on_screen", raw_g)
                         if self.voice_control_state in ("paused", "stopped") or self._control_epoch != cmd_epoch:
                             return
+                        # Silent Skydive marks: only show bar text when localization failed/blocked.
+                        found_ok = bool(isinstance(gated_g, dict) and (gated_g.get("found") or gated_g.get("cleared")))
                         resp_g = str((gated_g or {}).get("summary_es") or "").strip() if isinstance(gated_g, dict) else ""
-                        if resp_g:
+                        if resp_g and not found_ok:
                             self._publish_skydive_bar_text(resp_g, streaming=False)
                     finally:
                         if self._control_epoch == cmd_epoch and self.voice_control_state not in ("paused", "stopped"):
                             p_st, p_ver, p_ok, p_lbl = self._classify_tool_result_for_pill("guide_on_screen", gated_g)
-                            self._publish_task_pill(
-                                phase="done",
-                                task_id=pill_id,
-                                kind="task",
-                                label=p_lbl,
-                                status=p_st,
-                                verified=p_ver,
-                                ok=p_ok,
-                            )
+                            # Emit terminal pill when running pill existed OR when silent mark failed/was uncertain.
+                            if pill_label or p_st != "succeeded":
+                                self._publish_task_pill(
+                                    phase="done",
+                                    task_id=pill_id,
+                                    kind="task",
+                                    label=p_lbl,
+                                    status=p_st,
+                                    verified=p_ver,
+                                    ok=p_ok,
+                                )
                         if bus is not None and hasattr(bus, "publish") and self.voice_control_state not in ("paused", "stopped"):
                             bus.publish("agent.thinking", {"active": False})
 
@@ -11903,7 +11907,7 @@ class LiveVoiceBridge:
         args_d = args if isinstance(args, dict) else {}
         if tname == "guide_on_screen":
             if str(args_d.get("action") or "show").strip().lower() == "clear":
-                return "Quitando marcas..."
+                return ""
             if str(args_d.get("preferred_shape") or "").strip().lower() == "note":
                 note_txt = str(args_d.get("text") or args_d.get("note") or args_d.get("goal") or "").strip()
                 if note_txt:
@@ -11912,10 +11916,8 @@ class LiveVoiceBridge:
                         fallback="Escribiendo en pantalla...",
                     )
                 return "Escribiendo en pantalla..."
-            target = str(args_d.get("goal") or args_d.get("query") or "").strip()
-            if target:
-                return cls._compact_task_pill_label(f"Localizando «{target}»...", fallback="Localizando en pantalla...")
-            return "Localizando en pantalla..."
+            # Silent Skydive marks: do not emit "Localizando..." / "Estoy ubicando..." corner pills.
+            return ""
         if tname == "draw_on_canvas":
             raw_goal = str(args_d.get("goal") or args_d.get("query") or "").strip()
             inferred = classify_canvas_drawing_request(raw_goal) if raw_goal else None
@@ -12692,15 +12694,17 @@ class LiveVoiceBridge:
             f"voice:{name}:{raw_goal[:48]}",
             _cancel_visual_op,
         )
-        self._publish_task_pill(
-            phase="running",
-            task_id=op_id,
-            kind="task",
-            label=self._infer_tool_pill_label(name, dispatch_args),
-            status="running",
-            verified=None,
-            ok=None,
-        )
+        _pill_label_op = self._infer_tool_pill_label(name, dispatch_args)
+        if _pill_label_op:
+            self._publish_task_pill(
+                phase="running",
+                task_id=op_id,
+                kind="task",
+                label=_pill_label_op,
+                status="running",
+                verified=None,
+                ok=None,
+            )
         try:
             res = await self._dispatch_delegated_tool(name, dispatch_args)
             gated = self._apply_truthful_verification_gate(name, res)
@@ -13083,15 +13087,17 @@ class LiveVoiceBridge:
                     self._release_held_inputs_safe()
 
                 reg_id = self._register_orchestrator_active_op(op_id, f"voice:{name}", _cancel_delegated_visual)
-                self._publish_task_pill(
-                    phase="running",
-                    task_id=op_id,
-                    kind="task",
-                    label=self._infer_tool_pill_label(name, args),
-                    status="running",
-                    verified=None,
-                    ok=None,
-                )
+                _pill_label_del = self._infer_tool_pill_label(name, args)
+                if _pill_label_del:
+                    self._publish_task_pill(
+                        phase="running",
+                        task_id=op_id,
+                        kind="task",
+                        label=_pill_label_del,
+                        status="running",
+                        verified=None,
+                        ok=None,
+                    )
                 gated_del: Any = None
                 try:
                     raw_del = await self._dispatch_delegated_tool(name, args)

@@ -1359,13 +1359,10 @@ def _format_step_pill_label(step: Any, fallback_goal: str = "") -> str:
     if tname == "guide_on_screen":
         act = str(args_d.get("action") or "show").strip().lower()
         if act == "clear":
-            return "Quitando marcas..."
+            return ""
         if str(args_d.get("preferred_shape") or "").strip().lower() == "note":
             return "Escribiendo en pantalla..."
-        target = str(args_d.get("goal") or args_d.get("query") or "").strip()
-        if target:
-            return _compact_task_pill_label(f"Localizando «{target}»...", fallback="Localizando en pantalla...")
-        return "Localizando en pantalla..."
+        return ""
     if tname == "operate_desktop_app":
         act = str(args_d.get("action") or "").strip().lower()
         expr = str(args_d.get("expression") or "").strip()
@@ -2998,13 +2995,16 @@ class MissionOrchestrator:
         return kind
 
     def _publish_task_pill_step(self, task: TaskState, step: Any) -> None:
+        label = _format_step_pill_label(step, fallback_goal=task.goal)
+        if not label:
+            return
         self.event_bus.publish(
             "agent.task_pill",
             {
                 "phase": "running",
                 "task_id": task.task_id,
                 "kind": "task",
-                "label": _format_step_pill_label(step, fallback_goal=task.goal),
+                "label": label,
                 "status": "running",
                 "verified": None,
                 "ok": None,

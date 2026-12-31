@@ -442,7 +442,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
     TICK_MS = 60
     DRAW_DURATION_S = 0.36
     MAX_ANNOTATIONS = 12
-    DEFAULT_CIRCLE_RADIUS = 16.0
+    DEFAULT_CIRCLE_RADIUS = 12.0
     OVAL_STROKE_WIDTH = 2.2
     DEFAULT_BOX_W = 140.0
     DEFAULT_BOX_H = 44.0
@@ -5291,31 +5291,31 @@ class ScreenGuidanceOverlayWidget(QWidget):
         pulse: float = 0.0,
     ) -> tuple[float, float]:
         """Computes tight, aspect-preserving logical (rx, ry) closely hugging target (lw, lh)."""
-        p_bump = max(0.0, float(pulse)) * 0.45
+        p_bump = max(0.0, float(pulse)) * 0.35
         if lw > 0.0 and lh > 0.0:
             ratio = max(lw, lh) / max(1e-6, min(lw, lh))
             if ratio <= 1.25:
-                pad = _clamp(5.0 - max(0.0, max(lw, lh) - 16.0) * 0.125, 2.5, 5.0)
-                rx = _clamp(lw * 0.5 + pad, 8.0, 110.0) + p_bump
-                ry = _clamp(lh * 0.5 + pad, 8.0, 90.0) + p_bump
+                pad = _clamp(3.0 - max(0.0, max(lw, lh) - 14.0) * 0.1, 1.5, 3.5)
+                rx = _clamp(lw * 0.5 + pad, 7.0, 64.0) + p_bump
+                ry = _clamp(lh * 0.5 + pad, 7.0, 64.0) + p_bump
                 return (rx, ry)
             if lw > lh:
-                pad_x = _clamp(4.0 + lw * 0.02, 4.5, 6.5)
-                pad_y = _clamp(3.0 + lh * 0.05, 3.5, 4.5)
-                ry_cap = 44.0 if (lw > lh * 3.0) else 90.0
-                rx = _clamp(lw * 0.5 + pad_x, 10.0, 220.0) + p_bump
-                ry = _clamp(lh * 0.5 + pad_y, 8.0, ry_cap) + p_bump * 0.75
+                pad_x = _clamp(3.0 + lw * 0.015, 3.0, 5.0)
+                pad_y = _clamp(2.0 + lh * 0.04, 2.5, 3.5)
+                ry_cap = min(38.0, max(16.0, lh * 0.85))
+                rx = _clamp(lw * 0.5 + pad_x, 9.0, 160.0) + p_bump
+                ry = _clamp(lh * 0.5 + pad_y, 7.0, ry_cap) + p_bump * 0.65
                 return (rx, ry)
-            pad_x = _clamp(3.0 + lw * 0.05, 3.5, 4.5)
-            pad_y = _clamp(4.0 + lh * 0.02, 4.5, 6.5)
-            rx_cap = 44.0 if (lh > lw * 3.0) else 90.0
-            rx = _clamp(lw * 0.5 + pad_x, 8.0, rx_cap) + p_bump * 0.75
-            ry = _clamp(lh * 0.5 + pad_y, 10.0, 140.0) + p_bump
+            pad_x = _clamp(2.0 + lw * 0.04, 2.5, 3.5)
+            pad_y = _clamp(3.0 + lh * 0.015, 3.0, 5.0)
+            rx_cap = min(38.0, max(16.0, lw * 0.85))
+            rx = _clamp(lw * 0.5 + pad_x, 7.0, rx_cap) + p_bump * 0.65
+            ry = _clamp(lh * 0.5 + pad_y, 9.0, 110.0) + p_bump
             return (rx, ry)
         if lw > 0.0 or lh > 0.0:
             dim = max(lw, lh)
-            pad = _clamp(5.0 - max(0.0, dim - 16.0) * 0.125, 2.5, 5.0)
-            r = _clamp(dim * 0.5 + pad, 8.0, 90.0) + p_bump
+            pad = _clamp(3.0 - max(0.0, dim - 14.0) * 0.1, 1.5, 3.5)
+            r = _clamp(dim * 0.5 + pad, 7.0, 64.0) + p_bump
             return (r, r)
         r = cls.DEFAULT_CIRCLE_RADIUS + p_bump
         return (r, r)

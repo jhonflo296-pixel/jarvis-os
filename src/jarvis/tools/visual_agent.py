@@ -1126,12 +1126,15 @@ def _parse_guidance_goal_hints(
         )
         raw_toks = re.findall(r"[a-z0-9]+", sub_clause)
         out: list[str] = []
-        for tok in raw_toks:
+        for idx_tok, tok in enumerate(raw_toks):
             if len(tok) < 2:
                 continue
             if tok in _GUIDANCE_VISUAL_COLOR_WORDS:
                 continue
-            if tok in _GUIDANCE_GOAL_STRIP_WORDS:
+            next_tok = raw_toks[idx_tok + 1] if idx_tok + 1 < len(raw_toks) else ""
+            # Preserve Spanish pronoun "me" in real UI labels like "Me gusta" / "Me encanta" (YouTube, X, TikTok, FB).
+            is_spanish_ui_me = tok == "me" and next_tok in {"gusta", "encanta", "interesa"}
+            if tok in _GUIDANCE_GOAL_STRIP_WORDS and not is_spanish_ui_me:
                 if preserve_literal_roles and tok in _GUIDANCE_UI_NOISE_ROLE_WORDS and len(raw_toks) <= 2:
                     pass
                 else:
@@ -11624,8 +11627,7 @@ def register_visual_agent_tools(
                     "timing_ms": dict(timing_ms),
                 },
             )
-            if voice is not None and bool(getattr(voice, "skydive_silent_mode", False)) and summary_es:
-                event_bus.publish("agent.skydive_bar", {"action": "text", "text": summary_es, "streaming": False})
+            # Silent Skydive marks: do not emit "Señalé «...»" text bubble on screen; the mark itself speaks.
         timing_ms["publish_ms"] = round((time.perf_counter() - t_pub) * 1000.0, 2)
         timing_ms["mark_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
 

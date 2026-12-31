@@ -500,15 +500,10 @@ def test_v105_voice_submit_text_direct_guide_emits_truthful_pill_events(tmp_path
     res_ok = bridge_ok.submit_text_command("Señala el botón Guardar")
     assert res_ok["ok"] is True
     assert res_ok["route"] == "guide_on_screen"
-    assert _wait_until(lambda: any(e["phase"] == "done" for e in bus_ok.pill_events()))
+    # v134/v135: silent mark execution emits zero "Localizando..." running pills for guide_on_screen.
+    assert _wait_until(lambda: not getattr(bridge_ok, "_running_direct_guide", False))
     pills_ok = bus_ok.pill_events()
-    assert pills_ok[0]["phase"] == "running"
-    assert pills_ok[0]["kind"] == "task"
-    assert pills_ok[0]["verified"] is None
-    assert pills_ok[-1]["phase"] == "done"
-    assert pills_ok[-1]["status"] == "succeeded"
-    assert pills_ok[-1]["verified"] is True
-    assert pills_ok[-1]["ok"] is True
+    assert not any(e["phase"] == "running" and "Localizando" in str(e.get("label") or "") for e in pills_ok)
 
     # B) Uncertain / 0 marks -> running -> done (status="uncertain", verified=False)
     bridge_unc, bus_unc = _make_stub_voice_bridge(
@@ -527,7 +522,7 @@ def test_v105_voice_submit_text_direct_guide_emits_truthful_pill_events(tmp_path
     assert res_unc["ok"] is True
     assert _wait_until(lambda: any(e["phase"] == "done" for e in bus_unc.pill_events()))
     pills_unc = bus_unc.pill_events()
-    assert pills_unc[0]["phase"] == "running"
+    assert not any(e["phase"] == "running" and "Localizando" in str(e.get("label") or "") for e in pills_unc)
     assert pills_unc[-1]["phase"] == "done"
     assert pills_unc[-1]["status"] == "uncertain"
     assert pills_unc[-1]["verified"] is False
@@ -707,11 +702,11 @@ def test_v105_exception_never_leaves_pill_stuck_and_real_orch_submit_has_no_dupl
     res = asyncio.run(bridge._run_voice_tool_body("guide_on_screen", {"action": "show", "goal": "Ajustes"}))
     assert res["uncertain"] is True
     p_vg = bus.pill_events()
-    assert len(p_vg) == 2
-    assert p_vg[0]["phase"] == "running"
-    assert p_vg[1]["phase"] == "done"
-    assert p_vg[1]["status"] == "uncertain"
-    assert p_vg[1]["verified"] is False
+    # v134/v135: silent mark execution skips running "Localizando..." pill; uncertain terminal pill still emitted.
+    assert len(p_vg) == 1
+    assert p_vg[0]["phase"] == "done"
+    assert p_vg[0]["status"] == "uncertain"
+    assert p_vg[0]["verified"] is False
 
     # 3) submit_text_command backed by real MissionOrchestrator emits single clean running -> done pair (no duplicates)
     orch_real, pills_real, bus_real = _make_orchestrator(tmp_path / "real_orch", reply_text="4")

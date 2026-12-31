@@ -854,7 +854,10 @@ _GUIDANCE_UI_TARGET_CUE_ES_RE = re.compile(
     r"switch|checkbox|selector|desplegable|buscador|busqueda|configuracion|ajustes?|preferencias?|"
     r"guardar|enviar|imprimir|cerrar|compartir|descargar|exportar|importar|eliminar|borrar|"
     r"aceptar|cancelar|continuar|siguiente|atras|perfil|cuenta|ayuda|soporte|notificaciones|"
-    r"historial|marcadores|extensiones|herramientas|pantalla|aqui|esta\s+ventana)\b",
+    r"historial|marcadores|extensiones|herramientas|pantalla|aqui|esta\s+ventana|"
+    r"nueva|nuevo|conversacion|conversaciones|chat|chats|inicio|crear|buscar|entrar|salir|"
+    r"correo|correos|mensaje|mensajes|proyecto|proyectos|carpeta|carpetas|texto|palabra|"
+    r"titulo|nombre|tema|modo|filtros?|lista|tabla|tarjeta|avatar|usuario|ajustes)\b",
     flags=re.IGNORECASE,
 )
 _GUIDANCE_FILE_PATH_EXCLUDE_RE = re.compile(
@@ -866,8 +869,8 @@ _GUIDANCE_EXPLICIT_SHOW_ES_RE = re.compile(
     r"(?:"
     r"\b(?:senala(?:r|me|lo|la)?)\s+(?:donde\b|en\b|con\b|el\b|la\b|los\b|las\b|ese\b|esa\b|[a-z0-9])"
     r"|\b(?:muestrame|muestra|ensename|indicame)\s+(?:con\s+una?\s+(?:flecha|circulo|ovalo|etiqueta|marca|cuadro|recuadro)|en\s+(?:la\s+)?pantalla)"
-    r"|\b(?:marca(?:r|me|lo|la)?)\s+(?:con\s+una?\s+(?:circulo|ovalo|flecha|etiqueta|cuadro|recuadro)|en\s+(?:la\s+)?pantalla|(?:el|la|los|las|ese|esa)\s+(?:boton|icono|menu|barra|campo|opcion|pestana|enlace|elemento|cuadro|panel|interruptor|texto))"
-    r"|\b(?:rodea(?:r|me|lo|la)?|encierra(?:me|lo|la)?|encerrar)\s+(?:con\s+un\s+circulo|en\s+un\s+circulo|(?:el|la|ese|esa)\s+\w+)"
+    r"|\b(?:marca(?:r|me|lo|la)?)\s+(?:con\s+una?\s+(?:circulo|ovalo|flecha|etiqueta|cuadro|recuadro)|en\s+(?:la\s+)?pantalla|(?:el|la|los|las|ese|esa)\s+(?:boton|icono|menu|barra|campo|opcion|pestana|enlace|elemento|cuadro|panel|interruptor|texto)|(?:nueva|nuevo)\s+[a-z0-9]{2,}|(?!(?:un|una|mi|tu|su|el\s+numero|como|un\s+numero|por\s+telefono)\b)[a-z0-9]{2,})"
+    r"|\b(?:rodea(?:r|me|lo|la)?|encierra(?:me|lo|la)?|encerrar)\s+(?:con\s+un\s+circulo|en\s+un\s+circulo|(?:el|la|ese|esa)\s+\w+|[^.,;!?]{2,40}\s+(?:en|con)\s+un\s+circulo)"
     r"|\b(?:apunta(?:r|me)?)\s+(?:con\s+una\s+flecha|hacia|al\b|a\s+la\b|en\s+(?:la\s+)?pantalla)"
     r"|\b(?:pon|poner|ponme|coloca(?:r)?|agrega(?:r)?|dibuja(?:r)?)\s+(?:una?\s+)?(?:etiqueta|flecha|circulo|ovalo|marca|anotacion|recuadro|cuadro|rotulo)\s+(?:en|sobre|alrededor\s+de|apuntando\s+a|hacia|para|a)\b"
     r"|\b(?:rotula(?:r|me)?|etiqueta(?:r)?)\s+(?:el|la|ese|esa|en\s+(?:la\s+)?pantalla)\b"
