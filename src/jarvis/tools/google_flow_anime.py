@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.core.http_lazy import LazyHttpxClient
 from jarvis.core.interfaces import SecretStore
 from jarvis.core.state import CancellationToken
 from jarvis.observability.logging import redact_secrets
@@ -40,9 +41,11 @@ MIN_CLIP_SECONDS = 4
 MAX_CLIP_SECONDS = 15
 ESTIMATED_RENDER_SECONDS_PER_CLIP = 35
 
-_FLOW_HTTP = httpx.Client(
-    timeout=12.0,
-    limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+_FLOW_HTTP = LazyHttpxClient(
+    lambda: httpx.Client(
+        timeout=12.0,
+        limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+    )
 )
 
 ANIME_STYLE_PRESETS: dict[str, dict[str, Any]] = {

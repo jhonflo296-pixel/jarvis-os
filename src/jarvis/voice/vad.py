@@ -12,10 +12,23 @@ try:
 except Exception:  # pragma: no cover - optional fallback when numpy is unavailable
     np = None  # type: ignore[assignment]
 
-try:
-    from scipy import signal as scipy_signal
-except Exception:  # pragma: no cover - optional fallback when scipy is unavailable
-    scipy_signal = None  # type: ignore[assignment]
+_SCIPY_UNLOADED = object()
+scipy_signal: Any = _SCIPY_UNLOADED
+_SCIPY_LOAD_LOCK = threading.Lock()
+
+
+def _get_scipy_signal() -> Any:
+    global scipy_signal
+    if scipy_signal is _SCIPY_UNLOADED:
+        with _SCIPY_LOAD_LOCK:
+            if scipy_signal is _SCIPY_UNLOADED:
+                try:
+                    from scipy import signal as _sig
+
+                    scipy_signal = _sig
+                except Exception:  # pragma: no cover - optional fallback
+                    scipy_signal = None
+    return scipy_signal
 
 _STFT_WIN = 320  # 20 ms @ 16 kHz
 _STFT_HOP = 160  # 10 ms hop (50% overlap -> exact COLA with periodic sqrt-Hann)
@@ -393,9 +406,10 @@ class AdaptiveVoiceGate:
         if not math.isfinite(self._hp2_z2):
             self._hp2_z2 = 0.0
 
-        if scipy_signal is not None:
+        sig = _get_scipy_signal()
+        if sig is not None:
             z1 = np.array([_HP1_POLE * py - px], dtype=np.float64)
-            hp1, _ = scipy_signal.lfilter((1.0, -1.0), (1.0, -_HP1_POLE), x_f64, zi=z1)
+            hp1, _ = sig.lfilter((1.0, -1.0), (1.0, -_HP1_POLE), x_f64, zi=z1)
             self._hp_x = float(x_f64[-1]) if len(x_f64) > 0 else 0.0
             self._hp_y = float(hp1[-1]) if len(hp1) > 0 else 0.0
             if not math.isfinite(self._hp_x):
@@ -405,7 +419,7 @@ class AdaptiveVoiceGate:
 
             if self._hp2_zi is None or not bool(np.all(np.isfinite(self._hp2_zi))):
                 self._hp2_zi = np.array([self._hp2_z1, self._hp2_z2], dtype=np.float64)
-            hp2, zi_next = scipy_signal.lfilter(self._b_hp2, self._a_hp2, hp1, zi=self._hp2_zi)
+            hp2, zi_next = sig.lfilter(self._b_hp2, self._a_hp2, hp1, zi=self._hp2_zi)
             if bool(np.all(np.isfinite(zi_next))):
                 self._hp2_zi = zi_next
                 self._hp2_z1 = float(zi_next[0])

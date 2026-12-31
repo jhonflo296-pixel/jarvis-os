@@ -4,6 +4,7 @@ import concurrent.futures
 import html
 import json
 import os
+import platform
 import queue
 import sys
 import threading
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import psutil
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
@@ -45,7 +47,7 @@ from jarvis.core.contracts import OperatingMode, UserRequest
 from jarvis.core.desktop_turn import bind_turn, guide_only
 from jarvis.core.instance import instance_pid_path
 from jarvis.tools.browser import list_chrome_profiles
-from jarvis.tools.hardware import collect_real_hardware_telemetry
+from jarvis.tools.hardware import collect_fast_world_facts, collect_real_hardware_telemetry
 from jarvis.tools.trading import (
     fetch_market_analysis,
     run_strategy_backtest,
@@ -1213,7 +1215,16 @@ class JarvisMainWindow(QMainWindow):
         self._voice_timer.start(80)
 
     def _initial_refresh(self) -> None:
-        self._refresh_telemetry()
+        self._refresh_telemetry_fast()
+        if (
+            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            threading.Thread(
+                target=self._warm_full_telemetry_bg,
+                daemon=True,
+                name="nova-hw-telemetry-warm",
+            ).start()
         self._refresh_memory()
         self._refresh_self_improve_proposals()
         self._refresh_permissions()
@@ -1688,6 +1699,9 @@ class JarvisMainWindow(QMainWindow):
                 if kind == "skydive_mode":
                     silent_on = bool(ev.get("enabled"))
                     self._sync_skydive_silent_ui(silent_on)
+                    continue
+                if kind == "telemetry_ready":
+                    self._refresh_telemetry()
                     continue
                 spk = str(ev.get("speaker") or "NOVA")
                 txt = str(ev.get("text") or "").strip()
@@ -2568,6 +2582,35 @@ class JarvisMainWindow(QMainWindow):
                 self.chat_log.append(f"<b style='color:#34d399'>[Aprobado]</b> {t.response_text}")
                 self._render_task_evidence(t)
         self._refresh_approvals()
+
+    def _refresh_telemetry_fast(self) -> None:
+        hw_fast = collect_fast_world_facts()
+        vm = psutil.virtual_memory()
+        prov = self.runtime.router.circuit_status()
+        gov = self.runtime.governor.snapshot()
+        ha = gov["hardware_adaptation"]
+        led = gov["cost_ledger"]
+        lines = [
+            f"OS: {platform.system()} {platform.release()} | CPU: cargando… ({psutil.cpu_percent(interval=None)}%)",
+            f"RAM: {round(vm.available / (1024**3), 2)} GB libres / {round(vm.total / (1024**3), 2)} GB ({hw_fast['ram_used_pct']}%)",
+            f"Disco C: {hw_fast['disk_free_gb']} GB libres",
+            f"Gobernador Hardware/Costos: tier={ha['recommended_tier']} | max_workers={ha['max_concurrent_workers']} | ahorro={ha['energy_saver_mode']} | gasto=${led['estimated_usd']}/${gov['daily_usd_limit']} USD",
+            "\nProveedores de Modelos:",
+        ]
+        for k, v in prov.items():
+            lines.append(f"  - {k}: kind={v['kind']} | available={v['available']} | circuit={v['state']}")
+        self.tel_view.setPlainText("\n".join(lines))
+
+    def _warm_full_telemetry_bg(self) -> None:
+        time.sleep(0.35)
+        if self._closing or self._resources_released:
+            return
+        try:
+            collect_real_hardware_telemetry()
+        except Exception:
+            return
+        if not self._closing and not self._resources_released:
+            self._voice_q.put({"kind": "telemetry_ready"})
 
     def _refresh_telemetry(self) -> None:
         hw = collect_real_hardware_telemetry()

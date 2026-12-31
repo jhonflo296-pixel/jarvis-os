@@ -13,12 +13,15 @@ import httpx
 import numpy as np
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.core.http_lazy import LazyHttpxClient
 from jarvis.tools.registry import InMemoryToolRegistry
 
-_MARKET_HTTP = httpx.Client(
-    timeout=6.5,
-    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-    limits=httpx.Limits(max_keepalive_connections=16, max_connections=24),
+_MARKET_HTTP = LazyHttpxClient(
+    lambda: httpx.Client(
+        timeout=6.5,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        limits=httpx.Limits(max_keepalive_connections=16, max_connections=24),
+    )
 )
 _MARKET_CACHE_TTL_S = 20.0
 _MARKET_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}

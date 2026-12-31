@@ -27,6 +27,7 @@ import httpx
 from jarvis.core.contracts import DataSensitivity, RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.desktop_turn import stale_turn
 from jarvis.core.dom_workflow import DomElementRef, SemanticSelector
+from jarvis.core.http_lazy import LazyHttpxClient
 from jarvis.core.interfaces import SecretStore
 from jarvis.core.secure_session import SessionRegistry
 from jarvis.core.skydive_v127 import FastRiskProbe, IrreversibleActionGate
@@ -71,9 +72,11 @@ _DEFAULT_RECOGNIZE_OCR_BOXES = recognize_ocr_boxes_windows
 _DEFAULT_INSPECT_WINDOW_UIA_TREE = inspect_window_uia_tree
 _DEFAULT_WAIT_FOR_APP_WINDOW_AND_FOCUS = wait_for_app_window_and_focus
 
-_VISION_HTTP = httpx.Client(
-    timeout=12.0,
-    limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+_VISION_HTTP = LazyHttpxClient(
+    lambda: httpx.Client(
+        timeout=12.0,
+        limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+    )
 )
 
 _VISUAL_SESSION_LOCK = threading.Lock()
@@ -13455,9 +13458,9 @@ def register_visual_agent_tools(
         except (TypeError, ValueError):
             monitor_index = 1
         try:
-            step_delay_s = max(0.0, min(0.05, float(args.get("step_delay_s") if args.get("step_delay_s") is not None else 0.004)))
+            step_delay_s = max(0.0, min(0.05, float(args.get("step_delay_s") if args.get("step_delay_s") is not None else 0.0025)))
         except (TypeError, ValueError):
-            step_delay_s = 0.004
+            step_delay_s = 0.0025
 
         subject_display = raw_subject or raw_shape or raw_goal or "dibujo"
 
@@ -13916,7 +13919,7 @@ def register_visual_agent_tools(
                     if isinstance(exy, (list, tuple)) and len(exy) >= 2:
                         last_end_xy = (int(exy[0]), int(exy[1]))
                     if not dry_run and s_idx < strokes_total:
-                        if not _visual_interruptible_wait(0.015):
+                        if not _visual_interruptible_wait(0.005):
                             if _draw_kb_takeover_tripped and not (
                                 is_visual_safety_stop_set() or is_visual_pause_set() or _is_cancel_tok()
                             ):

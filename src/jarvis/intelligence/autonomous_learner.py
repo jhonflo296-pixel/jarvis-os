@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.core.http_lazy import LazyHttpxClient
 from jarvis.observability.logging import redact_secrets
 from jarvis.security.sandbox import PromptInjectionGuard
 from jarvis.tools.registry import InMemoryToolRegistry
@@ -262,10 +263,12 @@ class AutonomousWebLearner:
         self._lock = threading.RLock()
         self._pending_proposals: list[dict[str, str]] = []
         self._rejected_topics: set[str] = set()
-        self._http = httpx.Client(
-            timeout=timeout_s,
-            follow_redirects=True,
-            headers={"User-Agent": "JARVIS-AutonomousLearner/5.4 (+local-owner-assistant)"},
+        self._http = LazyHttpxClient(
+            lambda _t=timeout_s: httpx.Client(
+                timeout=_t,
+                follow_redirects=True,
+                headers={"User-Agent": "JARVIS-AutonomousLearner/5.4 (+local-owner-assistant)"},
+            )
         )
 
     def _emit_progress(self, stage: str, detail: str) -> None:

@@ -141,6 +141,9 @@ def _prewarm_voice_imports() -> None:
         import sounddevice  # noqa: F401
 
         import jarvis.voice.live_session  # noqa: F401
+        from jarvis.voice.vad import _get_scipy_signal
+
+        _get_scipy_signal()
     except Exception:
         pass
 
@@ -231,15 +234,18 @@ def main(argv: list[str] | None = None) -> int:
                                 print(f"NOVA [{resumed.status.value}]> {resumed.response_text}")
             return 0
 
-        # GUI Mode + Loopback API server
+        # GUI Mode + Loopback API server (imported/built off the main thread for fast window paint)
         if not args.no_api:
-            import uvicorn
-
-            from jarvis.api.routes import create_api_app
-
-            api_app = create_api_app(runtime)
 
             def _serve_api() -> None:
+                try:
+                    import uvicorn
+
+                    from jarvis.api.routes import create_api_app
+
+                    api_app = create_api_app(runtime)
+                except Exception:
+                    return
                 for attempt in range(4):
                     try:
                         srv = uvicorn.Server(
@@ -261,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                             return
                         time.sleep(0.6)
 
-            threading.Thread(target=_serve_api, daemon=True).start()
+            threading.Thread(target=_serve_api, daemon=True, name="nova-api-server").start()
 
         runtime.scheduler.start()
         from jarvis.ui.desktop import launch_desktop_ui

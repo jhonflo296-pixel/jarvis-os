@@ -271,11 +271,10 @@ class JarvisRuntime:
                 except Exception:
                     pass
 
-            threading.Thread(
-                target=_prewarm_vision_workers,
-                daemon=True,
-                name="nova-vision-prewarm",
-            ).start()
+            timer = threading.Timer(1.2, _prewarm_vision_workers)
+            timer.daemon = True
+            timer.name = "nova-vision-prewarm"
+            timer.start()
         register_document_tools(
             self.registry,
             sandbox=self.sandbox,

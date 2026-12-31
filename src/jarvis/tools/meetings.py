@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.core.http_lazy import LazyHttpxClient
 from jarvis.core.interfaces import SecretStore
 from jarvis.tools.browser import CHROME_EXE, focus_chrome_foreground, resolve_chrome_profile
 from jarvis.tools.registry import InMemoryToolRegistry
@@ -26,7 +27,7 @@ from jarvis.tools.windows_control import (
 )
 from jarvis.vision.capture import ScreenCaptureService, get_foreground_window_title
 
-_MEETING_HTTP = httpx.Client(timeout=10.0)
+_MEETING_HTTP = LazyHttpxClient(lambda: httpx.Client(timeout=10.0))
 _SW_RESTORE = 9
 _VK_MENU = 0x12
 _KEYEVENTF_KEYUP = 0x0002

@@ -12254,6 +12254,41 @@ class LiveVoiceBridge:
             ok=ok,
         )
 
+    def _maybe_reroute_to_draw_on_canvas(self, args: dict[str, Any]) -> dict[str, Any] | None:
+        """Reroutes canvas-drawing operate_screen_and_web calls directly to fast draw_on_canvas."""
+        reg = getattr(self.runtime, "registry", None)
+        if reg is None or reg.get_spec("draw_on_canvas") is None:
+            return None
+        op_action = str(args.get("action") or "run").strip().lower()
+        mode = str(args.get("mode") or "act").strip().lower()
+        if op_action not in ("", "run") or mode not in ("", "act"):
+            return None
+        if str(args.get("start_url") or args.get("url") or "").strip():
+            return None
+        raw_goal = str(args.get("goal") or "").strip()
+        if not raw_goal:
+            return None
+        raw_app = str(args.get("target_app") or args.get("app") or "").strip()
+        probe_text = raw_goal
+        if raw_app and raw_app.lower() not in raw_goal.lower():
+            probe_text = f"{raw_goal} en {raw_app}"
+        canvas_req = classify_canvas_drawing_request(
+            probe_text,
+            active_window_title=self._get_effective_active_window_title(),
+        )
+        if not isinstance(canvas_req, dict):
+            return None
+        draw_args: dict[str, Any] = {
+            "goal": str(canvas_req.get("goal") or raw_goal),
+            "subject": str(canvas_req.get("subject") or ""),
+            "shape": str(canvas_req.get("shape") or ""),
+            "target_app": str(canvas_req.get("target_app") or raw_app or ""),
+            "clear_stale_stop": True,
+        }
+        if canvas_req.get("time_hint"):
+            draw_args["time_hint"] = str(canvas_req["time_hint"])
+        return draw_args
+
     def _maybe_reroute_to_operate_desktop_app(self, args: dict[str, Any]) -> dict[str, Any] | None:
         """Reroutes Calculator/Notepad operate_screen_and_web calls to deterministic operate_desktop_app."""
         reg = getattr(self.runtime, "registry", None)
@@ -13298,6 +13333,9 @@ class LiveVoiceBridge:
         if name == "operate_desktop_app":
             return await self._run_desktop_app_operator(args)
         if name == "operate_screen_and_web":
+            rerouted_draw = self._maybe_reroute_to_draw_on_canvas(args)
+            if rerouted_draw is not None:
+                return await self._run_canvas_draw_operator(rerouted_draw)
             rerouted_desk = self._maybe_reroute_to_operate_desktop_app(args)
             if rerouted_desk is not None:
                 return await self._run_desktop_app_operator(rerouted_desk)
