@@ -1852,18 +1852,87 @@ def _normalize_uia_controls_for_guidance(
     return normalized
 
 
+_GUIDE_UIA_CACHE_LOCK = threading.Lock()
+_GUIDE_UIA_CACHE_TTL_S = 0.40
+_GUIDE_UIA_CACHE_MAX_ENTRIES = 8
+_GUIDE_UIA_CACHE: dict[
+    tuple[int, str, tuple[int, int, int, int] | None, str],
+    tuple[float, list[dict[str, Any]], dict[str, Any]],
+] = {}
+
+
+def clear_guidance_uia_cache() -> None:
+    """Clears the short-TTL guidance UIA control cache."""
+    with _GUIDE_UIA_CACHE_LOCK:
+        _GUIDE_UIA_CACHE.clear()
+
+
+def _guidance_rect_tuple(rect: Any) -> tuple[int, int, int, int] | None:
+    if isinstance(rect, dict):
+        if all(k in rect for k in ("x", "y", "w", "h")):
+            try:
+                return (int(rect["x"]), int(rect["y"]), int(rect["w"]), int(rect["h"]))
+            except (TypeError, ValueError):
+                return None
+        if all(k in rect for k in ("left", "top", "width", "height")):
+            try:
+                return (int(rect["left"]), int(rect["top"]), int(rect["width"]), int(rect["height"]))
+            except (TypeError, ValueError):
+                return None
+        return None
+    if isinstance(rect, (tuple, list)) and len(rect) == 4:
+        try:
+            return (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _guidance_uia_cache_key(
+    ctx: dict[str, Any],
+    window_hint: str,
+) -> tuple[int, str, tuple[int, int, int, int] | None, str]:
+    try:
+        hwnd = int(ctx.get("anchor_hwnd") or 0)
+    except (TypeError, ValueError):
+        hwnd = 0
+    return (
+        hwnd,
+        str(ctx.get("anchor_title") or "").strip(),
+        _guidance_rect_tuple(ctx.get("anchor_rect")),
+        str(window_hint or "").strip(),
+    )
+
+
 def _query_guidance_uia_controls(
     ctx: dict[str, Any],
     *,
     window_hint: str = "",
-    timeout_s: float = 0.45,
+    timeout_s: float = 0.32,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Fast Tier-1 UIA query using warm PersistentUIAWorker with clean fallback to inspect_window_uia_tree."""
+    """Fast Tier-1 UIA query using warm PersistentUIAWorker with short-TTL cache and fallback to inspect_window_uia_tree."""
     mon = dict(ctx.get("monitor_bounds") or {"left": 0, "top": 0, "width": 1920, "height": 1080})
     hwnd = int(ctx.get("anchor_hwnd") or 0)
     ox, oy = int(mon.get("left", 0)), int(mon.get("top", 0))
     mw, mh = max(10, int(mon.get("width", 1920))), max(10, int(mon.get("height", 1080)))
-    meta: dict[str, Any] = {"source": "none", "window_title": str(ctx.get("anchor_title") or "")}
+    cache_key = _guidance_uia_cache_key(ctx, window_hint)
+    can_cache = bool(cache_key[0] > 0 or cache_key[1] or cache_key[3])
+    if can_cache:
+        now_mono = time.monotonic()
+        with _GUIDE_UIA_CACHE_LOCK:
+            cached = _GUIDE_UIA_CACHE.get(cache_key)
+            if cached is not None:
+                stamp, cached_controls, cached_meta = cached
+                if 0.0 <= now_mono - stamp <= _GUIDE_UIA_CACHE_TTL_S:
+                    # Refresh insertion order for simple LRU eviction.
+                    _GUIDE_UIA_CACHE.pop(cache_key, None)
+                    _GUIDE_UIA_CACHE[cache_key] = cached
+                    hit_meta = dict(cached_meta)
+                    hit_meta["cache_hit"] = True
+                    return [dict(c) for c in cached_controls], hit_meta
+                _GUIDE_UIA_CACHE.pop(cache_key, None)
+
+    meta: dict[str, Any] = {"source": "none", "window_title": str(ctx.get("anchor_title") or ""), "cache_hit": False}
     raw_controls: list[dict[str, Any]] = []
 
     if hwnd > 0 and _PERSISTENT_UIA_ENABLED:
@@ -1917,7 +1986,22 @@ def _query_guidance_uia_controls(
         except Exception:
             pass
 
-    return _normalize_uia_controls_for_guidance(raw_controls, mon), meta
+    normalized = _normalize_uia_controls_for_guidance(raw_controls, mon)
+    if can_cache and normalized:
+        stored_ts = time.monotonic()
+        with _GUIDE_UIA_CACHE_LOCK:
+            expired_keys = [
+                k for k, (ts, _v, _m) in _GUIDE_UIA_CACHE.items()
+                if ts > stored_ts or stored_ts - ts > _GUIDE_UIA_CACHE_TTL_S
+            ]
+            for old_k in expired_keys:
+                _GUIDE_UIA_CACHE.pop(old_k, None)
+            _GUIDE_UIA_CACHE.pop(cache_key, None)
+            while len(_GUIDE_UIA_CACHE) >= _GUIDE_UIA_CACHE_MAX_ENTRIES:
+                oldest_k = next(iter(_GUIDE_UIA_CACHE))
+                _GUIDE_UIA_CACHE.pop(oldest_k, None)
+            _GUIDE_UIA_CACHE[cache_key] = (stored_ts, [dict(c) for c in normalized], dict(meta))
+    return normalized, meta
 
 
 def _match_guidance_target_in_uia(
@@ -11353,7 +11437,7 @@ def register_visual_agent_tools(
             uia_controls, uia_meta = _query_guidance_uia_controls(
                 win_ctx,
                 window_hint=window_hint or target_app,
-                timeout_s=0.45,
+                timeout_s=0.32,
             )
             if uia_meta.get("window_title") and not anchor_title:
                 anchor_title = str(uia_meta["window_title"])

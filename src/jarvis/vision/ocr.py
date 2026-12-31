@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from jarvis.security.sandbox import PromptInjectionGuard
 
 CREATE_NO_WINDOW = 0x08000000
+_OCR_BOX_CACHE_TTL_S = 6.0
+_OCR_BOX_CACHE_MAX = 16
+_OCR_CACHE_LOCK = threading.Lock()
+_OCR_CACHE: OrderedDict[tuple[str, str, int, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_OCR_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
 _LANG_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
 
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE)
@@ -83,6 +93,96 @@ def _sanitize_lang_tag(lang_tag: str) -> str:
     return clean if _LANG_TAG_RE.fullmatch(clean) else "es-MX"
 
 
+def _clone_ocr_result(payload: dict[str, Any]) -> dict[str, Any]:
+    """Returns an isolated copy of an OCR result dict so callers cannot mutate the cache."""
+    cloned: dict[str, Any] = {}
+    for key, val in payload.items():
+        if isinstance(val, (str, int, float, bool)) or val is None:
+            cloned[key] = val
+        elif isinstance(val, list) and all(
+            isinstance(item, dict)
+            and all(isinstance(v, (str, int, float, bool)) or v is None for v in item.values())
+            for item in val
+        ):
+            cloned[key] = [dict(item) for item in val]
+        else:
+            cloned[key] = copy.deepcopy(val)
+    return cloned
+
+
+def _ocr_cache_key(
+    image_bytes: bytes,
+    safe_lang: str,
+    upscale_min_short_edge: int,
+    *,
+    kind: str,
+) -> tuple[str, str, int, str]:
+    digest = hashlib.blake2b(image_bytes, digest_size=16).hexdigest()
+    return (digest, safe_lang, max(0, int(upscale_min_short_edge or 0)), kind)
+
+
+def _prune_expired_locked(now: float) -> None:
+    ttl_s = float(_OCR_BOX_CACHE_TTL_S)
+    expired = [k for k, (ts, _val) in _OCR_CACHE.items() if (now - ts) >= ttl_s or (now - ts) < 0.0]
+    for k in expired:
+        del _OCR_CACHE[k]
+
+
+def _ocr_cache_get(key: tuple[str, str, int, str]) -> dict[str, Any] | None:
+    with _OCR_CACHE_LOCK:
+        now = time.monotonic()
+        entry = _OCR_CACHE.get(key)
+        if entry is None:
+            _OCR_CACHE_STATS["misses"] += 1
+            return None
+        stored_ts, payload = entry
+        age = now - stored_ts
+        if age >= float(_OCR_BOX_CACHE_TTL_S) or age < 0.0:
+            del _OCR_CACHE[key]
+            _OCR_CACHE_STATS["misses"] += 1
+            return None
+        _OCR_CACHE.move_to_end(key)
+        _OCR_CACHE_STATS["hits"] += 1
+        return _clone_ocr_result(payload)
+
+
+def _ocr_cache_set(key: tuple[str, str, int, str], payload: dict[str, Any]) -> None:
+    if not payload.get("ok"):
+        return
+    cloned = _clone_ocr_result(payload)
+    with _OCR_CACHE_LOCK:
+        max_entries = int(_OCR_BOX_CACHE_MAX)
+        if max_entries <= 0:
+            _OCR_CACHE.clear()
+            return
+        now = time.monotonic()
+        _prune_expired_locked(now)
+        if key in _OCR_CACHE:
+            _OCR_CACHE.move_to_end(key)
+        _OCR_CACHE[key] = (now, cloned)
+        while len(_OCR_CACHE) > max_entries:
+            _OCR_CACHE.popitem(last=False)
+
+
+def clear_ocr_cache() -> None:
+    """Clears the in-memory OCR LRU+TTL cache and resets hit/miss counters."""
+    with _OCR_CACHE_LOCK:
+        _OCR_CACHE.clear()
+        _OCR_CACHE_STATS["hits"] = 0
+        _OCR_CACHE_STATS["misses"] = 0
+
+
+def ocr_cache_stats() -> dict[str, int]:
+    """Returns current OCR cache counters: hits, misses, and live entries."""
+    with _OCR_CACHE_LOCK:
+        _prune_expired_locked(time.monotonic())
+        return {
+            "hits": int(_OCR_CACHE_STATS["hits"]),
+            "misses": int(_OCR_CACHE_STATS["misses"]),
+            "entries": len(_OCR_CACHE),
+        }
+
+
 def recognize_text_windows_ocr(image_bytes: bytes, lang_tag: str = "es-MX") -> dict[str, object]:
     """
     Runs local Windows 11 `Windows.Media.Ocr` offline over PNG/JPEG bytes.
@@ -98,6 +198,10 @@ def recognize_text_windows_ocr(image_bytes: bytes, lang_tag: str = "es-MX") -> d
         }
 
     safe_lang = _sanitize_lang_tag(lang_tag)
+    cache_key = _ocr_cache_key(image_bytes, safe_lang, 0, kind="text")
+    cached = _ocr_cache_get(cache_key)
+    if cached is not None:
+        return cached
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_{uuid.uuid4().hex[:8]}.jpg"
     tmp_img.write_bytes(image_bytes)
     safe_path = str(tmp_img).replace("'", "''")
@@ -157,13 +261,16 @@ try {{
         injection_detected = bool(
             PromptInjectionGuard.detect(safe_txt) or PromptInjectionGuard.detect(txt)
         )
-        return {
+        result: dict[str, object] = {
             "ok": p.returncode == 0,
             "text": safe_txt,
             "language": safe_lang,
             "redacted": was_redacted,
             "injection_detected": injection_detected,
         }
+        if result["ok"]:
+            _ocr_cache_set(cache_key, result)
+        return result
     except subprocess.TimeoutExpired:
         return {
             "ok": False,
@@ -260,12 +367,18 @@ def recognize_ocr_boxes_windows(
             "reason": "OCR local no disponible.",
         }
 
+    safe_lang = _sanitize_lang_tag(lang_tag)
+    upscale_key = max(0, int(upscale_min_short_edge or 0))
+    cache_key = _ocr_cache_key(image_bytes, safe_lang, upscale_key, kind="boxes")
+    cached = _ocr_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     ocr_bytes, ocr_scale, orig_w, orig_h = upscale_image_for_ocr(
         image_bytes,
-        min_short_edge=int(upscale_min_short_edge or 0),
+        min_short_edge=upscale_key,
     )
     img_ext = ".png" if ocr_scale > 1.0 else ".jpg"
-    safe_lang = _sanitize_lang_tag(lang_tag)
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_box_{uuid.uuid4().hex[:8]}{img_ext}"
     tmp_img.write_bytes(ocr_bytes)
     safe_path = str(tmp_img).replace("'", "''")
@@ -442,7 +555,7 @@ try {{
         combined_guard_text = "\n".join(raw_texts_for_guard)
         injection_detected = bool(PromptInjectionGuard.detect(combined_guard_text))
 
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "width": img_w,
             "height": img_h,
@@ -453,6 +566,8 @@ try {{
             "redacted": any_redacted,
             "injection_detected": injection_detected,
         }
+        _ocr_cache_set(cache_key, result)
+        return result
     except subprocess.TimeoutExpired:
         return {
             "ok": False,
