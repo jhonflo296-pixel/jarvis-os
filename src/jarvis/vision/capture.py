@@ -320,6 +320,10 @@ class ScreenCaptureService:
         monitor_index: int = 1,
         window_title_override: str | None = None,
         with_local_ocr: bool = False,
+        quality: int = 80,
+        max_w: int | None = None,
+        max_h: int | None = None,
+        skip_diff: bool | None = None,
     ) -> dict[str, Any]:
         if not self.screen_enabled:
             self.last_capture_ok = False
@@ -351,6 +355,8 @@ class ScreenCaptureService:
             mon_req = int(monitor_index)
         except (TypeError, ValueError):
             mon_req = 1
+        safe_q = max(10, min(95, int(quality or 80)))
+        do_skip_diff = (safe_q >= 90) if skip_diff is None else bool(skip_diff)
 
         try:
             from PIL import Image
@@ -366,9 +372,21 @@ class ScreenCaptureService:
                 img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
                 monitors_count = max(1, len(monitors) - 1)
 
-            changed, diff_ratio = self._compute_change_ratio(img)
+            if do_skip_diff:
+                changed, diff_ratio = True, 1.0
+            else:
+                changed, diff_ratio = self._compute_change_ratio(img)
+            if max_w is not None or max_h is not None:
+                bound_w = max(64, int(max_w)) if max_w is not None else img.width
+                bound_h = max(64, int(max_h)) if max_h is not None else img.height
+                if img.width > bound_w or img.height > bound_h:
+                    resample = Image.Resampling.LANCZOS if safe_q >= 88 else Image.Resampling.BILINEAR
+                    img.thumbnail((bound_w, bound_h), resample)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80)
+            if safe_q >= 88:
+                img.save(buf, format="JPEG", quality=safe_q, subsampling=0)
+            else:
+                img.save(buf, format="JPEG", quality=safe_q)
             jpeg_bytes = buf.getvalue()
             self.last_capture_ok = True
             self.last_window_title = title
@@ -388,8 +406,8 @@ class ScreenCaptureService:
                 "monitor_width": int(mon.get("width", raw.width) or raw.width),
                 "monitor_height": int(mon.get("height", raw.height) or raw.height),
                 "window_title": title,
-                "width": raw.width,
-                "height": raw.height,
+                "width": img.width,
+                "height": img.height,
                 "screen_changed": changed,
                 "change_ratio": diff_ratio,
                 "ocr_text": ocr_txt,

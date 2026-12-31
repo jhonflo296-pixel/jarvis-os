@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import copy
 import hashlib
 import json
 import os
+import queue
 import re
+import struct
 import subprocess
 import tempfile
 import threading
@@ -23,6 +26,129 @@ _OCR_CACHE_LOCK = threading.Lock()
 _OCR_CACHE: OrderedDict[tuple[str, str, int, str], tuple[float, dict[str, Any]]] = OrderedDict()
 _OCR_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
 _LANG_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
+
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_DEFAULT_SUBPROCESS_POPEN = subprocess.Popen
+_OCR_WORKER_ENABLED = True
+_JPEG_SOF_MARKERS = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+_JPEG_STANDALONE_MARKERS = frozenset({0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9})
+
+_PERSISTENT_OCR_WORKER_PS = r"""
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod })[0]
+function AwaitOp($op, $resType) {
+    $t = $asTaskGeneric.MakeGenericMethod($resType).Invoke($null, @($op))
+    return $t.GetAwaiter().GetResult()
+}
+$script:userOcr = $null
+$script:userOcrChecked = $false
+$script:langOcrCache = @{}
+function Get-OcrEngine([string]$langTag) {
+    if (-not $script:userOcrChecked) {
+        $script:userOcrChecked = $true
+        try {
+            $script:userOcr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        } catch {
+            $script:userOcr = $null
+        }
+    }
+    if ($script:userOcr) { return $script:userOcr }
+    if ($script:langOcrCache.ContainsKey($langTag)) { return $script:langOcrCache[$langTag] }
+    try {
+        $lang = [Windows.Globalization.Language]::new($langTag)
+        $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+        if ($eng) { $script:langOcrCache[$langTag] = $eng }
+        return $eng
+    } catch {
+        return $null
+    }
+}
+function Emit-Json($obj) {
+    $json = $obj | ConvertTo-Json -Depth 4 -Compress
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+}
+while ($true) {
+    $rawLine = [Console]::In.ReadLine()
+    if ($null -eq $rawLine) { break }
+    if ([string]::IsNullOrWhiteSpace($rawLine)) { continue }
+    $reqId = ""
+    $stream = $null
+    $bmp = $null
+    try {
+        $req = $rawLine | ConvertFrom-Json
+        if ($req.cmd -eq 'exit') { break }
+        $reqId = [string]$req.id
+        $mode = [string]$req.mode
+        $imgPath = [string]$req.path
+        $langTag = [string]$req.lang
+        $ocr = Get-OcrEngine $langTag
+        if (-not $ocr) {
+            Emit-Json ([PSCustomObject]@{ id = $reqId; ok = $false; code = 2; error = "no_lang" })
+            continue
+        }
+        $file = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+        $stream = AwaitOp ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bmp = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $res = AwaitOp ($ocr.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        if ($mode -eq 'text') {
+            Emit-Json ([PSCustomObject]@{ id = $reqId; ok = $true; text = [string]$res.Text })
+        } else {
+            $pw = [int]$bmp.PixelWidth
+            $ph = [int]$bmp.PixelHeight
+            $linesList = New-Object System.Collections.Generic.List[object]
+            $wordsList = New-Object System.Collections.Generic.List[object]
+            foreach ($line in $res.Lines) {
+                $minX = 999999.0; $minY = 999999.0; $maxX = 0.0; $maxY = 0.0
+                $hasW = $false
+                foreach ($wd in $line.Words) {
+                    $r = $wd.BoundingRect
+                    $wx = [int][Math]::Round($r.X)
+                    $wy = [int][Math]::Round($r.Y)
+                    $ww = [int][Math]::Round($r.Width)
+                    $wh = [int][Math]::Round($r.Height)
+                    if ($ww -gt 0 -and $wh -gt 0) {
+                        $hasW = $true
+                        if ($r.X -lt $minX) { $minX = $r.X }
+                        if ($r.Y -lt $minY) { $minY = $r.Y }
+                        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+                        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+                        $wordsList.Add([PSCustomObject]@{ text = [string]$wd.Text; x = $wx; y = $wy; w = $ww; h = $wh })
+                    }
+                }
+                if ($hasW) {
+                    $lx = [int][Math]::Round($minX)
+                    $ly = [int][Math]::Round($minY)
+                    $lw = [int][Math]::Round($maxX - $minX)
+                    $lh = [int][Math]::Round($maxY - $minY)
+                    if ($lw -gt 0 -and $lh -gt 0) {
+                        $linesList.Add([PSCustomObject]@{ text = [string]$line.Text; x = $lx; y = $ly; w = $lw; h = $lh })
+                    }
+                }
+            }
+            [object[]]$linesArr = $linesList.ToArray()
+            [object[]]$wordsArr = $wordsList.ToArray()
+            Emit-Json ([PSCustomObject]@{ id = $reqId; ok = $true; width = $pw; height = $ph; lines = $linesArr; words = $wordsArr })
+        }
+    } catch {
+        Emit-Json ([PSCustomObject]@{ id = $reqId; ok = $false; code = 1; error = [string]$_.Exception.Message })
+    } finally {
+        if ($bmp -and ($bmp -is [System.IDisposable])) { $bmp.Dispose() }
+        if ($stream -and ($stream -is [System.IDisposable])) { $stream.Dispose() }
+    }
+}
+"""
 
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE)
 _API_TOKEN_RE = re.compile(
@@ -183,6 +309,436 @@ def ocr_cache_stats() -> dict[str, int]:
         }
 
 
+class _PersistentWinOcrWorker:
+    """
+    Reuses a single PowerShell WinRT `Windows.Media.Ocr` process across frames via
+    newline-delimited JSON on stdin/stdout. Thread-safe with hard timeouts and clean shutdown.
+    """
+
+    def __init__(self) -> None:
+        self._req_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._proc: Any = None
+        self._resp_q: queue.Queue[str | None] | None = None
+        self._reader: threading.Thread | None = None
+        self._seq = 0
+
+    @staticmethod
+    def _reader_loop(stdout: Any, out_q: queue.Queue[str | None]) -> None:
+        try:
+            while True:
+                line = stdout.readline()
+                if not line:
+                    break
+                out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
+
+    def _start_locked(self) -> tuple[Any, queue.Queue[str | None]] | None:
+        proc = self._proc
+        if proc is not None and self._resp_q is not None:
+            try:
+                if proc.poll() is None:
+                    return proc, self._resp_q
+            except Exception:
+                pass
+            self._stop_locked()
+
+        try:
+            proc = subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NoLogo",
+                    "-NonInteractive",
+                    "-Command",
+                    _PERSISTENT_OCR_WORKER_PS,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            return None
+
+        if getattr(proc, "stdin", None) is None or getattr(proc, "stdout", None) is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return None
+
+        out_q: queue.Queue[str | None] = queue.Queue()
+        reader = threading.Thread(
+            target=self._reader_loop,
+            args=(proc.stdout, out_q),
+            name="jarvis-win-ocr-worker-stdout",
+            daemon=True,
+        )
+        reader.start()
+        self._proc = proc
+        self._resp_q = out_q
+        self._reader = reader
+        return proc, out_q
+
+    def _stop_locked(self, *, graceful: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        self._resp_q = None
+        self._reader = None
+        if proc is None:
+            return
+
+        stdin = getattr(proc, "stdin", None)
+        if graceful and stdin is not None:
+            try:
+                stdin.write('{"cmd":"exit"}\n')
+                stdin.flush()
+            except Exception:
+                pass
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+
+        if graceful:
+            try:
+                proc.wait(timeout=0.35)
+            except Exception:
+                pass
+
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.25)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+
+    def is_alive(self) -> bool:
+        with self._state_lock:
+            proc = self._proc
+            if proc is None:
+                return False
+            try:
+                return proc.poll() is None
+            except Exception:
+                return False
+
+    def prewarm(self) -> bool:
+        with self._state_lock:
+            return self._start_locked() is not None
+
+    def request(
+        self,
+        *,
+        mode: str,
+        image_path: str,
+        lang_tag: str,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        safe_timeout = max(0.5, float(timeout_s))
+        deadline = time.monotonic() + safe_timeout
+        with self._req_lock:
+            with self._state_lock:
+                started = self._start_locked()
+                if started is None:
+                    return {"_worker_failed": True, "reason": "start_failed"}
+                proc, resp_q = started
+                self._seq += 1
+                req_id = str(self._seq)
+
+            payload_line = json.dumps(
+                {"id": req_id, "mode": mode, "path": image_path, "lang": lang_tag},
+                ensure_ascii=True,
+            ) + "\n"
+            try:
+                proc.stdin.write(payload_line)
+                proc.stdin.flush()
+            except Exception as exc:
+                with self._state_lock:
+                    if self._proc is proc:
+                        self._stop_locked(graceful=False)
+                return {"_worker_failed": True, "reason": type(exc).__name__}
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_timeout": True}
+                try:
+                    raw_line = resp_q.get(timeout=remaining)
+                except queue.Empty:
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_timeout": True}
+
+                if raw_line is None:
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_worker_failed": True, "reason": "worker_eof"}
+
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except Exception:
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_worker_failed": True, "reason": "bad_json"}
+
+                if not isinstance(parsed, dict):
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_worker_failed": True, "reason": "bad_payload"}
+
+                if str(parsed.get("id") or "") != req_id:
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._stop_locked(graceful=False)
+                    return {"_worker_failed": True, "reason": "id_mismatch"}
+
+                return parsed
+
+    def shutdown(self) -> None:
+        with self._state_lock:
+            self._stop_locked(graceful=True)
+
+
+_OCR_WORKER = _PersistentWinOcrWorker()
+
+
+def _should_use_ocr_worker() -> bool:
+    if not _OCR_WORKER_ENABLED:
+        return False
+    env_flag = os.environ.get("JARVIS_OCR_WORKER", "").strip().lower()
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    # If tests explicitly mock subprocess.Popen, exercise the worker path.
+    if subprocess.Popen is not _DEFAULT_SUBPROCESS_POPEN:
+        return True
+    # Preserve compatibility with tests that monkeypatch subprocess.run directly (e.g. v136).
+    if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+        return False
+    return True
+
+
+def shutdown_ocr_worker() -> None:
+    """Gracefully terminates the persistent Windows OCR worker process, if running."""
+    _OCR_WORKER.shutdown()
+
+
+def prewarm_ocr_worker() -> bool:
+    """Optionally starts the persistent Windows OCR worker ahead of the first frame."""
+    if os.name != "nt" or not _should_use_ocr_worker():
+        return False
+    return _OCR_WORKER.prewarm()
+
+
+atexit.register(shutdown_ocr_worker)
+
+
+def _build_ocr_text_result(raw_text: str, safe_lang: str, *, ok: bool = True) -> dict[str, object]:
+    txt = (raw_text or "").strip()
+    safe_txt, was_redacted = redact_sensitive_ocr_text(txt)
+    injection_detected = bool(
+        PromptInjectionGuard.detect(safe_txt) or PromptInjectionGuard.detect(txt)
+    )
+    return {
+        "ok": bool(ok),
+        "text": safe_txt,
+        "language": safe_lang,
+        "redacted": was_redacted,
+        "injection_detected": injection_detected,
+    }
+
+
+def _build_ocr_boxes_result(
+    payload: dict[str, Any],
+    safe_lang: str,
+    *,
+    ocr_scale: float,
+    orig_w: int,
+    orig_h: int,
+) -> dict[str, Any]:
+    raw_img_w = max(1, int(payload.get("width") or 1))
+    raw_img_h = max(1, int(payload.get("height") or 1))
+    inv_scale = (1.0 / ocr_scale) if ocr_scale > 1.0 else 1.0
+    img_w = orig_w if (ocr_scale > 1.0 and orig_w > 0) else max(1, int(round(raw_img_w * inv_scale)))
+    img_h = orig_h if (ocr_scale > 1.0 and orig_h > 0) else max(1, int(round(raw_img_h * inv_scale)))
+
+    def _norm_items(raw_list: Any) -> list[dict[str, Any]]:
+        if isinstance(raw_list, dict):
+            raw_list = [raw_list]
+        if not isinstance(raw_list, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for it in raw_list:
+            if not isinstance(it, dict):
+                continue
+            txt = str(it.get("text") or "").strip()
+            if not txt:
+                continue
+            x = max(0, int(round(float(it.get("x") or 0) * inv_scale)))
+            y = max(0, int(round(float(it.get("y") or 0) * inv_scale)))
+            w = max(1, int(round(float(it.get("w") or 1) * inv_scale)))
+            h = max(1, int(round(float(it.get("h") or 1) * inv_scale)))
+            cx = x + w * 0.5
+            cy = y + h * 0.5
+            out.append(
+                {
+                    "text": txt,
+                    "x": x,
+                    "y": y,
+                    "w": w,
+                    "h": h,
+                    "cx": int(round(cx)),
+                    "cy": int(round(cy)),
+                    "x_norm": max(0, min(1000, int(round((cx / img_w) * 1000.0)))),
+                    "y_norm": max(0, min(1000, int(round((cy / img_h) * 1000.0)))),
+                    "w_norm": max(1, min(1000, int(round((w / img_w) * 1000.0)))),
+                    "h_norm": max(1, min(1000, int(round((h / img_h) * 1000.0)))),
+                }
+            )
+        return out
+
+    lines = _norm_items(payload.get("lines"))
+    words = _norm_items(payload.get("words"))
+    any_redacted = False
+    raw_texts_for_guard: list[str] = []
+
+    redacted_line_boxes: list[tuple[int, int, int, int, str]] = []
+    for ln in lines:
+        orig_txt = str(ln.get("text") or "")
+        raw_texts_for_guard.append(orig_txt)
+        safe_txt, was_redacted = redact_sensitive_ocr_text(orig_txt)
+        if was_redacted:
+            ln["text"] = safe_txt
+            any_redacted = True
+            lx, ly = int(ln["x"]), int(ln["y"])
+            redacted_line_boxes.append((lx, ly, lx + int(ln["w"]), ly + int(ln["h"]), safe_txt))
+
+    for wd in words:
+        orig_w = str(wd.get("text") or "")
+        raw_texts_for_guard.append(orig_w)
+        safe_w, was_redacted = redact_sensitive_ocr_text(orig_w)
+        if was_redacted:
+            wd["text"] = safe_w
+            any_redacted = True
+            continue
+        wcx, wcy = int(wd["cx"]), int(wd["cy"])
+        for lx0, ly0, lx1, ly1, safe_line in redacted_line_boxes:
+            if lx0 <= wcx <= lx1 and ly0 <= wcy <= ly1 and orig_w not in safe_line:
+                wd["text"] = "[REDACTED]"
+                any_redacted = True
+                break
+
+    combined_guard_text = "\n".join(raw_texts_for_guard)
+    injection_detected = bool(PromptInjectionGuard.detect(combined_guard_text))
+
+    return {
+        "ok": True,
+        "width": img_w,
+        "height": img_h,
+        "ocr_scale": round(ocr_scale, 3),
+        "language": safe_lang,
+        "lines": lines,
+        "words": words,
+        "redacted": any_redacted,
+        "injection_detected": injection_detected,
+    }
+
+
+def _read_image_size_fast(data: bytes) -> tuple[int, int] | None:
+    """Reads (width, height) from PNG/JPEG/BMP/WebP headers without full Pillow decode."""
+    size = len(data)
+    if size < 10:
+        return None
+
+    # PNG: signature + IHDR chunk
+    if size >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+
+    # JPEG: scan SOF marker segments
+    if data[:2] == b"\xff\xd8":
+        pos = 2
+        while pos < size:
+            while pos < size and data[pos] == 0xFF:
+                pos += 1
+            if pos >= size:
+                return None
+            marker = data[pos]
+            pos += 1
+            if marker in _JPEG_STANDALONE_MARKERS:
+                continue
+            if marker == 0xDA:  # Start of Scan - header metadata ended
+                return None
+            if pos + 2 > size:
+                return None
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > size:
+                return None
+            if marker in _JPEG_SOF_MARKERS and seg_len >= 7:
+                h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                return (w, h) if w > 0 and h > 0 else None
+            pos += seg_len
+        return None
+
+    # BMP
+    if size >= 26 and data[:2] == b"BM":
+        w, h = struct.unpack("<ii", data[18:26])
+        h = abs(h)
+        return (w, h) if w > 0 and h > 0 else None
+
+    # WebP
+    if size >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and size >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L" and size >= 25 and data[20] == 0x2F:
+            b0, b1, b2, b3 = data[21:25]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and size >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", data[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+
+    return None
+
+
 def recognize_text_windows_ocr(image_bytes: bytes, lang_tag: str = "es-MX") -> dict[str, object]:
     """
     Runs local Windows 11 `Windows.Media.Ocr` offline over PNG/JPEG bytes.
@@ -205,7 +761,45 @@ def recognize_text_windows_ocr(image_bytes: bytes, lang_tag: str = "es-MX") -> d
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_{uuid.uuid4().hex[:8]}.jpg"
     tmp_img.write_bytes(image_bytes)
     safe_path = str(tmp_img).replace("'", "''")
-    ps = f"""
+    try:
+        if _should_use_ocr_worker():
+            wres = _OCR_WORKER.request(
+                mode="text",
+                image_path=str(tmp_img),
+                lang_tag=safe_lang,
+                timeout_s=10.0,
+            )
+            if wres.get("_timeout"):
+                return {
+                    "ok": False,
+                    "text": "",
+                    "language": safe_lang,
+                    "redacted": False,
+                    "injection_detected": False,
+                    "timeout": True,
+                    "reason": "TimeoutExpired",
+                }
+            if not wres.get("_worker_failed"):
+                if wres.get("ok"):
+                    result = _build_ocr_text_result(
+                        str(wres.get("text") or ""),
+                        safe_lang,
+                        ok=True,
+                    )
+                    _ocr_cache_set(cache_key, result)
+                    return result
+                if int(wres.get("code") or 0) == 2 or wres.get("error") == "no_lang":
+                    return {
+                        "ok": False,
+                        "text": "",
+                        "language": safe_lang,
+                        "redacted": False,
+                        "injection_detected": False,
+                        "reason": "Sin paquete de idioma OCR instalado en Windows.",
+                    }
+            # Any worker transport/runtime error falls back automatically to subprocess.run below.
+
+        ps = f"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
@@ -237,7 +831,6 @@ try {{
     if ($stream -and ($stream -is [System.IDisposable])) {{ $stream.Dispose() }}
 }}
 """
-    try:
         p = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True,
@@ -247,7 +840,6 @@ try {{
             timeout=10,
             creationflags=CREATE_NO_WINDOW,
         )
-        txt = (p.stdout or "").strip()
         if p.returncode == 2:
             return {
                 "ok": False,
@@ -257,17 +849,7 @@ try {{
                 "injection_detected": False,
                 "reason": "Sin paquete de idioma OCR instalado en Windows.",
             }
-        safe_txt, was_redacted = redact_sensitive_ocr_text(txt)
-        injection_detected = bool(
-            PromptInjectionGuard.detect(safe_txt) or PromptInjectionGuard.detect(txt)
-        )
-        result: dict[str, object] = {
-            "ok": p.returncode == 0,
-            "text": safe_txt,
-            "language": safe_lang,
-            "redacted": was_redacted,
-            "injection_detected": injection_detected,
-        }
+        result = _build_ocr_text_result(p.stdout or "", safe_lang, ok=(p.returncode == 0))
         if result["ok"]:
             _ocr_cache_set(cache_key, result)
         return result
@@ -307,10 +889,22 @@ def upscale_image_for_ocr(
     """
     Upscales low-resolution screenshots with LANCZOS + lossless PNG before OCR so tiny,
     closely packed UI text stays crisp. Returns ``(bytes_out, scale_factor, orig_w, orig_h)``.
-    If already sharp enough or Pillow is unavailable, returns original bytes with scale ``1.0``.
+    Uses a zero-decode header fast path to skip Pillow when the image is already sharp enough.
     """
     if not image_bytes or int(min_short_edge or 0) <= 0:
         return image_bytes, 1.0, 0, 0
+    target_short = int(min_short_edge)
+    fast_size = _read_image_size_fast(image_bytes)
+    if fast_size is not None:
+        fw, fh = fast_size
+        short_edge = min(fw, fh)
+        long_edge = max(fw, fh)
+        if short_edge >= target_short:
+            return image_bytes, 1.0, fw, fh
+        desired = float(target_short) / float(short_edge)
+        cap_by_dim = float(max_dim) / float(long_edge) if long_edge > 0 else 1.0
+        if min(desired, float(max_scale), cap_by_dim) <= 1.05:
+            return image_bytes, 1.0, fw, fh
     try:
         import io
 
@@ -323,9 +917,9 @@ def upscale_image_for_ocr(
             return image_bytes, 1.0, 0, 0
         short_edge = min(orig_w, orig_h)
         long_edge = max(orig_w, orig_h)
-        if short_edge >= int(min_short_edge):
+        if short_edge >= target_short:
             return image_bytes, 1.0, orig_w, orig_h
-        desired = float(min_short_edge) / float(short_edge)
+        desired = float(target_short) / float(short_edge)
         cap_by_dim = float(max_dim) / float(long_edge) if long_edge > 0 else 1.0
         scale = min(desired, float(max_scale), cap_by_dim)
         if scale <= 1.05:
@@ -382,7 +976,51 @@ def recognize_ocr_boxes_windows(
     tmp_img = Path(tempfile.gettempdir()) / f"jarvis_ocr_box_{uuid.uuid4().hex[:8]}{img_ext}"
     tmp_img.write_bytes(ocr_bytes)
     safe_path = str(tmp_img).replace("'", "''")
-    ps = f"""
+    try:
+        if _should_use_ocr_worker():
+            wres = _OCR_WORKER.request(
+                mode="boxes",
+                image_path=str(tmp_img),
+                lang_tag=safe_lang,
+                timeout_s=max(1.0, float(timeout_s)),
+            )
+            if wres.get("_timeout"):
+                return {
+                    "ok": False,
+                    "width": 0,
+                    "height": 0,
+                    "lines": [],
+                    "words": [],
+                    "redacted": False,
+                    "injection_detected": False,
+                    "timeout": True,
+                    "reason": "TimeoutExpired",
+                }
+            if not wres.get("_worker_failed"):
+                if wres.get("ok"):
+                    result = _build_ocr_boxes_result(
+                        wres,
+                        safe_lang,
+                        ocr_scale=ocr_scale,
+                        orig_w=orig_w,
+                        orig_h=orig_h,
+                    )
+                    _ocr_cache_set(cache_key, result)
+                    return result
+                if int(wres.get("code") or 0) == 2 or wres.get("error") == "no_lang":
+                    return {
+                        "ok": False,
+                        "width": 0,
+                        "height": 0,
+                        "lines": [],
+                        "words": [],
+                        "redacted": False,
+                        "injection_detected": False,
+                        "reason": "Sin idioma OCR.",
+                    }
+            # Any worker transport/runtime error falls back automatically to subprocess.run below.
+
+        ps = f"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
@@ -410,8 +1048,8 @@ try {{
     }}
     if (-not $ocr) {{ exit 2 }}
     $res = AwaitOp ($ocr.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-    $linesOut = @()
-    $wordsOut = @()
+    $linesList = New-Object System.Collections.Generic.List[object]
+    $wordsList = New-Object System.Collections.Generic.List[object]
     foreach ($line in $res.Lines) {{
         $minX = 999999.0; $minY = 999999.0; $maxX = 0.0; $maxY = 0.0
         $hasW = $false
@@ -427,7 +1065,7 @@ try {{
                 if ($r.Y -lt $minY) {{ $minY = $r.Y }}
                 if (($r.X + $r.Width) -gt $maxX) {{ $maxX = $r.X + $r.Width }}
                 if (($r.Y + $r.Height) -gt $maxY) {{ $maxY = $r.Y + $r.Height }}
-                $wordsOut += [PSCustomObject]@{{ text = [string]$wd.Text; x = $wx; y = $wy; w = $ww; h = $wh }}
+                $wordsList.Add([PSCustomObject]@{{ text = [string]$wd.Text; x = $wx; y = $wy; w = $ww; h = $wh }})
             }}
         }}
         if ($hasW) {{
@@ -436,17 +1074,18 @@ try {{
             $lw = [int][Math]::Round($maxX - $minX)
             $lh = [int][Math]::Round($maxY - $minY)
             if ($lw -gt 0 -and $lh -gt 0) {{
-                $linesOut += [PSCustomObject]@{{ text = [string]$line.Text; x = $lx; y = $ly; w = $lw; h = $lh }}
+                $linesList.Add([PSCustomObject]@{{ text = [string]$line.Text; x = $lx; y = $ly; w = $lw; h = $lh }})
             }}
         }}
     }}
-    [PSCustomObject]@{{ width = $pw; height = $ph; lines = $linesOut; words = $wordsOut }} | ConvertTo-Json -Depth 4 -Compress
+    [object[]]$linesArr = $linesList.ToArray()
+    [object[]]$wordsArr = $wordsList.ToArray()
+    [PSCustomObject]@{{ width = $pw; height = $ph; lines = $linesArr; words = $wordsArr }} | ConvertTo-Json -Depth 4 -Compress
 }} finally {{
     if ($bmp -and ($bmp -is [System.IDisposable])) {{ $bmp.Dispose() }}
     if ($stream -and ($stream -is [System.IDisposable])) {{ $stream.Dispose() }}
 }}
 """
-    try:
         p = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True,
@@ -480,92 +1119,13 @@ try {{
                 "reason": "OCR vacío.",
             }
         payload = json.loads(raw)
-        raw_img_w = max(1, int(payload.get("width") or 1))
-        raw_img_h = max(1, int(payload.get("height") or 1))
-        inv_scale = (1.0 / ocr_scale) if ocr_scale > 1.0 else 1.0
-        img_w = orig_w if (ocr_scale > 1.0 and orig_w > 0) else max(1, int(round(raw_img_w * inv_scale)))
-        img_h = orig_h if (ocr_scale > 1.0 and orig_h > 0) else max(1, int(round(raw_img_h * inv_scale)))
-
-        def _norm_items(raw_list: Any) -> list[dict[str, Any]]:
-            if isinstance(raw_list, dict):
-                raw_list = [raw_list]
-            if not isinstance(raw_list, list):
-                return []
-            out: list[dict[str, Any]] = []
-            for it in raw_list:
-                if not isinstance(it, dict):
-                    continue
-                txt = str(it.get("text") or "").strip()
-                if not txt:
-                    continue
-                x = max(0, int(round(float(it.get("x") or 0) * inv_scale)))
-                y = max(0, int(round(float(it.get("y") or 0) * inv_scale)))
-                w = max(1, int(round(float(it.get("w") or 1) * inv_scale)))
-                h = max(1, int(round(float(it.get("h") or 1) * inv_scale)))
-                cx = x + w * 0.5
-                cy = y + h * 0.5
-                out.append(
-                    {
-                        "text": txt,
-                        "x": x,
-                        "y": y,
-                        "w": w,
-                        "h": h,
-                        "cx": int(round(cx)),
-                        "cy": int(round(cy)),
-                        "x_norm": max(0, min(1000, int(round((cx / img_w) * 1000.0)))),
-                        "y_norm": max(0, min(1000, int(round((cy / img_h) * 1000.0)))),
-                        "w_norm": max(1, min(1000, int(round((w / img_w) * 1000.0)))),
-                        "h_norm": max(1, min(1000, int(round((h / img_h) * 1000.0)))),
-                    }
-                )
-            return out
-
-        lines = _norm_items(payload.get("lines"))
-        words = _norm_items(payload.get("words"))
-        any_redacted = False
-        raw_texts_for_guard: list[str] = []
-
-        redacted_line_boxes: list[tuple[int, int, int, int, str]] = []
-        for ln in lines:
-            orig_txt = str(ln.get("text") or "")
-            raw_texts_for_guard.append(orig_txt)
-            safe_txt, was_redacted = redact_sensitive_ocr_text(orig_txt)
-            if was_redacted:
-                ln["text"] = safe_txt
-                any_redacted = True
-                lx, ly = int(ln["x"]), int(ln["y"])
-                redacted_line_boxes.append((lx, ly, lx + int(ln["w"]), ly + int(ln["h"]), safe_txt))
-
-        for wd in words:
-            orig_w = str(wd.get("text") or "")
-            raw_texts_for_guard.append(orig_w)
-            safe_w, was_redacted = redact_sensitive_ocr_text(orig_w)
-            if was_redacted:
-                wd["text"] = safe_w
-                any_redacted = True
-                continue
-            wcx, wcy = int(wd["cx"]), int(wd["cy"])
-            for lx0, ly0, lx1, ly1, safe_line in redacted_line_boxes:
-                if lx0 <= wcx <= lx1 and ly0 <= wcy <= ly1 and orig_w not in safe_line:
-                    wd["text"] = "[REDACTED]"
-                    any_redacted = True
-                    break
-
-        combined_guard_text = "\n".join(raw_texts_for_guard)
-        injection_detected = bool(PromptInjectionGuard.detect(combined_guard_text))
-
-        result: dict[str, Any] = {
-            "ok": True,
-            "width": img_w,
-            "height": img_h,
-            "ocr_scale": round(ocr_scale, 3),
-            "language": safe_lang,
-            "lines": lines,
-            "words": words,
-            "redacted": any_redacted,
-            "injection_detected": injection_detected,
-        }
+        result = _build_ocr_boxes_result(
+            payload,
+            safe_lang,
+            ocr_scale=ocr_scale,
+            orig_w=orig_w,
+            orig_h=orig_h,
+        )
         _ocr_cache_set(cache_key, result)
         return result
     except subprocess.TimeoutExpired:

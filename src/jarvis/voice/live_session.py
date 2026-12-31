@@ -12831,6 +12831,82 @@ class LiveVoiceBridge:
         reply_only = bool(cls._TYPE_INSTANT_REPLY_ONLY_RE.search(folded))
         return (explicit_screen or reply_only, explicit_screen)
 
+    _NO_AUTO_SEND_NEGATION_RE = re.compile(
+        r"(?:"
+        r"\bsin\s+(?:enviar(?:l[oa]s?)?|mandar(?:l[oa]s?)?|puls(?:a|ar)\s+(?:la\s+tecla\s+)?enter|presion(?:a|ar)\s+(?:la\s+tecla\s+)?enter|enter)\b|"
+        r"\bno\s+(?:(?:quiero(?:\s+que)?|vayas\s+a|me|te|se|le|les|lo|la|los|las)\s+){0,3}"
+        r"(?:envi(?:e|es|ar(?:l[oa]s?)?|en|a|alo|ala)|mand(?:e|es|ar(?:l[oa]s?)?|en|a|alo|ala)|puls(?:e|es|ar)\s+(?:la\s+tecla\s+)?enter|"
+        r"presion(?:e|es|ar)\s+(?:la\s+tecla\s+)?enter|(?:le\s+)?d(?:e|es|a|ale)\s+(?:a\s+)?(?:la\s+tecla\s+)?enter|"
+        r"apriet(?:e|es|ar)\s+(?:la\s+tecla\s+)?enter|to(?:ca|car|que|ques)\s+(?:la\s+tecla\s+)?enter|enter)\b|"
+        r"\b(?:do\s+not|don['’]?t|never|no)\s+(?:send(?:ing)?|(?:press|hit|push|tap)(?:\s+the)?\s+enter(?:\s+key)?)\b|"
+        r"\bwithout\s+(?:sending|(?:pressing|hitting)\s+(?:the\s+)?enter(?:\s+key)?|enter)\b"
+        r")"
+    )
+    _EXPLICIT_SEND_INTENT_RE = re.compile(
+        r"(?:"
+        r"\benvi(?:a|ar|alo|ala|alos|alas|aselo|asela|en)\b|"
+        r"\bmand(?:a|ar|alo|ala|alos|alas|aselo|asela|en)\b|"
+        r"\b(?:pulsa|presiona|aprieta|toca|oprime|dale)\s+(?:a\s+|la\s+tecla\s+|el\s+boton\s+)?enter\b|"
+        r"\bsend\b|"
+        r"\b(?:press|hit|push|tap)\s+(?:the\s+)?enter(?:\s+key)?\b"
+        r")"
+    )
+
+    @classmethod
+    def _user_explicitly_requested_send(cls, user_utterance: str) -> bool:
+        """Returns True only when the user explicitly asked to send/submit or press Enter without negating it."""
+        folded = fold_accents(str(user_utterance or "").lower()).strip()
+        if not folded:
+            return False
+        if cls._NO_AUTO_SEND_NEGATION_RE.search(folded):
+            return False
+        return bool(cls._EXPLICIT_SEND_INTENT_RE.search(folded))
+
+    @staticmethod
+    def _parse_optional_bool_flag(value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "si", "sí"):
+                return True
+            if low in ("false", "0", "no", ""):
+                return False
+        return bool(value)
+
+    @classmethod
+    def _enforce_no_auto_send_args(
+        cls,
+        args: dict[str, Any],
+        user_utterance: str,
+        *,
+        flag_key: str = "press_enter",
+    ) -> tuple[dict[str, Any], bool]:
+        """v144 deterministic guard: defaults press_enter/send to False and overrides model True unless user asked to send."""
+        requested = cls._parse_optional_bool_flag(args.get(flag_key))
+        user_wants_send = cls._user_explicitly_requested_send(user_utterance)
+        suppressed = False
+        if requested is None:
+            effective = user_wants_send
+        elif requested and not user_wants_send:
+            effective = False
+            suppressed = True
+        else:
+            effective = requested
+        return ({**args, flag_key: effective}, suppressed)
+
+    @staticmethod
+    def _annotate_auto_send_suppressed(result: Any, *, suppressed: bool, flag_key: str | None) -> Any:
+        if suppressed and isinstance(result, dict):
+            out = dict(result)
+            out["auto_send_suppressed"] = True
+            if flag_key:
+                out[flag_key] = False
+            return out
+        return result
+
     @classmethod
     def _should_reroute_type_instant_to_screen_overlay(
         cls,
@@ -13033,6 +13109,8 @@ class LiveVoiceBridge:
             return await self._dispatch_run_jarvis_tool(args)
         if name == "manage_screen_widget":
             return self.handle_screen_widget_command(args, source="tool")
+        auto_send_suppressed = False
+        auto_send_flag_key: str | None = None
         if name == "type_instant_message":
             should_reroute, explicit_note = self._classify_type_instant_screen_reroute(
                 args,
@@ -13043,6 +13121,40 @@ class LiveVoiceBridge:
                     args,
                     user_utterance=self._last_user_utterance,
                     explicit_screen_note=explicit_note,
+                )
+            args, auto_send_suppressed = self._enforce_no_auto_send_args(
+                args,
+                self._last_user_utterance,
+                flag_key="press_enter",
+            )
+            if auto_send_suppressed:
+                auto_send_flag_key = "press_enter"
+        elif name == "send_social_message":
+            args, auto_send_suppressed = self._enforce_no_auto_send_args(
+                args,
+                self._last_user_utterance,
+                flag_key="send",
+            )
+            if auto_send_suppressed:
+                auto_send_flag_key = "send"
+        elif name == "keyboard_mouse_action" and (
+            "press_enter" in args or str(args.get("action") or "").strip().lower() == "select_dropdown"
+        ):
+            args, auto_send_suppressed = self._enforce_no_auto_send_args(
+                args,
+                self._last_user_utterance,
+                flag_key="press_enter",
+            )
+            if auto_send_suppressed:
+                auto_send_flag_key = "press_enter"
+        if auto_send_suppressed:
+            rt_logger = getattr(self.runtime, "logger", None)
+            if rt_logger is not None and hasattr(rt_logger, "info"):
+                rt_logger.info(
+                    "v144 auto_send_suppressed: tool=%s %s=True overridden to False (utterance=%r)",
+                    name,
+                    auto_send_flag_key,
+                    str(self._last_user_utterance or "")[:120],
                 )
         if name == "change_jarvis_voice":
             return self._dispatch_change_voice(args)
@@ -13140,7 +13252,11 @@ class LiveVoiceBridge:
                             goal=str(args.get("query") or args.get("goal") or ""),
                             task_id=op_id,
                         )
-                    return gated_del
+                    return self._annotate_auto_send_suppressed(
+                        gated_del,
+                        suppressed=auto_send_suppressed,
+                        flag_key=auto_send_flag_key,
+                    )
                 finally:
                     self._unregister_orchestrator_active_op(reg_id)
                     p_st, p_ver, p_ok, p_lbl = self._classify_tool_result_for_pill(name, gated_del)
@@ -13153,7 +13269,12 @@ class LiveVoiceBridge:
                         verified=p_ver,
                         ok=p_ok,
                     )
-            return await self._dispatch_delegated_tool(name, args)
+            delegated_res = await self._dispatch_delegated_tool(name, args)
+            return self._annotate_auto_send_suppressed(
+                delegated_res,
+                suppressed=auto_send_suppressed,
+                flag_key=auto_send_flag_key,
+            )
         return {"error": f"Herramienta no reconocida: {name}"}
 
     async def _execute_single_voice_call(self, call: Any) -> types.FunctionResponse:

@@ -913,12 +913,13 @@ def send_clear_and_type(text: str, *, clear_first: bool = True) -> dict[str, Any
 def select_dropdown_option(
     option_text: str,
     *,
-    press_enter: bool = True,
+    press_enter: bool = False,
     step_delay_s: float = 0.08,
 ) -> dict[str, Any]:
     """
     Selects an option from an open native or web dropdown either by arrow-key steps (e.g. `down:3`,
-    `up:2`, `abajo:2`) or by typing Unicode option text, then optionally confirming with `Enter`.
+    `up:2`, `abajo:2`) or by typing Unicode option text, then optionally confirming with `Enter`
+    (disabled by default to prevent accidental auto-send/submit).
     """
     raw = str(option_text or "").strip()
     if os.name != "nt":
@@ -5263,7 +5264,7 @@ def register_advanced_windows_tools(
                 if x is not None and y is not None:
                     perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
                     time.sleep(0.06)
-                press_enter = True if args.get("press_enter") is None else bool(args.get("press_enter"))
+                press_enter = False if args.get("press_enter") is None else bool(args.get("press_enter"))
                 extra_result = select_dropdown_option(text, press_enter=press_enter)
             elif action == "hotkey":
                 if text and not send_vk_combo(text):

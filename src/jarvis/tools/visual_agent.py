@@ -3872,24 +3872,49 @@ _KEYBOARD_TAKEOVER_VKS: tuple[int, ...] = (
 )
 
 
-def _detect_physical_keyboard_takeover(*, skip: bool = False, key_state_fn: Any = None) -> bool:
+def _resolve_key_state_fn(key_state_fn: Any = None) -> Any:
+    if key_state_fn is not None:
+        return key_state_fn
+    if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return None
+    try:
+        return ctypes.windll.user32.GetAsyncKeyState
+    except Exception:
+        return None
+
+
+def _get_pressed_takeover_vks(
+    *,
+    key_state_fn: Any = None,
+    ignore_vks: frozenset[int] | set[int] | tuple[int, ...] = (),
+) -> set[int]:
+    """Returns currently pressed VKs from _KEYBOARD_TAKEOVER_VKS excluding ignore_vks."""
+    fn = _resolve_key_state_fn(key_state_fn)
+    if fn is None:
+        return set()
+    ignored = ignore_vks if isinstance(ignore_vks, (set, frozenset)) else set(ignore_vks)
+    pressed: set[int] = set()
+    try:
+        for vk in _KEYBOARD_TAKEOVER_VKS:
+            if vk in ignored:
+                continue
+            if int(fn(vk)) & 0x8000:
+                pressed.add(vk)
+    except Exception:
+        return set()
+    return pressed
+
+
+def _detect_physical_keyboard_takeover(
+    *,
+    skip: bool = False,
+    key_state_fn: Any = None,
+    ignore_vks: frozenset[int] | set[int] | tuple[int, ...] = (),
+) -> bool:
     """Returns True if the user is physically pressing typing/Enter/Backspace/Space keys."""
     if skip:
         return False
-    if key_state_fn is None:
-        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
-            return False
-        try:
-            key_state_fn = ctypes.windll.user32.GetAsyncKeyState
-        except Exception:
-            return False
-    try:
-        for vk in _KEYBOARD_TAKEOVER_VKS:
-            if int(key_state_fn(vk)) & 0x8000:
-                return True
-    except Exception:
-        return False
-    return False
+    return bool(_get_pressed_takeover_vks(key_state_fn=key_state_fn, ignore_vks=ignore_vks))
 
 
 _DEFAULT_DETECT_PHYSICAL_MOUSE_TAKEOVER = _detect_physical_mouse_takeover
@@ -12715,12 +12740,8 @@ def register_visual_agent_tools(
             return out
 
         # (a) Full pre-action safety, stop/pause, permission, and privacy guards
-        if not _is_cancel_tok() and is_visual_safety_stop_set():
-            stop_age = (time.perf_counter() - _VISUAL_SAFETY_STOP_TS) if _VISUAL_SAFETY_STOP_TS > 0.0 else 0.0
-            if bool(args.get("clear_stale_stop")) or (
-                _VISUAL_SAFETY_STOP_TS > 0.0 and stop_age >= _VISUAL_STALE_STOP_AGE_S
-            ):
-                clear_visual_safety_stop()
+        if not _is_cancel_tok():
+            _maybe_clear_stale_visual_stop(args, cancel_token=cancel_token)
         if is_visual_safety_stop_set() or _is_cancel_tok():
             release_all_held_inputs()
             return _canvas_fail(
@@ -12998,12 +13019,36 @@ def register_visual_agent_tools(
         abort_reason = ""
         abort_error = ""
 
+        # Exclude VK_LBUTTON (0x01) because perform_canvas_stroke itself holds left mouse down.
+        _draw_ignore_vks: frozenset[int] = frozenset({0x01})
+        _draw_kb_baseline_held: set[int] = set()
+        _draw_kb_takeover_tripped = False
+        if not dry_run and _detect_physical_keyboard_takeover is _DEFAULT_DETECT_PHYSICAL_KEYBOARD_TAKEOVER:
+            # Ignore residual keys already held before drawing began (never mask VK_ESCAPE=0x1B).
+            # Once a baseline key is released, pressing it again is treated as a new physical press.
+            _draw_kb_baseline_held = _get_pressed_takeover_vks(ignore_vks=_draw_ignore_vks | {0x1B})
+
+        def _draw_keyboard_takeover() -> bool:
+            nonlocal _draw_kb_takeover_tripped
+            if dry_run:
+                return False
+            if _detect_physical_keyboard_takeover is not _DEFAULT_DETECT_PHYSICAL_KEYBOARD_TAKEOVER:
+                hit = bool(_detect_physical_keyboard_takeover(skip=False))
+            else:
+                currently_pressed = _get_pressed_takeover_vks(ignore_vks=_draw_ignore_vks)
+                if _draw_kb_baseline_held:
+                    _draw_kb_baseline_held.intersection_update(currently_pressed)
+                hit = bool(currently_pressed - _draw_kb_baseline_held)
+            if hit:
+                _draw_kb_takeover_tripped = True
+            return hit
+
         def _draw_cancel_check() -> bool:
             return bool(
                 is_visual_safety_stop_set()
                 or is_visual_pause_set()
                 or _is_cancel_tok()
-                or (not dry_run and _detect_physical_keyboard_takeover(skip=False))
+                or _draw_keyboard_takeover()
             )
 
         def _draw_point_guard(x_val: int, y_val: int) -> bool:
@@ -13048,7 +13093,7 @@ def register_visual_agent_tools(
                             )
                             release_all_held_inputs()
                             break
-                        if _detect_physical_keyboard_takeover(skip=False):
+                        if _draw_keyboard_takeover():
                             abort_status, abort_reason, abort_error = (
                                 "yielded_to_user",
                                 "human_keyboard",
@@ -13091,6 +13136,12 @@ def register_visual_agent_tools(
                                 "focus_lost",
                                 "Se perdió el foco de la ventana de dibujo durante el trazo.",
                             )
+                        elif _draw_kb_takeover_tripped:
+                            abort_status, abort_reason, abort_error = (
+                                "yielded_to_user",
+                                "human_keyboard",
+                                "Detecté que usaste el teclado; detuve el dibujo y te cedí el control.",
+                            )
                         else:
                             abort_status, abort_reason, abort_error = (
                                 "cancelled" if isinstance(st_res, dict) and st_res.get("cancelled") else "stroke_failed",
@@ -13105,9 +13156,16 @@ def register_visual_agent_tools(
                         last_end_xy = (int(exy[0]), int(exy[1]))
                     if not dry_run and s_idx < strokes_total:
                         if not _visual_interruptible_wait(0.015):
-                            abort_status = "paused_by_user" if is_visual_pause_set() else "stopped_by_user"
-                            abort_reason = "pause" if is_visual_pause_set() else "stop"
-                            abort_error = "Dibujo interrumpido por el usuario."
+                            if _draw_kb_takeover_tripped and not (
+                                is_visual_safety_stop_set() or is_visual_pause_set() or _is_cancel_tok()
+                            ):
+                                abort_status = "yielded_to_user"
+                                abort_reason = "human_keyboard"
+                                abort_error = "Detecté que usaste el teclado; detuve el dibujo y te cedí el control."
+                            else:
+                                abort_status = "paused_by_user" if is_visual_pause_set() else "stopped_by_user"
+                                abort_reason = "pause" if is_visual_pause_set() else "stop"
+                                abort_error = "Dibujo interrumpido por el usuario."
                             release_all_held_inputs()
                             break
         finally:
