@@ -2413,6 +2413,11 @@ class JarvisMainWindow(QMainWindow):
                 had_tool_call=True,
                 all_tools_ok=(status_val == "succeeded"),
                 needs_user_notice=(status_val != "succeeded"),
+                voice_mode_active=bool(
+                    self.runtime.live_voice is not None
+                    and not bool(getattr(self.runtime.voice, "skydive_silent_mode", False))
+                    and not bool(getattr(self.runtime.voice.gate, "muted", False))
+                ),
             )
             if elig["show"]:
                 ttl_s = max(5.5, min(12.0, 4.5 + 0.04 * len(clean)))

@@ -1857,6 +1857,14 @@ _EXPLICIT_SCREEN_TEXT_OR_INFO_RE = re.compile(
     r")",
     flags=re.IGNORECASE,
 )
+_STRICT_EXPLICIT_SCREEN_WRITE_RE = re.compile(
+    r"(?:"
+    r"\b(?:anota|escribe|escribeme|pon|muestra|muestrame|deja)\s+"
+    r"(?:eso\s+|esto\s+|aqui\s+|un\s+texto\s+|una\s+nota\s+)?en\s+(?:la\s+)?pantalla\b|"
+    r"\b(?:write|show|put|display)\s+(?:that\s+|this\s+|it\s+|a\s+note\s+)?on\s+(?:the\s+)?screen\b"
+    r")",
+    flags=re.IGNORECASE,
+)
 
 
 def is_necessary_screen_notice(reply_text: str) -> bool:
@@ -1891,10 +1899,16 @@ def classify_screen_note_eligibility(
     all_tools_ok: bool = True,
     needs_user_notice: bool = False,
     explicit_screen_note: bool = False,
+    voice_mode_active: bool = False,
 ) -> dict[str, Any]:
     """Decides whether NOVA should show a floating screen text note for this turn."""
     if explicit_screen_note:
         return {"show": True, "reason": "explicit_screen_note"}
+    if voice_mode_active:
+        folded_u = fold_accents(str(user_text or "").strip()).lower()
+        if folded_u and _STRICT_EXPLICIT_SCREEN_WRITE_RE.search(folded_u):
+            return {"show": True, "reason": "explicit_screen_note"}
+        return {"show": False, "reason": "voice_mode_no_overlay"}
     if needs_user_notice or (had_tool_call and not all_tools_ok):
         return {"show": True, "reason": "tool_notice_or_failure"}
     if is_necessary_screen_notice(reply_text):
@@ -4710,6 +4724,7 @@ class LiveVoiceBridge:
             summary = "Modo Skydive silencioso activo: solo escucho y respondo por escrito arriba."
         else:
             self._suppress_playback_until = 0.0
+            self._publish_free_zone_screen_reply(clear=True)
             summary = "Modo Skydive silencioso desactivado: vuelvo a responderte con voz normal."
         return {"ok": True, "skydive_silent_mode": target, "summary_es": summary}
 
@@ -8160,9 +8175,19 @@ class LiveVoiceBridge:
                             self._publish_skydive_bar({"action": "text", "text": resp, "show_card": True})
                         elif already_streamed:
                             if not stream_state["final_sent"]:
-                                self._publish_skydive_bar_text(resp, streaming=False, live_stream=True)
+                                self._publish_skydive_bar_text(
+                                    resp,
+                                    streaming=False,
+                                    live_stream=True,
+                                    mirror_screen_note=self._is_skydive_silent(),
+                                )
                         elif is_conversational_reply and (is_voice_fallback_src or self._is_skydive_silent()):
-                            self._publish_skydive_bar_text(resp, streaming=False, live_stream=True)
+                            self._publish_skydive_bar_text(
+                                resp,
+                                streaming=False,
+                                live_stream=True,
+                                mirror_screen_note=self._is_skydive_silent(),
+                            )
                         else:
                             self._publish_skydive_bar_text(resp, streaming=False)
                         if bus is not None and hasattr(bus, "publish"):
@@ -13354,6 +13379,7 @@ class LiveVoiceBridge:
                 and delegated_res.get("skydive_silent_mode") is False
             ):
                 self._suppress_playback_until = 0.0
+                self._publish_free_zone_screen_reply(clear=True)
             return self._annotate_auto_send_suppressed(
                 delegated_res,
                 suppressed=auto_send_suppressed,
@@ -14256,6 +14282,7 @@ class LiveVoiceBridge:
                                                 utterance_kind=turn_utterance_kind or last_tool_turn_kind,
                                                 had_tool_call=turn_had_tool_call,
                                                 all_tools_ok=self._turn_all_tools_ok(),
+                                                voice_mode_active=not self._is_skydive_silent(),
                                             )
                                             show_m_note = bool(elig_m["show"])
                                             if self._publish_skydive_bar_text(
@@ -14297,6 +14324,7 @@ class LiveVoiceBridge:
                                             utterance_kind=turn_utterance_kind or last_tool_turn_kind,
                                             had_tool_call=turn_had_tool_call,
                                             all_tools_ok=self._turn_all_tools_ok(),
+                                            voice_mode_active=not self._is_skydive_silent(),
                                         )
                                         show_m2_note = bool(elig_m2["show"])
                                         if self._publish_skydive_bar_text(
@@ -14738,6 +14766,7 @@ class LiveVoiceBridge:
                                         utterance_kind=turn_utterance_kind or last_tool_turn_kind,
                                         had_tool_call=turn_had_tool_call,
                                         all_tools_ok=self._turn_all_tools_ok(),
+                                        voice_mode_active=not self._is_skydive_silent(),
                                     )
                                     show_o_note = bool(elig_o["show"])
                                     if self._publish_skydive_bar_text(
@@ -14933,6 +14962,7 @@ class LiveVoiceBridge:
                                     utterance_kind=was_turn_utterance_kind,
                                     had_tool_call=was_had_tool_call,
                                     all_tools_ok=self._turn_all_tools_ok(),
+                                    voice_mode_active=not self._is_skydive_silent(),
                                 )
                                 show_final_note = bool(elig_final["show"])
                                 self._publish_live_bar_final_text(

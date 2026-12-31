@@ -99,7 +99,7 @@ def _build_e2e_env(
     rt = build_runtime(_isolated_repo(tmp_path, name), offline=True)
     rt.capture.screen_enabled = True
     rt.persistent_permissions.set_resource_permission("screen", True)
-    rt.voice.set_skydive_silent_mode(False, event_bus=None, source="test")
+    rt.voice.set_skydive_silent_mode(True, event_bus=None, source="test")
     rt.voice.set_passive_listening(True, event_bus=None, source="test")
     _attach_capture_tripwire(rt, monkeypatch)
     monkeypatch.setattr(visual_agent, "cached_control_bounds", lambda _hwnd: [])
