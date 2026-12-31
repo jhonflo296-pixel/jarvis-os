@@ -11451,6 +11451,33 @@ def register_visual_agent_tools(
                 anchor_rect=anchor_rect,
                 target_hint=raw_query_arg,
             )
+            # v137 real-time visual recovery: if a warm UIA cache hit misses the target,
+            # clear the stale snapshot and re-query fresh once (e.g., modal/tab/SPA update).
+            if (
+                uia_meta.get("cache_hit")
+                and not uia_match.get("matched")
+                and not uia_match.get("visual_cue_requires_vlm")
+                and not uia_match.get("ambiguous")
+            ):
+                clear_guidance_uia_cache()
+                uia_controls, uia_meta = _query_guidance_uia_controls(
+                    win_ctx,
+                    window_hint=window_hint or target_app,
+                    timeout_s=0.32,
+                )
+                if uia_meta.get("window_title") and not anchor_title:
+                    anchor_title = str(uia_meta["window_title"])
+                uia_match = _match_guidance_target_in_uia(
+                    goal,
+                    uia_controls,
+                    mon_bounds,
+                    preferred_shape=preferred_shape,
+                    color=raw_req_color,
+                    dpi_scale=dpi_scale,
+                    anchor_rect=anchor_rect,
+                    target_hint=raw_query_arg,
+                )
+                timing_ms["uia_cache_recovered"] = 1.0
             timing_ms["uia_ms"] = round((time.perf_counter() - t_uia) * 1000.0, 2)
             best_confidence = max(best_confidence, float(uia_match.get("confidence") or 0.0))
             visual_cue_requires_vlm = bool(uia_match.get("visual_cue_requires_vlm", False))
