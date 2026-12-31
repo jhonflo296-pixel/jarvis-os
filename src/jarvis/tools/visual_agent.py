@@ -3557,6 +3557,80 @@ def _refine_coords_with_uia(
             else (best_direct_match[2] if best_direct_match is not None else None)
         )
     )
+    resilience_strategy = ""
+    drift_recovered = False
+    if chosen is None and str(label or "").strip():
+        try:
+            from jarvis.core.visual_resilience import (
+                SemanticTargetIntent,
+                VisualCandidate,
+                VisualResilienceResolver,
+            )
+
+            def _map_res_role(raw_role: str) -> str:
+                low = str(raw_role or "").strip().lower()
+                if low in ("button", "btn", "splitbutton", "boton"):
+                    return "button"
+                if low in ("edit", "textbox", "input", "document", "textarea", "searchbox"):
+                    return "textbox"
+                if low in ("hyperlink", "link", "enlace"):
+                    return "link"
+                if low in ("checkbox", "check", "toggle", "switch"):
+                    return "checkbox"
+                if low in ("menuitem", "menu", "tabitem", "tab"):
+                    return "menuitem"
+                return low
+
+            ctrl_by_id: dict[str, dict[str, Any]] = {}
+            candidates: list[VisualCandidate] = []
+            for idx_c, ctrl in enumerate(uia_controls):
+                if not isinstance(ctrl, dict):
+                    continue
+                try:
+                    cx = max(0, min(1000, int(round(float(ctrl.get("x_norm"))))))
+                    cy = max(0, min(1000, int(round(float(ctrl.get("y_norm"))))))
+                except (TypeError, ValueError):
+                    continue
+                nm = str(ctrl.get("name") or "").strip()
+                if not nm:
+                    continue
+                role_raw = str(ctrl.get("role") or ctrl.get("type") or "Control").strip()
+                cid = f"uia_{idx_c}"
+                dist = math.hypot(cx - base_x, cy - base_y)
+                norm_ctrl = {**ctrl, "role": role_raw, "x_norm": cx, "y_norm": cy, "_dist": dist}
+                ctrl_by_id[cid] = norm_ctrl
+                is_enabled = bool(ctrl.get("enabled", True))
+                is_visible = bool(ctrl.get("visible", True)) and not bool(ctrl.get("offscreen", False))
+                candidates.append(
+                    VisualCandidate(
+                        candidate_id=cid,
+                        label=nm,
+                        role=_map_res_role(role_raw),
+                        test_id=str(ctrl.get("automation_id") or "").strip(),
+                        enabled=is_enabled,
+                        visible=is_visible,
+                        context_text=str(ctrl.get("help_text") or ctrl.get("placeholder") or "").strip(),
+                    )
+                )
+            if candidates:
+                pref_low = {str(r).strip().lower() for r in (preferred_roles or ())}
+                inferred_role = (
+                    "button"
+                    if pref_low and pref_low.issubset({"button", "btn", "splitbutton", "boton"})
+                    else ""
+                )
+                res_match = VisualResilienceResolver().resolve(
+                    SemanticTargetIntent(label=str(label).strip(), role=inferred_role),
+                    candidates,
+                )
+                if res_match.matched and res_match.candidate is not None:
+                    picked_ctrl = ctrl_by_id.get(res_match.candidate.candidate_id)
+                    if picked_ctrl is not None:
+                        chosen = picked_ctrl
+                        resilience_strategy = res_match.resolution_strategy
+                        drift_recovered = bool(res_match.drift_recovered)
+        except Exception:
+            pass
     if chosen is None:
         return no_snap
 
@@ -3574,8 +3648,8 @@ def _refine_coords_with_uia(
         except (TypeError, ValueError, OverflowError):
             pass
 
-    text_matched = best_text_match is not None or best_global_text_match is not None
-    return {
+    text_matched = best_text_match is not None or best_global_text_match is not None or bool(resilience_strategy)
+    result_snap: dict[str, Any] = {
         "x_norm": int(chosen["x_norm"]),
         "y_norm": int(chosen["y_norm"]),
         "w_norm": out_w,
@@ -3586,6 +3660,10 @@ def _refine_coords_with_uia(
         "matched_role": str(chosen.get("role") or chosen.get("type") or "Control").strip(),
         "distance": round(float(chosen["_dist"]), 2),
     }
+    if resilience_strategy:
+        result_snap["resilience_strategy"] = resilience_strategy
+        result_snap["drift_recovered"] = drift_recovered
+    return result_snap
 
 
 _OCR_GUIDANCE_NOISE_WORDS = frozenset(
@@ -10519,6 +10597,130 @@ def _run_guide_tier1_tier2_parallel(
         pool.shutdown(wait=False)
 
 
+_BROWSER_TITLE_MARKERS = ("chrome", "edge", "firefox", "brave", "opera")
+_NATIVE_ALERT_TITLE_CUES = (
+    "error",
+    "advertencia",
+    "warning",
+    "alerta",
+    "alert",
+    "confirmar",
+    "confirm",
+    "atencion",
+    "caution",
+)
+
+
+def assess_active_system_dialog(
+    window_title: str,
+    *,
+    process_name: str = "",
+    uia_controls: list[dict[str, Any]] | None = None,
+    screen_text: str = "",
+) -> dict[str, Any]:
+    """Classifies the active native OS dialog using SystemDialogHandler (v149) for the live visual loop."""
+    empty: dict[str, Any] = {
+        "detected": False,
+        "dialog_kind": "generic",
+        "requires_elevation": False,
+        "must_pause": False,
+        "destructive_pause": False,
+        "hint_es": "",
+        "plan": None,
+    }
+    try:
+        from jarvis.core.system_dialogs import (
+            SystemDialogHandler,
+            SystemDialogInfo,
+            classify_system_dialog,
+        )
+
+        buttons: list[str] = []
+        for ctrl in uia_controls or []:
+            if not isinstance(ctrl, dict):
+                continue
+            role = str(ctrl.get("role") or ctrl.get("type") or "").strip().lower()
+            if role not in ("button", "splitbutton", "btn"):
+                continue
+            if ctrl.get("offscreen") is True or ctrl.get("visible") is False:
+                continue
+            nm = str(ctrl.get("name") or "").strip()
+            if nm and nm not in buttons:
+                buttons.append(nm)
+
+        body = str(screen_text or "")[:400]
+        kind, requires_elevation = classify_system_dialog(
+            title=str(window_title or ""),
+            text_body=body,
+            buttons=buttons,
+            process_name=str(process_name or ""),
+        )
+        if kind == "generic" and not requires_elevation:
+            return empty
+
+        info = SystemDialogInfo(
+            dialog_id=f"live_{kind}",
+            title=str(window_title or ""),
+            process_name=str(process_name or ""),
+            dialog_kind=kind,
+            text_body=body,
+            buttons=tuple(buttons[:12]),
+            requires_elevation=requires_elevation,
+        )
+        plan = SystemDialogHandler().plan_action(info, intent="confirm", allow_destructive=False)
+
+        # Avoid misclassifying normal web browser pages as native alerts solely from page buttons.
+        if kind == "system_alert" and not requires_elevation:
+            title_low = unicodedata.normalize("NFKD", str(window_title or "")).encode("ascii", "ignore").decode("ascii").lower()
+            is_browser = any(mk in title_low for mk in _BROWSER_TITLE_MARKERS)
+            has_alert_title = any(cue in title_low for cue in _NATIVE_ALERT_TITLE_CUES)
+            if is_browser and not has_alert_title and not plan.requires_user_confirmation:
+                return empty
+
+        must_pause = bool(kind == "uac_elevation" or requires_elevation)
+        destructive_pause = bool(plan.requires_user_confirmation and kind == "system_alert")
+        if must_pause:
+            hint_es = (
+                "Apareció un aviso UAC o de credenciales del sistema; "
+                "resuelve la elevación manualmente en pantalla y dime 'listo' para continuar."
+            )
+        elif kind == "file_picker":
+            hint_es = (
+                "Diálogo nativo detectado (file_picker): escribe la ruta en el campo de archivo "
+                "y pulsa Abrir/Guardar (o Enter); evita clics repetidos en la web subyacente."
+            )
+        elif kind == "permission_prompt":
+            hint_es = (
+                "Diálogo nativo detectado (permission_prompt): revisa la solicitud de permisos "
+                "del sistema (Permitir/Denegar) acorde al objetivo del usuario."
+            )
+        elif kind == "system_alert":
+            if destructive_pause:
+                hint_es = (
+                    "ALERTA DESTRUCTIVA nativa detectada: NO confirmes ni pulses Eliminar/Formatear; "
+                    "pausa con status='awaiting_user_input' y blocker_type='confirmation_required'."
+                )
+            else:
+                btn_note = f" (botón sugerido: '{plan.target_button}')" if plan.target_button else ""
+                hint_es = f"Alerta nativa del sistema detectada (system_alert){btn_note}: resuélvela antes de continuar."
+        elif kind == "system_settings":
+            hint_es = "Ventana nativa de Configuración de Windows detectada (system_settings): enfoca y aplica solo lo pedido."
+        else:
+            hint_es = f"Diálogo nativo detectado ({kind}): {plan.reason_es}"
+
+        return {
+            "detected": True,
+            "dialog_kind": kind,
+            "requires_elevation": bool(requires_elevation),
+            "must_pause": must_pause,
+            "destructive_pause": destructive_pause,
+            "hint_es": hint_es,
+            "plan": plan,
+        }
+    except Exception:
+        return empty
+
+
 def register_visual_agent_tools(
     registry: InMemoryToolRegistry,
     *,
@@ -15044,6 +15246,30 @@ def register_visual_agent_tools(
                         if effective_resume_note
                         else stall_hint
                     )
+                if step_ov is None:
+                    dlg_eval = assess_active_system_dialog(
+                        win_title,
+                        process_name=cur_proc_name,
+                        uia_controls=uia_controls,
+                        screen_text=cur_screen_text,
+                    )
+                    if dlg_eval.get("must_pause"):
+                        return _make_paused_state(
+                            {
+                                "blocker_type": "confirmation_required",
+                                "user_action_prompt": str(dlg_eval.get("hint_es") or ""),
+                                "thought": str(dlg_eval.get("hint_es") or ""),
+                            },
+                            win_title,
+                            cur_uia_controls=uia_controls,
+                        )
+                    if dlg_eval.get("detected") and dlg_eval.get("hint_es"):
+                        dlg_hint = str(dlg_eval["hint_es"])
+                        effective_resume_note = (
+                            f"{effective_resume_note} | {dlg_hint}".strip(" |")
+                            if effective_resume_note
+                            else dlg_hint
+                        )
                 live_audio_state: dict[str, Any] | None = None
                 if _is_media_play_goal(goal) and not dry_run and step_ov is None:
                     try:
