@@ -324,15 +324,94 @@ def get_foreground_hwnd() -> int:
         return 0
 
 
+def _get_hwnd_pid(hwnd: int) -> int:
+    if os.name != "nt" or hwnd <= 0:
+        return 0
+    try:
+        user32 = getattr(ctypes, "windll", None)
+        user32 = getattr(user32, "user32", None) if user32 is not None else None
+        if user32 is None:
+            return 0
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:
+        return 0
+
+
+def _get_hwnd_root(hwnd: int, flags: int) -> int:
+    if os.name != "nt" or hwnd <= 0:
+        return 0
+    try:
+        user32 = getattr(ctypes, "windll", None)
+        user32 = getattr(user32, "user32", None) if user32 is not None else None
+        get_anc = getattr(user32, "GetAncestor", None) if user32 is not None else None
+        if not callable(get_anc):
+            return 0
+        return int(get_anc(int(hwnd), int(flags)) or 0)
+    except Exception:
+        return 0
+
+
+def _hwnd_is_alive(hwnd: int) -> bool:
+    if os.name != "nt" or hwnd <= 0:
+        return False
+    try:
+        user32 = getattr(ctypes, "windll", None)
+        user32 = getattr(user32, "user32", None) if user32 is not None else None
+        is_win = getattr(user32, "IsWindow", None) if user32 is not None else None
+        if not callable(is_win):
+            return False
+        return bool(is_win(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _hwnd_belongs_to_same_window_or_app(current_hwnd: int, expected_hwnd: int) -> bool:
+    """Returns True when `current_hwnd` is the target window, an owned child/popup, or same-PID window."""
+    if current_hwnd <= 0 or expected_hwnd <= 0:
+        return False
+    if current_hwnd == expected_hwnd:
+        return True
+    # Owned popup/toolbar/dialog/WinUI3 child window whose root owner is expected_hwnd
+    for flag in (2, 3):  # GA_ROOT = 2, GA_ROOTOWNER = 3
+        root = _get_hwnd_root(current_hwnd, flag)
+        if root > 0 and root == expected_hwnd:
+            return True
+    # Same OS process (e.g., Win11 Paint brush flyout, Chrome tab/menu popup, Office floating bar)
+    exp_pid = _get_hwnd_pid(expected_hwnd)
+    if exp_pid > 0:
+        cur_pid = _get_hwnd_pid(current_hwnd)
+        if cur_pid > 0 and cur_pid == exp_pid:
+            return True
+    return False
+
+
 def verify_foreground_hwnd(expected_hwnd: int) -> bool:
-    """Returns True iff the active foreground window HWND matches `expected_hwnd` (> 0)."""
+    """Universal Win32 foreground verifier across all apps.
+
+    Accepts exact HWND match, owned child/popup windows (`GA_ROOT`/`GA_ROOTOWNER`),
+    same-process auxiliary windows (WinUI3/Paint/Chrome/Office/Electron), and recovers
+    from a single transient `GetForegroundWindow() == 0` redraw blip when the target
+    window is still alive. Strictly rejects switches to any different-PID application.
+    """
     try:
         target = int(expected_hwnd)
     except (TypeError, ValueError):
         return False
     if target <= 0:
         return False
-    return get_foreground_hwnd() == target
+    cur = get_foreground_hwnd()
+    if cur == target:
+        return True
+    if cur == 0:
+        if _hwnd_is_alive(target):
+            retry_cur = get_foreground_hwnd()
+            if retry_cur == 0:
+                return True
+            return _hwnd_belongs_to_same_window_or_app(retry_cur, target)
+        return False
+    return _hwnd_belongs_to_same_window_or_app(cur, target)
 
 
 def get_monitor_rect_for_hwnd(hwnd: int) -> dict[str, int] | None:
@@ -1351,7 +1430,7 @@ def _canvas_stroke_cancelled(cancel_check: Callable[[], bool] | None) -> bool:
 def _canvas_focus_ok(expected_hwnd: int) -> bool:
     if expected_hwnd <= 0:
         return True
-    return get_foreground_hwnd() == expected_hwnd
+    return verify_foreground_hwnd(expected_hwnd)
 
 
 def _canvas_point_guard_ok(

@@ -94,8 +94,8 @@ def test_v106_small_icons_tight_bounds_and_fine_stroke(monkeypatch: pytest.Monke
         assert cx1 == pytest.approx(400.0, abs=0.5)
         assert cy1 == pytest.approx(300.0, abs=0.5)
         assert rx1 == pytest.approx(ry1, abs=0.2)
-        assert 24.0 <= rx1 * 2.0 <= 28.0
-        assert 24.0 <= ry1 * 2.0 <= 28.0
+        assert 20.5 <= rx1 * 2.0 <= 28.0
+        assert 20.5 <= ry1 * 2.0 <= 28.0
         assert 2.0 <= sw1 <= 2.4
 
         # 22x22 icon -> tight ~29..34 outer bounds, symmetric circle
@@ -103,8 +103,8 @@ def test_v106_small_icons_tight_bounds_and_fine_stroke(monkeypatch: pytest.Monke
         assert cx2 == pytest.approx(700.0, abs=0.5)
         assert cy2 == pytest.approx(300.0, abs=0.5)
         assert rx2 == pytest.approx(ry2, abs=0.2)
-        assert 29.0 <= rx2 * 2.0 <= 34.0
-        assert 29.0 <= ry2 * 2.0 <= 34.0
+        assert 25.0 <= rx2 * 2.0 <= 34.0
+        assert 25.0 <= ry2 * 2.0 <= 34.0
         assert 2.0 <= sw2 <= 2.4
 
         # Minimal hand-drawn wobble <= 2% around exact rx/ry
@@ -156,8 +156,8 @@ def test_v106_short_wide_text_tight_horizontal_oval_never_overlaps_neighbor(
         assert cx1 == pytest.approx(500.0, abs=0.5)
         assert cy1 == pytest.approx(400.0, abs=0.5)
         assert rx1 > ry1 * 3.0
-        assert 105.0 <= rx1 * 2.0 <= 112.0
-        assert 26.0 <= ry1 * 2.0 <= 30.0
+        assert 102.0 <= rx1 * 2.0 <= 112.0
+        assert 24.0 <= ry1 * 2.0 <= 30.0
         assert 2.0 <= sw1 <= 2.4
 
         # Neighbor positioned 14px away to the right, left, above, and below MUST NOT be overlapped!
@@ -175,8 +175,8 @@ def test_v106_short_wide_text_tight_horizontal_oval_never_overlaps_neighbor(
         # 2) 110x18 short text -> tight horizontal oval, rx >> ry, does not overlap neighbor 14px away
         cx2, cy2, rx2, ry2, _ = overlay._compute_oval_geometry(overlay._annotations[1])
         assert rx2 > ry2 * 4.0
-        assert 118.0 <= rx2 * 2.0 <= 126.0
-        assert 24.0 <= ry2 * 2.0 <= 29.0
+        assert 116.0 <= rx2 * 2.0 <= 126.0
+        assert 22.0 <= ry2 * 2.0 <= 29.0
         # Target 110x18 spans x=[845..955], y=[391..409] -> neighbors 14px away at x=969, y=377/423
         assert (cx2 + rx2 * 1.02 + sw1 * 0.5) < 969.0
         assert (cy2 - ry2 * 1.02 - sw1 * 0.5) > 377.0

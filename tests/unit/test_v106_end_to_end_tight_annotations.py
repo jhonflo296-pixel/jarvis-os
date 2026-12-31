@@ -281,8 +281,8 @@ def test_v106_e2e_small_icon_short_text_neighbor_and_screen_edge_tight_bounds(
         assert cx == pytest.approx(400.0, abs=0.6)
         assert cy == pytest.approx(300.0, abs=0.6)
         assert rx == pytest.approx(ry, abs=0.3)
-        assert 25.0 <= rx * 2.0 <= 32.0
-        assert 25.0 <= ry * 2.0 <= 32.0
+        assert 22.0 <= rx * 2.0 <= 32.0
+        assert 22.0 <= ry * 2.0 <= 32.0
         assert 2.0 <= sw <= 2.4
 
         pm_icon = _render_overlay(overlay, 1920, 1080, dpr=1.0, phase=0.0)

@@ -189,7 +189,7 @@ class TestWebcamChecklistPublishing:
             note = overlay._annotations[0]
             assert note["note_id"] == "webcam-live-1"
             assert "Mesa webcam (0/2)" in note["text"]
-            assert "[ ] 200g harina" in note["text"]
-            assert "[ ] 1 taza agua" in note["text"]
+            assert "○ 200g harina" in note["text"]
+            assert "○ 1 taza agua" in note["text"]
         finally:
             overlay.close()

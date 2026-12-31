@@ -82,6 +82,31 @@ _VISUAL_PAUSE_EVENT = threading.Event()
 _VISUAL_SAFETY_STOP_TS = 0.0
 _VISUAL_PAUSE_TS = 0.0
 _VISUAL_STALE_STOP_AGE_S = 2.0
+
+
+def _maybe_clear_stale_visual_stop(
+    args: dict[str, Any] | None = None,
+    *,
+    cancel_token: Any = None,
+) -> bool:
+    """Clears a stale global visual STOP latch (>= 2.0s old or explicit clear_stale_stop) for fresh commands.
+
+    Preserves fresh STOP (< 2.0s) and any active ``cancel_token``.
+    """
+    tok_cancelled = bool(
+        cancel_token is not None
+        and callable(getattr(cancel_token, "is_cancelled", None))
+        and cancel_token.is_cancelled()
+    )
+    if tok_cancelled or not is_visual_safety_stop_set():
+        return False
+    stop_age = (time.perf_counter() - _VISUAL_SAFETY_STOP_TS) if _VISUAL_SAFETY_STOP_TS > 0.0 else 0.0
+    if bool((args or {}).get("clear_stale_stop")) or (
+        _VISUAL_SAFETY_STOP_TS > 0.0 and stop_age >= _VISUAL_STALE_STOP_AGE_S
+    ):
+        clear_visual_safety_stop()
+        return True
+    return False
 _VISUAL_STOP_HOOKS_LOCK = threading.Lock()
 _VISUAL_STOP_HOOKS: dict[str, Callable[[], Any]] = {}
 _VISUAL_STOP_HOOKS_ACTIVE = False
@@ -11089,6 +11114,8 @@ def register_visual_agent_tools(
             and callable(getattr(cancel_token, "is_cancelled", None))
             and cancel_token.is_cancelled()
         )
+        if not tok_cancelled:
+            _maybe_clear_stale_visual_stop(args, cancel_token=cancel_token)
         if is_visual_safety_stop_set() or tok_cancelled:
             msg = "NOVA está detenido (STOP activo); no capturé la pantalla ni dibujé marcas."
             return _finish(
@@ -11995,6 +12022,8 @@ def register_visual_agent_tools(
             and callable(getattr(cancel_token, "is_cancelled", None))
             and cancel_token.is_cancelled()
         )
+        if not tok_cancelled:
+            _maybe_clear_stale_visual_stop(args, cancel_token=cancel_token)
         if is_visual_safety_stop_set() or tok_cancelled:
             return _stopped_result(0)
 
