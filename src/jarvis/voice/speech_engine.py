@@ -100,6 +100,7 @@ class VoiceLatencyTelemetry:
         "stt_ms",
         "first_token_ms",
         "first_audio_ms",
+        "first_action_ms",
         "barge_in_cancel_ms",
         "tool_exec_ms",
         "loop_lag_ms",

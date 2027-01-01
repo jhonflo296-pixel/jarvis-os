@@ -773,3 +773,115 @@ def test_direct_interaction_requires_independent_evidence(desktop, monkeypatch, 
     assert len(d.clicks) == 1
     assert out["verified"] is accepted and tool.verifier(d.args, out).verified is accepted
     assert not out["retry_safe"]
+
+
+@pytest.fixture
+def manual_session(desktop, monkeypatch):
+    d = desktop
+    paused = d.run({**d.args, "target_app": "Origen"})
+    assert paused["status"] == "in_progress"
+    d.clicks.clear()
+    d.resume = {"action": "resume", "session_id": paused["session_id"], "max_steps": 2, "speed": "turbo"}
+    d.frame = {**d.frame, "window_title": "Destino", "jpeg_bytes": b"manual"}
+    monkeypatch.setattr(va, "get_foreground_window_title", lambda: "Destino")
+    monkeypatch.setattr(va, "_focus_target_environment", lambda **kw: pytest.fail("restored old window"))
+    d.step = {**d.step, "element_label": "Panel", "expected_result": "Panel abierto"}
+    d.done = va.parse_visual_operator_step({"status": "completed", "action": "done"}, 800, 600)
+    return d
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_resume_skips_manual_action_then_executes_only_pending(manual_session, monkeypatch, batch):
+    d = manual_session
+    seen = []
+    pending = {**d.step, "element_label": "Carpeta", "expected_result": "Carpeta abierta", "px": 617}
+
+    def plan(image, w, h, goal, **kw):
+        assert image == b"manual" and not kw["target_app"]
+        seen.append(kw["resume_note"])
+        if len(seen) == 1:
+            return {**d.step, "action": "batch_actions", "actions": [d.step, pending]} if batch else d.step
+        assert kw["history"][-1]["action"] == "manual_progress"
+        return pending
+
+    def verify(image, question, **kw):
+        return {"ok": True, "passed": image == b"after" or "Panel abierto" in question or "pendiente" in question}
+
+    monkeypatch.setattr(va, "decide_next_visual_step", plan)
+    monkeypatch.setattr(va, "_verify_visual_goal_with_decision2", verify)
+    monkeypatch.setattr(va, "_wait_for_ui_settle", lambda *a, **kw: {**d.frame, "jpeg_bytes": b"after"})
+    out = d.run(d.resume)
+    assert out["session_id"] == d.resume["session_id"]
+    assert len(seen) == 2 and "Destino" in seen[0] and "QA" in seen[0]
+    assert len(d.clicks) == 1 and d.clicks[0][0] == 617
+    assert out["steps_log"][-1]["step_verification"]["verified"]
+
+
+@pytest.mark.parametrize("case", ["unknown", "missing", "completed", "cancelled", "denied"])
+def test_resume_never_replays_when_uncertain_or_closed(manual_session, monkeypatch, case):
+    d = manual_session
+    if case == "missing":
+        d.resume["session_id"] = "invalid"
+    if case == "completed":
+        d.step = d.done
+        assert d.run(d.resume)["status"] == "completed"
+    if case == "cancelled":
+        d.run({"action": "cancel"})
+        va.clear_visual_safety_stop()
+    monkeypatch.setattr(va, "_verify_visual_goal_with_decision2",
+                        lambda *a, **kw: {"ok": True, "passed": False, "skipped": case == "denied"})
+    out = d.run(d.resume)
+    assert out["status"] == ("awaiting_user_input" if case in ("unknown", "denied") else "no_active_session")
+    assert not d.clicks
+
+
+def test_verified_app_switch_discards_old_batch_coordinates(desktop, monkeypatch):
+    d = desktop
+    seen = []
+    launch = {"action": "open_app", "app_name": "Destino", "expected_result": "Destino en primer plano"}
+
+    def plan(image, w, h, goal, **kw):
+        seen.append((image, kw["target_app"]))
+        if len(seen) == 1:
+            return {**d.step, "action": "batch_actions", "actions": [launch, d.step]}
+        return va.parse_visual_operator_step({"status": "completed", "action": "done"}, w, h)
+
+    def focus(**kw):
+        if kw.get("target_app") == "Destino":
+            d.frame = {**d.frame, "window_title": "Destino", "jpeg_bytes": b"destination"}
+        return {"ok": True}
+
+    monkeypatch.setattr(va, "_focus_target_environment", focus)
+    monkeypatch.setattr(va, "decide_next_visual_step", plan)
+    monkeypatch.setattr(va, "_wait_for_ui_settle", lambda *a, **kw: d.frame)
+    monkeypatch.setattr(va, "_verify_visual_goal_with_decision2", lambda image, *a, **kw: {
+        "ok": True, "passed": image == b"destination"})
+    out = d.run({**d.args, "goal": "Abre Destino", "max_steps": 2, "target_app": "Origen"})
+    assert seen == [(b"synthetic", "Origen"), (b"destination", "Destino")]
+    assert not d.clicks and out["target_app"] == "Destino"
+
+
+def test_unverified_resume_cannot_be_replayed_from_old_checkpoint(manual_session, monkeypatch):
+    d = manual_session
+    monkeypatch.setattr(va, "_verify_visual_goal_with_decision2", lambda image, question, **kw: {
+        "ok": True, "passed": "pendiente" in question})
+    monkeypatch.setattr(va, "_wait_for_ui_settle", lambda *a, **kw: d.frame)
+    assert d.run(d.resume)["status"] == "unverified"
+    assert d.run(d.resume)["status"] == "no_active_session"
+    assert len(d.clicks) == 1
+
+
+@pytest.mark.parametrize("contradiction", [True, False])
+def test_resume_cannot_repeat_a_manual_step(manual_session, monkeypatch, contradiction):
+    d = manual_session
+    checks = []
+
+    def verify(image, question, **kw):
+        checks.append(question)
+        return {"ok": True, "passed": len(checks) == 1 or not contradiction or "pendiente" in question}
+
+    monkeypatch.setattr(va, "_verify_visual_goal_with_decision2", verify)
+    result = d.run(d.resume)
+    assert result["status"] == "awaiting_user_input"
+    assert len(checks) == 2 and not d.clicks
+    assert result["steps_completed"] == 1

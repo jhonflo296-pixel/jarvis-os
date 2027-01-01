@@ -21,6 +21,7 @@ from typing import Any
 
 import psutil
 
+from jarvis.core.action_latency import mark_action
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.tools.human_takeover import visual_interrupts
 from jarvis.tools.registry import InMemoryToolRegistry
@@ -549,7 +550,10 @@ def _send_unicode_text(text: str) -> int:
     if not inputs or visual_input_cancelled():
         return 0
     arr = (_INPUT * len(inputs))(*inputs)
-    return int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    sent = int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent == len(inputs):
+        mark_action()
+    return sent
 
 
 send_unicode_text = _send_unicode_text
@@ -835,6 +839,8 @@ def send_vk_combo(combo: str) -> bool:
     if visual_input_cancelled():
         return False
     sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    if sent == len(inputs):
+        mark_action()
     return sent == len(inputs)
 
 
@@ -1132,7 +1138,10 @@ def _send_mouse_click_pulse(
                 time.sleep(hold_s)
         finally:
             sent_up = int(send_input_fn(1, ctypes.byref(up_inp), ctypes.sizeof(_INPUT)) or 0)
-        return sent_down > 0 and sent_up > 0
+        if sent_down > 0 and sent_up > 0:
+            mark_action()
+            return True
+        return False
 
     mouse_event_fn = getattr(user32, "mouse_event", None)
     if callable(mouse_event_fn):
@@ -1144,6 +1153,7 @@ def _send_mouse_click_pulse(
                 time.sleep(hold_s)
         finally:
             mouse_event_fn(up_flag, 0, 0, 0, 0)
+        mark_action()
         return True
     return False
 
@@ -1380,6 +1390,8 @@ def send_mouse_wheel(
             union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, mouse_data, flag, 0, 0)),
         )
         sent_total += int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+        if sent_total:
+            mark_action()
         if delay_s > 0.0 and idx < len(chunks) - 1:
             time.sleep(delay_s)
 

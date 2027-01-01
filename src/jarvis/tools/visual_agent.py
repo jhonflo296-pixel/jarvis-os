@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from jarvis.core.action_latency import mark_action
 from jarvis.core.contracts import DataSensitivity, RiskLevel, ToolSpec, VerificationResult
 from jarvis.core.desktop_turn import stale_turn
 from jarvis.core.dom_workflow import DomElementRef, SemanticSelector
@@ -4583,8 +4584,9 @@ def _focus_target_environment(
         match = _find_matching_desktop_window(app_clean, wins)
         if match is not None:
             hwnd = int(match.get("hwnd") or 0)
-            focused = _focus_hwnd_win32(hwnd) if hwnd else False
-            if focused:
+            already_active = bool(hwnd and get_foreground_hwnd() == hwnd)
+            focused = already_active or bool(hwnd and _focus_hwnd_win32(hwnd))
+            if focused and not already_active:
                 time.sleep(0.25)
             return {
                 "ok": bool(focused),
@@ -4610,6 +4612,7 @@ def _focus_target_environment(
                     }
                 launched = bool(_launch_protocol_uri(path))
                 if launched:
+                    mark_action()
                     time.sleep(0.35)
                 return {
                     "ok": launched,
@@ -4634,6 +4637,7 @@ def _focus_target_environment(
                     "target_app": app_clean,
                     "error": f"No se pudo iniciar '{app_clean}': {type(exc).__name__}",
                 }
+            mark_action()
             time.sleep(0.5)
             return {
                 "ok": True,
@@ -5040,6 +5044,7 @@ def _open_url_for_operator(url: str, profile_hint: str = "", *, wait_s: float = 
         cmd.append(f"--profile-directory={profile_dir}")
     cmd.append(target_url)
     proc = subprocess.Popen(cmd, shell=False)
+    mark_action()
     _record_operator_recent_url(norm_key_url, prof_key, time.monotonic())
     time.sleep(max(0.2, float(wait_s)))
     focused = focus_chrome_foreground()
@@ -14588,6 +14593,15 @@ def register_visual_agent_tools(
             if denied_km is not None:
                 return denied_km
 
+        resume_state = None
+        if action == "resume":
+            requested = str(args.get("session_id") or "").strip()
+            resume_state = _load_visual_session_by_id(requested) if requested else _load_visual_session()
+            if (not resume_state or not resume_state.get("goal") or resume_state.get("can_resume") is False
+                    or resume_state.get("status") in ("cancelled", "completed", "failed")):
+                return {"ok": False, "status": "no_active_session", "can_resume": False,
+                        "error": "La sesión solicitada no está disponible para continuar."}
+
         # Clear safety stop & user pause and claim single-flight generation at the start of an explicit new command.
         my_op_gen = 0
         if action in ("run", "resume", "steer", "escalate_last_guide"):
@@ -14683,12 +14697,9 @@ def register_visual_agent_tools(
             if not resume_note and goal:
                 resume_note = f"Redirigido por el usuario al nuevo objetivo: {goal}"
         elif action == "resume":
-            req_sid = str(args.get("session_id") or "").strip()
-            saved = _load_visual_session_by_id(req_sid) if req_sid else None
-            if saved is None:
-                saved = _load_visual_session()
+            saved = resume_state
             if saved and str(saved.get("goal") or "").strip():
-                goal = goal or str(saved["goal"])
+                goal = str(saved["goal"])
                 start_url = start_url or str(saved.get("start_url") or "")
                 profile_hint = profile_hint or str(saved.get("profile_hint") or "")
                 target_app = target_app or str(saved.get("target_app") or "")
@@ -14711,7 +14722,7 @@ def register_visual_agent_tools(
         if not goal:
             return {"ok": False, "status": "failed", "error": "Falta describir el objetivo ('goal') a ejecutar en pantalla."}
 
-        session_id = f"vis_{int(time.time() * 1000)}"
+        session_id = str((resume_state or {}).get("session_id") or f"vis_{int(time.time() * 1000)}")
         gate_check_v139 = check_irreversible_gate_v139(
             goal,
             user_confirmed=bool(args.get("user_confirmed")),
@@ -15061,7 +15072,11 @@ def register_visual_agent_tools(
         if local_selection_only and not dry_run and not active_non_nova_window:
             return {"ok": False, "status": "unverified", "retry_safe": False,
                     "summary_es": "Activa la ventana donde está el control; no cambiaré a otra aplicación por mi cuenta."}
-        if not has_desktop_target and not should_focus_browser and not dry_run:
+        follow_manual = action == "resume" and not dry_run and not str(args.get("target_app") or "").strip()
+        if follow_manual and active_non_nova_window:
+            # The first capture below decides whether the saved application still matches.
+            pass
+        elif not has_desktop_target and not should_focus_browser and not dry_run:
             if is_jarvis_own_window(fg_before_focus):
                 _focus_any_browser_or_previous_window(title_hint=browser_title_hint, dry_run=False)
         else:
@@ -15270,6 +15285,9 @@ def register_visual_agent_tools(
             state["speed"] = speed
             if research_context:
                 state["research_context"] = research_context
+            if "steps_completed" in state and action == "resume":
+                state["steps_completed"] = sum(s.get("action") not in ("reevaluate", "manual_progress")
+                                               for s in state.get("steps_log", []))
             state["filled_fields"] = list(filled_fields)
             if last_frame_hash and "pre_yield_frame_hash" not in state:
                 state["pre_yield_frame_hash"] = last_frame_hash
@@ -15587,6 +15605,49 @@ def register_visual_agent_tools(
                 step_ov is None and decide_next_visual_step is _DEFAULT_DECIDE_NEXT_VISUAL_STEP
             ))
 
+        skipped_manual = set()
+
+        def resume_evidence(step):
+            """Require visible proof of completion or positive evidence that this step is still needed."""
+            expected = str(step.get("expected_result") or "").strip()[:240]
+            if not expected or not cap.get("jpeg_bytes") or is_jarvis_own_window(win_title):
+                return "unknown"
+            share = getattr(decision_router, "screen_consent", None)
+            epoch = share.snapshot() if share is not None else None
+
+            def current():
+                return (not interrupted() and _check_resource_permission("screen") is None
+                        and getattr(capture_service, "screen_enabled", True)
+                        and (not expected_hwnd or verify_foreground_hwnd(expected_hwnd))
+                        and (share is None or (epoch is not None and share.is_active(epoch))))
+
+            if not current():
+                return "unknown"
+            label = str(step.get("element_label") or step.get("app_name") or "")[:100]
+            protected_field = (
+                step.get("action") in ("type_text", "paste_text", "clear_and_type", "select_option")
+                and label and any(label.casefold() == field.casefold() for field in filled_fields)
+                and any(s.get("window_title") == win_title and s.get("element_label") == label for s in steps_log)
+            )
+            context = f"Tarea: {goal}. Paso: {step.get('action')} en {label}. Resultado: {expected}."
+            for state, criterion in (
+                ("done", "Hay evidencia visible de que el resultado de este paso ya se consiguió."),
+                ("pending", "La ventana corresponde a la tarea y muestra inequívocamente que el paso sigue "
+                 "pendiente y es necesario. La ausencia de confirmación no basta. Si el campo ya tiene "
+                 "contenido o pudo haberse enviado, no lo confirmes."),
+            ):
+                if state == "pending" and (
+                    protected_field or (win_title, step.get("action"), label.casefold()) in skipped_manual
+                ):
+                    return "unknown"
+                verdict = observe(_verify_visual_goal_with_decision2, cap["jpeg_bytes"], context + " " + criterion,
+                                  router=decision_router, window_title=win_title, uia_controls=uia_controls)
+                if not current() or not verdict.get("ok") or verdict.get("skipped"):
+                    return "unknown"
+                if verdict.get("passed") is True:
+                    return state
+            return "unknown"
+
         dispatched = set()
 
         def repeated_mutation(step):
@@ -15609,12 +15670,15 @@ def register_visual_agent_tools(
 
         def unresolved(effect):
             _emit_cursor("idle", label="")
-            return _attach_meta({
+            state = _attach_meta({
                 "ok": False, "verified": False, "status": "unverified", "can_resume": False,
                 "retry_safe": False, "do_not_retry": True, "session_id": session_id, "goal": goal,
                 "steps_completed": len(steps_log), "steps_log": steps_log, "step_verification": effect,
                 "summary_es": "No pude confirmar el resultado del paso. Detuve la secuencia sin repetir la acción.",
             })
+            if action == "resume" and not retired():
+                _save_session_preserving_guide(state)
+            return state
 
         scopes = ExitStack()
         try:
@@ -15733,6 +15797,8 @@ def register_visual_agent_tools(
                 mon_top = int(cap.get("monitor_top") or 0)
                 last_monitor_bounds = {"left": mon_left, "top": mon_top, "width": w, "height": h}
                 win_title = str(cap.get("window_title") or "")
+                if idx == 1 and follow_manual and win_title != saved_pre_window_title:
+                    target_app = ""
                 _st_win_title = win_title
                 last_window_title_seen = win_title
                 cur_proc_name = str(cap.get("process_name") or fg_proc_loop)
@@ -15757,7 +15823,7 @@ def register_visual_agent_tools(
                     idx == 1
                     and action == "resume"
                     and not human_reeval_injected
-                    and prev_saved_status in ("yielded_to_user", "paused_by_user", "stopped_by_user", "focus_lost")
+                    and prev_saved_status and not dry_run
                 ):
                     human_reeval_injected = True
                     changed_during_pause = (
@@ -15768,7 +15834,10 @@ def register_visual_agent_tools(
                     reeval_note = (
                         f"HUMAN_INTERVENTION_REEVALUATION: reanudando tras '{prev_saved_status}' "
                         f"(ventana_actual='{win_title or 'desconocida'}', cambio_durante_pausa={changed_during_pause}). "
-                        f"Reevalúa la pantalla actual actualizada y NUNCA repitas pasos ya completados.{filled_note}"
+                        f"Ventana anterior: {saved_pre_window_title[:120]}. "
+                        f"Reevalúa la pantalla actual y NUNCA repitas pasos ya completados.{filled_note} "
+                        "Si el usuario terminó el objetivo devuelve done. Si falta trabajo, propone solo el siguiente "
+                        "paso con expected_result. Si la ventana no corresponde pide ayuda."
                     )
                     steps_log.append(
                         {
@@ -15792,14 +15861,15 @@ def register_visual_agent_tools(
                 exact_tab_goal = _explicit_local_selection(goal) if step_ov is None and not dry_run else None
                 should_query_uia = (
                     not dry_run
-                    and step_ov is None
+                    and (step_ov is None or action == "resume")
                     and exact_tab_goal is None
-                    and (idx == 1 or win_title != last_uia_win_title)
+                    and (action == "resume" or idx == 1 or win_title != last_uia_win_title)
                 )
                 if should_query_uia:
                     _t_loc0 = time.perf_counter()
                     uia_controls = observe(
-                        _snapshot_foreground_uia_controls, w, h, timeout_s=0.65, offset_x=mon_left, offset_y=mon_top
+                        _snapshot_foreground_uia_controls, w, h, timeout_s=0.65, offset_x=mon_left, offset_y=mon_top,
+                        **({"use_cache": False, "expected_hwnd": expected_hwnd or None} if action == "resume" else {}),
                     )
                     _st_ms["localization"] += (time.perf_counter() - _t_loc0) * 1000.0
                     last_uia_win_title = win_title
@@ -16089,7 +16159,7 @@ def register_visual_agent_tools(
                         if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
                             event_bus.publish("agent.skydive_bar", {"action": "text", "text": done_state["summary_es"], "streaming": False})
                         return done_state
-                    if _should_reject_premature_done(
+                    if action != "resume" and _should_reject_premature_done(
                         goal,
                         steps_log,
                         has_override=(step_ov is not None),
@@ -16103,7 +16173,7 @@ def register_visual_agent_tools(
                         )
                         continue
                     if (
-                        step_ov is None
+                        action != "resume" and step_ov is None
                         and premature_done_retries < 2
                         and _needs_media_video_click(goal, steps_log, window_title=win_title, start_url=start_url)
                     ):
@@ -16122,7 +16192,7 @@ def register_visual_agent_tools(
                                 "título de la primera canción/video/stream para que comience a reproducirse."
                             )
                         continue
-                    if _should_reject_unchanged_action_done(
+                    if action != "resume" and _should_reject_unchanged_action_done(
                         goal,
                         steps_log,
                         has_override=(step_ov is not None),
@@ -16247,6 +16317,38 @@ def register_visual_agent_tools(
                     return done_state
 
                 act_name = str(decision.get("action") or "click")
+                if action == "resume" and not dry_run:
+                    # Consume at most one proposal per fresh view, including batches.
+                    proposed = decision
+                    if act_name == "batch_actions" and decision.get("actions"):
+                        proposed = decision["actions"][0]
+                        decision = {**decision, "actions": [proposed]}
+                    if proposed.get("action") != "wait" and not proposed.get("local_tab"):
+                        evidence = resume_evidence(proposed)
+                        if interrupted():
+                            raise InputInterrupted
+                        if evidence == "unknown":
+                            return _make_paused_state({
+                                "blocker_type": "confirmation_required",
+                                "user_action_prompt": "No puedo distinguir qué queda pendiente. Muéstrame el paso actual para continuar sin repetirlo.",
+                            }, win_title, cur_uia_controls=uia_controls)
+                        if evidence == "done":
+                            label = str(proposed.get("element_label") or proposed.get("app_name") or "")[:100]
+                            key = (win_title, proposed.get("action"), label.casefold())
+                            if key in skipped_manual:
+                                return _make_paused_state({
+                                    "blocker_type": "confirmation_required",
+                                    "user_action_prompt": "Ese paso ya está hecho. Indícame qué falta para continuar.",
+                                }, win_title, cur_uia_controls=uia_controls)
+                            skipped_manual.add(key)
+                            if proposed.get("action") in ("type_text", "paste_text", "clear_and_type", "select_option"):
+                                _record_filled_field(label)
+                            retry_hint = f"Resultado ya visible para {label}. Omite ese paso y continúa con el siguiente o devuelve done."
+                            steps_log.append({"step": len(steps_log) + 1, "action": "manual_progress",
+                                              "element_label": label, "window_title": win_title,
+                                              "diagnostic": retry_hint, "executed": False})
+                            last_uia_win_title = None
+                            continue
                 active_win_rect_dict = _get_window_rect_for_hwnd(expected_hwnd) if expected_hwnd > 0 else None
                 if isinstance(cap.get("window_rect"), (dict, list, tuple)):
                     active_win_bounds = _normalize_window_rect_ltrb(cap.get("window_rect"))
@@ -16425,6 +16527,10 @@ def register_visual_agent_tools(
                         if not dry_run:
                             if sub_act in ("open_url", "open_app", "navigate_tab"):
                                 expected_hwnd = get_foreground_hwnd()
+                                if sub_effect:
+                                    target_app = str(sub.get("app_name") or "") if sub_act == "open_app" else ""
+                                    last_uia_win_title = None
+                                    break  # Remaining coordinates belong to the previous view.
                             if sub_act in ("click", "double_click"):
                                 _record_visual_action_fingerprint(sub_act, sub_lbl, sub_xy or sub_xy_in, win_title)
                                 if _is_submit_like_label(sub_lbl):
@@ -16764,6 +16870,9 @@ def register_visual_agent_tools(
                     )
                     if not step_effect["verified"]:
                         return unresolved(step_effect)
+                    if act_name in ("open_url", "open_app", "navigate_tab"):
+                        target_app = str(decision.get("app_name") or "") if act_name == "open_app" else ""
+                        last_uia_win_title = None
                     post_changed = True
                     post_title = str(post_cap.get("window_title") or win_title)
                 if act_name in ("type_text", "paste_text", "clear_and_type", "select_option"):
@@ -16987,6 +17096,8 @@ def register_visual_agent_tools(
                     "summary_es": f"Ejecuté {len(steps_log)} pasos en pantalla para '{goal[:60]}'. Dime 'continúa' si quieres que avance más pasos.",
                 }
             )
+            if action == "resume":
+                progress_state["summary_es"] = "Revisé el avance de la tarea. Dime 'continúa' para seguir con lo pendiente."
             _save_session_preserving_guide(progress_state)
             _emit_cursor("idle", label="")
             return progress_state

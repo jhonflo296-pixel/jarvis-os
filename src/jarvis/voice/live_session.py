@@ -20,6 +20,7 @@ import httpx
 from google import genai
 from google.genai import types
 
+from jarvis.core.action_latency import ActionClock, active_clock
 from jarvis.core.contracts import AuditEvent, OperatingMode, RiskLevel, UserRequest
 from jarvis.core.desktop_turn import (
     GUIDE_NOTICE,
@@ -3785,6 +3786,7 @@ class LiveVoiceBridge:
         self._greeting_context: tuple[bool, str, int] | None = None
         self._pending_user_speech_since: float | None = None
         self._last_user_audio_ts: float = 0.0
+        self._action_clock: ActionClock | None = None
         self._last_user_turn_end_ts: float = 0.0
         self._last_model_audio_ts: float = 0.0
         self._model_turn_active: bool = False
@@ -4229,6 +4231,7 @@ class LiveVoiceBridge:
         return chosen
 
     def stop(self) -> None:
+        self._retire_action_clock()
         self._shutdown_called = True
         self.running = False
         self._live_connected = False
@@ -9711,6 +9714,7 @@ class LiveVoiceBridge:
                 raw = bytes(indata)
                 ctrl_state = self.voice_control_state
                 if ctrl_state == "stopped":
+                    self._retire_action_clock()
                     # Strict STOP persistence: never forward audio, never trigger barge-in or speech detection.
                     mic_was_speech["active"] = False
                     self._clear_local_fallback_buffer()
@@ -9723,6 +9727,7 @@ class LiveVoiceBridge:
                             gate_s.drain_preroll()
                     return
                 if ctrl_state == "paused":
+                    self._retire_action_clock()
                     # Strict PAUSE persistence: NEVER send user audio to Gemini Live while paused!
                     # Only inspect locally via offline STT for an explicit standalone resume order (unless mic muted).
                     mic_was_speech["active"] = False
@@ -9737,6 +9742,10 @@ class LiveVoiceBridge:
                 if self._is_mic_muted() or (
                     self.runtime.voice.listen_mode == "push_to_talk" and not self.runtime.voice.push_to_talk_active
                 ):
+                    if self._is_mic_muted():
+                        self._retire_action_clock()
+                    elif mic_was_speech["active"]:
+                        self._end_action_clock(time.monotonic())
                     mic_was_speech["active"] = False
                     return
                 filtered, speech, barge_in, _ = self._check_voice_frame(self.runtime.voice.gate, raw)
@@ -9756,6 +9765,7 @@ class LiveVoiceBridge:
                     if self._pending_user_speech_since is not None:
                         self._pending_user_speech_since = now_sp
                     if barge_in or not mic_was_speech["active"]:
+                        self._speech_action_clock()
                         preroll_frames = (
                             self.runtime.voice.gate.drain_preroll()
                             if hasattr(self.runtime.voice.gate, "drain_preroll")
@@ -9780,6 +9790,7 @@ class LiveVoiceBridge:
                 else:
                     if mic_was_speech["active"]:
                         self._last_user_turn_end_ts = time.monotonic()
+                        self._end_action_clock(self._last_user_turn_end_ts)
                     mic_was_speech["active"] = False
                 out_chunk = filtered if speech else silent_frame
                 _schedule_cb(_enqueue, revision, out_chunk, barge_in)
@@ -13500,7 +13511,31 @@ class LiveVoiceBridge:
             "summary_es": f"Mostré la respuesta en pantalla («{text[:120]}») sin escribir en comentarios ni aplicaciones.",
         }
 
+    def _retire_action_clock(self):
+        previous = getattr(self, "_action_clock", None)
+        if previous is not None:
+            previous.retire()
+        self._action_clock = None
+
+    def _speech_action_clock(self):
+        self._retire_action_clock()
+        telemetry = getattr(self.runtime.voice, "latency_telemetry", None)
+        self._action_clock = ActionClock(telemetry) if telemetry is not None else None
+
+    def _end_action_clock(self, timestamp):
+        clock = getattr(self, "_action_clock", None)
+        if clock is not None:
+            clock.finish_speech(timestamp)
+
     async def _run_voice_tool_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        clock = active_clock.get() or getattr(self, "_action_clock", None)
+        token = active_clock.set(None if args.get("dry_run") else clock)
+        try:
+            return await self._dispatch_timed_body(name, args)
+        finally:
+            active_clock.reset(token)
+
+    async def _dispatch_timed_body(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         # Strict Pause / STOP gate for read-only screen guidance show (never capture or self-reactivate)
         eff_tool = str(args.get("tool_name") or "").strip() if name == "run_jarvis_tool" else name
         if stale_turn():
