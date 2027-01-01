@@ -832,6 +832,10 @@ def _wait_for_ui_settle(
         else:
             last_hash = nxt_hash
 
+    if isinstance(post_cap, dict) and post_cap.get("ok") and changed_seen:
+        post_cap = {**post_cap, "screen_changed": True, "screen_changed_from_pre": True}
+    elif isinstance(post_cap, dict) and post_cap.get("ok") and pre_hash and last_hash and pre_hash == last_hash:
+        post_cap = {**post_cap, "screen_changed_from_pre": False}
     return post_cap
 
 _SPEED_WAIT_S: dict[str, float] = {
@@ -3280,12 +3284,17 @@ $out | ConvertTo-Json -Compress
 """
     try:
         data = None
+        worker_timed_out = False
         if _PERSISTENT_UIA_ENABLED:
             from jarvis.perception.uia_worker import WORKER
+            pre_to = int(WORKER.stats().get("timeouts", 0)) if hasattr(WORKER, "stats") else 0
             data = WORKER.query(hwnd, width, height, ox, oy, limit, timeout_s=timeout_s, tab_label=tab_label, selection_role=selection_role)
+            if data is None and hasattr(WORKER, "stats"):
+                worker_timed_out = int(WORKER.stats().get("timeouts", 0)) > pre_to
         if data is None:
-            # Never infer an exact unique selection from a truncated broad scan.
-            if tab_label is not None:
+            # Never spawn a second cold PowerShell tree scan right after the persistent worker timed out
+            # on the same hwnd (avoids paying an extra ~600-700 ms timeout penalty with 0 controls).
+            if tab_label is not None or worker_timed_out:
                 return []
             proc = subprocess.run(
                 ["powershell", "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", ps_script],
@@ -3955,6 +3964,12 @@ def _get_physical_cursor_pos() -> tuple[int, int] | None:
     if os.name != "nt":
         return None
     try:
+        try:
+            from jarvis.tools.windows_control import _ensure_dpi_awareness
+
+            _ensure_dpi_awareness()
+        except Exception:
+            pass
         pt = wintypes.POINT()
         if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
             return int(pt.x), int(pt.y)
@@ -5400,7 +5415,12 @@ def _should_reject_unchanged_action_done(
     interactive = [st for st in steps_log if str(st.get("action") or "") in _UNCHANGED_GUARD_ACTIONS]
     if not interactive:
         return False
-    return all(st.get("screen_changed") is False for st in interactive)
+    if all(st.get("screen_changed") is False for st in interactive):
+        return True
+    last_st = interactive[-1]
+    last_act = str(last_st.get("action") or "")
+    mutating_last = {"click", "double_click", "type_text", "paste_text", "clear_and_type", "select_option", "hotkey"}
+    return last_act in mutating_last and last_st.get("screen_changed") is False
 
 
 def build_direct_media_search_url(goal: str) -> str | None:
@@ -5783,6 +5803,213 @@ def resolve_direct_youtube_watch_url(
         "url": str(chosen["url"]),
         "query": clean_q,
     }
+
+
+_VIDEO_AD_SKIP_LABEL_RE = re.compile(
+    r"^\s*(?:saltar|omitir|skip)(?:\s+(?:el\s+)?(?:anuncio|anuncios|ad|ads))?[\s>›»⏭▶]*$",
+    re.IGNORECASE,
+)
+_VIDEO_AD_COUNTDOWN_RE = re.compile(
+    r"(?:\ben\s+\d+\b|\bin\s+\d+\b|\b\d+\s*s\b|comenzar[aá]\s+en|despu[eé]s\s+del\s+anuncio|ad\s+ends\s+in|anuncio\s*·)",
+    re.IGNORECASE,
+)
+_VIDEO_PLAYER_WINDOW_RE = re.compile(
+    r"\b(?:youtube|vimeo|twitch|dailymotion|netflix|prime\s+video|chrome|edge|brave|firefox|opera)\b",
+    re.IGNORECASE,
+)
+
+
+def find_skip_ad_button_box(
+    *,
+    uia_controls: list[dict[str, Any]] | None = None,
+    ocr_boxes: dict[str, Any] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Finds a clickable, skippable 'Skip Ad' / 'Saltar anuncio' UI button from UIA or OCR (never countdown labels)."""
+    # 1) Prefer exact UIA control match (fastest, highest accuracy)
+    for ctrl in (uia_controls or []):
+        if not isinstance(ctrl, dict):
+            continue
+        if ctrl.get("enabled") is False:
+            continue
+        name = str(ctrl.get("name") or ctrl.get("label") or "").strip()
+        if not name or _VIDEO_AD_COUNTDOWN_RE.search(name):
+            continue
+        if not _VIDEO_AD_SKIP_LABEL_RE.match(name):
+            continue
+        ctype = str(ctrl.get("control_type") or "").strip().lower()
+        if ctype and ctype not in ("button", "hyperlink", "text", "custom", "menuitem"):
+            continue
+        x = ctrl.get("x")
+        y = ctrl.get("y")
+        w = ctrl.get("width") if ctrl.get("width") is not None else ctrl.get("w")
+        h = ctrl.get("height") if ctrl.get("height") is not None else ctrl.get("h")
+        if x is not None and y is not None and w is not None and h is not None:
+            px = int(round(float(x) + float(w) * 0.5))
+            py = int(round(float(y) + float(h) * 0.5))
+            return {"source": "uia", "label": name, "px": px, "py": py, "w": int(round(float(w))), "h": int(round(float(h)))}
+        rect = ctrl.get("rect") or ctrl.get("bounds")
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            rx1, ry1, rx2, ry2 = [float(v) for v in rect]
+            if rx2 > rx1 and ry2 > ry1:
+                return {
+                    "source": "uia",
+                    "label": name,
+                    "px": int(round((rx1 + rx2) * 0.5)),
+                    "py": int(round((ry1 + ry2) * 0.5)),
+                    "w": int(round(rx2 - rx1)),
+                    "h": int(round(ry2 - ry1)),
+                }
+
+    # 2) Fallback: OCR lines/words matching exact skippable button phrase
+    items: list[dict[str, Any]] = []
+    if isinstance(ocr_boxes, dict):
+        items.extend(ocr_boxes.get("lines") or [])
+        items.extend(ocr_boxes.get("words") or [])
+    elif isinstance(ocr_boxes, list):
+        items.extend(ocr_boxes)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or "").strip()
+        if not txt or _VIDEO_AD_COUNTDOWN_RE.search(txt):
+            continue
+        if not _VIDEO_AD_SKIP_LABEL_RE.match(txt):
+            continue
+        x = item.get("x") if item.get("x") is not None else item.get("left")
+        y = item.get("y") if item.get("y") is not None else item.get("top")
+        w = item.get("width") if item.get("width") is not None else item.get("w")
+        h = item.get("height") if item.get("height") is not None else item.get("h")
+        if x is not None and y is not None and w is not None and h is not None and float(w) > 4 and float(h) > 4:
+            return {
+                "source": "ocr",
+                "label": txt,
+                "px": int(round(float(x) + float(w) * 0.5)),
+                "py": int(round(float(y) + float(h) * 0.5)),
+                "w": int(round(float(w))),
+                "h": int(round(float(h))),
+            }
+    return None
+
+
+def try_skip_video_ad_once(
+    capture_service: Any,
+    *,
+    uia_controls: list[dict[str, Any]] | None = None,
+    ocr_boxes: dict[str, Any] | list[dict[str, Any]] | None = None,
+    click_fn: Any = None,
+    dry_run: bool = False,
+    event_bus: Any = None,
+    window_title: str = "",
+) -> dict[str, Any]:
+    """Detects and clicks a visible, enabled 'Skip Ad' / 'Saltar anuncio' button once."""
+    if is_visual_safety_stop_set() or is_visual_pause_set():
+        return {"ok": False, "skipped": False, "reason": "stopped_or_paused"}
+    fg_title = str(window_title or get_foreground_window_title() or "").strip()
+    if fg_title and not _VIDEO_PLAYER_WINDOW_RE.search(fg_title):
+        return {"ok": True, "skipped": False, "reason": "non_video_window"}
+    btn = find_skip_ad_button_box(uia_controls=uia_controls, ocr_boxes=ocr_boxes)
+    if btn is None and ocr_boxes is None and capture_service is not None:
+        cap = _capture_screen_for_monitor(capture_service, monitor_index=1, with_local_ocr=False)
+        if isinstance(cap, dict) and cap.get("ok") and cap.get("jpeg_bytes"):
+            try:
+                ocr_res = recognize_ocr_boxes_windows(cap["jpeg_bytes"], timeout_s=1.2)
+                ox = int(cap.get("monitor_left", 0) or 0)
+                oy = int(cap.get("monitor_top", 0) or 0)
+                btn = find_skip_ad_button_box(ocr_boxes=ocr_res)
+                if btn is not None:
+                    btn["px"] += ox
+                    btn["py"] += oy
+            except Exception:
+                btn = None
+    if btn is None:
+        return {"ok": True, "skipped": False, "reason": "no_skip_button"}
+    if not dry_run:
+        if is_visual_safety_stop_set() or is_visual_pause_set():
+            return {"ok": False, "skipped": False, "reason": "stopped_or_paused"}
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            try:
+                event_bus.publish("agent.skydive_bar", {"action": "status", "status": "Saltando anuncio…"})
+            except Exception:
+                pass
+        do_click = click_fn if callable(click_fn) else perform_click_at
+        do_click(int(btn["px"]), int(btn["py"]))
+    return {
+        "ok": True,
+        "skipped": True,
+        "label": str(btn["label"]),
+        "source": str(btn["source"]),
+        "px": int(btn["px"]),
+        "py": int(btn["py"]),
+        "summary_es": f"Salté el anuncio ('{btn['label']}').",
+    }
+
+
+class VideoAdSkipWatcher:
+    """Lightweight daemon watcher that clicks 'Skip Ad' / 'Saltar anuncio' when allowed during video playback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.skipped_count: int = 0
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        with self._lock:
+            th = self._thread
+            self._thread = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
+
+    def start(
+        self,
+        capture_service: Any,
+        *,
+        event_bus: Any = None,
+        click_fn: Any = None,
+        poll_interval_s: float = 1.5,
+        max_duration_s: float = 180.0,
+    ) -> None:
+        self.stop()
+        self._stop_ev.clear()
+
+        def _loop() -> None:
+            deadline = time.monotonic() + max(1.0, float(max_duration_s))
+            while not self._stop_ev.is_set() and time.monotonic() < deadline:
+                if is_visual_safety_stop_set() or is_visual_pause_set():
+                    break
+                try:
+                    res = try_skip_video_ad_once(
+                        capture_service,
+                        click_fn=click_fn,
+                        event_bus=event_bus,
+                    )
+                    if res.get("skipped"):
+                        self.skipped_count += 1
+                except Exception:
+                    pass
+                if self._stop_ev.wait(timeout=max(0.25, float(poll_interval_s))):
+                    break
+
+        th = threading.Thread(target=_loop, daemon=True, name="nova-video-ad-skip")
+        with self._lock:
+            self._thread = th
+        th.start()
+
+
+_VIDEO_AD_SKIP_WATCHER = VideoAdSkipWatcher()
+
+
+def start_video_ad_skip_watcher(capture_service: Any, *, event_bus: Any = None, max_duration_s: float = 180.0) -> None:
+    _VIDEO_AD_SKIP_WATCHER.start(capture_service, event_bus=event_bus, max_duration_s=max_duration_s)
+
+
+def stop_video_ad_skip_watcher() -> None:
+    _VIDEO_AD_SKIP_WATCHER.stop()
 
 
 def _is_youtube_watch_ready_title(
@@ -13921,7 +14148,10 @@ def register_visual_agent_tools(
 
                     strokes_drawn += 1
                     exy = st_res.get("end_xy")
-                    if isinstance(exy, (list, tuple)) and len(exy) >= 2:
+                    actual_xy = None if dry_run else _get_physical_cursor_pos()
+                    if actual_xy is not None:
+                        last_end_xy = actual_xy
+                    elif isinstance(exy, (list, tuple)) and len(exy) >= 2:
                         last_end_xy = (int(exy[0]), int(exy[1]))
                     if not dry_run and s_idx < strokes_total:
                         if not _visual_interruptible_wait(0.005):
@@ -14728,6 +14958,8 @@ def register_visual_agent_tools(
                 expected_title=direct_watch_info["title"],
                 prev_title=pre_open_title,
             ):
+                if not dry_run and capture_service is not None:
+                    start_video_ad_skip_watcher(capture_service, event_bus=event_bus, max_duration_s=180.0)
                 done_msg = f"Reproduciendo '{direct_watch_info['title']}' en YouTube."
                 direct_done_state: dict[str, Any] = {
                     "ok": True,
@@ -15079,7 +15311,8 @@ def register_visual_agent_tools(
             ):
                 last_expected_xy = post_phys
             else:
-                last_expected_xy = step_target_xy
+                # Match actual OS pointer reality when clamped/warped across DPI/app boundaries.
+                last_expected_xy = post_phys
 
         last_uia_win_title: str | None = None
         consecutive_stagnant_steps = 0
@@ -15092,7 +15325,18 @@ def register_visual_agent_tools(
         if not dry_run:
             esc_monitor.start()
         try:
+            from jarvis.observability.desktop_timings import record_desktop_stage_timing
+
             for idx in range(1, max_steps + 1):
+                _st_ms: dict[str, float] = {
+                    "input": 0.0,
+                    "localization": 0.0,
+                    "model": 0.0,
+                    "action": 0.0,
+                    "verification": 0.0,
+                }
+                _st_model_src = ""
+                _st_win_title = ""
                 if is_visual_pause_set():
                     return _handle_user_pause()
                 if my_op_gen and _is_visual_op_superseded(my_op_gen):
@@ -15128,20 +15372,54 @@ def register_visual_agent_tools(
                         fg_pre_loop,
                     )
 
+                _t_in0 = time.perf_counter()
                 if local_selection_only and not dry_run:
                     denied = _check_resource_permission("screen")
                     denied_km = _check_resource_permission("keyboard_mouse")
                     if denied is not None or denied_km is not None or not getattr(capture_service, "screen_enabled", False):
+                        _st_ms["input"] = (time.perf_counter() - _t_in0) * 1000.0
+                        record_desktop_stage_timing(
+                            session_id=session_id,
+                            step=idx,
+                            action="capture",
+                            status="blocked_by_permission",
+                            stages_ms=_st_ms,
+                            window_title=fg_pre_loop,
+                            error_code="blocked_by_permission",
+                            dry_run=dry_run,
+                        )
                         return denied or denied_km or {"ok": False, "status": "blocked_by_permission", "retry_safe": False,
                                                       "summary_es": "Percepción local de pantalla desactivada."}
                     cap = _local_uia_geometry(expected_hwnd)
                     if not cap.get("ok"):
+                        _st_ms["input"] = (time.perf_counter() - _t_in0) * 1000.0
+                        record_desktop_stage_timing(
+                            session_id=session_id,
+                            step=idx,
+                            action="capture",
+                            status="unverified",
+                            stages_ms=_st_ms,
+                            window_title=fg_pre_loop,
+                            error_code="local_uia_unavailable",
+                            dry_run=dry_run,
+                        )
                         _emit_cursor("idle", label="")
                         return {"ok": False, "status": "unverified", "retry_safe": False,
                                 "summary_es": str(cap.get("reason") or "Ventana no verificable.")}
                 else:
                     cap = _capture_screen_for_monitor(capture_service, monitor_index=monitor_index, with_local_ocr=False)
+                _st_ms["input"] = (time.perf_counter() - _t_in0) * 1000.0
                 if not cap.get("ok"):
+                    record_desktop_stage_timing(
+                        session_id=session_id,
+                        step=idx,
+                        action="capture",
+                        status="failed",
+                        stages_ms=_st_ms,
+                        window_title=fg_pre_loop,
+                        error_code="capture_failed",
+                        dry_run=dry_run,
+                    )
                     _emit_cursor("idle", label="")
                     return {
                         "ok": False,
@@ -15156,6 +15434,7 @@ def register_visual_agent_tools(
                 mon_top = int(cap.get("monitor_top") or 0)
                 last_monitor_bounds = {"left": mon_left, "top": mon_top, "width": w, "height": h}
                 win_title = str(cap.get("window_title") or "")
+                _st_win_title = win_title
                 last_window_title_seen = win_title
                 cur_proc_name = str(cap.get("process_name") or fg_proc_loop)
                 is_sens_cap, priv_cat_cap = is_sensitive_privacy_window(win_title, cur_proc_name)
@@ -15246,6 +15525,7 @@ def register_visual_agent_tools(
                     and (idx == 1 or win_title != last_uia_win_title)
                 )
                 if should_query_uia:
+                    _t_loc0 = time.perf_counter()
                     with _decision_watch() as human_latch:
                         uia_controls = _snapshot_foreground_uia_controls(
                             w,
@@ -15254,6 +15534,7 @@ def register_visual_agent_tools(
                             offset_x=mon_left,
                             offset_y=mon_top,
                         )
+                    _st_ms["localization"] += (time.perf_counter() - _t_loc0) * 1000.0
                     if is_visual_pause_set():
                         return _handle_user_pause(win_title)
                     if my_op_gen and _is_visual_op_superseded(my_op_gen):
@@ -15363,11 +15644,13 @@ def register_visual_agent_tools(
 
                 local_decision: dict[str, Any] | None = None
                 if exact_tab_goal is not None:
+                    _t_loc1 = time.perf_counter()
                     with _decision_watch() as human_latch:
                         fresh_controls = _snapshot_foreground_uia_controls(w, h, timeout_s=0.9, use_cache=False,
                                                                             offset_x=mon_left, offset_y=mon_top,
                                                                             expected_hwnd=expected_hwnd or None, tab_label=exact_tab_goal[1],
                                                                             selection_role=exact_tab_goal[0])
+                    _st_ms["localization"] += (time.perf_counter() - _t_loc1) * 1000.0
                     if is_visual_pause_set():
                         return _handle_user_pause(win_title)
                     if my_op_gen and _is_visual_op_superseded(my_op_gen):
@@ -15407,6 +15690,7 @@ def register_visual_agent_tools(
                     _save_session_preserving_guide(blocked_state, clear_guide=escalated_from_guide)
                     _emit_cursor("idle", label="")
                     return blocked_state
+                _t_mod0 = time.perf_counter()
                 with _decision_watch(enabled=local_decision is None and step_ov is None) as human_latch:
                     decision = local_decision if local_decision is not None else decide_next_visual_step(
                         cap.get("jpeg_bytes") or b"",
@@ -15415,6 +15699,13 @@ def register_visual_agent_tools(
                         goal,
                         **decide_kwargs,
                     )
+                if local_decision is not None:
+                    _st_model_src = "local_tab"
+                elif step_ov is not None:
+                    _st_model_src = "override"
+                else:
+                    _st_model_src = "vlm"
+                    _st_ms["model"] = (time.perf_counter() - _t_mod0) * 1000.0
                 if is_visual_pause_set():
                     return _handle_user_pause(win_title)
                 if my_op_gen and _is_visual_op_superseded(my_op_gen):
@@ -15655,21 +15946,15 @@ def register_visual_agent_tools(
                                 return _handle_focus_lost(win_title)
                             share = getattr(decision_router, "screen_consent", None)
                             epoch = share.snapshot() if share is not None else None
-                            with _decision_watch() as verification_watch:
+                            _t_ver0 = time.perf_counter()
+                            with _decision_watch():
                                 decision_verify = _verify_visual_goal_with_decision2(
                                     cap.get("jpeg_bytes") or b"", goal, router=decision_router,
                                     window_title=win_title, uia_controls=uia_controls,
                                 )
+                            _st_ms["verification"] += (time.perf_counter() - _t_ver0) * 1000.0
                             if not (is_visual_safety_stop_set() or is_visual_pause_set()
                                     or (my_op_gen and _is_visual_op_superseded(my_op_gen))):
-                                if verification_watch.reason:
-                                    return _handle_mouse_yield(reason=verification_watch.reason)
-                                if takeover_active and _detect_physical_keyboard_takeover(skip=False):
-                                    return _handle_mouse_yield(reason="keyboard")
-                                if takeover_active and _detect_physical_mouse_takeover(
-                                    post_decide_ref_xy, cursor_pos_fn=cursor_pos_fn
-                                ):
-                                    return _handle_mouse_yield()
                                 if expected_hwnd and not verify_foreground_hwnd(expected_hwnd):
                                     return _handle_focus_lost(win_title)
                                 if (_check_resource_permission("screen") is not None
@@ -15688,6 +15973,18 @@ def register_visual_agent_tools(
                         "steps_completed": len(steps_log), "steps_log": steps_log,
                         **_visual_completion_fields(reported_summary, decision_verify, simulated=simulated),
                     }
+                    record_desktop_stage_timing(
+                        session_id=session_id,
+                        step=idx,
+                        action="done",
+                        status=str(done_payload.get("status") or "completed"),
+                        stages_ms=_st_ms,
+                        window_title=_st_win_title,
+                        screen_changed=True if done_payload.get("ok") else False,
+                        model_source=_st_model_src,
+                        error_code="" if done_payload.get("verified") else str(done_payload.get("status") or "unverified"),
+                        dry_run=dry_run,
+                    )
                     if (
                         not simulated
                         and _is_media_play_goal(goal)
@@ -16147,6 +16444,7 @@ def register_visual_agent_tools(
                         st_txt = "Actuando"
                     event_bus.publish("agent.skydive_bar", {"action": "status", "status": st_txt[:48]})
                 step_exec_meta: dict[str, Any] = {}
+                _t_act0 = time.perf_counter()
                 step_target_xy = _execute_physical_visual_step(
                     decision,
                     dry_run=dry_run,
@@ -16159,7 +16457,20 @@ def register_visual_agent_tools(
                     result_out=step_exec_meta,
                 )
                 _update_expected_xy(step_target_xy, pre_phys)
+                _st_ms["action"] = (time.perf_counter() - _t_act0) * 1000.0
                 if step_exec_meta.get("focus_lost"):
+                    record_desktop_stage_timing(
+                        session_id=session_id,
+                        step=idx,
+                        action=act_name,
+                        status="focus_lost",
+                        stages_ms=_st_ms,
+                        window_title=_st_win_title,
+                        screen_changed=False,
+                        model_source=_st_model_src,
+                        error_code="focus_lost",
+                        dry_run=dry_run,
+                    )
                     return _handle_focus_lost(win_title)
                 if not dry_run:
                     if act_name in ("open_url", "open_app", "navigate_tab"):
@@ -16178,6 +16489,7 @@ def register_visual_agent_tools(
 
                 post_changed = True
                 post_title = win_title
+                _t_ver_step0 = time.perf_counter()
                 if local_selection_only and not dry_run:
                     # The next independent UIA state check is the evidence; no screenshot needed.
                     _visual_interruptible_wait(0.08)
@@ -16233,6 +16545,7 @@ def register_visual_agent_tools(
                         capture_service, monitor_index=monitor_index, with_local_ocr=False
                     )
                     if fb_cap.get("ok"):
+                        post_cap = fb_cap
                         post_changed = bool(fb_cap.get("screen_changed", False))
                         post_title = str(fb_cap.get("window_title") or post_title)
                     if (
@@ -16262,6 +16575,7 @@ def register_visual_agent_tools(
                             capture_service, monitor_index=monitor_index, with_local_ocr=False
                         )
                         if fb_cap2.get("ok"):
+                            post_cap = fb_cap2
                             post_changed = bool(fb_cap2.get("screen_changed", False))
                             post_title = str(fb_cap2.get("window_title") or post_title)
 
@@ -16272,7 +16586,8 @@ def register_visual_agent_tools(
                     last_frame_hash = post_frame_hash
                 last_window_title_seen = post_title
                 if pre_is_real_img and post_is_real_img and pre_frame_hash and pre_frame_hash == post_frame_hash:
-                    post_changed = False
+                    if post_cap.get("screen_changed_from_pre") is not True:
+                        post_changed = False
 
                 if fp == last_fp and not post_changed:
                     repeat_count += 1
@@ -16325,6 +16640,19 @@ def register_visual_agent_tools(
                     step_entry["local_tab"] = True
                     last_uia_win_title = None
                 steps_log.append(step_entry)
+                _st_ms["verification"] += (time.perf_counter() - _t_ver_step0) * 1000.0
+                record_desktop_stage_timing(
+                    session_id=session_id,
+                    step=idx,
+                    action=act_name,
+                    status="ok" if post_changed else "unchanged",
+                    stages_ms=_st_ms,
+                    window_title=post_title or _st_win_title,
+                    screen_changed=post_changed,
+                    model_source=_st_model_src,
+                    error_code="stagnation_detected" if stagnation_diag else ("" if post_changed else "screen_unchanged"),
+                    dry_run=dry_run,
+                )
                 if act_name == "hotkey" and not dry_run and step_ov is None and shortcut_learner is not None:
                     hk_sent = str(decision.get("hotkey") or "").strip()
                     if hk_sent:
@@ -19475,18 +19803,34 @@ def register_visual_agent_tools(
         # delegate any other desktop app with a high-level goal (PowerPoint, Excel, Word, CapCut, Blender, VS Code, etc.)
         # cleanly to operate_screen_and_web instead of failing with unsupported app / empty read_text.
         is_calc_or_notepad = _is_calculator_app_name(app_name) or _is_notepad_app_name(app_name)
-        has_explicit_uia_action = (
-            raw_action in ("calculate", "click_uia", "type_text", "clear_and_type", "hotkey", "sequence", "read_text")
-            or bool(expression_raw or raw_steps or automation_id or control_name or hotkey_arg or text_arg)
+        has_explicit_uia_selectors = (
+            raw_action in ("calculate", "click_uia")
+            or bool(expression_raw or raw_steps or automation_id or control_name)
+        )
+        has_explicit_uia_action = has_explicit_uia_selectors or (
+            is_calc_or_notepad
+            and (
+                raw_action in ("type_text", "clear_and_type", "hotkey", "sequence", "read_text")
+                or bool(hotkey_arg or text_arg)
+            )
         )
         if (not is_calc_or_notepad and not has_explicit_uia_action) or (not app_name and bool(goal)):
+            if not _is_cancel_token_set():
+                _maybe_clear_stale_visual_stop(args, cancel_token=cancel_token)
+                if bool(args.get("clear_stale_stop", False)) and is_visual_pause_set():
+                    clear_visual_pause()
             if is_visual_safety_stop_set() or _is_cancel_token_set():
                 return _fail("cancelled", "Operación detenida por señal STOP activa.", extra={"aborted_by": "stop"})
             if is_visual_pause_set():
                 return _fail("cancelled", "Operación detenida por pausa activa del usuario.", extra={"aborted_by": "pause"})
             resolved_goal = goal or f"Operar en {app_name}"
+            if text_arg and text_arg not in resolved_goal:
+                resolved_goal = f"{resolved_goal} (escribir: {text_arg})"
+            if hotkey_arg and hotkey_arg not in resolved_goal:
+                resolved_goal = f"{resolved_goal} (atajo: {hotkey_arg})"
+            deleg_act = raw_action if raw_action in ("resume", "steer") else "run"
             op_args: dict[str, Any] = {
-                "action": "run",
+                "action": deleg_act,
                 "mode": str(args.get("mode") or "act"),
                 "target_app": app_name,
                 "goal": resolved_goal,
@@ -19502,6 +19846,10 @@ def register_visual_agent_tools(
                 "resume_note",
                 "live_overlay",
                 "ocr_boxes",
+                "user_confirmed",
+                "enforce_confirmation_gate",
+                "clear_stale_stop",
+                "session_id",
             ):
                 if args.get(passthrough_k) is not None:
                     op_args[passthrough_k] = args[passthrough_k]

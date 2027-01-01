@@ -18,7 +18,7 @@ _SAFE_DESKTOP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class PersistentUIAWorker:
-    READ_CACHE_TTL_S = 0.25
+    READ_CACHE_TTL_S = 0.75
     READ_CACHE_MAX_ENTRIES = 32
     BASE_BACKOFF_S = 0.5
     MAX_BACKOFF_S = 3.0

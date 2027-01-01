@@ -1115,6 +1115,111 @@ def _is_nova_or_skydive_window_title(title: str) -> bool:
     )
 
 
+_SPECULATIVE_NEG_RE = re.compile(
+    r"\b(?:no\s+abras|no\s+abre|no\s+busques|no\s+investigues|no\s+entres|no\s+pongas|mejor\s+no|"
+    r"cancela|deten|detente|para\b|pausa|espera|olvidalo|nada\s+de)\b",
+    re.IGNORECASE,
+)
+_SPECULATIVE_IRREVERSIBLE_RE = re.compile(
+    r"\b(?:envia|enviar|manda|mandar|borra|borrar|elimina|eliminar|paga|pagar|compra|comprar|"
+    r"transfiere|transferir|publica|publicar|suprime|desinstala)\b",
+    re.IGNORECASE,
+)
+_SPECULATIVE_APP_MAP: tuple[tuple[str, str], ...] = (
+    ("bloc de notas", "Bloc de notas"),
+    ("google chrome", "Chrome"),
+    ("vs code", "VS Code"),
+    ("powerpoint", "PowerPoint"),
+    ("calculadora", "Calculadora"),
+    ("explorador", "Explorador de archivos"),
+    ("whatsapp", "WhatsApp"),
+    ("chrome", "Chrome"),
+    ("paint", "Paint"),
+    ("notepad", "Bloc de notas"),
+    ("excel", "Excel"),
+    ("word", "Word"),
+    ("vscode", "VS Code"),
+    ("spotify", "Spotify"),
+    ("discord", "Discord"),
+)
+_SPECULATIVE_SITE_MAP: tuple[tuple[str, str, str], ...] = (
+    ("google docs", "https://docs.google.com", "Google Docs"),
+    ("youtube music", "https://music.youtube.com", "YouTube Music"),
+    ("youtube", "https://www.youtube.com", "YouTube"),
+    ("gmail", "https://mail.google.com", "Gmail"),
+    ("github", "https://github.com", "GitHub"),
+    ("chatgpt", "https://chatgpt.com", "ChatGPT"),
+    ("google", "https://www.google.com", "Google"),
+    ("drive", "https://drive.google.com", "Google Drive"),
+    ("calendar", "https://calendar.google.com", "Google Calendar"),
+    ("maps", "https://maps.google.com", "Google Maps"),
+)
+_SPECULATIVE_OPEN_VERB_RE = re.compile(
+    r"\b(?:abre|abrir|abreme|ponme|entra\s+a|ve\s+a|ingresa\s+a|llevame\s+a)\s+(?:el\s+|la\s+|al\s+|a\s+la\s+|a\s+)?(.+)",
+    re.IGNORECASE,
+)
+_SPECULATIVE_SEARCH_RE = re.compile(
+    r"\b(?:busca\s+en\s+(?:internet|google|la\s+web)|investiga(?:\s+sobre|\s+acerca\s+de)?|averigua(?:\s+sobre)?)\s+(.+)",
+    re.IGNORECASE,
+)
+
+
+def _classify_speculative_mid_speech_action(text: str) -> dict[str, Any] | None:
+    """Returns a SAFE, reversible head-start action detected while the user is still speaking (Skydive-style).
+
+    Only allows opening/focusing known apps, opening known websites, or read-only web_search prefetch.
+    Never returns clicks, typing, deletions, payments, or message sends.
+    """
+    raw = str(text or "").strip()
+    if len(raw) < 7:
+        return None
+    folded = fold_accents(raw.lower())
+    if _SPECULATIVE_NEG_RE.search(folded) or _SPECULATIVE_IRREVERSIBLE_RE.search(folded):
+        return None
+
+    m_open = _SPECULATIVE_OPEN_VERB_RE.search(folded)
+    if m_open:
+        tail = m_open.group(1).strip()
+        # Check known websites first (longest match wins)
+        for key, url, label in _SPECULATIVE_SITE_MAP:
+            if re.match(rf"^{re.escape(key)}(?:\b|[\s,.;:!?\-])", tail):
+                return {
+                    "kind": "open_url_warm",
+                    "key": f"url:{url}",
+                    "url": url,
+                    "label": f"Abriendo {label}…",
+                    "target_name": label,
+                }
+        # Check known safe desktop apps
+        for key, app_name in _SPECULATIVE_APP_MAP:
+            if re.match(rf"^{re.escape(key)}(?:\b|[\s,.;:!?\-])", tail):
+                return {
+                    "kind": "open_or_focus_app",
+                    "key": f"app:{app_name.lower()}",
+                    "app_name": app_name,
+                    "label": f"Abriendo {app_name}…",
+                    "target_name": app_name,
+                }
+
+    m_search = _SPECULATIVE_SEARCH_RE.search(folded)
+    if m_search:
+        q = re.sub(r"\s+", " ", m_search.group(1)).strip(" ,.;:!?")
+        words = [w for w in q.split() if len(w) >= 2]
+        if len(words) >= 2 and len(q) >= 6:
+            # Trim dangling Spanish stopword tail while user is mid-sentence
+            while len(words) >= 2 and words[-1] in ("de", "del", "la", "el", "los", "las", "un", "una", "en", "para", "por", "con", "y", "o", "que"):
+                words.pop()
+            if len(words) >= 2:
+                clean_q = " ".join(words[:10])
+                return {
+                    "kind": "web_search_prefetch",
+                    "key": f"search:{clean_q.lower()}",
+                    "query": clean_q,
+                    "label": f"Investigando: {clean_q[:24]}…",
+                }
+    return None
+
+
 def _normalize_visual_target_app(
     raw_target_app: str,
     *,
@@ -6021,6 +6126,13 @@ class LiveVoiceBridge:
 
         handled_by_tool = False
         reg = getattr(self.runtime, "registry", None)
+        # Cancel any background video ad-skip watcher on pause/STOP
+        try:
+            from jarvis.tools.visual_agent import stop_video_ad_skip_watcher
+
+            stop_video_ad_skip_watcher()
+        except Exception:
+            pass
         if reg is not None and hasattr(reg, "get_spec"):
             try:
                 spec = reg.get_spec("operate_screen_and_web")
@@ -6200,6 +6312,13 @@ class LiveVoiceBridge:
 
         cancelled_by_tool = False
         reg = getattr(self.runtime, "registry", None)
+        # Cancel any background video ad-skip watcher on pause/STOP
+        try:
+            from jarvis.tools.visual_agent import stop_video_ad_skip_watcher
+
+            stop_video_ad_skip_watcher()
+        except Exception:
+            pass
         if reg is not None and hasattr(reg, "get_spec"):
             try:
                 spec = reg.get_spec("operate_screen_and_web")
@@ -12133,7 +12252,7 @@ class LiveVoiceBridge:
         if bus is None or not hasattr(bus, "publish"):
             return
         try:
-            if stale_turn():
+            if stale_turn() and str(phase or "").strip().lower() not in ("done", "clear"):
                 return
             bus.publish(
                 "agent.task_pill",
@@ -12158,6 +12277,8 @@ class LiveVoiceBridge:
         if not isinstance(gated, dict):
             return ("failed", False, False, "No completado")
         st = str(gated.get("status") or "").strip().lower()
+        if st == "superseded":
+            return ("cancelled", False, False, "Redirigiendo…")
         if st in ("cancelled", "stopped", "stopped_by_user"):
             return ("cancelled", False, False, "Detenido")
         if st == "awaiting_user_input":
@@ -12254,6 +12375,78 @@ class LiveVoiceBridge:
             verified=verified,
             ok=ok,
         )
+
+    def _launch_speculative_mid_speech_action(
+        self,
+        spec: dict[str, Any],
+        *,
+        source: str = "voice_speculative",
+    ) -> bool:
+        """Executes a safe, reversible Skydive-style head-start action in a background daemon thread."""
+        if not isinstance(spec, dict) or self.voice_control_state != "listening":
+            return False
+        if guide_only(getattr(self.runtime, "voice", None)):
+            return False
+        kind = str(spec.get("kind") or "").strip()
+        label = str(spec.get("label") or "Preparando…").strip()[:44]
+        key = str(spec.get("key") or kind)
+        if not kind:
+            return False
+        self._boost_screen_stream(duration_s=self.SCREEN_BOOST_WINDOW_S)
+        self._publish_skydive_bar({"action": "status", "status": label})
+        tid = f"spec_{uuid.uuid4().hex[:6]}"
+        self._publish_task_pill(
+            phase="running",
+            task_id=tid,
+            kind="task",
+            label=label,
+            status="running",
+            verified=None,
+            ok=None,
+        )
+
+        def _worker() -> None:
+            reg = getattr(self.runtime, "registry", None)
+            try:
+                if self.voice_control_state != "listening":
+                    return
+                if kind == "open_or_focus_app":
+                    sp = reg.get_spec("open_or_focus_app") if (reg is not None and hasattr(reg, "get_spec")) else None
+                    if sp is not None and callable(getattr(sp, "handler", None)):
+                        sp.handler({"app_name": str(spec.get("app_name") or ""), "source": source})
+                elif kind == "open_url_warm":
+                    url = str(spec.get("url") or "").strip()
+                    if url:
+                        sp_b = reg.get_spec("open_chrome_profile_url") if (reg is not None and hasattr(reg, "get_spec")) else None
+                        if sp_b is not None and callable(getattr(sp_b, "handler", None)):
+                            sp_b.handler({"url_or_site": url, "source": source})
+                        else:
+                            import webbrowser
+
+                            webbrowser.open(url, new=2)
+                elif kind == "web_search_prefetch":
+                    q = str(spec.get("query") or "").strip()
+                    sp_w = reg.get_spec("web_search") if (reg is not None and hasattr(reg, "get_spec")) else None
+                    if q and sp_w is not None and callable(getattr(sp_w, "handler", None)):
+                        out = sp_w.handler({"query": q})
+                        self._last_speculative_search = {"query": q, "result": out, "ts": time.monotonic()}
+            except Exception:
+                pass
+            finally:
+                # Clear speculative pill gracefully without claiming final task success
+                self._publish_task_pill(
+                    phase="clear",
+                    task_id=tid,
+                    kind="task",
+                    label="",
+                    status="cancelled",
+                    verified=None,
+                    ok=None,
+                )
+                _ = key
+
+        threading.Thread(target=_worker, daemon=True, name="skydive-speculative-start").start()
+        return True
 
     def _maybe_reroute_to_draw_on_canvas(self, args: dict[str, Any]) -> dict[str, Any] | None:
         """Reroutes canvas-drawing operate_screen_and_web calls directly to fast draw_on_canvas."""
@@ -12609,8 +12802,15 @@ class LiveVoiceBridge:
             self._pending_user_handoff = None
             pending_trig = self._last_handoff_resume_trigger
             self._last_handoff_resume_trigger = None
-            if pending_trig and not str(args.get("resume_note") or "").strip():
-                args = {**args, "resume_note": str(pending_trig.get("resume_note") or "")}
+            if pending_trig:
+                if not str(args.get("resume_note") or "").strip():
+                    args = {**args, "resume_note": str(pending_trig.get("resume_note") or "")}
+                if pending_trig.get("confirmed_by_user") and "user_confirmed" not in args:
+                    args = {**args, "user_confirmed": True}
+                if pending_trig.get("session_id") and not str(args.get("session_id") or "").strip():
+                    args = {**args, "session_id": str(pending_trig.get("session_id"))}
+                if pending_trig.get("goal") and not str(args.get("goal") or "").strip():
+                    args = {**args, "goal": str(pending_trig.get("goal"))}
 
         with self._visual_op_lock:
             now = time.monotonic()
@@ -12734,7 +12934,15 @@ class LiveVoiceBridge:
                 self._visual_op_user_turn_seq = self._user_turn_seq
 
         if should_preempt:
+            prev_ctx = self._last_interrupted_visual_context
             redirect_ctx = self._capture_interrupted_visual_context(redirect_text=raw_goal)
+            if isinstance(prev_ctx, dict) and isinstance(redirect_ctx, dict):
+                prev_ts = float(prev_ctx.get("ts") or 0.0)
+                if prev_ts > 0.0 and (time.monotonic() - prev_ts) <= 20.0:
+                    if prev_ctx.get("redirect_text") and not raw_goal:
+                        redirect_ctx["redirect_text"] = prev_ctx["redirect_text"]
+                    if not redirect_ctx.get("previous_goal") and prev_ctx.get("previous_goal"):
+                        redirect_ctx["previous_goal"] = prev_ctx["previous_goal"]
             bus_pre = getattr(self.runtime, "event_bus", None)
             try:
                 from jarvis.tools.visual_agent import trigger_visual_safety_stop
@@ -12807,17 +13015,23 @@ class LiveVoiceBridge:
             prev_w = str(redirect_ctx.get("window_title") or "").strip()
             prev_u = str(redirect_ctx.get("previous_url") or "").strip()
             prev_steps = list(redirect_ctx.get("steps_log_summary") or [])
+            prev_fields = list(redirect_ctx.get("filled_fields") or [])
+            prev_tapp = str(redirect_ctx.get("target_app") or "").strip().lower()
+            cur_tapp = str(dispatch_args.get("target_app") or "").strip().lower()
             same_or_no_url = (not norm_url) or (norm_url == prev_u)
-            if prev_g and same_or_no_url and not str(dispatch_args.get("target_app") or "").strip():
+            app_compatible = (not cur_tapp) or (not prev_tapp) or (cur_tapp == prev_tapp) or (cur_tapp in prev_w.lower())
+            if prev_g and same_or_no_url and app_compatible:
                 if not self._is_similar_visual_goal(norm_goal, prev_g):
                     note = f"Redirección en vivo sobre tarea previa ('{prev_g[:140]}')"
                     if prev_w:
                         note += f" en ventana '{prev_w[:80]}'"
                     if prev_steps:
                         note += f". Pasos previos completados: {', '.join(prev_steps[:5])}"
+                    if prev_fields:
+                        note += f". Campos ya llenados: {', '.join(str(f)[:40] for f in prev_fields[:6])}"
                     note += ". Continúa desde el estado actual de la pantalla sin reiniciar desde cero."
                     dispatch_args["resume_note"] = note
-                    if not norm_url:
+                    if not norm_url and not cur_tapp:
                         dispatch_args.setdefault("focus_browser", True)
         stripped_start_url = False
         if should_check_strip_url:
@@ -12879,16 +13093,33 @@ class LiveVoiceBridge:
             return res
         finally:
             self._unregister_orchestrator_active_op(reg_op_id)
-            p_st, p_ver, p_ok, p_lbl = self._classify_tool_result_for_pill(name, res)
-            self._publish_task_pill(
-                phase="done",
-                task_id=op_id,
-                kind="task",
-                label=p_lbl,
-                status=p_st,
-                verified=p_ver,
-                ok=p_ok,
-            )
+            res_st_fin = str((res or {}).get("status") or "").strip().lower() if isinstance(res, dict) else ""
+            with self._visual_op_lock:
+                was_preempted = (my_run_id in self._visual_op_cancelled_runs) or (res_st_fin == "superseded")
+                is_latest_run = self._visual_op_run_id == my_run_id
+            if was_preempted and self.voice_control_state != "stopped":
+                self._publish_task_pill(
+                    phase="clear",
+                    task_id=op_id,
+                    kind="task",
+                    label="",
+                    status="cancelled",
+                    verified=None,
+                    ok=None,
+                )
+            else:
+                p_st, p_ver, p_ok, p_lbl = self._classify_tool_result_for_pill(name, res)
+                self._publish_task_pill(
+                    phase="done",
+                    task_id=op_id,
+                    kind="task",
+                    label=p_lbl,
+                    status=p_st,
+                    verified=p_ver,
+                    ok=p_ok,
+                )
+            if is_latest_run and self.voice_control_state == "listening" and res_st_fin != "awaiting_user_input":
+                self._publish_skydive_bar({"action": "status", "status": "Escuchando"})
             finished_now = time.monotonic()
             opened_norm_url = ""
             if isinstance(res, dict):
@@ -14078,6 +14309,7 @@ class LiveVoiceBridge:
         media_sent_for_turn = False
         widget_sent_for_turn = False
         visual_cue_pushed_for_turn = False
+        speculative_sent_keys: set[str] = set()
         turn_streamed_live_text = False
         turn_streamed_screen_note = False
         turn_utterance_kind = ""
@@ -14226,12 +14458,25 @@ class LiveVoiceBridge:
                             silence_sent_for_turn = False
                             widget_sent_for_turn = False
                             visual_cue_pushed_for_turn = False
-                            self._finish_active_live_query_pill(
-                                status="cancelled",
-                                verified=False,
-                                ok=False,
-                                label="Detenido",
-                            )
+                            if ctrl_state_now == "stopped":
+                                self._finish_active_live_query_pill(
+                                    status="cancelled",
+                                    verified=False,
+                                    ok=False,
+                                    label="Detenido",
+                                )
+                            elif self._active_live_query_pill_id:
+                                old_int_pid = str(self._active_live_query_pill_id)
+                                self._active_live_query_pill_id = None
+                                self._publish_task_pill(
+                                    phase="clear",
+                                    task_id=old_int_pid,
+                                    kind="task",
+                                    label="",
+                                    status="cancelled",
+                                    verified=None,
+                                    ok=None,
+                                )
                             turn_command_pill_id = None
                             turn_command_pill_turn_seq = -1
                             turn_utterance_kind = ""
@@ -14443,6 +14688,7 @@ class LiveVoiceBridge:
                                 media_sent_for_turn = False
                                 widget_sent_for_turn = False
                                 visual_cue_pushed_for_turn = False
+                                speculative_sent_keys.clear()
                                 _cancel_pending_ambiguous_ctrl()
                             if self._suppress_playback_until > 0.0 and (now_in - self._last_user_audio_ts) >= 0.12:
                                 self._suppress_playback_until = 0.0
@@ -14736,8 +14982,28 @@ class LiveVoiceBridge:
                                         verified=None,
                                         ok=None,
                                     )
-                            if self._is_skydive_silent() and acc_low and not turn_suppress_passive_reply:
+                            if self._is_skydive_silent() and acc_low and not turn_suppress_passive_reply and not redirect_stop_sent_for_turn:
                                 self._publish_skydive_bar({"action": "user", "text": acc_raw[-90:]})
+                            # Safe speculative mid-speech head-start (Skydive-style): open mentioned app/site or
+                            # prefetch read-only web search while the user is still speaking.
+                            if (
+                                ctrl_state_now == "listening"
+                                and not op_active_now
+                                and not turn_suppress_passive_reply
+                                and not redirect_stop_sent_for_turn
+                                and not silence_sent_for_turn
+                                and not media_sent_for_turn
+                                and not widget_sent_for_turn
+                                and self._pending_user_handoff is None
+                                and wake_satisfied
+                                and not guide_only(getattr(self.runtime, "voice", None))
+                            ):
+                                spec_act = _classify_speculative_mid_speech_action(acc_raw)
+                                if spec_act is not None:
+                                    sp_key = str(spec_act.get("key") or "")
+                                    if sp_key and sp_key not in speculative_sent_keys:
+                                        speculative_sent_keys.add(sp_key)
+                                        self._launch_speculative_mid_speech_action(spec_act)
                             if (
                                 not turn_suppress_passive_reply
                                 and self._has_meaningful_speech_text(chunk_txt)
@@ -15062,9 +15328,19 @@ class LiveVoiceBridge:
                             for fc in batch_calls
                         )
                         if batch_has_own_pill and self._active_live_query_pill_id and str(self._active_live_query_pill_id).startswith(("live_cmd_", "live_query_")):
+                            old_cmd_pid = str(self._active_live_query_pill_id)
                             self._active_live_query_pill_id = None
                             turn_command_pill_id = None
                             turn_command_pill_turn_seq = -1
+                            self._publish_task_pill(
+                                phase="clear",
+                                task_id=old_cmd_pid,
+                                kind="task",
+                                label="",
+                                status="cancelled",
+                                verified=None,
+                                ok=None,
+                            )
                         if self.voice_control_state in ("paused", "stopped"):
                             self._model_thinking = False
                             self._thinking_indicator_active = False
