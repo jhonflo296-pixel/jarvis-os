@@ -18,7 +18,10 @@ import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from contextvars import copy_context
 from ctypes import wintypes
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +42,16 @@ from jarvis.tools.browser import (
     get_last_used_chrome_profile,
     resolve_chrome_profile,
 )
-from jarvis.tools.human_takeover import HumanTakeoverLatch
+from jarvis.tools.human_takeover import (
+    HumanTakeoverLatch,
+    InputInterrupted,
+    interruptible_observation,
+    visual_interrupts,
+)
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.windows import inspect_window_uia_tree
 from jarvis.tools.windows_control import (
+    PointerWatch,
     _enum_visible_windows,
     _find_matching_desktop_window,
     _focus_hwnd_win32,
@@ -79,9 +88,9 @@ _VISION_HTTP = LazyHttpxClient(
     )
 )
 
-_VISUAL_SESSION_LOCK = threading.Lock()
-_VISUAL_SAFETY_STOP_EVENT = threading.Event()
-_VISUAL_PAUSE_EVENT = threading.Event()
+_VISUAL_SESSION_LOCK = threading.RLock()
+_VISUAL_SAFETY_STOP_EVENT = visual_interrupts.stop
+_VISUAL_PAUSE_EVENT = visual_interrupts.pause
 _VISUAL_SAFETY_STOP_TS = 0.0
 _VISUAL_PAUSE_TS = 0.0
 _VISUAL_STALE_STOP_AGE_S = 2.0
@@ -3030,7 +3039,7 @@ class _GlobalEscapeMonitor:
                 down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
                 if down and not prev_down and self._detector.record_escape():
                     _VISUAL_SAFETY_STOP_TS = time.perf_counter()
-                    _VISUAL_SAFETY_STOP_EVENT.set()
+                    visual_interrupts.signal()
                     release_all_held_inputs()
                     if self._event_bus is not None:
                         self._event_bus.publish("agent.safety_stop", {"source": "global_double_escape"})
@@ -3916,7 +3925,7 @@ def trigger_visual_safety_stop(event_bus: Any = None) -> None:
     """Immediately trips the visual safety stop flag, releases held inputs, and clears screen guidance overlays."""
     global _VISUAL_SAFETY_STOP_TS
     _VISUAL_SAFETY_STOP_TS = time.perf_counter()
-    _VISUAL_SAFETY_STOP_EVENT.set()
+    visual_interrupts.signal()
     release_all_held_inputs()
     if event_bus is not None:
         event_bus.publish("agent.safety_stop", {"source": "visual_safety_stop"})
@@ -3940,7 +3949,7 @@ def trigger_visual_pause(event_bus: Any = None) -> None:
     """Pauses active visual automation cleanly (resumable), releases held inputs, and notifies UI."""
     global _VISUAL_PAUSE_TS
     _VISUAL_PAUSE_TS = time.perf_counter()
-    _VISUAL_PAUSE_EVENT.set()
+    visual_interrupts.signal(pause=True)
     release_all_held_inputs()
     if event_bus is not None:
         event_bus.publish("agent.paused", {"paused": True})
@@ -4021,6 +4030,11 @@ def _resolve_key_state_fn(key_state_fn: Any = None) -> Any:
         return ctypes.windll.user32.GetAsyncKeyState
     except Exception:
         return None
+
+
+def _observation_cancelled() -> bool:
+    """Catch even a stationary mouse press during a pending visual read."""
+    return visual_input_cancelled(button_state=_resolve_key_state_fn())
 
 
 def _get_pressed_takeover_vks(
@@ -5900,25 +5914,44 @@ def try_skip_video_ad_once(
     dry_run: bool = False,
     event_bus: Any = None,
     window_title: str = "",
+    pointer: PointerWatch | None = None,
 ) -> dict[str, Any]:
-    """Detects and clicks a visible, enabled 'Skip Ad' / 'Saltar anuncio' button once."""
-    if is_visual_safety_stop_set() or is_visual_pause_set():
+    """Detect and click only while this observation still owns the pointer."""
+    if not dry_run and pointer is None:
+        pointer = PointerWatch(_get_physical_cursor_pos)
+    with visual_input_cancel_scope(lambda: False, pointer=pointer):
+        try:
+            return _try_skip_video_ad_once(
+                capture_service, uia_controls, ocr_boxes, click_fn, dry_run, event_bus, window_title
+            )
+        except InputInterrupted:
+            return {"ok": False, "skipped": False, "reason": "interrupted"}
+
+
+def _try_skip_video_ad_once(capture_service, uia_controls, ocr_boxes, click_fn, dry_run, event_bus, window_title):
+    if visual_input_cancelled():
         return {"ok": False, "skipped": False, "reason": "stopped_or_paused"}
     fg_title = str(window_title or get_foreground_window_title() or "").strip()
     if fg_title and not _VIDEO_PLAYER_WINDOW_RE.search(fg_title):
         return {"ok": True, "skipped": False, "reason": "non_video_window"}
     btn = find_skip_ad_button_box(uia_controls=uia_controls, ocr_boxes=ocr_boxes)
     if btn is None and ocr_boxes is None and capture_service is not None:
-        cap = _capture_screen_for_monitor(capture_service, monitor_index=1, with_local_ocr=False)
+        cap = interruptible_observation(
+            _observation_cancelled, _capture_screen_for_monitor, capture_service, monitor_index=1, with_local_ocr=False
+        )
         if isinstance(cap, dict) and cap.get("ok") and cap.get("jpeg_bytes"):
             try:
-                ocr_res = recognize_ocr_boxes_windows(cap["jpeg_bytes"], timeout_s=1.2)
+                ocr_res = interruptible_observation(
+                    _observation_cancelled, recognize_ocr_boxes_windows, cap["jpeg_bytes"], timeout_s=1.2
+                )
                 ox = int(cap.get("monitor_left", 0) or 0)
                 oy = int(cap.get("monitor_top", 0) or 0)
                 btn = find_skip_ad_button_box(ocr_boxes=ocr_res)
                 if btn is not None:
                     btn["px"] += ox
                     btn["py"] += oy
+            except InputInterrupted:
+                raise
             except Exception:
                 btn = None
     if btn is None:
@@ -5932,7 +5965,11 @@ def try_skip_video_ad_once(
             except Exception:
                 pass
         do_click = click_fn if callable(click_fn) else perform_click_at
+        if visual_input_cancelled():
+            raise InputInterrupted
         do_click(int(btn["px"]), int(btn["py"]))
+        if visual_input_cancelled():
+            raise InputInterrupted
     return {
         "ok": True,
         "skipped": True,
@@ -5958,12 +5995,9 @@ class VideoAdSkipWatcher:
             return self._thread is not None and self._thread.is_alive()
 
     def stop(self) -> None:
-        self._stop_ev.set()
         with self._lock:
-            th = self._thread
+            self._stop_ev.set()
             self._thread = None
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=0.5)
 
     def start(
         self,
@@ -5974,31 +6008,32 @@ class VideoAdSkipWatcher:
         poll_interval_s: float = 1.5,
         max_duration_s: float = 180.0,
     ) -> None:
-        self.stop()
-        self._stop_ev.clear()
+        # Never clear the event held by a retired OCR worker, even on a rapid restart.
+        stop = threading.Event()
+        epoch = visual_interrupts.epoch
+        pointer = PointerWatch(_get_physical_cursor_pos)
 
         def _loop() -> None:
             deadline = time.monotonic() + max(1.0, float(max_duration_s))
-            while not self._stop_ev.is_set() and time.monotonic() < deadline:
-                if is_visual_safety_stop_set() or is_visual_pause_set():
-                    break
-                try:
-                    res = try_skip_video_ad_once(
-                        capture_service,
-                        click_fn=click_fn,
-                        event_bus=event_bus,
-                    )
-                    if res.get("skipped"):
-                        self.skipped_count += 1
-                except Exception:
-                    pass
-                if self._stop_ev.wait(timeout=max(0.25, float(poll_interval_s))):
-                    break
+            with visual_input_cancel_scope(lambda: stop.is_set() or epoch is not visual_interrupts.epoch, pointer=pointer):
+                while time.monotonic() < deadline and not visual_input_cancelled():
+                    try:
+                        res = try_skip_video_ad_once(
+                            capture_service, click_fn=click_fn, event_bus=event_bus, pointer=pointer
+                        )
+                        if res.get("skipped"):
+                            self.skipped_count += 1
+                    except Exception:
+                        pass
+                    if not _visual_interruptible_wait(max(0.25, float(poll_interval_s))):
+                        break
 
-        th = threading.Thread(target=_loop, daemon=True, name="nova-video-ad-skip")
+        th = threading.Thread(target=copy_context().run, args=(_loop,), daemon=True, name="nova-video-ad-skip")
         with self._lock:
+            self._stop_ev.set()
+            self._stop_ev = stop
             self._thread = th
-        th.start()
+            th.start()
 
 
 _VIDEO_AD_SKIP_WATCHER = VideoAdSkipWatcher()
@@ -6467,6 +6502,7 @@ def parse_visual_operator_step(
         "blocker_type": blocker,
         "user_action_prompt": prompt_es,
         "thought": thought,
+        "expected_result": str(data.get("expected_result") or "").strip()[:240],
         "element_label": label,
         "action": action,
         "x_norm": xn,
@@ -8049,6 +8085,7 @@ def decide_next_visual_step(
         '"blocker_type": "none|login_required|credentials_required|captcha_required|2fa_required|payment_required|confirmation_required", '
         '"user_action_prompt": "", "thought": "observación breve en español", '
         '"element_label": "etiqueta del control", '
+        '"expected_result": "Cambio visible específico de este paso. Inclúyelo en cada subacción de actions. Omite datos privados.", '
         '"action": "click|double_click|right_click|hover|canvas_stroke|canvas_shape|type_text|paste_text|clear_and_type|select_option|batch_actions|inspect_region|hotkey|scroll_down|scroll_up|scroll_left|scroll_right|page_down|page_up|open_url|open_app|navigate_tab|switch_tab|wait|done", '
         '"x_norm": 0..1000, "y_norm": 0..1000, "w_norm": 320, "h_norm": 320, "end_x_norm": 0..1000, "end_y_norm": 0..1000, "points": [], "shape": "", "rx_norm": 0, "ry_norm": 0, "params": {}, "text": "", "replace_text": false, "press_enter": false, '
         '"hotkey": "", "url": "", "app_name": "", "scroll_amount": 600, "wait_seconds": 1.0, "actions": []}'
@@ -8068,6 +8105,8 @@ def decide_next_visual_step(
             ocr_future = None
             ocr_pool = None
     try:
+        if visual_input_cancelled():
+            return {"ok": False, "status": "cancelled", "found": False}
         resp = _VISION_HTTP.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
@@ -9322,6 +9361,8 @@ def locate_element_on_screen(
     )
     b64 = base64.b64encode(_downscale_jpeg_for_grounding(jpeg_bytes)).decode("ascii")
     try:
+        if visual_input_cancelled():
+            return {"ok": False, "status": "cancelled", "found": False}
         resp = _VISION_HTTP.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
@@ -10990,6 +11031,10 @@ def register_visual_agent_tools(
     decision_router: Any = None,
     cancel_token: Any = None,
 ) -> None:
+    def _input_retired() -> bool:
+        check = getattr(cancel_token, "is_cancelled", None)
+        return bool(callable(check) and check())
+
     def _screen_api_key() -> str:
         if decision_router is not None and _visual_cloud_block_reason(decision_router):
             return ""
@@ -11052,7 +11097,8 @@ def register_visual_agent_tools(
 
     if event_bus is not None and hasattr(event_bus, "subscribe"):
         def _on_safety_stop(_topic: str, _payload: dict[str, Any]) -> None:
-            _VISUAL_SAFETY_STOP_EVENT.set()
+            if not _VISUAL_SAFETY_STOP_EVENT.is_set():
+                visual_interrupts.signal()
 
         event_bus.subscribe("agent.safety_stop", _on_safety_stop)
 
@@ -11200,7 +11246,7 @@ def register_visual_agent_tools(
             return is_visual_safety_stop_set() or is_visual_pause_set() or bool(cancel_check and cancel_check())
 
         with visual_input_cancel_scope(cancelled):
-            if not dry_run and cancelled():
+            if not dry_run and visual_input_cancelled():
                 if result_out is not None:
                     result_out.update({"ok": False, "cancelled": True, "released": True})
                 return None
@@ -11645,6 +11691,116 @@ def register_visual_agent_tools(
             return _resolve_cursor_return(res_xy, (int(px), int(py)))
         return None
 
+    def _guard_pending_clicks(handler, *, search=False, initial_state=None):
+        """Keep the same cancellation scope from the first observation to the last click."""
+        @wraps(handler)
+        def guarded(args: dict[str, Any]) -> dict[str, Any]:
+            if search and not args.get("click_when_found"):
+                return handler(args)
+            probe = args.get("cursor_pos_override")
+            pointer = None if args.get("dry_run") else PointerWatch(
+                probe if callable(probe) else _get_physical_cursor_pos
+            )
+            with visual_input_cancel_scope(_input_retired, pointer=pointer):
+                # The finder has its own STOP preflight and structured no-match result.
+                started = search or not visual_input_cancelled()
+                try:
+                    if started:
+                        result = handler(args)
+                        if (result.get("blocked") or result.get("stopped_by_user")
+                                or result.get("yielded_to_user") or not visual_input_cancelled()):
+                            return result
+                except InputInterrupted:
+                    pass
+            _emit_cursor("idle")
+            status = "paused_by_user" if is_visual_pause_set() else "stopped_by_user"
+            if pointer and pointer.taken and not (is_visual_safety_stop_set() or is_visual_pause_set() or _input_retired()):
+                status = "yielded_to_user"
+            return {
+                **(initial_state if not started and initial_state else {}),
+                "ok": False, "verified": False, "status": status, "blocked": True, "retry_safe": False,
+                "summary_es": "Te cedí el control." if status == "yielded_to_user" else "Acción interrumpida.",
+                **({"clicked": False, "found": False} if search else {}),
+            }
+
+        return guarded
+
+    def _check_step_effect(step, before, after, *, monitor, hwnd, read, goal):
+        """Retry observation only. A changed screenshot alone cannot prove an effect."""
+        expected = str(step.get("expected_result") or "").strip()[:240]
+        action = str(step.get("action") or "")
+        target = str(step.get("element_label") or step.get("app_name") or "")[:100]
+        question = (
+            f"Comprueba exclusivamente el resultado visible de {action} en {target}. "
+            f"Resultado esperado: {expected or goal}. No basta con que el control esté visible."
+        )
+        share = getattr(decision_router, "screen_consent", None)
+        epoch = share.snapshot() if share is not None else None
+
+        def allowed():
+            return (
+                _check_resource_permission("screen") is None
+                and getattr(capture_service, "screen_enabled", True)
+                and (not hwnd or verify_foreground_hwnd(hwnd))
+                and (share is None or (epoch is not None and share.is_active(epoch)))
+            )
+
+        reason = "missing_evidence"
+        for attempt in (1, 2):
+            if not allowed():
+                return {"verified": False, "reason": "context_changed", "checks": attempt - 1}, after
+            try:
+                if attempt == 2:
+                    if not _visual_interruptible_wait(0.16):
+                        raise InputInterrupted
+                    if not allowed():
+                        return {"verified": False, "reason": "context_changed", "checks": 1}, after
+                    after = read(_capture_screen_for_monitor, capture_service, monitor_index=monitor, with_local_ocr=False)
+                image = after.get("jpeg_bytes") if after.get("ok") else None
+                if not image or image == before.get("jpeg_bytes"):
+                    reason = "missing_evidence" if not image else "unchanged"
+                    continue
+                title = str(after.get("window_title") or get_foreground_window_title() or "")
+                if is_sensitive_privacy_window(title, str(after.get("process_name") or ""))[0] or is_jarvis_own_window(title):
+                    reason = "protected_window"
+                    break
+                controls = read(
+                    _snapshot_foreground_uia_controls, int(after.get("width") or 0), int(after.get("height") or 0),
+                    use_cache=False, expected_hwnd=hwnd or None,
+                    offset_x=int(after.get("monitor_left") or 0), offset_y=int(after.get("monitor_top") or 0),
+                )
+                if not allowed():
+                    reason = "context_changed"
+                    break
+                verdict = read(_verify_visual_goal_with_decision2, image, question, router=decision_router,
+                               window_title=title, uia_controls=controls)
+                if not allowed() or verdict.get("skipped"):
+                    reason = "verification_blocked"
+                    break
+                if verdict.get("ok") and verdict.get("passed") is True:
+                    return {"verified": True, "checks": attempt, "recovered": attempt == 2}, after
+                reason = "unexpected_result"
+            except InputInterrupted:
+                raise
+            except Exception:
+                reason = "observation_failed"
+        return {"verified": False, "reason": reason, "checks": attempt}, after
+
+    def _capture_before_input():
+        return interruptible_observation(_observation_cancelled, capture_service.capture_screen, with_local_ocr=False)
+
+    def _locate_before_input(*args, **kwargs):
+        return interruptible_observation(_observation_cancelled, locate_element_on_screen, *args, **kwargs)
+
+    def _checked_click(*args, **kwargs):
+        if visual_input_cancelled():
+            raise InputInterrupted
+        result = perform_click_at(*args, **kwargs)
+        if visual_input_cancelled():
+            raise InputInterrupted
+        return result
+
+    @_guard_pending_clicks
     def interact_with_screen(args: dict[str, Any]) -> dict[str, Any]:
         goal = str(args.get("goal") or "").strip()
         target_desc = str(args.get("target_description") or goal).strip()
@@ -11654,8 +11810,7 @@ def register_visual_agent_tools(
         replace_text = bool(args.get("replace_text", False))
         press_enter = bool(args.get("press_enter", False))
         hotkey = str(args.get("hotkey") or "").strip()
-        default_verify = action not in ("type_text", "paste_text")
-        verify_after = bool(args.get("verify_after", default_verify))
+        verify_after = bool(args.get("verify_after", True))
         dry_run = bool(args.get("dry_run", False))
         grounding_ov = args.get("grounding_override")
         target_app = str(args.get("target_app") or "").strip()
@@ -11732,6 +11887,24 @@ def register_visual_agent_tools(
                 fg_title_i,
             )
 
+        def verify_interaction(step, before, hwnd):
+            if not verify_after:
+                return {"verified": False, "checks": 0, "reason": "verification_disabled"}, {}
+            def read(fn, /, *a, **kw):
+                return interruptible_observation(_observation_cancelled, fn, *a, **kw)
+            if not _visual_interruptible_wait(0.18):
+                raise InputInterrupted
+            try:
+                first_frame = _capture_before_input()
+            except InputInterrupted:
+                raise
+            except Exception:
+                first_frame = {}
+            return _check_step_effect(
+                step, before, first_frame, monitor=1, hwnd=hwnd, read=read,
+                goal=goal or target_desc or hotkey,
+            )
+
         if hotkey and not target_desc:
             guarded_hk = _enforce_credential_and_captcha_guard(
                 {
@@ -11749,12 +11922,18 @@ def register_visual_agent_tools(
             )
             if guarded_hk.get("status") == "awaiting_user_input":
                 return _pause_interact_guard(guarded_hk, fg_title_i)
+            effect = {}
             if not dry_run:
-                send_vk_combo(hotkey)
+                hwnd = get_foreground_hwnd()
+                before = _capture_before_input()
+                if not before.get("ok") or not send_vk_combo(hotkey):
+                    return {"ok": False, "verified": False, "status": "unverified", "retry_safe": False}
+                effect, _ = verify_interaction({"action": "hotkey", "element_label": hotkey}, before, hwnd)
             _emit_cursor("idle", label="")
-            return {"ok": True, "action": "hotkey", "hotkey": hotkey, "dry_run": dry_run}
+            return {"ok": dry_run or effect["verified"], "action": "hotkey", "hotkey": hotkey, "dry_run": dry_run,
+                    "step_verification": effect, "retry_safe": False}
 
-        cap = capture_service.capture_screen(with_local_ocr=False)
+        cap = _capture_before_input()
         if not cap.get("ok"):
             _emit_cursor("idle", label="")
             return {
@@ -11789,7 +11968,7 @@ def register_visual_agent_tools(
         h = int(cap.get("height") or 1080)
         jpeg = cap.get("jpeg_bytes") or b""
         api_key = _screen_api_key()
-        loc = locate_element_on_screen(
+        loc = _locate_before_input(
             jpeg,
             w,
             h,
@@ -11852,21 +12031,20 @@ def register_visual_agent_tools(
                 out_dry["target_app"] = target_app
             return out_dry
 
+        hwnd = get_foreground_hwnd()
         _execute_physical_visual_step(step_payload, dry_run=False, profile_hint="")
         if is_visual_safety_stop_set() or is_visual_pause_set():
             _emit_cursor("idle", label="")
             return {"ok": False, "status": "stopped_by_user" if is_visual_safety_stop_set() else "paused_by_user",
                     "summary_es": "Acción visual interrumpida por el usuario."}
-        post_changed = False
-        post_title = cap.get("window_title", "")
-        if verify_after:
-            time.sleep(0.18)
-            post_cap = capture_service.capture_screen(with_local_ocr=False)
-            post_changed = bool(post_cap.get("screen_changed"))
-            post_title = str(post_cap.get("window_title") or post_title)
+        effect, post_cap = verify_interaction(step_payload, cap, hwnd)
+        post_changed = bool(post_cap.get("ok") and post_cap.get("jpeg_bytes") != cap.get("jpeg_bytes"))
+        post_title = str(post_cap.get("window_title") or cap_title_i)
         _emit_cursor("idle", x=px, y=py, label="")
         out_real: dict[str, Any] = {
-            "ok": True,
+            "ok": effect["verified"], "verified": effect["verified"], "step_verification": effect,
+            "status": "completed" if effect["verified"] else "unverified",
+            "retry_safe": False, "do_not_retry": not effect["verified"],
             "thought": loc.get("thought", ""),
             "element_label": label,
             "target_xy": [px, py],
@@ -11879,7 +12057,9 @@ def register_visual_agent_tools(
         return out_real
 
     def verify_interact(_args: dict[str, Any], out: Any) -> VerificationResult:
-        ok = isinstance(out, dict) and bool(out.get("ok"))
+        ok = isinstance(out, dict) and bool(out.get("ok")) and (
+            out.get("dry_run") is True or (out.get("step_verification") or {}).get("verified") is True
+        )
         return VerificationResult(
             verified=ok,
             strategy="visual_action_post_check",
@@ -13231,7 +13411,12 @@ def register_visual_agent_tools(
                 "confidence": float(ann.get("confidence") or 0.90),
             }
 
-        def _scan_frame(
+        def _scan_frame(*args, **kwargs):
+            if dry_run or not click_when_found:
+                return _read_frame(*args, **kwargs)
+            return interruptible_observation(_observation_cancelled, _read_frame, *args, **kwargs)
+
+        def _read_frame(
             jpeg_bytes: bytes,
             w_px: int,
             h_px: int,
@@ -13626,7 +13811,7 @@ def register_visual_agent_tools(
                     "window_title": win_title,
                     "summary_es": prompt_es,
                 }
-            perform_click_at(hit_px, hit_py, action="click", event_bus=event_bus, label=matched_text[:36])
+            _checked_click(hit_px, hit_py, action="click", event_bus=event_bus, label=matched_text[:36])
             clicked = True
             summary_es = f"Encontré y seleccioné '{matched_text}' en ({hit_px}, {hit_py}){scroll_note}."
 
@@ -13647,6 +13832,8 @@ def register_visual_agent_tools(
             "window_title": win_title,
             "summary_es": summary_es,
         }
+
+    find_on_screen = _guard_pending_clicks(find_on_screen, search=True)
 
     def verify_find_on_screen(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -14288,6 +14475,7 @@ def register_visual_agent_tools(
 
     def operate_screen_and_web(args: dict[str, Any]) -> dict[str, Any]:
         """Autonomous multi-step visual cursor operator for websites and Windows apps with Skydive guide/turbo/safety."""
+        input_epoch = visual_interrupts.epoch
         action = str(args.get("action") or "run").strip().lower()
         mode = str(args.get("mode") or "act").strip().lower()
         if mode not in ("act", "guide"):
@@ -14403,9 +14591,34 @@ def register_visual_agent_tools(
         # Clear safety stop & user pause and claim single-flight generation at the start of an explicit new command.
         my_op_gen = 0
         if action in ("run", "resume", "steer", "escalate_last_guide"):
+            if _input_retired() or input_epoch is not visual_interrupts.epoch:
+                return {"ok": False, "verified": False, "status": "stopped_by_user", "can_resume": False}
             clear_visual_safety_stop()
             clear_visual_pause()
             my_op_gen = _claim_visual_op_generation()
+
+        # Establish ownership before opening or focusing the app. Re-sampling a
+        # baseline after focus would hide a takeover before the very first click.
+        takeover_active = (not dry_run) or (cursor_pos_fn is not None)
+        pointer = PointerWatch(cursor_pos_fn or _get_physical_cursor_pos) if takeover_active else None
+
+        def retired() -> bool:
+            return (input_epoch is not visual_interrupts.epoch or _input_retired()
+                    or bool(my_op_gen and _is_visual_op_superseded(my_op_gen)))
+
+        def startup_interruption() -> dict[str, Any] | None:
+            if dry_run:
+                return None
+            with visual_input_cancel_scope(retired, pointer=pointer):
+                if not _observation_cancelled():
+                    return None
+            yielded = bool(pointer and pointer.taken and not retired())
+            _emit_cursor("idle", label="")
+            return {
+                "ok": False, "verified": False, "retry_safe": False, "can_resume": False,
+                "status": "yielded_to_user" if yielded else "paused_by_user" if is_visual_pause_set() else "stopped_by_user",
+                "summary_es": "Te cedí el control." if yielded else "Acción interrumpida.",
+            }
 
         api_key = _screen_api_key()
         prior_steps: list[dict[str, Any]] = []
@@ -14791,7 +15004,12 @@ def register_visual_agent_tools(
             _emit_cursor("thinking", label="")
             try:
                 open_wait = 1.8 if direct_watch_info is not None else 1.2
-                open_info = _open_url_for_operator(start_url, profile_hint, wait_s=open_wait, dry_run=dry_run)
+                if stopped := startup_interruption():
+                    return stopped
+                with visual_input_cancel_scope(retired, pointer=pointer):
+                    open_info = _open_url_for_operator(start_url, profile_hint, wait_s=open_wait, dry_run=dry_run)
+                if stopped := startup_interruption():
+                    return stopped
                 steps_log.append(
                     {
                         "step": len(steps_log) + 1,
@@ -14869,6 +15087,8 @@ def register_visual_agent_tools(
             if _is_canvas_drawing_app(canvas_app_ctx) and _goal_requests_canvas_drawing(goal):
                 fast_draw_parsed = parse_canvas_drawing_subject(goal)
                 if fast_draw_parsed["matched"]:
+                    if stopped := startup_interruption():
+                        return stopped
                     draw_out = draw_on_canvas(
                         {
                             "goal": goal,
@@ -14958,6 +15178,8 @@ def register_visual_agent_tools(
                 expected_title=direct_watch_info["title"],
                 prev_title=pre_open_title,
             ):
+                if stopped := startup_interruption():
+                    return stopped
                 if not dry_run and capture_service is not None:
                     start_video_ad_skip_watcher(capture_service, event_bus=event_bus, max_duration_s=180.0)
                 done_msg = f"Reproduciendo '{direct_watch_info['title']}' en YouTube."
@@ -15028,7 +15250,6 @@ def register_visual_agent_tools(
         last_fp: tuple[str, int, int, str, str, str] | None = None
         repeat_count = 0
         last_expected_xy: tuple[int, int] | None = None
-        takeover_active = (not dry_run) or (cursor_pos_fn is not None)
         live_overlay_shown = False
         esc_monitor = _GlobalEscapeMonitor(event_bus=event_bus)
         last_frame_hash = ""
@@ -15082,7 +15303,13 @@ def register_visual_agent_tools(
                     "summary_es": "Detuve el control visual al instante por tu señal de seguridad.",
                 }
             )
-            _save_session_preserving_guide(stop_state)
+            # A hard voice cancellation can finish while this operator unwinds.
+            # Never overwrite its non-resumable session with a resumable local STOP.
+            with _VISUAL_SESSION_LOCK:
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    stop_state["can_resume"] = False
+                else:
+                    _save_session_preserving_guide(stop_state)
             _emit_cursor("idle", label="")
             return stop_state
 
@@ -15148,11 +15375,14 @@ def register_visual_agent_tools(
 
         def _handle_mouse_yield(*, reason: str = "mouse") -> dict[str, Any]:
             release_all_held_inputs()
-            yield_msg = (
-                "Detecté que usaste el teclado; te cedí el control al instante. Dime 'continúa' cuando quieras que retome."
-                if reason == "keyboard"
-                else "Detecté que moviste el mouse; te cedí el control al instante. Dime 'continúa' cuando quieras que retome."
-            )
+            if event_bus is not None:
+                event_bus.publish("agent.skydive_bar", {"action": "status", "status": "Control cedido"})
+            if pointer and pointer.speech_takeover:
+                yield_msg = "Te cedí el control al oírte."
+            elif reason == "keyboard":
+                yield_msg = "Te cedí el control al detectar el teclado. Dime 'continúa' cuando quieras que retome."
+            else:
+                yield_msg = "Te cedí el control porque moviste el mouse o pulsaste un botón. Dime 'continúa' para retomar."
             yield_state = _attach_meta(
                 {
                     "ok": True,
@@ -15170,7 +15400,10 @@ def register_visual_agent_tools(
                     "summary_es": yield_msg,
                 }
             )
-            _save_session_preserving_guide(yield_state)
+            with _VISUAL_SESSION_LOCK:
+                if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                    return _handle_superseded()
+                _save_session_preserving_guide(yield_state)
             _emit_cursor("idle", label="")
             if event_bus is not None and voice is not None and bool(getattr(voice, "skydive_silent_mode", False)):
                 event_bus.publish("agent.skydive_bar", {"action": "text", "text": yield_state["summary_es"], "streaming": False})
@@ -15322,9 +15555,75 @@ def register_visual_agent_tools(
         retry_hint = ""
         ov_cursor = 0
         human_reeval_injected = False
-        if not dry_run:
-            esc_monitor.start()
+        keyboard_taken = False
+
+        def interrupted() -> bool:
+            nonlocal keyboard_taken
+            if _observation_cancelled():
+                return True
+            # Sample keys only outside the agent's own button/key pulses.
+            if not dry_run and _detect_physical_keyboard_takeover(skip=False):
+                keyboard_taken = True
+            return keyboard_taken
+
+        def observe(read, /, *args, **kwargs):
+            if dry_run:
+                return read(*args, **kwargs)
+            return interruptible_observation(interrupted, read, *args, **kwargs)
+
+        def observe_effect(*args, **kwargs):
+            try:
+                return observe(_wait_for_ui_settle, capture_service, *args, **kwargs) or {}
+            except InputInterrupted:
+                raise
+            except Exception:
+                # Input has already been dispatched. Only observation may be retried.
+                return {}
+
+        def needs_check(step):
+            if dry_run or local_selection_only or step.get("local_tab") or step.get("action") == "wait":
+                return False
+            return bool(step.get("expected_result") or (
+                step_ov is None and decide_next_visual_step is _DEFAULT_DECIDE_NEXT_VISUAL_STEP
+            ))
+
+        dispatched = set()
+
+        def repeated_mutation(step):
+            if not needs_check(step):
+                return False
+            kind = step.get("action")
+            label = _fold_ascii_lower(str(step.get("element_label") or "")).strip()
+            if kind in ("type_text", "paste_text", "clear_and_type", "select_option"):
+                key = ("field", label or (step.get("px"), step.get("py")), step.get("text"))
+            elif kind in ("click", "double_click") and _is_submit_like_label(label):
+                key = ("submit", label)
+            elif kind == "hotkey" and str(step.get("hotkey")).lower() in ("enter", "ctrl+enter", "ctrl+v"):
+                key = ("hotkey", str(step.get("hotkey")).lower(), label)
+            else:
+                return False
+            if key in dispatched:
+                return True
+            dispatched.add(key)
+            return False
+
+        def unresolved(effect):
+            _emit_cursor("idle", label="")
+            return _attach_meta({
+                "ok": False, "verified": False, "status": "unverified", "can_resume": False,
+                "retry_safe": False, "do_not_retry": True, "session_id": session_id, "goal": goal,
+                "steps_completed": len(steps_log), "steps_log": steps_log, "step_verification": effect,
+                "summary_es": "No pude confirmar el resultado del paso. Detuve la secuencia sin repetir la acción.",
+            })
+
+        scopes = ExitStack()
         try:
+            if not dry_run:
+                esc_monitor.start()
+                scopes.callback(esc_monitor.stop)
+            scopes.enter_context(visual_input_cancel_scope(retired, pointer=pointer))
+            if not dry_run and interrupted():
+                raise InputInterrupted
             from jarvis.observability.desktop_timings import record_desktop_stage_timing
 
             for idx in range(1, max_steps + 1):
@@ -15390,7 +15689,7 @@ def register_visual_agent_tools(
                         )
                         return denied or denied_km or {"ok": False, "status": "blocked_by_permission", "retry_safe": False,
                                                       "summary_es": "Percepción local de pantalla desactivada."}
-                    cap = _local_uia_geometry(expected_hwnd)
+                    cap = observe(_local_uia_geometry, expected_hwnd)
                     if not cap.get("ok"):
                         _st_ms["input"] = (time.perf_counter() - _t_in0) * 1000.0
                         record_desktop_stage_timing(
@@ -15407,7 +15706,7 @@ def register_visual_agent_tools(
                         return {"ok": False, "status": "unverified", "retry_safe": False,
                                 "summary_es": str(cap.get("reason") or "Ventana no verificable.")}
                 else:
-                    cap = _capture_screen_for_monitor(capture_service, monitor_index=monitor_index, with_local_ocr=False)
+                    cap = observe(_capture_screen_for_monitor, capture_service, monitor_index=monitor_index, with_local_ocr=False)
                 _st_ms["input"] = (time.perf_counter() - _t_in0) * 1000.0
                 if not cap.get("ok"):
                     record_desktop_stage_timing(
@@ -15491,33 +15790,6 @@ def register_visual_agent_tools(
                 else:
                     step_ov = None
                 exact_tab_goal = _explicit_local_selection(goal) if step_ov is None and not dry_run else None
-                pre_decide_xy = (
-                    (cursor_pos_fn() if cursor_pos_fn is not None else _get_physical_cursor_pos())
-                    if (takeover_active and last_expected_xy is None)
-                    else None
-                )
-                def _decision_watch(*, enabled: bool = True) -> HumanTakeoverLatch:
-                    reference = last_expected_xy if last_expected_xy is not None else pre_decide_xy
-
-                    def cancelled() -> bool:
-                        return is_visual_safety_stop_set() or is_visual_pause_set() or bool(
-                            my_op_gen and _is_visual_op_superseded(my_op_gen)
-                        )
-
-                    def notify_takeover(reason: str) -> None:
-                        if event_bus is not None and not cancelled():
-                            event_bus.publish("agent.skydive_bar", {
-                                "action": "status", "status": "Control cedido; esperando decisión anterior"
-                            })
-
-                    return HumanTakeoverLatch(
-                        lambda: _detect_physical_mouse_takeover(reference, cursor_pos_fn=cursor_pos_fn),
-                        lambda: not dry_run and _detect_physical_keyboard_takeover(skip=False),
-                        enabled=enabled and takeover_active and not dry_run,
-                        cancelled=cancelled,
-                        on_latched=notify_takeover,
-                    )
-
                 should_query_uia = (
                     not dry_run
                     and step_ov is None
@@ -15526,23 +15798,10 @@ def register_visual_agent_tools(
                 )
                 if should_query_uia:
                     _t_loc0 = time.perf_counter()
-                    with _decision_watch() as human_latch:
-                        uia_controls = _snapshot_foreground_uia_controls(
-                            w,
-                            h,
-                            timeout_s=0.65,
-                            offset_x=mon_left,
-                            offset_y=mon_top,
-                        )
+                    uia_controls = observe(
+                        _snapshot_foreground_uia_controls, w, h, timeout_s=0.65, offset_x=mon_left, offset_y=mon_top
+                    )
                     _st_ms["localization"] += (time.perf_counter() - _t_loc0) * 1000.0
-                    if is_visual_pause_set():
-                        return _handle_user_pause(win_title)
-                    if my_op_gen and _is_visual_op_superseded(my_op_gen):
-                        return _handle_superseded()
-                    if is_visual_safety_stop_set():
-                        return _handle_safety_stop()
-                    if human_latch.reason:
-                        return _handle_mouse_yield(reason=human_latch.reason)
                     last_uia_win_title = win_title
                 else:
                     uia_controls = None
@@ -15645,20 +15904,12 @@ def register_visual_agent_tools(
                 local_decision: dict[str, Any] | None = None
                 if exact_tab_goal is not None:
                     _t_loc1 = time.perf_counter()
-                    with _decision_watch() as human_latch:
-                        fresh_controls = _snapshot_foreground_uia_controls(w, h, timeout_s=0.9, use_cache=False,
-                                                                            offset_x=mon_left, offset_y=mon_top,
-                                                                            expected_hwnd=expected_hwnd or None, tab_label=exact_tab_goal[1],
-                                                                            selection_role=exact_tab_goal[0])
+                    fresh_controls = observe(
+                        _snapshot_foreground_uia_controls, w, h, timeout_s=0.9, use_cache=False,
+                        offset_x=mon_left, offset_y=mon_top, expected_hwnd=expected_hwnd or None,
+                        tab_label=exact_tab_goal[1], selection_role=exact_tab_goal[0],
+                    )
                     _st_ms["localization"] += (time.perf_counter() - _t_loc1) * 1000.0
-                    if is_visual_pause_set():
-                        return _handle_user_pause(win_title)
-                    if my_op_gen and _is_visual_op_superseded(my_op_gen):
-                        return _handle_superseded()
-                    if is_visual_safety_stop_set():
-                        return _handle_safety_stop()
-                    if human_latch.reason:
-                        return _handle_mouse_yield(reason=human_latch.reason)
                     local_target = _local_tab_candidate(goal, fresh_controls)
                     if local_target is not None and local_target["selected"]:
                         local_decision = parse_visual_operator_step({"status": "completed", "action": "done",
@@ -15691,14 +15942,9 @@ def register_visual_agent_tools(
                     _emit_cursor("idle", label="")
                     return blocked_state
                 _t_mod0 = time.perf_counter()
-                with _decision_watch(enabled=local_decision is None and step_ov is None) as human_latch:
-                    decision = local_decision if local_decision is not None else decide_next_visual_step(
-                        cap.get("jpeg_bytes") or b"",
-                        w,
-                        h,
-                        goal,
-                        **decide_kwargs,
-                    )
+                decision = local_decision if local_decision is not None else observe(
+                    decide_next_visual_step, cap.get("jpeg_bytes") or b"", w, h, goal, **decide_kwargs
+                )
                 if local_decision is not None:
                     _st_model_src = "local_tab"
                 elif step_ov is not None:
@@ -15712,19 +15958,8 @@ def register_visual_agent_tools(
                     return _handle_superseded()
                 if is_visual_safety_stop_set():
                     return _handle_safety_stop()
-                if human_latch.reason:
-                    return _handle_mouse_yield(reason=human_latch.reason)
-                # Eliminate 1-4s HTTP race window: re-check physical mouse/keyboard takeover right after VLM returns!
-                post_decide_ref_xy = last_expected_xy if last_expected_xy is not None else pre_decide_xy
-                if takeover_active and post_decide_ref_xy is not None:
-                    if _detect_physical_mouse_takeover(post_decide_ref_xy, cursor_pos_fn=cursor_pos_fn):
-                        return _handle_mouse_yield()
-                if (
-                    takeover_active
-                    and not dry_run
-                    and _detect_physical_keyboard_takeover(skip=False)
-                ):
-                    return _handle_mouse_yield(reason="keyboard")
+                if interrupted():
+                    raise InputInterrupted
 
                 # HD Detail View (inspect_region): crop native screenshot and run one focused 1:1 HD VLM pass!
                 if decision.get("ok") and str(decision.get("action") or "") == "inspect_region":
@@ -15764,31 +15999,12 @@ def register_visual_agent_tools(
                         }
                         if research_context:
                             roi_kwargs["research_context"] = research_context
-                        with _decision_watch(enabled=roi_step_ov is None) as human_latch:
-                            roi_decision = decide_next_visual_step(
-                                crop_res["jpeg_bytes"],
-                                int(crop_res.get("width") or w),
-                                int(crop_res.get("height") or h),
-                                goal,
-                                **roi_kwargs,
-                            )
-                        if is_visual_pause_set():
-                            return _handle_user_pause(win_title)
-                        if my_op_gen and _is_visual_op_superseded(my_op_gen):
-                            return _handle_superseded()
-                        if is_visual_safety_stop_set():
-                            return _handle_safety_stop()
-                        if human_latch.reason:
-                            return _handle_mouse_yield(reason=human_latch.reason)
-                        if takeover_active and post_decide_ref_xy is not None:
-                            if _detect_physical_mouse_takeover(post_decide_ref_xy, cursor_pos_fn=cursor_pos_fn):
-                                return _handle_mouse_yield()
-                        if (
-                            takeover_active
-                            and not dry_run
-                            and _detect_physical_keyboard_takeover(skip=False)
-                        ):
-                            return _handle_mouse_yield(reason="keyboard")
+                        roi_decision = observe(
+                            decide_next_visual_step, crop_res["jpeg_bytes"], int(crop_res.get("width") or w),
+                            int(crop_res.get("height") or h), goal, **roi_kwargs,
+                        )
+                        if interrupted():
+                            raise InputInterrupted
                         if roi_decision.get("ok"):
                             mapped_roi = _map_roi_step_to_fullscreen(
                                 roi_decision,
@@ -15947,11 +16163,10 @@ def register_visual_agent_tools(
                             share = getattr(decision_router, "screen_consent", None)
                             epoch = share.snapshot() if share is not None else None
                             _t_ver0 = time.perf_counter()
-                            with _decision_watch():
-                                decision_verify = _verify_visual_goal_with_decision2(
-                                    cap.get("jpeg_bytes") or b"", goal, router=decision_router,
-                                    window_title=win_title, uia_controls=uia_controls,
-                                )
+                            decision_verify = observe(
+                                _verify_visual_goal_with_decision2, cap.get("jpeg_bytes") or b"", goal,
+                                router=decision_router, window_title=win_title, uia_controls=uia_controls,
+                            )
                             _st_ms["verification"] += (time.perf_counter() - _t_ver0) * 1000.0
                             if not (is_visual_safety_stop_set() or is_visual_pause_set()
                                     or (my_op_gen and _is_visual_op_superseded(my_op_gen))):
@@ -16083,6 +16298,7 @@ def register_visual_agent_tools(
                         return _make_paused_state(post_batch_pause, win_title, cur_uia_controls=uia_controls)
                     batch_logged_indices: list[int] = []
                     batch_had_submit = False
+                    previous_frame = cap
                     for sub_idx, sub in enumerate(sub_actions):
                         if is_visual_pause_set():
                             return _handle_user_pause(win_title)
@@ -16141,17 +16357,36 @@ def register_visual_agent_tools(
                                 continue
                         sub_pre_phys = _get_physical_cursor_pos() if (not dry_run and cursor_pos_fn is None) else None
                         sub_exec_meta: dict[str, Any] = {}
+                        if interrupted():
+                            raise InputInterrupted
+                        if repeated_mutation(sub):
+                            return unresolved({"verified": False, "reason": "duplicate_blocked", "checks": 0})
                         sub_xy = _execute_physical_visual_step(
                             sub,
                             dry_run=dry_run,
                             profile_hint=profile_hint,
-                            cancel_check=lambda: bool(my_op_gen and _is_visual_op_superseded(my_op_gen)),
+                            cancel_check=retired,
                             expected_hwnd=expected_hwnd,
                             window_bounds=active_win_bounds,
                             window_title=win_title,
                             uia_controls=uia_controls,
                             result_out=sub_exec_meta,
                         )
+                        if pointer is not None and pointer.taken:
+                            raise InputInterrupted
+                        sub_effect = {}
+                        if needs_check(sub) and not sub_exec_meta.get("focus_lost"):
+                            if sub_act in ("open_url", "open_app", "navigate_tab"):
+                                expected_hwnd = get_foreground_hwnd()
+                            sub_cap = observe_effect(
+                                _compute_frame_hash(previous_frame.get("jpeg_bytes") or b"")[0],
+                                speed=speed, is_submit=_is_submit_like_label(sub_lbl), monitor_index=monitor_index,
+                            )
+                            sub_effect, previous_frame = _check_step_effect(
+                                sub, previous_frame, sub_cap, monitor=monitor_index, hwnd=expected_hwnd, read=observe, goal=goal,
+                            )
+                            if not sub_effect["verified"]:
+                                return unresolved(sub_effect)
                         _update_expected_xy(sub_xy, sub_pre_phys)
                         if not sub_exec_meta.get("focus_lost"):
                             if sub_act in ("type_text", "paste_text", "clear_and_type", "select_option"):
@@ -16174,6 +16409,9 @@ def register_visual_agent_tools(
                                 sub_entry["strokes_drawn"] = int(sub_exec_meta.get("strokes_drawn") or 0)
                                 sub_entry["strokes_total"] = int(sub_exec_meta.get("strokes_total") or 0)
                                 sub_entry["released"] = bool(sub_exec_meta.get("released", True))
+                            if sub_effect:
+                                sub_entry["step_verification"] = sub_effect
+                                sub_entry["window_title"] = previous_frame.get("window_title") or win_title
                             steps_log.append(sub_entry)
                             batch_logged_indices.append(len(steps_log) - 1)
                         if is_visual_pause_set():
@@ -16192,7 +16430,8 @@ def register_visual_agent_tools(
                                 if _is_submit_like_label(sub_lbl):
                                     batch_had_submit = True
                         if not dry_run and sub_idx + 1 < len(sub_actions):
-                            time.sleep(0.05 if speed == "turbo" else 0.09)
+                            if not _visual_interruptible_wait(0.05 if speed == "turbo" else 0.09):
+                                raise InputInterrupted
 
                     if is_visual_pause_set():
                         return _handle_user_pause(win_title)
@@ -16204,8 +16443,8 @@ def register_visual_agent_tools(
                         return _make_paused_state(post_batch_pause, win_title)
 
                     if not dry_run:
-                        post_cap = _wait_for_ui_settle(
-                            capture_service,
+                        post_cap = observe(
+                            _wait_for_ui_settle, capture_service,
                             pre_frame_hash,
                             speed=speed,
                             is_submit=batch_had_submit,
@@ -16237,6 +16476,8 @@ def register_visual_agent_tools(
                         else:
                             consecutive_stagnant_steps = 0
                         for log_i in batch_logged_indices:
+                            if steps_log[log_i].get("step_verification"):
+                                continue
                             steps_log[log_i]["screen_changed"] = post_changed
                             steps_log[log_i]["window_title"] = post_title
                         if consecutive_stagnant_steps >= 2:
@@ -16445,17 +16686,23 @@ def register_visual_agent_tools(
                     event_bus.publish("agent.skydive_bar", {"action": "status", "status": st_txt[:48]})
                 step_exec_meta: dict[str, Any] = {}
                 _t_act0 = time.perf_counter()
+                if interrupted():
+                    raise InputInterrupted
+                if repeated_mutation(decision):
+                    return unresolved({"verified": False, "reason": "duplicate_blocked", "checks": 0})
                 step_target_xy = _execute_physical_visual_step(
                     decision,
                     dry_run=dry_run,
                     profile_hint=profile_hint,
-                    cancel_check=lambda: bool(my_op_gen and _is_visual_op_superseded(my_op_gen)),
+                    cancel_check=retired,
                     expected_hwnd=expected_hwnd,
                     window_bounds=active_win_bounds,
                     window_title=win_title,
                     uia_controls=uia_controls,
                     result_out=step_exec_meta,
                 )
+                if visual_input_cancelled():
+                    raise InputInterrupted
                 _update_expected_xy(step_target_xy, pre_phys)
                 _st_ms["action"] = (time.perf_counter() - _t_act0) * 1000.0
                 if step_exec_meta.get("focus_lost"):
@@ -16477,8 +16724,6 @@ def register_visual_agent_tools(
                         expected_hwnd = get_foreground_hwnd()
                     if act_name in ("click", "double_click"):
                         _record_visual_action_fingerprint(act_name, step_lbl, step_target_xy or step_xy_in, win_title)
-                if act_name in ("type_text", "paste_text", "clear_and_type", "select_option"):
-                    _record_filled_field(step_lbl)
 
                 if is_visual_pause_set():
                     return _handle_user_pause(win_title)
@@ -16495,8 +16740,7 @@ def register_visual_agent_tools(
                     _visual_interruptible_wait(0.08)
                     post_cap = {"ok": True, "screen_changed": True, "window_title": win_title}
                 elif not dry_run:
-                    post_cap = _wait_for_ui_settle(
-                        capture_service,
+                    post_cap = observe_effect(
                         pre_frame_hash,
                         speed=speed,
                         is_submit=_is_submit_like_label(step_lbl),
@@ -16507,9 +16751,23 @@ def register_visual_agent_tools(
                     post_cap = _capture_screen_for_monitor(
                         capture_service, monitor_index=monitor_index, with_local_ocr=False
                     )
+                if interrupted():
+                    raise InputInterrupted
                 if post_cap.get("ok"):
                     post_changed = bool(post_cap.get("screen_changed", True))
                     post_title = str(post_cap.get("window_title") or win_title)
+
+                step_effect = {}
+                if needs_check(decision):
+                    step_effect, post_cap = _check_step_effect(
+                        decision, cap, post_cap, monitor=monitor_index, hwnd=expected_hwnd, read=observe, goal=goal,
+                    )
+                    if not step_effect["verified"]:
+                        return unresolved(step_effect)
+                    post_changed = True
+                    post_title = str(post_cap.get("window_title") or win_title)
+                if act_name in ("type_text", "paste_text", "clear_and_type", "select_option"):
+                    _record_filled_field(step_lbl)
 
                 # Smart nested-scroll fallback for stubborn scrollable web lists (e.g. Gmail Manage Subscriptions)
                 if (
@@ -16541,8 +16799,8 @@ def register_visual_agent_tools(
                         continue
                     send_vk_combo(pg_key)
                     time.sleep(0.08)
-                    fb_cap = _capture_screen_for_monitor(
-                        capture_service, monitor_index=monitor_index, with_local_ocr=False
+                    fb_cap = observe(
+                        _capture_screen_for_monitor, capture_service, monitor_index=monitor_index, with_local_ocr=False
                     )
                     if fb_cap.get("ok"):
                         post_cap = fb_cap
@@ -16558,7 +16816,9 @@ def register_visual_agent_tools(
                     ):
                         if expected_hwnd > 0 and not verify_foreground_hwnd(expected_hwnd):
                             return _handle_focus_lost(post_title)
-                        with visual_input_cancel_scope(lambda: is_visual_safety_stop_set() or is_visual_pause_set() or bool(my_op_gen and _is_visual_op_superseded(my_op_gen))):
+                        if interrupted():
+                            raise InputInterrupted
+                        with visual_input_cancel_scope(retired):
                             res_focus_xy = perform_click_at(
                                 tx,
                                 ty,
@@ -16571,8 +16831,8 @@ def register_visual_agent_tools(
                             continue
                         send_vk_combo(pg_key)
                         time.sleep(0.08)
-                        fb_cap2 = _capture_screen_for_monitor(
-                            capture_service, monitor_index=monitor_index, with_local_ocr=False
+                        fb_cap2 = observe(
+                            _capture_screen_for_monitor, capture_service, monitor_index=monitor_index, with_local_ocr=False
                         )
                         if fb_cap2.get("ok"):
                             post_cap = fb_cap2
@@ -16625,6 +16885,8 @@ def register_visual_agent_tools(
                     "window_title": post_title,
                     "dry_run": dry_run,
                 }
+                if step_effect:
+                    step_entry["step_verification"] = step_effect
                 if stagnation_diag:
                     step_entry["stagnation_detected"] = True
                     step_entry["diagnostic"] = stagnation_diag
@@ -16728,8 +16990,16 @@ def register_visual_agent_tools(
             _save_session_preserving_guide(progress_state)
             _emit_cursor("idle", label="")
             return progress_state
+        except InputInterrupted:
+            if is_visual_pause_set():
+                return _handle_user_pause(last_window_title_seen)
+            if my_op_gen and _is_visual_op_superseded(my_op_gen):
+                return _handle_superseded()
+            if is_visual_safety_stop_set() or retired():
+                return _handle_safety_stop()
+            return _handle_mouse_yield(reason="keyboard" if keyboard_taken else "mouse")
         finally:
-            esc_monitor.stop()
+            scopes.close()
             if live_overlay_shown and not (my_op_gen and _is_visual_op_superseded(my_op_gen)):
                 _clear_guidance_overlay()
 
@@ -16767,6 +17037,7 @@ def register_visual_agent_tools(
             message=str((out or {}).get("summary_es") or (out or {}).get("error") or ""),
         )
 
+    @_guard_pending_clicks
     def switch_trading_chart(args: dict[str, Any]) -> dict[str, Any]:
         ticker = normalize_chart_symbol(str(args.get("symbol") or "BTCUSD"))
         platform_hint = str(args.get("platform_hint") or "").strip()
@@ -16778,7 +17049,7 @@ def register_visual_agent_tools(
             focus_chrome_foreground()
             time.sleep(0.15)
 
-        cap = capture_service.capture_screen(with_local_ocr=False)
+        cap = _capture_before_input()
         if not cap.get("ok"):
             _emit_cursor("idle", label="")
             return {"ok": False, "blocked": bool(cap.get("blocked")), "reason": cap.get("reason", "Captura no disponible.")}
@@ -16793,7 +17064,7 @@ def register_visual_agent_tools(
         )
         if platform_hint:
             desc += f" Plataforma esperada: {platform_hint}."
-        loc = locate_element_on_screen(
+        loc = _locate_before_input(
             cap.get("jpeg_bytes") or b"",
             w,
             h,
@@ -16829,7 +17100,7 @@ def register_visual_agent_tools(
                 "window_title": win_title,
             }
 
-        perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Seleccionar {ticker}")
+        _checked_click(px, py, action="click", event_bus=event_bus, label=f"Seleccionar {ticker}")
         time.sleep(0.08)
         send_vk_combo("ctrl+a")
         send_vk_combo("backspace")
@@ -17342,7 +17613,7 @@ def register_visual_agent_tools(
                 if not dry_run:
                     focus_chrome_foreground(title_hint=tab_hint)
                     time.sleep(0.12)
-                cap = capture_service.capture_screen(with_local_ocr=False)
+                cap = _capture_before_input()
                 if not cap.get("ok"):
                     _emit_cursor("idle", label="")
                     return {
@@ -17357,7 +17628,7 @@ def register_visual_agent_tools(
                     }
                 w = int(cap.get("width") or 1920)
                 h = int(cap.get("height") or 1080)
-                loc = locate_element_on_screen(
+                loc = _locate_before_input(
                     cap.get("jpeg_bytes") or b"",
                     w,
                     h,
@@ -17381,7 +17652,7 @@ def register_visual_agent_tools(
                     }
                 px, py = int(loc["px"]), int(loc["py"])
                 if not dry_run:
-                    perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
+                    _checked_click(px, py, action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
                     time.sleep(0.15)
                     send_vk_combo("ctrl+w")
                     time.sleep(0.22)
@@ -17486,9 +17757,9 @@ def register_visual_agent_tools(
                         send_vk_combo("ctrl+w")
                         time.sleep(0.22)
                     else:
-                        cap_t = capture_service.capture_screen(with_local_ocr=False)
+                        cap_t = _capture_before_input()
                         loc_t = (
-                            locate_element_on_screen(
+                            _locate_before_input(
                                 cap_t.get("jpeg_bytes") or b"",
                                 int(cap_t.get("width") or 1920),
                                 int(cap_t.get("height") or 1080),
@@ -17511,7 +17782,7 @@ def register_visual_agent_tools(
                                 "tab_hint": tab_hint,
                                 "error": f"No pude enfocar con precisión la pestaña '{matched_tab_label}'; no cerré ninguna pestaña.",
                             }
-                        perform_click_at(int(loc_t["px"]), int(loc_t["py"]), action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
+                        _checked_click(int(loc_t["px"]), int(loc_t["py"]), action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
                         time.sleep(0.15)
                         send_vk_combo("ctrl+w")
                         time.sleep(0.22)
@@ -17608,13 +17879,13 @@ def register_visual_agent_tools(
             if not dry_run:
                 focus_chrome_foreground(title_hint=tab_hint)
                 time.sleep(0.12)
-            cap = capture_service.capture_screen(with_local_ocr=False)
+            cap = _capture_before_input()
             if not cap.get("ok"):
                 _emit_cursor("idle", label="")
                 return {"ok": False, "blocked": bool(cap.get("blocked")), "reason": cap.get("reason", "Captura bloqueada")}
             w = int(cap.get("width") or 1920)
             h = int(cap.get("height") or 1080)
-            loc = locate_element_on_screen(
+            loc = _locate_before_input(
                 cap.get("jpeg_bytes") or b"",
                 w,
                 h,
@@ -17629,7 +17900,7 @@ def register_visual_agent_tools(
                 return {"ok": False, "found": False, "thought": loc.get("thought") or "Pestaña no localizada."}
             px, py = int(loc["px"]), int(loc["py"])
             if not dry_run:
-                perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
+                _checked_click(px, py, action="click", event_bus=event_bus, label=f"Pestaña {tab_hint}")
                 time.sleep(0.3)
             else:
                 _emit_cursor("click", x=px, y=py, label=f"Pestaña {tab_hint}")
@@ -17647,6 +17918,8 @@ def register_visual_agent_tools(
 
         _emit_cursor("idle", label="")
         raise ValueError(f"Acción de pestaña no soportada: {action}")
+
+    control_chrome_tabs = _guard_pending_clicks(control_chrome_tabs, initial_state={"closed_count": 0})
 
     def verify_tabs(_args: dict[str, Any], out: Any) -> VerificationResult:
         ok = isinstance(out, dict) and bool(out.get("ok"))
@@ -17688,6 +17961,7 @@ def register_visual_agent_tools(
             evidence={"tab_name": (out or {}).get("tab_name"), "app": (out or {}).get("app")},
         )
 
+    @_guard_pending_clicks
     def type_instant_message(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         text = str(args.get("text") or "")
@@ -17708,7 +17982,7 @@ def register_visual_agent_tools(
 
             def _do_type() -> None:
                 if click_xy is not None:
-                    perform_click_at(
+                    _checked_click(
                         click_xy[0],
                         click_xy[1],
                         action="click",
@@ -17776,13 +18050,13 @@ def register_visual_agent_tools(
                     }
 
         # Focused box path via fast persistent-HTTP visual grounding (zero 0.4s post sleep)
-        cap = capture_service.capture_screen(with_local_ocr=False)
+        cap = _capture_before_input()
         if not cap.get("ok"):
             _emit_cursor("idle", label="")
             return {"ok": False, "blocked": bool(cap.get("blocked")), "reason": cap.get("reason", "Captura no disponible.")}
         w = int(cap.get("width") or 1920)
         h = int(cap.get("height") or 1080)
-        loc = locate_element_on_screen(
+        loc = _locate_before_input(
             cap.get("jpeg_bytes") or b"",
             w,
             h,
@@ -17849,10 +18123,10 @@ def register_visual_agent_tools(
         grounding_ov: Any,
     ) -> tuple[bool, str]:
         _emit_cursor("thinking", label=f"Buscando '{recipient}' en {norm_plat}")
-        cap_rec = capture_service.capture_screen(with_local_ocr=False)
+        cap_rec = _capture_before_input()
         if not cap_rec.get("ok"):
             return False, str(cap_rec.get("reason") or "Pantalla no disponible para localizar chat.")
-        loc_rec = locate_element_on_screen(
+        loc_rec = _locate_before_input(
             cap_rec.get("jpeg_bytes") or b"",
             int(cap_rec.get("width") or 1920),
             int(cap_rec.get("height") or 1080),
@@ -17863,7 +18137,7 @@ def register_visual_agent_tools(
         )
         if not loc_rec.get("ok") or not loc_rec.get("found"):
             return False, str(loc_rec.get("thought") or "Chat o barra de búsqueda no localizada.")
-        perform_click_at(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
+        _checked_click(int(loc_rec["px"]), int(loc_rec["py"]), action="click", event_bus=event_bus, label=recipient)
         time.sleep(0.15)
         lbl_low = str(loc_rec.get("element_label") or "").lower()
         if any(w in lbl_low for w in ("busc", "search")):
@@ -17873,6 +18147,7 @@ def register_visual_agent_tools(
         time.sleep(0.55)
         return True, ""
 
+    @_guard_pending_clicks
     def send_social_message(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         message = str(args.get("message") or args.get("text") or "").strip()
@@ -17994,7 +18269,7 @@ def register_visual_agent_tools(
                         }
 
                 _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
-                cap_msg = capture_service.capture_screen(with_local_ocr=False)
+                cap_msg = _capture_before_input()
                 if not cap_msg.get("ok"):
                     return {
                         "ok": True,
@@ -18005,7 +18280,7 @@ def register_visual_agent_tools(
                         "url": target_url,
                         "message_ready": message,
                     }
-                loc_msg = locate_element_on_screen(
+                loc_msg = _locate_before_input(
                     cap_msg.get("jpeg_bytes") or b"",
                     int(cap_msg.get("width") or 1920),
                     int(cap_msg.get("height") or 1080),
@@ -18027,7 +18302,7 @@ def register_visual_agent_tools(
                     }
 
                 px, py = int(loc_msg["px"]), int(loc_msg["py"])
-                perform_click_at(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
+                _checked_click(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
                 time.sleep(0.1)
                 send_unicode_text(message)
                 if send_flag:
@@ -18074,6 +18349,7 @@ def register_visual_agent_tools(
             "reason": reason,
         }
 
+    @_guard_pending_clicks
     def send_whatsapp_voice_note(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         message = str(args.get("message") or args.get("text") or "").strip()
@@ -18166,10 +18442,10 @@ def register_visual_agent_tools(
                         return _wa_audio_needs_login(synth, recipient, default_login_msg)
 
                 _emit_cursor("thinking", label="Adjuntando audio en WhatsApp")
-                cap_att = capture_service.capture_screen(with_local_ocr=False)
+                cap_att = _capture_before_input()
                 if not cap_att.get("ok"):
                     return _wa_audio_needs_login(synth, recipient, default_login_msg)
-                loc_att = locate_element_on_screen(
+                loc_att = _locate_before_input(
                     cap_att.get("jpeg_bytes") or b"",
                     int(cap_att.get("width") or 1920),
                     int(cap_att.get("height") or 1080),
@@ -18180,11 +18456,11 @@ def register_visual_agent_tools(
                 )
                 if not loc_att.get("ok") or not loc_att.get("found"):
                     return _wa_audio_needs_login(synth, recipient, default_login_msg)
-                perform_click_at(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
+                _checked_click(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
                 time.sleep(0.35)
 
-                cap_menu = capture_service.capture_screen(with_local_ocr=False)
-                loc_opt = locate_element_on_screen(
+                cap_menu = _capture_before_input()
+                loc_opt = _locate_before_input(
                     (cap_menu.get("jpeg_bytes") or b"") if cap_menu.get("ok") else b"",
                     int(cap_menu.get("width") or 1920),
                     int(cap_menu.get("height") or 1080),
@@ -18199,7 +18475,7 @@ def register_visual_agent_tools(
                         recipient,
                         "Selecciona Audio/Documento en WhatsApp Web para adjuntar el archivo generado.",
                     )
-                perform_click_at(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
+                _checked_click(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
                 time.sleep(0.65)
                 send_unicode_text(str(Path(synth["audio_path"]).resolve()))
                 time.sleep(0.1)

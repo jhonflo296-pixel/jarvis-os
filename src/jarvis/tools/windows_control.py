@@ -22,9 +22,11 @@ from typing import Any
 import psutil
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+from jarvis.tools.human_takeover import visual_interrupts
 from jarvis.tools.registry import InMemoryToolRegistry
 
-_VISUAL_INPUT_CANCEL = contextvars.ContextVar("nova_visual_input_cancel", default=None)
+_VISUAL_INPUT_CANCEL = contextvars.ContextVar("nova_visual_input_cancel", default=())
+_POINTER_WATCH = contextvars.ContextVar("nova_pointer_watch", default=None)
 
 _MOUSE_SPEED_PRESET = "fast"
 _MOUSE_STEP_DELAYS: dict[str, float] = {
@@ -82,28 +84,91 @@ def should_prefer_keyboard_shortcut(goal: str) -> str | None:
     return None
 
 
+def _read_pointer_position() -> tuple[int, int] | None:
+    pt = wintypes.POINT()
+    read = getattr(ctypes.windll.user32, "GetCursorPos", None)
+    return (int(pt.x), int(pt.y)) if read and read(ctypes.byref(pt)) else None
+
+
+class PointerWatch:
+    """Track only the last position owned by this operation. Never rebase on user movement."""
+
+    def __init__(self, position: Callable[[], tuple[int, int] | None]) -> None:
+        self.speech_epoch = visual_interrupts.speech_epoch
+        self.position = position
+        self.expected = position()
+        self.taken = False
+
+    @property
+    def speech_takeover(self) -> bool:
+        return self.speech_epoch is not visual_interrupts.speech_epoch
+
+    def check_buttons(self, state: Callable[[int], int] | None) -> bool:
+        # Only sample buttons outside our own held gesture (drag, stroke, or click).
+        if state and any(int(state(vk)) & 0x8000 for vk in (VK_LBUTTON, VK_RBUTTON, VK_MBUTTON)):
+            self.taken = True
+        return self.taken
+
+    def check(self) -> bool:
+        if self.speech_takeover:
+            self.taken = True
+        if self.taken:
+            return True
+        current = self.position()
+        if self.expected is None:
+            self.expected = current
+        else:
+            # Allow small rounding errors on mixed-DPI monitors.
+            self.taken = current is None or math.dist(current, self.expected) > 8
+        return self.taken
+
+
 @contextlib.contextmanager
-def visual_input_cancel_scope(check):
-    """Restrict cancellation to the calling visual action and its nested primitives."""
-    token = _VISUAL_INPUT_CANCEL.set(check)
+def visual_input_cancel_scope(check, *, pointer: PointerWatch | None = None):
+    """Nested input primitives must preserve the calling operation's cancellation."""
+    epoch = visual_interrupts.epoch
+    checks = _VISUAL_INPUT_CANCEL.get()
+    token = _VISUAL_INPUT_CANCEL.set((*checks, lambda: epoch is not visual_interrupts.epoch or check()))
+    pointer_token = _POINTER_WATCH.set(pointer) if pointer is not None else None
     try:
         yield
     finally:
+        if pointer_token is not None:
+            _POINTER_WATCH.reset(pointer_token)
         _VISUAL_INPUT_CANCEL.reset(token)
 
 
-def visual_input_cancelled() -> bool:
+def visual_input_cancelled(*, button_state: Callable[[int], int] | None = None) -> bool:
     from jarvis.core.desktop_turn import stale_turn
 
-    if stale_turn():
+    if stale_turn() or visual_interrupts.stop.is_set() or visual_interrupts.pause.is_set():
         return True
-    check = _VISUAL_INPUT_CANCEL.get()
-    if check is None:
-        return False
     try:
-        return bool(check())
+        pointer = _POINTER_WATCH.get()
+        if any(check() for check in _VISUAL_INPUT_CANCEL.get()):
+            return True
+        return bool(pointer and (pointer.check_buttons(button_state) or pointer.check()))
     except Exception:
         return True
+
+
+def _record_pointer_move(x: int, y: int) -> None:
+    watch = _POINTER_WATCH.get()
+    if watch is not None:
+        watch.expected = (x, y)
+
+
+def _retire_pointer() -> None:
+    watch = _POINTER_WATCH.get()
+    if watch is not None:
+        watch.taken = True
+
+
+def _move_owned_pointer(user32: Any, x: int, y: int) -> None:
+    if user32.SetCursorPos(x, y) == 0:
+        _retire_pointer()
+    else:
+        _record_pointer_move(x, y)
 
 
 CREATE_NO_WINDOW = 0x08000000
@@ -263,12 +328,16 @@ def release_all_held_inputs() -> dict[str, Any]:
                 )
                 released_keys.append(vk)
 
+        # A click/drag releases its own DOWN in finally. After yielding the
+        # remaining physical press belongs to the user. Do not complete it for them.
+        watch = _POINTER_WATCH.get()
+        yielded = watch and watch.taken and not (visual_interrupts.stop.is_set() or visual_interrupts.pause.is_set())
         for vk, up_flag, label in (
             (VK_LBUTTON, MOUSEEVENTF_LEFTUP, "left"),
             (VK_RBUTTON, MOUSEEVENTF_RIGHTUP, "right"),
             (VK_MBUTTON, MOUSEEVENTF_MIDDLEUP, "middle"),
         ):
-            if int(get_state(vk) or 0) & 0x8000:
+            if not yielded and int(get_state(vk) or 0) & 0x8000:
                 inputs.append(
                     _INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_flag, 0, 0)))
                 )
@@ -997,7 +1066,9 @@ def smooth_move_cursor(
     tx_i, ty_i = clamp_to_virtual_screen(tx_i, ty_i)
     user32 = ctypes.windll.user32
     pt = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
+    if user32.GetCursorPos(ctypes.byref(pt)) == 0:
+        _retire_pointer()
+        return tx_i, ty_i
     sx, sy = int(pt.x), int(pt.y)
     preset = get_mouse_speed_preset()
     default_steps = 4 if preset == "fast" else (10 if preset == "slow" else 8)
@@ -1016,18 +1087,19 @@ def smooth_move_cursor(
             ease = 1.0 - ((1.0 - t) ** 3)
             cx = int(round(sx + (tx_i - sx) * ease))
             cy = int(round(sy + (ty_i - sy) * ease))
-        user32.SetCursorPos(cx, cy)
+        _move_owned_pointer(user32, cx, cy)
         if event_bus is not None and (i == 1 or i % 2 == 0 or i == steps_n):
             event_bus.publish("agent.cursor", {"state": "move", "x": cx, "y": cy, "label": label})
         time.sleep(delay)
     after_pt = wintypes.POINT()
     ok_after = user32.GetCursorPos(ctypes.byref(after_pt))
-    if ok_after == 0 and ok_after is not None:
+    if ok_after == 0:
+        _retire_pointer()
         return tx_i, ty_i
     ax, ay = int(after_pt.x), int(after_pt.y)
     # 1-step precision re-snap across mixed-DPI monitors when pointer settled > 2px off target.
     if not visual_input_cancelled() and (abs(ax - tx_i) > 2 or abs(ay - ty_i) > 2):
-        user32.SetCursorPos(tx_i, ty_i)
+        _move_owned_pointer(user32, tx_i, ty_i)
         resnap_pt = wintypes.POINT()
         if user32.GetCursorPos(ctypes.byref(resnap_pt)):
             ax, ay = int(resnap_pt.x), int(resnap_pt.y)
@@ -1052,6 +1124,8 @@ def _send_mouse_click_pulse(
             type=INPUT_MOUSE,
             union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_flag, 0, 0)),
         )
+        if visual_input_cancelled():
+            return False
         sent_down = int(send_input_fn(1, ctypes.byref(down_inp), ctypes.sizeof(_INPUT)) or 0)
         try:
             if hold_s > 0.0:
@@ -1062,6 +1136,8 @@ def _send_mouse_click_pulse(
 
     mouse_event_fn = getattr(user32, "mouse_event", None)
     if callable(mouse_event_fn):
+        if visual_input_cancelled():
+            return False
         mouse_event_fn(down_flag, 0, 0, 0, 0)
         try:
             if hold_s > 0.0:
@@ -1080,16 +1156,27 @@ def perform_click_at(
     event_bus: Any = None,
     label: str = "",
 ) -> tuple[int, int]:
-    """Smoothly moves JARVIS cursor + OS pointer and executes a verified Win32 SendInput mouse action."""
+    """Yield during approach and between pulses, always releasing an already pressed button."""
+    if os.name != "nt" or visual_input_cancelled():
+        return tx, ty
     _ensure_dpi_awareness()
-    ax, ay = smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
-    if os.name != "nt":
-        return ax, ay
     user32 = ctypes.windll.user32
-    if event_bus is not None:
-        event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
-    if visual_input_cancelled():
+
+    watch = _POINTER_WATCH.get() or PointerWatch(_read_pointer_position)
+
+    state = getattr(user32, "GetAsyncKeyState", None)
+    with visual_input_cancel_scope(lambda: watch.check_buttons(state), pointer=watch):
+        ax, ay = smooth_move_cursor(tx, ty, event_bus=event_bus, label=label)
+        if visual_input_cancelled():
+            return ax, ay
+        if event_bus is not None:
+            event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
+        if not visual_input_cancelled():
+            _dispatch_click(user32, action)
         return ax, ay
+
+
+def _dispatch_click(user32: Any, action: str) -> None:
     if action == "click":
         _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
     elif action == "double_click":
@@ -1103,9 +1190,6 @@ def perform_click_at(
         _send_mouse_click_pulse(user32, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, hold_s=0.018)
     elif action == "middle_click":
         _send_mouse_click_pulse(user32, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, hold_s=0.018)
-    elif action == "hover":
-        pass
-    return ax, ay
 
 
 def perform_precision_drag(
@@ -1173,8 +1257,10 @@ def perform_precision_drag(
             xnorm = max(0, min(65535, int(round((ix - vx) * 65535 / (vw - 1)))))
             ynorm = max(0, min(65535, int(round((iy - vy) * 65535 / (vh - 1)))))
             moved = _mouse_input(xnorm, ynorm, MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE)
-            if not moved:
-                user32.SetCursorPos(ix, iy)
+            if moved:
+                _record_pointer_move(ix, iy)
+            else:
+                _move_owned_pointer(user32, ix, iy)
             last_x, last_y = ix, iy
             if event_bus is not None and (idx == 1 or idx % 3 == 0 or idx == n_steps):
                 event_bus.publish("agent.cursor", {"state": "move", "x": ix, "y": iy, "label": label})
@@ -1379,6 +1465,7 @@ def _perform_strict_drag(sx, sy, ex, ey, *, expected_start, point_guard, event_b
         if not user32.SetCursorPos(*expected):
             debug("approach_move_failed")
             return -1,-1
+        _record_pointer_move(*expected)
         time.sleep(0.012)
     if not ready((sx,sy),True) or not point_guard(sx,sy) or not ready((sx,sy),True):
         debug("source_guard")
@@ -1446,6 +1533,7 @@ def _perform_strict_drag(sx, sy, ex, ey, *, expected_start, point_guard, event_b
             if sent!=1:
                 debug("move_failed")
                 break
+            _record_pointer_move(*point)
             debug("move_sent", moves=i)
             expected=point
             time.sleep(max(0.008,min(0.6,duration_s)/count))
@@ -1520,7 +1608,7 @@ def perform_drag_drop(
             ease = 3.0 * (t**2) - 2.0 * (t**3)
             cx = int(round(sx_i + (ex_i - sx_i) * ease))
             cy = int(round(sy_i + (ey_i - sy_i) * ease))
-            user32.SetCursorPos(cx, cy)
+            _move_owned_pointer(user32, cx, cy)
             if event_bus is not None and (i == 1 or i % 2 == 0 or i == steps_n):
                 event_bus.publish("agent.cursor", {"state": "move", "x": cx, "y": cy, "label": label or "Arrastrando"})
             time.sleep(delay)
@@ -1731,9 +1819,10 @@ def _dispatch_canvas_stroke_points(
                 ),
             )
             if int(send_input_fn(1, ctypes.byref(move_inp), ctypes.sizeof(_INPUT)) or 0) > 0:
+                _record_pointer_move(px, py)
                 return
         if callable(set_cursor_fn):
-            set_cursor_fn(int(px), int(py))
+            _move_owned_pointer(user32, int(px), int(py))
 
     raw_delay = _coerce_finite_float(step_delay_s)
     delay_s = max(0.0, min(0.25, 0.004 if raw_delay is None else raw_delay))
@@ -5339,6 +5428,17 @@ def register_advanced_windows_tools(
         if os.name != "nt":
             raise RuntimeError("Control Win32 de teclado y ratón solo disponible en Windows.")
         action = str(args.get("action") or "move").strip().lower()
+        # Share the approach guard with any typing that follows the click.
+        pointer = None if action == "drag" else PointerWatch(_read_pointer_position)
+        with visual_input_cancel_scope(lambda: False, pointer=pointer):
+            if not visual_input_cancelled():
+                result = _dispatch_keyboard_mouse(args, action)
+                if not visual_input_cancelled():
+                    return result
+        return {"action": action, "ok": False, "verified": False, "retry_safe": False,
+                "status": "yielded_to_user" if pointer and pointer.taken else "cancelled"}
+
+    def _dispatch_keyboard_mouse(args: dict[str, Any], action: str) -> dict[str, Any]:
         x = args.get("x")
         y = args.get("y")
         text = str(args.get("text") or "")
@@ -5390,22 +5490,26 @@ def register_advanced_windows_tools(
                 if x is not None and y is not None:
                     perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
                     time.sleep(0.05)
-                if text:
+                if text and not visual_input_cancelled():
                     _send_unicode_text(text)
             elif action == "clear_and_type":
                 if x is not None and y is not None:
                     perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
                     time.sleep(0.05)
+                if visual_input_cancelled():
+                    return {"ok": False}
                 clear_first = True if args.get("clear_first") is None else bool(args.get("clear_first"))
                 extra_result = send_clear_and_type(text, clear_first=clear_first)
             elif action == "select_dropdown":
                 if x is not None and y is not None:
                     perform_click_at(tx, ty, action="click", event_bus=event_bus, label=label)
                     time.sleep(0.06)
+                if visual_input_cancelled():
+                    return {"ok": False}
                 press_enter = False if args.get("press_enter") is None else bool(args.get("press_enter"))
                 extra_result = select_dropdown_option(text, press_enter=press_enter)
             elif action == "hotkey":
-                if text and not send_vk_combo(text):
+                if text and not send_vk_combo(text) and not visual_input_cancelled():
                     safe = text.replace("'", "''")
                     try:
                         subprocess.run(

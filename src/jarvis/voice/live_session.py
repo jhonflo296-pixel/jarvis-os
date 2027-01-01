@@ -40,6 +40,7 @@ from jarvis.providers.llm import (
     is_pure_consultation_request,
     parse_screen_guidance_request,
 )
+from jarvis.tools.human_takeover import visual_interrupts
 from jarvis.vision.capture import get_foreground_window_title
 from jarvis.voice.audio import AVAILABLE_FALLBACK_VOICES, AVAILABLE_LIVE_VOICES, SpeechPauseTurnGate
 from jarvis.voice.loopback import WindowsWasapiLoopbackCapture, detect_active_pc_call, mix_pcm16_frames
@@ -3663,6 +3664,7 @@ class LiveVoiceBridge:
     SKYDIVE_MAX_STALE_FRAME_S: float = 2.5
     SCREEN_BOOST_WINDOW_S: float = 12.0
     _LOCAL_FALLBACK_SILENCE_S: float = 0.45
+    _INTERRUPT_SILENCE_S: float = 0.16
     _normalize_visual_target_app = staticmethod(_normalize_visual_target_app)
     _VISUAL_BOOST_TOOLS: frozenset[str] = frozenset(
         {
@@ -3865,6 +3867,12 @@ class LiveVoiceBridge:
         self._local_fallback_audio_buf = bytearray()
         self._local_fallback_last_speech_ts: float = 0.0
         self._local_fallback_stt_inflight: bool = False
+        self._interruption_voice_bytes = 0
+        self._speech_yield_until = 0.0
+        self._stop_gate = AdaptiveVoiceGate(
+            base_floor=34.0, min_speech_rms=42.0, noise_suppression=False, hangover_seconds=0.08,
+        )
+        self._local_stop_pcm = bytearray()
         self._local_fallback_lock = threading.RLock()
         self._local_fallback_dispatched_count: int = 0
         self._local_fallback_last_transcript: str = ""
@@ -4859,21 +4867,28 @@ class LiveVoiceBridge:
     ) -> None:
         path = self._visual_latest_session_path()
         try:
-            existing: dict[str, Any] = {}
-            if path.is_file():
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    existing = raw
-            updated = {
-                **existing,
-                "status": status,
-                "can_resume": bool(can_resume),
-                "summary_es": summary_es,
-            }
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            # Use the same lock and generation as the visual tool fallback replaces.
+            # The STOP signal has already been sent, independently of disk I/O.
+            from jarvis.tools.visual_agent import _VISUAL_SESSION_LOCK, _claim_visual_op_generation
+
+            with _VISUAL_SESSION_LOCK:
+                if status == "cancelled":
+                    _claim_visual_op_generation()
+                existing: dict[str, Any] = {}
+                if path.is_file():
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        existing = raw
+                updated = {
+                    **existing,
+                    "status": status,
+                    "can_resume": bool(can_resume),
+                    "summary_es": summary_es,
+                }
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, path)
         except Exception:
             pass
 
@@ -5223,6 +5238,61 @@ class LiveVoiceBridge:
             "resumed": False,
         }
 
+    def _has_pending_desktop_input(self) -> bool:
+        # Do not wait on the operator lock on the microphone callback thread.
+        return bool(self._visual_op_inflight or self._active_tool_calls or self._local_text_inflight)
+
+    def _protect_input_during_speech(
+        self, speech: bool, size: int, *, gate: Any = None, barge_in: bool = False,
+    ) -> None:
+        """Yield pending clicks once per new utterance, before either recognizer runs."""
+        if not speech:
+            self._interruption_voice_bytes = 0
+            return
+        if self._interruption_voice_bytes < 0:
+            return
+        if not self._has_pending_desktop_input():
+            # The speech that originally started an action cannot cancel it.
+            self._interruption_voice_bytes = -1
+            return
+        if isinstance(gate, AdaptiveVoiceGate) and gate.last_user_ts != gate.last_frame_ts:
+            # Quiet VAD hangover frames alone are insufficient proof of new speech.
+            self._interruption_voice_bytes = 0
+            return
+        self._interruption_voice_bytes += size
+        if barge_in or self._interruption_voice_bytes >= 3 * 640:  # 60 ms of voiced 16 kHz mono PCM16
+            self._interruption_voice_bytes = -1
+            self._speech_yield_until = time.monotonic() + 2.5
+            visual_interrupts.yield_to_speech()
+
+    def _check_voice_frame(self, gate: Any, raw: bytes, ts: float | None = None) -> tuple[bytes, bool, bool, bytes]:
+        """Keep the normal audio path intact. A high-pass channel can only interrupt."""
+        if ts is None:
+            filtered, speech, barge = gate.process_frame(raw)
+            ts = time.monotonic()
+        else:
+            filtered, speech, barge = gate.process_frame(raw, now=ts)
+        candidate = b""
+        active_gate = gate
+        if (isinstance(gate, AdaptiveVoiceGate) and not gate.mic_muted and not gate.is_speaking
+                and ts - gate.last_tts_ts >= gate.tail_seconds
+                and (self._has_pending_desktop_input() or time.monotonic() < self._speech_yield_until)):
+            # Spectral suppression sometimes removes the initial consonant or a
+            # whole short word. Never forward this secondary channel to Live.
+            hp, detected, _ = self._stop_gate.process_frame(raw, now=ts)
+            if detected:
+                candidate = hp
+                if self._stop_gate.last_user_ts == ts:
+                    # Require a voice-like signal above the ambient floor before
+                    # a frame rejected as stationary noise can trigger a yield.
+                    crest, zcr = self._stop_gate._signal_stats(raw)
+                    if self._stop_gate.level * 3200 >= max(240, 2 * gate.ambient_floor) and 0.03 <= zcr <= 0.30 and crest < 6:
+                        active_gate = self._stop_gate
+        self._protect_input_during_speech(
+            speech or active_gate is self._stop_gate, len(raw), gate=active_gate, barge_in=barge
+        )
+        return filtered, speech, barge, candidate
+
     @property
     def local_voice_fallback_active(self) -> bool:
         """True when Live WebSocket is disconnected/reconnecting and local offline STT fallback is allowed."""
@@ -5237,7 +5307,10 @@ class LiveVoiceBridge:
         return True
 
     def _clear_local_fallback_buffer(self) -> None:
+        self._interruption_voice_bytes = 0
+        self._speech_yield_until = 0.0
         with self._local_fallback_lock:
+            self._local_stop_pcm.clear()
             self._local_fallback_audio_buf.clear()
             self._local_fallback_last_speech_ts = 0.0
 
@@ -5577,6 +5650,11 @@ class LiveVoiceBridge:
             }
 
         clean = _filter_whisper_hallucination(str(text or "").strip())
+        # Spanish recognizers may include an opening exclamation mark. Preserve
+        # punctuation on ordinary dictation and keep all mute/session gates above.
+        stop_text = clean.lstrip("¡ ").strip()
+        if _SKYDIVE_STOP_WORD_RE.fullmatch(stop_text):
+            clean = stop_text
         if not clean or not self._has_meaningful_speech_text(clean):
             return {
                 "ok": False,
@@ -5730,42 +5808,37 @@ class LiveVoiceBridge:
         pcm_in = bytes(raw_pcm or b"")
         speech_flag = False
         pcm_for_buf = b""
+        stop_frames = bytearray()
         if speech_detected is None:
             if pcm_in and gate is not None and hasattr(gate, "process_frame"):
-                if len(pcm_in) <= 640:
-                    filtered, sp, barge_in = gate.process_frame(pcm_in, now=ts)
+                collected = bytearray()
+                for off in range(0, len(pcm_in), 640):
+                    chunk = pcm_in[off : off + 640]
+                    if len(chunk) < 2:
+                        continue
+                    filtered, sp, barge_in, candidate = self._check_voice_frame(gate, chunk, ts + off / 32000)
                     if barge_in:
                         self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
-                    speech_flag = bool(sp)
-                    pcm_for_buf = filtered if speech_flag else b""
-                else:
-                    collected = bytearray()
-                    any_speech = False
-                    frame_ts = ts
-                    for off in range(0, len(pcm_in), 640):
-                        chunk = pcm_in[off : off + 640]
-                        if len(chunk) < 2:
-                            continue
-                        filtered, sp, barge_in = gate.process_frame(chunk, now=frame_ts)
-                        frame_ts += 0.02
-                        if barge_in:
-                            self.interrupt_audio(suppress_old_turn_s=self.BARGE_IN_SUPPRESS_SECONDS)
-                        if sp:
-                            any_speech = True
-                            collected.extend(filtered)
-                    speech_flag = any_speech
-                    pcm_for_buf = bytes(collected)
+                    if sp:
+                        speech_flag = True
+                        collected.extend(filtered)
+                    stop_frames.extend(candidate)
+                pcm_for_buf = bytes(collected)
             elif pcm_in:
                 speech_flag = True
                 pcm_for_buf = pcm_in
         else:
             speech_flag = bool(speech_detected)
             pcm_for_buf = pcm_in if speech_flag else b""
+            self._protect_input_during_speech(speech_flag, len(pcm_in))
 
         max_bytes = 16000 * 2 * 10  # bounded 10s RAM-only capture (never persisted to disk)
         pcm_copy = b""
         eff_silence_ms = 550.0
         with self._local_fallback_lock:
+            if stop_frames and len(self._local_stop_pcm) <= 32000:
+                # One second plus an overflow marker. Never decode a truncated command.
+                self._local_stop_pcm.extend(stop_frames[: 32001 - len(self._local_stop_pcm)])
             if speech_flag and pcm_for_buf:
                 if not self._local_fallback_audio_buf and gate is not None and hasattr(gate, "drain_preroll"):
                     try:
@@ -5777,6 +5850,7 @@ class LiveVoiceBridge:
                 self._local_fallback_audio_buf.extend(pcm_for_buf)
                 if len(self._local_fallback_audio_buf) > max_bytes:
                     del self._local_fallback_audio_buf[:-max_bytes]
+            if (speech_flag and pcm_for_buf) or stop_frames:
                 self._local_fallback_last_speech_ts = ts
                 self._last_user_audio_ts = ts
                 if not force_flush:
@@ -5788,16 +5862,19 @@ class LiveVoiceBridge:
                         "state": "listening",
                     }
 
-            has_buf = bool(self._local_fallback_audio_buf)
+            has_buf = bool(self._local_fallback_audio_buf or self._local_stop_pcm)
             silence_elapsed_s = (
                 max(0.0, ts - self._local_fallback_last_speech_ts)
                 if self._local_fallback_last_speech_ts > 0.0
                 else 0.0
             )
-            eff_flush_s = max(
-                0.15,
-                float(self._LOCAL_FALLBACK_SILENCE_S if silence_flush_s is None else silence_flush_s),
-            )
+            # Leave time for local recognition of a short "para" during desktop work.
+            # Ordinary dictation and explicitly configured thresholds are unchanged.
+            short_interrupt = (
+                self._has_pending_desktop_input() or time.monotonic() < self._speech_yield_until
+            ) and len(self._local_fallback_audio_buf) <= 32000
+            default_flush = self._INTERRUPT_SILENCE_S if short_interrupt else self._LOCAL_FALLBACK_SILENCE_S
+            eff_flush_s = max(0.15, float(default_flush if silence_flush_s is None else silence_flush_s))
             should_flush = has_buf and (
                 force_flush
                 or (
@@ -5807,8 +5884,18 @@ class LiveVoiceBridge:
             )
             if not should_flush:
                 buf_len = len(self._local_fallback_audio_buf)
+            elif short_interrupt and self._local_fallback_stt_inflight:
+                # Keep a possible STOP for the next microphone tick. The ordinary
+                # mute, turn and session gates still run before reading this buffer.
+                return {"ok": False, "dispatched": False, "action": "stt_busy", "state": "listening"}
             else:
                 pcm_copy = bytes(self._local_fallback_audio_buf)
+                stop_copy = (
+                    bytes(self._local_stop_pcm)
+                    if short_interrupt and time.monotonic() < self._speech_yield_until and len(self._local_stop_pcm) <= 32000
+                    else b""
+                )
+                self._local_stop_pcm.clear()
                 self._local_fallback_audio_buf.clear()
                 self._local_fallback_last_speech_ts = 0.0
                 eff_silence_ms = (
@@ -5829,8 +5916,8 @@ class LiveVoiceBridge:
                 "state": "listening",
             }
 
-        min_bytes = int(16000 * 2 * (0.10 if force_flush else 0.24))
-        if len(pcm_copy) < min_bytes:
+        min_bytes = int(16000 * 2 * (0.10 if force_flush else 0.16 if short_interrupt else 0.24))
+        if max(len(pcm_copy), len(stop_copy)) < min_bytes:
             return {
                 "ok": False,
                 "dispatched": False,
@@ -5884,9 +5971,22 @@ class LiveVoiceBridge:
                         "state": self.voice_control_state,
                     }
                 lang = str(getattr(voice, "language", "es") or "es")
-                transcript = _filter_whisper_hallucination(
-                    str(stt.transcribe_pcm16(pcm_copy, sample_rate=16000, language=lang) or "").strip()
-                )
+                transcript = ""
+                if len(stop_copy) >= min_bytes:
+                    # Only an isolated stop may cross this boundary. Other speech,
+                    # including media requests, must pass the normal filter below.
+                    # Pad the isolated consonants with silence, without waiting for
+                    # additional microphone frames or collecting more user audio.
+                    pad = bytes(3 * 640)
+                    candidate = str(stt.transcribe_pcm16(pad + stop_copy + pad, sample_rate=16000, language=lang) or "")
+                    if re.fullmatch(r"[¡\s]*(?:para|pare)[.!\s]*", candidate, re.IGNORECASE):
+                        transcript = "para"
+                if (not transcript and len(pcm_copy) >= min_bytes and self.local_voice_fallback_active
+                        and self._control_epoch == epoch_snap and mic_revision == getattr(voice, "mic_revision", 0)
+                        and self._user_turn_seq == turn_seq):
+                    transcript = _filter_whisper_hallucination(
+                        str(stt.transcribe_pcm16(pcm_copy, sample_rate=16000, language=lang) or "").strip()
+                    )
                 if (self._control_epoch != epoch_snap or not self.local_voice_fallback_active
                         or mic_revision != getattr(voice, "mic_revision", 0) or self._user_turn_seq != turn_seq):
                     return {
@@ -6236,6 +6336,17 @@ class LiveVoiceBridge:
         stop_orchestrator: bool = True,
     ) -> dict[str, Any]:
         """State 3 (Cancelar / STOP): hard-stops visual op, orchestrator, audio, screen capture, and held inputs with can_resume=False."""
+        # Retire input before audio, loopback, screen revocation or any blocking cleanup.
+        if enter_stopped_state:
+            self._turns.stop()
+        bus = getattr(self.runtime, "event_bus", None)
+        try:
+            from jarvis.tools.visual_agent import trigger_visual_safety_stop
+
+            trigger_visual_safety_stop(event_bus=bus)
+        except Exception:
+            pass
+
         was_paused = bool(self.voice_control_state == "paused")
         was_stopped = bool(self.voice_control_state == "stopped")
         if enter_stopped_state:
@@ -6292,14 +6403,6 @@ class LiveVoiceBridge:
 
         if revoke_screen:
             self._revoke_screen_ai_capture()
-
-        bus = getattr(self.runtime, "event_bus", None)
-        try:
-            from jarvis.tools.visual_agent import trigger_visual_safety_stop
-
-            trigger_visual_safety_stop(event_bus=bus)
-        except Exception:
-            pass
 
         orch = getattr(self.runtime, "orchestrator", None)
         if stop_orchestrator and orch is not None and hasattr(orch, "stop_all"):
@@ -9636,7 +9739,7 @@ class LiveVoiceBridge:
                 ):
                     mic_was_speech["active"] = False
                     return
-                filtered, speech, barge_in = self.runtime.voice.gate.process_frame(raw)
+                filtered, speech, barge_in, _ = self._check_voice_frame(self.runtime.voice.gate, raw)
                 if barge_in and (
                     self._greeting_pending_since is None
                     or (time.monotonic() - self._greeting_pending_since) >= 0.45
@@ -14385,6 +14488,22 @@ class LiveVoiceBridge:
                     # Current Gemini SDK places interaction_status under server_content.
                     # Retain the older top-level form for compatibility.
                     sc = getattr(msg, "server_content", None)
+                    # Prioritize an explicit stop over model audio, window inspection,
+                    # tool calls and the media-prefix debounce on a busy desktop.
+                    fragment = getattr(getattr(sc, "input_transcription", None), "text", None)
+                    if fragment and self.voice_control_state != "stopped":
+                        fresh = (getattr(sc, "interrupted", False) or time.monotonic() - prev_in_ts >= 1.25)
+                        transcript = (("" if fresh else "".join(in_buf)) + str(fragment)).strip(" ¡¿")
+                        pending_calls = getattr(getattr(msg, "tool_call", None), "function_calls", None)
+                        busy = (self._has_pending_desktop_input() or bool(pending_calls)
+                                or time.monotonic() < self._speech_yield_until)
+                        if (busy or getattr(sc, "turn_complete", False)) and _SKYDIVE_STOP_WORD_RE.fullmatch(transcript):
+                            _cancel_pending_ambiguous_ctrl()
+                            in_buf.clear()
+                            out_buf.clear()
+                            self._cancel_all_active_work(source="voice_instant", publish_bar_text=False)
+                            continue
+
                     nested_status = getattr(sc, "interaction_status", None)
                     nested_name = str(nested_status or "").split(".")[-1].upper()
                     nested_specified = bool(nested_name and nested_name != "INTERACTION_STATUS_UNSPECIFIED")

@@ -394,7 +394,8 @@ def test_operate_screen_and_web_http_prompt_gets_stall_hint_without_drag_drop(
     tool = reg.get("operate_screen_and_web")
     assert tool is not None
 
-    out = tool.handler({"goal": "Completa la acción en el portal", "speed": "turbo", "dry_run": False})
+    # Exercise planner diagnostics without dispatching duplicate physical clicks.
+    out = tool.handler({"goal": "Completa la acción en el portal", "speed": "turbo", "dry_run": True})
     assert out["ok"] is True
     assert out["status"] == "awaiting_user_input"
     assert len(prompts_seen) == 3

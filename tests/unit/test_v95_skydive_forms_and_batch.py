@@ -603,7 +603,7 @@ def test_resolve_support_portal_url_spanish_and_non_support_guards(goal: str, ex
     assert resolve_support_portal_url(goal) == expected_url
 
 
-def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_frames(
+def test_identical_frames_stop_before_second_click(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     synthetic_verifier,
@@ -642,7 +642,8 @@ def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_fr
         monkeypatch.setattr(vis_mod, "_focus_target_environment", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_focus_any_browser_or_previous_window", lambda **_kw: {"ok": True})
         monkeypatch.setattr(vis_mod, "_get_physical_cursor_pos", lambda: None)
-        monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: (int(x), int(y)))
+        clicks = []
+        monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: clicks.append((x, y)) or (x, y))
         monkeypatch.setattr(vis_mod.time, "sleep", lambda _s: None)
 
         prompts_seen: list[str] = []
@@ -678,16 +679,11 @@ def test_visual_stagnation_detection_injects_recovery_diagnostic_on_identical_fr
             },
             mode=OperatingMode.OPERATOR,
         )
-        # Step 1 (click 1) -> stagnant=1 (no diagnostic yet)
-        # Step 2 (click 2) -> stagnant=2 -> STAGNATION_DETECTED injected into step_entry["diagnostic"] & VLM prompt #3!
-        # A stationary screen cannot substantiate a recovery, even when the model says done.
         assert not res.ok and not res.verified and res.output["status"] == "unverified"
-        assert any(st.get("stagnation_detected") is True for st in res.output["steps_log"])
-        assert len(prompts_seen) >= 3
-        assert "STAGNATION_DETECTED" not in prompts_seen[1]
-        assert "STAGNATION_DETECTED" in prompts_seen[2]
-        assert "cookies/modal" in prompts_seen[2]
-        assert decisions == [False]
+        assert len(clicks) == len(prompts_seen) == 1
+        assert res.output["do_not_retry"]
+        assert res.output["step_verification"] == {"verified": False, "checks": 2, "reason": "unchanged"}
+        assert decisions == []
     finally:
         rt.shutdown()
 

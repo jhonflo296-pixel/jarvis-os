@@ -414,7 +414,10 @@ def test_operate_screen_and_web_desktop_target_app_never_focuses_chrome(
             },
             mode=OperatingMode.OPERATOR,
         )
-        assert res_int.ok and res_int.output["target_app"] == "ChatGPT"
+        # The static capture provides no evidence of delivery.
+        assert not res_int.ok and not res_int.verified
+        assert res_int.output["target_app"] == "ChatGPT"
+        assert res_int.output["status"] == "unverified"
         assert chrome_focus_calls == []
         assert decisions == [True, False]
     finally:
