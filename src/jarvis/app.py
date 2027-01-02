@@ -137,6 +137,8 @@ class JarvisRuntime:
             pronunciation_path=self.data_dir / "pronunciation_dict.json",
         )
         self.live_voice: Any = None
+        self._live_voice_stop = threading.Event()
+        self._live_voice_boot_thread: threading.Thread | None = None
         self.voice.desktop_turns = self.desktop_turns
         if not self.persistent_permissions.is_resource_enabled("microphone"):
             self.voice.set_mic_muted(True)
@@ -486,17 +488,37 @@ class JarvisRuntime:
                 pass
         if self.live_voice is not None:
             return True
-        from jarvis.voice.live_session import LiveVoiceBridge
 
-        p_cfg = self.config.providers_raw.get("providers", {})
-        gem_cfg = p_cfg.get("gemini", {})
-        live_model = gem_cfg.get("live_model", "gemini-live-1")
-        thinking_level = gem_cfg.get("thinking_level", "low")
-        self.live_voice = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
-        self.live_voice.start()
+        def _boot_live_voice() -> None:
+            if self._live_voice_stop.is_set() or self.live_voice is not None:
+                return
+            try:
+                from jarvis.voice.live_session import LiveVoiceBridge
+
+                if self._live_voice_stop.is_set() or self.live_voice is not None:
+                    return
+                p_cfg = self.config.providers_raw.get("providers", {})
+                gem_cfg = p_cfg.get("gemini", {})
+                live_model = gem_cfg.get("live_model", "gemini-live-1")
+                thinking_level = gem_cfg.get("thinking_level", "low")
+                bridge = LiveVoiceBridge(self, model=live_model, thinking_level=thinking_level)
+                if self._live_voice_stop.is_set():
+                    return
+                self.live_voice = bridge
+                bridge.start()
+            except Exception as exc:
+                self.logger.warning(f"LiveVoiceBridge startup failed: {exc}")
+
+        boot_t = self._live_voice_boot_thread
+        if boot_t is None or not boot_t.is_alive():
+            self._live_voice_stop.clear()
+            boot_t = threading.Thread(target=_boot_live_voice, daemon=True, name="nova-live-voice-boot")
+            self._live_voice_boot_thread = boot_t
+            boot_t.start()
         return True
 
     def shutdown(self) -> None:
+        self._live_voice_stop.set()
         from jarvis.tools.visual_agent import close_persistent_uia_worker
         close_persistent_uia_worker()
         self.screen_consent.revoke()

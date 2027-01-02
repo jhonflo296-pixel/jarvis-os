@@ -135,8 +135,9 @@ def _enforce_single_gui_instance(force_restart: bool = False, *, port: int | Non
 
 
 def _prewarm_voice_imports() -> None:
-    """Overlaps heavy Live API & audio imports with runtime/Qt initialization so voice connects early."""
+    """Overlaps heavy Live API & audio imports after the floating bar paints so UI stays snappy."""
     try:
+        time.sleep(0.45)
         import google.genai  # noqa: F401
         import sounddevice  # noqa: F401
 
@@ -184,9 +185,6 @@ def main(argv: list[str] | None = None) -> int:
 
     from jarvis.app import build_runtime  # noqa: E402
     from jarvis.core.contracts import UserRequest  # noqa: E402
-
-    if gui_mode and not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-        threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
 
     runtime = build_runtime(REPO_ROOT, offline=True if args.offline else None)
     if args.lan_bridge:
@@ -271,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
 
         runtime.scheduler.start()
         from jarvis.ui.desktop import launch_desktop_ui
+
+        if gui_mode and not args.offline and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            threading.Thread(target=_prewarm_voice_imports, daemon=True).start()
 
         return launch_desktop_ui(runtime, compact=not args.full_panel)
     finally:

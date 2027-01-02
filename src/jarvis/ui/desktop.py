@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from jarvis.api.routes import _discover_local_lan_ips
 from jarvis.app import JarvisRuntime
 from jarvis.core.contracts import OperatingMode, UserRequest
 from jarvis.core.desktop_turn import bind_turn, guide_only
@@ -1578,6 +1577,8 @@ class JarvisMainWindow(QMainWindow):
         return {"ok": True}
 
     def _show_mobile_bridge_dialog(self) -> None:
+        from jarvis.api.routes import _discover_local_lan_ips
+
         lan_ips = _discover_local_lan_ips()
         port = int(self.runtime.config.api_port)
         lan_enabled = self.runtime.config.api_host in ("0.0.0.0", "::")
@@ -2586,7 +2587,11 @@ class JarvisMainWindow(QMainWindow):
     def _refresh_telemetry_fast(self) -> None:
         hw_fast = collect_fast_world_facts()
         vm = psutil.virtual_memory()
-        prov = self.runtime.router.circuit_status()
+        router = self.runtime.router
+        if hasattr(router, "circuit_status_fast"):
+            prov = router.circuit_status_fast()
+        else:
+            prov = router.circuit_status()
         gov = self.runtime.governor.snapshot()
         ha = gov["hardware_adaptation"]
         led = gov["cost_ledger"]

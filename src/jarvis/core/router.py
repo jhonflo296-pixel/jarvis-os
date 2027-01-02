@@ -391,6 +391,24 @@ class ModelRouter:
         jitter = random.uniform(min(0.01, jitter_cap * 0.25), jitter_cap)
         return min(self.max_backoff_s, exp_delay + jitter)
 
+    def circuit_status_fast(self) -> dict[str, dict[str, Any]]:
+        """Non-blocking circuit snapshot without live TCP/socket availability probes."""
+        with self._lock:
+            return {
+                k: {
+                    "state": v.state,
+                    "failures": v.failures,
+                    "available": "comprobando…",
+                    "kind": self.providers[k].kind if k in self.providers else "unknown",
+                    "total_calls": v.total_calls,
+                    "transient_failures": v.transient_failures,
+                    "retries": v.retries,
+                    "last_latency_ms": v.last_latency_ms,
+                    "last_error": v.last_error,
+                }
+                for k, v in self._circuits.items()
+            }
+
     def circuit_status(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {
