@@ -33,6 +33,7 @@ from jarvis.core.desktop_turn import (
     stale_turn,
 )
 from jarvis.core.skydive_v127 import should_ignore_background_chatter
+from jarvis.core.task_queue import MidSpeechTaskQueue, QueuedVoiceTask
 from jarvis.memory.indexing import fold_accents
 from jarvis.providers.llm import (
     _extract_clean_desktop_app_name,
@@ -149,7 +150,7 @@ _SKYDIVE_RESUME_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _SKYDIVE_STOP_WORD_RE = re.compile(
-    r"(?:^|[,;.!?\s])(?:(?:espera|alto|un\s+momento|oye|nova|jarvis|ya)[,\s]+)*"
+    r"(?:^|[¡,;.!?\s])(?:(?:espera|alto|un\s+momento|oye|nova|jarvis|ya)[,\s]+)*"
     r"(?:detente|para(?:\s+ya)?|ya\s+basta|basta|stop|"
     r"cancela(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
     r"aborta(?:r)?(?:\s+(?:eso|todo|la\s+tarea))?|"
@@ -1166,6 +1167,40 @@ _SPECULATIVE_SEARCH_RE = re.compile(
 )
 
 
+_ILLUSTRATIVE_EXAMPLE_RE = re.compile(
+    r"(?:"
+    r"\b(?:por\s+ejemplo|como\s+ejemplo|pongamos\s+(?:por|como)\s+ejemplo|a\s+modo\s+de\s+ejemplo|"
+    r"solo\s+(?:estoy\s+dando|era|es)\s+un\s+ejemplo|un\s+ejemplo\s+seria|"
+    r"supongamos\s+que|suponiendo\s+que|supon\s+que|"
+    r"imaginemos\s+que|imagina(?:te)?\s+que|"
+    r"hipoteticamente|en\s+(?:un\s+)?caso\s+hipotetico|"
+    r"si\s+(?:yo|alguien|uno|te)\s+dijera(?:\s+que)?|si\s+dijera(?:\s+que)?|"
+    r"si\s+yo\s+te\s+dijera(?:\s+que)?|si\s+te\s+digo\s+(?:por|como)\s+ejemplo|"
+    r"no\s+te\s+estoy\s+(?:pidiendo|diciendo)\s+que|no\s+digo\s+que\s+(?:lo\s+)?hagas|"
+    r"for\s+example|for\s+instance|as\s+an\s+example|just\s+an\s+example|"
+    r"suppose\s+(?:you|we|i)|let(?:'s|\s+us)\s+say|"
+    r"if\s+i\s+(?:said|say|were\s+to\s+say)|hypothetically)\b"
+    r"|^\s*(?:ejemplo\s*[:,\-]|e\.g\.(?:\s*[:,\-]|\s+))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_illustrative_example_utterance(text: str) -> bool:
+    """Returns True when text frames a command as an example, quote, or hypothetical."""
+    clean = str(text or "").strip()
+    if len(clean) < 7:
+        return False
+    folded = fold_accents(clean).lower()
+    if re.search(
+        r"\b(?:dame|ponme|muestrame|explicame|escribe|genera|busca|hazme|give\s+me|show\s+me)\s+"
+        r"(?:un|unos|el|los|con\s+un|an|some)\s+ejempl",
+        folded,
+    ):
+        return False
+    return _ILLUSTRATIVE_EXAMPLE_RE.search(folded) is not None
+
+
 def _classify_speculative_mid_speech_action(text: str) -> dict[str, Any] | None:
     """Returns a SAFE, reversible head-start action detected while the user is still speaking (Skydive-style).
 
@@ -1176,7 +1211,11 @@ def _classify_speculative_mid_speech_action(text: str) -> dict[str, Any] | None:
     if len(raw) < 7:
         return None
     folded = fold_accents(raw.lower())
-    if _SPECULATIVE_NEG_RE.search(folded) or _SPECULATIVE_IRREVERSIBLE_RE.search(folded):
+    if (
+        _SPECULATIVE_NEG_RE.search(folded)
+        or _SPECULATIVE_IRREVERSIBLE_RE.search(folded)
+        or is_illustrative_example_utterance(raw)
+    ):
         return None
 
     m_open = _SPECULATIVE_OPEN_VERB_RE.search(folded)
@@ -1693,7 +1732,7 @@ _PASSIVE_COMMAND_VERB_RE = re.compile(
     r"muestra|mostrar|muestrame|"
     r"encierra|encerrar|encierrame|resalta|resaltar|quita|quitar|"
     r"ubica|ubicar|ubicame|encuentra|encontrar|encuentrame|localiza|localizar|"
-    r"haz|hazlo|hazla|hazme|"
+    r"haz|hazlo|hazla|hazme|dame|"
     r"ve\s+a|anda\s+a|entra|entrar|navega|navegar|"
     r"llena|llenar|rellena|rellenar|completa|completar|"
     r"envia|enviar|enviame|manda|mandar|mandame|"
@@ -1757,6 +1796,10 @@ def classify_passive_utterance(
         or detect_passive_listening_voice_toggle(clean) is not None
     ):
         return {"should_respond": True, "kind": "urgent_control", "reason": "urgent_control_or_toggle"}
+
+    # 2.5) Illustrative / hypothetical / quoted example phrases must not trigger actions
+    if is_illustrative_example_utterance(clean):
+        return {"should_respond": False, "kind": "example", "reason": "illustrative_example"}
 
     # 3) Mid-task spoken redirection while an operation is active
     if op_active and _is_mid_task_spoken_redirection_text(clean):
@@ -3795,6 +3838,7 @@ class LiveVoiceBridge:
         self._last_live_bar_final_key: tuple[int, str] | None = None
         self._active_tool_calls = 0
         self._active_tool_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_task_queue: MidSpeechTaskQueue = MidSpeechTaskQueue(max_size=20)
         self._last_tool_finished_ts: float = 0.0
         self._stall_timeout_s = 10.0
         self._hard_stall_timeout_s = 12.0
@@ -3892,6 +3936,7 @@ class LiveVoiceBridge:
         self._turn_tool_outcomes: list[dict[str, Any]] = []
         self._visual_op_user_turn_seq: int = 0
         self._last_interrupted_visual_context: dict[str, Any] | None = None
+        self._last_speculative_search: dict[str, Any] | None = None
         self._live_translation_panels: list[str] = []
         self._live_translation_anchor: tuple[int, int] | None = None
         self._live_translation_styles: dict[str, dict[str, Any]] = {}
@@ -5091,6 +5136,14 @@ class LiveVoiceBridge:
         res["transition"] = "resumed"
         res["screen_reactivated"] = screen_reactivated
         return res
+
+    def list_queued_tasks(self) -> list[QueuedVoiceTask]:
+        """Returns pending mid-speech queued tasks in dispatch order (priority desc, FIFO)."""
+        return self._pending_task_queue.list_pending()
+
+    def pop_next_queued_task(self) -> QueuedVoiceTask | None:
+        """Pops the next pending mid-speech queued task (highest priority first, then FIFO)."""
+        return self._pending_task_queue.pop_next()
 
     def stop_session(
         self,
@@ -6342,6 +6395,7 @@ class LiveVoiceBridge:
         # Retire input before audio, loopback, screen revocation or any blocking cleanup.
         if enter_stopped_state:
             self._turns.stop()
+            self._pending_task_queue.clear()
         bus = getattr(self.runtime, "event_bus", None)
         try:
             from jarvis.tools.visual_agent import trigger_visual_safety_stop
@@ -11659,6 +11713,11 @@ class LiveVoiceBridge:
         return fin_res.output if isinstance(fin_res.output, dict) else {"ok": fin_res.ok, "output": fin_res.output}
 
     async def _dispatch_delegated_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "web_search":
+            req_query = str(args.get("query") or args.get("topic") or args.get("q") or "").strip()
+            cached_search = self.consume_speculative_search(req_query)
+            if cached_search is not None:
+                return cached_search
         if name == "autonomous_inquiry_loop" and str(args.get("action") or "").strip().lower() == "start":
             self._inquiry_started_in_turn = True
         ledger = getattr(self.runtime.voice, "command_ledger", None)
@@ -12561,6 +12620,35 @@ class LiveVoiceBridge:
 
         threading.Thread(target=_worker, daemon=True, name="skydive-speculative-start").start()
         return True
+
+    def consume_speculative_search(
+        self,
+        query: str,
+        *,
+        max_age_s: float = 15.0,
+    ) -> dict[str, Any] | None:
+        """Consumes a fresh prefetched web_search result when the query matches closely."""
+        entry = getattr(self, "_last_speculative_search", None)
+        if not isinstance(entry, dict):
+            return None
+        ts = float(entry.get("ts") or 0.0)
+        age_s = time.monotonic() - ts
+        if ts <= 0.0 or age_s < 0.0 or age_s > max(0.0, float(max_age_s)):
+            self._last_speculative_search = None
+            return None
+        cached_q = self._normalize_visual_goal(str(entry.get("query") or ""))
+        req_q = self._normalize_visual_goal(str(query or ""))
+        if not cached_q or not req_q or not self._is_similar_visual_goal(cached_q, req_q):
+            return None
+        result = entry.get("result")
+        if not isinstance(result, dict):
+            self._last_speculative_search = None
+            return None
+        if result.get("error") or result.get("ok") is False:
+            self._last_speculative_search = None
+            return None
+        self._last_speculative_search = None
+        return {**result, "speculative_cache_hit": True}
 
     def _maybe_reroute_to_draw_on_canvas(self, args: dict[str, Any]) -> dict[str, Any] | None:
         """Reroutes canvas-drawing operate_screen_and_web calls directly to fast draw_on_canvas."""
@@ -14442,6 +14530,7 @@ class LiveVoiceBridge:
         turn_quiet_exec_revealed = False
         turn_quiet_exec_pcm_buf: list[bytes] = []
         user_turn_bumped = False
+        turn_desktop_claimed = False
         redirect_stop_sent_for_turn = False
         silence_sent_for_turn = False
         media_sent_for_turn = False
@@ -14608,6 +14697,7 @@ class LiveVoiceBridge:
                             turn_quiet_exec_revealed = False
                             turn_quiet_exec_pcm_buf.clear()
                             user_turn_bumped = False
+                            turn_desktop_claimed = False
                             redirect_stop_sent_for_turn = False
                             silence_sent_for_turn = False
                             widget_sent_for_turn = False
@@ -14824,15 +14914,8 @@ class LiveVoiceBridge:
                             ):
                                 user_turn_bumped = False
                             if not user_turn_bumped and self._has_meaningful_speech_text(chunk_txt):
-                                if self._structured_edit_active:
-                                    # New human speech takes priority over a queued or active typed edit.
-                                    from jarvis.tools import visual_agent as _visual
-                                    _visual._claim_visual_op_generation()
-                                with self._visual_op_lock:
-                                    self._user_turn_seq += 1
-                                    self._turns.begin(guide_only(getattr(self.runtime, "voice", None)))
-                                self._last_live_bar_final_key = None
                                 user_turn_bumped = True
+                                turn_desktop_claimed = False
                                 turn_utterance_kind = ""
                                 last_tool_turn_kind = ""
                                 turn_command_pill_id = None
@@ -14855,29 +14938,12 @@ class LiveVoiceBridge:
                             listen_mode = str(getattr(getattr(self.runtime, "voice", None), "listen_mode", "continuous") or "continuous").lower()
                             if acc_raw:
                                 turn_had_user_speech = True
-                                heard = self._turns.current()
-                                global_guide_mode = (
-                                    str(getattr(getattr(self.runtime, "voice", None), "skydive_action_mode", "") or "").lower()
-                                    == "guide"
-                                )
-                                canvas_draw_live = classify_canvas_drawing_request(
-                                    acc_raw,
-                                    active_window_title=self._get_effective_active_window_title(),
-                                )
-                                if heard:
-                                    if canvas_draw_live is not None:
-                                        if not global_guide_mode:
-                                            heard.guide = False
-                                    elif (
-                                        not heard.guide
-                                        and not _CANVAS_DANGLING_PREP_TAIL_RE.search(fold_accents(acc_raw).lower())
-                                        and parse_screen_guidance_request(acc_raw)
-                                    ):
-                                        heard.guide = True
                                 self._last_user_utterance = acc_raw
                                 self._last_user_utterance_ts = now_in
                                 self._last_structured_utterance_session = session
                             acc_low = acc_raw.lower()
+                            wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
+                            is_example_now = is_illustrative_example_utterance(acc_raw)
                             passive_toggle = detect_passive_listening_voice_toggle(acc_low)
                             if (
                                 passive_toggle is not None
@@ -14906,6 +14972,7 @@ class LiveVoiceBridge:
                                 and self._is_passive_listening()
                                 and self._pending_user_handoff is None
                                 and not turn_had_tool_call
+                                and turn_utterance_kind != "command"
                                 and should_ignore_background_chatter(acc_raw, multistep_active=True)
                             ):
                                 turn_suppress_passive_reply = True
@@ -14920,6 +14987,19 @@ class LiveVoiceBridge:
                                 nested_name == "IDLE" if nested_specified
                                 else bool(getattr(sc, "turn_complete", False))
                             )
+                            def _claim_desktop_turn() -> None:
+                                nonlocal turn_desktop_claimed
+                                if turn_desktop_claimed:
+                                    return
+                                if self._structured_edit_active:
+                                    # New actionable human speech takes priority over a queued or active typed edit.
+                                    from jarvis.tools import visual_agent as _visual
+                                    _visual._claim_visual_op_generation()
+                                with self._visual_op_lock:
+                                    self._user_turn_seq += 1
+                                    self._turns.begin(guide_only(getattr(self.runtime, "voice", None)))
+                                self._last_live_bar_final_key = None
+                                turn_desktop_claimed = True
                             # Pending CAPTCHA / credentials / destructive confirmation voice response
                             if self._pending_user_handoff is not None:
                                 handoff_live_res = self._classify_pending_handoff_response(
@@ -14933,6 +15013,7 @@ class LiveVoiceBridge:
                                     in_buf.clear()
                                     if completed_in_this_msg:
                                         user_turn_bumped = False
+                                        turn_desktop_claimed = False
                                         turn_had_user_speech = False
                                         turn_had_tool_call = False
                                         redirect_stop_sent_for_turn = False
@@ -14951,6 +15032,7 @@ class LiveVoiceBridge:
                                 in_buf.clear()
                                 if completed_in_this_msg:
                                     user_turn_bumped = False
+                                    turn_desktop_claimed = False
                                     turn_had_user_speech = False
                                     turn_had_tool_call = False
                                     redirect_stop_sent_for_turn = False
@@ -14983,6 +15065,7 @@ class LiveVoiceBridge:
                                     in_buf.clear()
                                     if completed_in_this_msg:
                                         user_turn_bumped = False
+                                        turn_desktop_claimed = False
                                         turn_had_user_speech = False
                                         turn_had_tool_call = False
                                         redirect_stop_sent_for_turn = False
@@ -15004,6 +15087,7 @@ class LiveVoiceBridge:
                                     self.set_skydive_speed(speed_live_target, source="voice_instant")
                                     in_buf.clear()
                                     user_turn_bumped = False
+                                    turn_desktop_claimed = False
                                     turn_had_user_speech = False
                                     turn_had_tool_call = False
                                     redirect_stop_sent_for_turn = False
@@ -15023,6 +15107,7 @@ class LiveVoiceBridge:
                                     self._execute_instant_camera_launch(acc_raw, source="voice_instant")
                                 in_buf.clear()
                                 user_turn_bumped = False
+                                turn_desktop_claimed = False
                                 turn_had_user_speech = False
                                 turn_had_tool_call = False
                                 redirect_stop_sent_for_turn = False
@@ -15089,14 +15174,107 @@ class LiveVoiceBridge:
                                 op_active_now
                                 and user_turn_bumped
                                 and not redirect_stop_sent_for_turn
+                                and not is_example_now
                                 and self._is_mid_task_spoken_redirection(acc_raw)
                             ):
+                                _claim_desktop_turn()
                                 redirect_stop_sent_for_turn = True
                                 turn_suppress_passive_reply = False
                                 self._trigger_visual_redirect(redirect_text=acc_raw, source="voice_instant")
-                            wake_satisfied = listen_mode != "wakeword" or ("nova" in acc_low or "jarvis" in acc_low)
+                            if (
+                                op_active_now
+                                and turn_utterance_kind == "command"
+                                and not turn_desktop_claimed
+                                and not turn_suppress_passive_reply
+                                and not is_example_now
+                                and not redirect_stop_sent_for_turn
+                                and not silence_sent_for_turn
+                                and not media_sent_for_turn
+                                and not widget_sent_for_turn
+                                and self._pending_user_handoff is None
+                                and self._has_meaningful_speech_text(acc_raw)
+                                and wake_satisfied
+                                and ctrl_state_now == "listening"
+                            ):
+                                if completed_in_this_msg:
+                                    queued_task = self._pending_task_queue.enqueue(
+                                        acc_raw,
+                                        intent="command",
+                                    )
+                                    if queued_task is not None:
+                                        self._publish_task_pill(
+                                            phase="running",
+                                            task_id=queued_task.task_id,
+                                            kind="task",
+                                            label=self._compact_task_pill_label(
+                                                f"En cola: {queued_task.text}",
+                                                fallback="En cola...",
+                                            ),
+                                            status="queued",
+                                            verified=None,
+                                            ok=None,
+                                        )
+                                    in_buf.clear()
+                                    user_turn_bumped = False
+                                    turn_desktop_claimed = False
+                                    turn_had_user_speech = False
+                                    turn_had_tool_call = False
+                                    redirect_stop_sent_for_turn = False
+                                    silence_sent_for_turn = False
+                                    media_sent_for_turn = False
+                                    widget_sent_for_turn = False
+                                    visual_cue_pushed_for_turn = False
+                                continue
+                            if (
+                                not turn_desktop_claimed
+                                and not turn_suppress_passive_reply
+                                and not is_example_now
+                                and not redirect_stop_sent_for_turn
+                                and not silence_sent_for_turn
+                                and not media_sent_for_turn
+                                and not widget_sent_for_turn
+                                and self._has_meaningful_speech_text(acc_raw)
+                                and wake_satisfied
+                                and ctrl_state_now == "listening"
+                            ):
+                                visual_owner_now = getattr(self, "_visual_owner", None)
+                                has_active_desktop_turn = (
+                                    bool(op_active_now)
+                                    or bool(self._structured_edit_active)
+                                    or bool(self._local_text_inflight)
+                                    or self._active_tool_calls > 0
+                                    or (visual_owner_now is not None and not visual_owner_now.cancelled())
+                                )
+                                is_actionable_kind = turn_utterance_kind in ("command", "redirection", "handoff_response")
+                                is_question_needing_turn = (
+                                    turn_utterance_kind in ("question", "direct_address", "active_mode")
+                                    and not has_active_desktop_turn
+                                )
+                                if is_actionable_kind or is_question_needing_turn:
+                                    _claim_desktop_turn()
+                            if acc_raw and turn_desktop_claimed:
+                                heard = self._turns.current()
+                                global_guide_mode = (
+                                    str(getattr(getattr(self.runtime, "voice", None), "skydive_action_mode", "") or "").lower()
+                                    == "guide"
+                                )
+                                canvas_draw_live = classify_canvas_drawing_request(
+                                    acc_raw,
+                                    active_window_title=self._get_effective_active_window_title(),
+                                )
+                                if heard:
+                                    if canvas_draw_live is not None:
+                                        if not global_guide_mode:
+                                            heard.guide = False
+                                    elif (
+                                        not heard.guide
+                                        and not _CANVAS_DANGLING_PREP_TAIL_RE.search(fold_accents(acc_raw).lower())
+                                        and parse_screen_guidance_request(acc_raw)
+                                    ):
+                                        heard.guide = True
                             if (
                                 user_turn_bumped
+                                and turn_desktop_claimed
                                 and not turn_suppress_passive_reply
                                 and not redirect_stop_sent_for_turn
                                 and not silence_sent_for_turn
@@ -15149,6 +15327,7 @@ class LiveVoiceBridge:
                                 ctrl_state_now == "listening"
                                 and not op_active_now
                                 and not turn_suppress_passive_reply
+                                and not is_example_now
                                 and not redirect_stop_sent_for_turn
                                 and not silence_sent_for_turn
                                 and not media_sent_for_turn
@@ -15275,6 +15454,7 @@ class LiveVoiceBridge:
                             turn_had_tool_call = False
                             turn_quiet_exec_revealed = False
                             user_turn_bumped = False
+                            turn_desktop_claimed = False
                             was_widget_sent_for_turn = widget_sent_for_turn
                             redirect_stop_sent_for_turn = False
                             silence_sent_for_turn = False
@@ -15508,6 +15688,7 @@ class LiveVoiceBridge:
                         self._pending_user_speech_since = None
                         self._first_unanswered_speech_ts = None
                         user_turn_bumped = False
+                        turn_desktop_claimed = False
                         redirect_stop_sent_for_turn = False
                         silence_sent_for_turn = False
                         if in_buf:

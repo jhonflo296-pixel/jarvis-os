@@ -730,14 +730,13 @@ def test_v104_e2e_clear_marks_all_paths_and_window_change_move_auto_invalidation
         assert overlay.last_clear_reason == "window_changed"
         assert bar.has_active_annotations is False
 
-        # E) Anchored window moved (>12px) -> auto-clear ("window_moved") + cloud synced
+        # E) Anchored window moved (>12px) -> delta-reanchors (v164) and keeps annotations active
         _draw_mark(4.0)
         probe_state["anchor_rect"] = {"x": 165, "y": 90, "w": 1000, "h": 700}
-        assert overlay.check_anchor_validity() == "window_moved"
+        assert overlay.check_anchor_validity() is None
         bar.process_pending_events(now=4.2)
-        assert overlay.has_active_annotations is False
-        assert overlay.last_clear_reason == "window_moved"
-        assert bar.has_active_annotations is False
+        assert overlay.has_active_annotations is True
+        assert bar.has_active_annotations is True
 
         # F) Anchored window closed -> auto-clear ("window_closed")
         _draw_mark(5.0)

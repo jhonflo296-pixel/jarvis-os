@@ -246,11 +246,38 @@ _COMPLEX_CONV_RE = re.compile(
 )
 
 _EXPLICIT_RESUME_MISSION_RE = re.compile(
-    r"^\s*(?:por\s+favor\s+)?(?:reanuda|reanudar|continua|continuar|retoma|retomar|resume)"
+    r"^\s*(?:por\s+favor[,\s]+)?"
+    r"(?:(?:si[,\s]+)?(?:confirmo|confirmado|confirmada|igual)[,\s]+)?"
+    r"(?:reanuda|reanudar|continua|continuar|retoma|retomar|resume)"
     r"(?:\s+(?:con\s+)?(?:la\s+|el\s+|las\s+|los\s+|mi\s+|esta\s+)?(?:ultima\s+)?(?:operacion|tarea|mision|ejecucion|proceso|accion|trabajo|pendiente))?"
     r"(?:\s+pendiente|\s+interrumpida|\s+pausada|\s+anterior)?"
+    r"(?:[,\s]+(?:y\s+)?(?:repetir|repite|reintentar|reintenta|confirmo|confirmar|confirmado|volver\s+a\s+ejecutar|reejecut\w+))?"
     r"[\s.!,]*$"
 )
+
+_CONFIRM_NON_IDEMPOTENT_RESUME_RE = re.compile(
+    r"\b(?:"
+    r"repetir|repite|reintentar|reintenta|"
+    r"confirmar|confirmo|confirmado|confirmada|"
+    r"igual\s+(?:continua|continuar|reanuda|reanudar|retoma|retomar)|"
+    r"reejecut\w+|volver\s+a\s+ejecutar|"
+    r"repeat|retry|confirm(?:ed)?|"
+    r"confirm_non_idempotent"
+    r")\b"
+)
+
+_NEGATED_CONFIRM_RESUME_RE = re.compile(
+    r"\b(?:no|sin|nunca)\s+(?:repetir|repite|repitas|reintentar|reintenta|reintentes|confirmar|confirmo|confirmes|reejecut\w+|repeat|retry|confirm(?:ed)?)\b"
+)
+
+
+def _explicitly_confirms_non_idempotent_resume(text: str) -> bool:
+    folded = fold_accents(text)
+    if not folded or "?" in (text or ""):
+        return False
+    if _NEGATED_CONFIRM_RESUME_RE.search(folded):
+        return False
+    return bool(_CONFIRM_NON_IDEMPOTENT_RESUME_RE.search(folded))
 
 _RESUME_EXCLUDED_DOMAINS_RE = re.compile(
     r"\b(?:observacion|percepcion|musica|cancion|video|audio|reproduccion|"
@@ -2917,7 +2944,11 @@ class MissionOrchestrator:
                 except Exception:
                     pass
                 self.session.tasks[cand.task_id] = cand
-                return self.resume_interrupted_task(cand.task_id, confirm_non_idempotent=True)
+                confirm_non_idem = _explicitly_confirms_non_idempotent_resume(req.text)
+                return self.resume_interrupted_task(
+                    cand.task_id,
+                    confirm_non_idempotent=confirm_non_idem,
+                )
 
         awaiting = next((c for c in ordered if c.status == TaskStatus.AWAITING_APPROVAL), None)
         if awaiting is not None:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
-from jarvis.security.sandbox import PathSandbox, PromptInjectionGuard
+from jarvis.security.sandbox import PathSandbox, PromptInjectionGuard, SandboxViolation
 from jarvis.tools.registry import InMemoryToolRegistry
 
 
@@ -333,4 +333,364 @@ def register_file_tools(
         ),
         organize_directory,
         verify_organize,
+    )
+
+    def _same_path_entry(a: Path, b: Path) -> bool:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+    def _is_within_dir(child: Path, parent: Path) -> bool:
+        try:
+            child.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    def create_directory(args: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "Debes indicar la ruta del directorio a crear.", "code": "invalid_path"}
+        parents = True if args.get("parents") is None else bool(args.get("parents"))
+        try:
+            target = sandbox.validate(raw_path)
+        except SandboxViolation as exc:
+            return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+        if target.exists() and not target.is_dir():
+            return {"ok": False, "error": f"Ya existe un archivo en esa ruta: {target}", "code": "conflict"}
+        already_existed = target.is_dir()
+        try:
+            target.mkdir(parents=parents, exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "code": "os_error"}
+        return {
+            "ok": True,
+            "path": str(target),
+            "created": not already_existed,
+            "already_existed": already_existed,
+        }
+
+    def verify_create_directory(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and Path(str(out.get("path") or "")).is_dir()
+        return VerificationResult(
+            verified=ok,
+            strategy="dir_exists",
+            evidence={"path": (out or {}).get("path"), "created": (out or {}).get("created")},
+            message="" if ok else str((out or {}).get("error") or "No se pudo verificar el directorio."),
+        )
+
+    def move_file(args: dict[str, Any]) -> dict[str, Any]:
+        raw_src = str(args.get("path") or args.get("source") or args.get("src") or "").strip()
+        raw_dest = str(args.get("target_path") or args.get("destination") or args.get("dest") or args.get("to") or "").strip()
+        if not raw_src or not raw_dest:
+            return {"ok": False, "error": "Debes indicar 'path' (origen) y 'target_path' (destino).", "code": "invalid_path"}
+        overwrite = bool(args.get("overwrite", False))
+        try:
+            src = sandbox.validate(raw_src, require_exists=True)
+            dest = sandbox.validate(raw_dest)
+        except SandboxViolation as exc:
+            return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+        except FileNotFoundError as exc:
+            return {"ok": False, "error": str(exc), "code": "not_found"}
+
+        if dest.exists() and dest.is_dir() and not _same_path_entry(src, dest):
+            try:
+                dest = sandbox.validate(dest / src.name)
+            except SandboxViolation as exc:
+                return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+
+        if _same_path_entry(src, dest):
+            return {"ok": True, "from": str(src), "to": str(dest), "moved": False, "same_path": True}
+
+        if src.is_dir() and _is_within_dir(dest, src):
+            return {"ok": False, "error": "No se puede mover un directorio dentro de sí mismo.", "code": "invalid_destination"}
+
+        backup_path: Path | None = None
+        if dest.exists():
+            if not overwrite:
+                return {
+                    "ok": False,
+                    "error": f"El destino ya existe (usa overwrite=true para reemplazar): {dest}",
+                    "code": "conflict",
+                    "from": str(src),
+                    "to": str(dest),
+                }
+            if dest.is_dir() or src.is_dir():
+                return {
+                    "ok": False,
+                    "error": f"No se puede sobrescribir un directorio durante el movimiento: {dest}",
+                    "code": "conflict",
+                }
+            backup_path = _unique_backup_path(versions_dir, dest.name, "overwrite.bak")
+            shutil.copy2(dest, backup_path)
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(src, dest)
+            except OSError:
+                if src.is_file():
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+                    os.close(fd)
+                    try:
+                        shutil.copy2(src, tmp_name)
+                        os.replace(tmp_name, dest)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                    src.unlink()
+                else:
+                    shutil.move(str(src), str(dest))
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "code": "os_error"}
+
+        return {
+            "ok": True,
+            "from": str(src),
+            "to": str(dest),
+            "moved": True,
+            "backup_path": str(backup_path) if backup_path else None,
+        }
+
+    def verify_move_file(_args: dict[str, Any], out: Any) -> VerificationResult:
+        if not isinstance(out, dict) or not out.get("ok"):
+            return VerificationResult(
+                verified=False,
+                strategy="file_moved",
+                message=str((out or {}).get("error") or "No se pudo mover la ruta."),
+            )
+        dest = Path(str(out.get("to") or ""))
+        src = Path(str(out.get("from") or ""))
+        same_path = bool(out.get("same_path"))
+        ok = dest.exists() and (same_path or not src.exists())
+        return VerificationResult(
+            verified=ok,
+            strategy="file_moved",
+            evidence={"from": str(src), "to": str(dest), "backup": out.get("backup_path")},
+        )
+
+    def copy_file(args: dict[str, Any]) -> dict[str, Any]:
+        raw_src = str(args.get("path") or args.get("source") or args.get("src") or "").strip()
+        raw_dest = str(args.get("target_path") or args.get("destination") or args.get("dest") or args.get("to") or "").strip()
+        if not raw_src or not raw_dest:
+            return {"ok": False, "error": "Debes indicar 'path' (origen) y 'target_path' (destino).", "code": "invalid_path"}
+        overwrite = bool(args.get("overwrite", False))
+        try:
+            src = sandbox.validate(raw_src, require_exists=True)
+            dest = sandbox.validate(raw_dest)
+        except SandboxViolation as exc:
+            return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+        except FileNotFoundError as exc:
+            return {"ok": False, "error": str(exc), "code": "not_found"}
+
+        if not src.is_file():
+            return {"ok": False, "error": f"Solo se permite copiar archivos regulares: {src}", "code": "is_directory"}
+
+        if dest.exists() and dest.is_dir():
+            try:
+                dest = sandbox.validate(dest / src.name)
+            except SandboxViolation as exc:
+                return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+
+        if _same_path_entry(src, dest):
+            return {"ok": False, "error": "El origen y el destino son el mismo archivo.", "code": "same_path"}
+
+        backup_path: Path | None = None
+        if dest.exists():
+            if not overwrite:
+                return {
+                    "ok": False,
+                    "error": f"El destino ya existe (usa overwrite=true para reemplazar): {dest}",
+                    "code": "conflict",
+                    "from": str(src),
+                    "to": str(dest),
+                }
+            if dest.is_dir():
+                return {"ok": False, "error": f"No se puede sobrescribir un directorio como archivo: {dest}", "code": "conflict"}
+            backup_path = _unique_backup_path(versions_dir, dest.name, "overwrite.bak")
+            shutil.copy2(dest, backup_path)
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+            os.close(fd)
+            try:
+                shutil.copy2(src, tmp_name)
+                os.replace(tmp_name, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            sha = _sha256_file(dest)
+            size = dest.stat().st_size
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "code": "os_error"}
+
+        return {
+            "ok": True,
+            "from": str(src),
+            "to": str(dest),
+            "bytes": size,
+            "sha256": sha,
+            "backup_path": str(backup_path) if backup_path else None,
+        }
+
+    def verify_copy_file(_args: dict[str, Any], out: Any) -> VerificationResult:
+        if not isinstance(out, dict) or not out.get("ok"):
+            return VerificationResult(
+                verified=False,
+                strategy="file_copied",
+                message=str((out or {}).get("error") or "No se pudo copiar el archivo."),
+            )
+        dest = Path(str(out.get("to") or ""))
+        ok = dest.is_file() and _sha256_file(dest) == out.get("sha256")
+        return VerificationResult(
+            verified=ok,
+            strategy="file_copied",
+            evidence={"from": out.get("from"), "to": str(dest), "sha256": out.get("sha256")},
+        )
+
+    def rename_file(args: dict[str, Any]) -> dict[str, Any]:
+        raw_src = str(args.get("path") or args.get("source") or args.get("src") or "").strip()
+        new_name = str(args.get("new_name") or args.get("name") or "").strip()
+        if not raw_src:
+            return {"ok": False, "error": "Debes indicar la ruta del archivo o carpeta a renombrar.", "code": "invalid_path"}
+        if (
+            not new_name
+            or "/" in new_name
+            or "\\" in new_name
+            or "\x00" in new_name
+            or new_name in (".", "..")
+            or Path(new_name).name != new_name
+        ):
+            return {
+                "ok": False,
+                "error": "El nuevo nombre debe ser un nombre válido sin rutas ni separadores.",
+                "code": "invalid_name",
+            }
+        overwrite = bool(args.get("overwrite", False))
+        try:
+            src = sandbox.validate(raw_src, require_exists=True)
+            dest = sandbox.validate(src.parent / new_name)
+        except SandboxViolation as exc:
+            return {"ok": False, "error": str(exc), "code": "sandbox_violation"}
+        except FileNotFoundError as exc:
+            return {"ok": False, "error": str(exc), "code": "not_found"}
+
+        if src.name == new_name:
+            return {"ok": True, "from": str(src), "to": str(dest), "renamed": False, "same_path": True}
+
+        case_only_rename = _same_path_entry(src, dest)
+        backup_path: Path | None = None
+        if dest.exists() and not case_only_rename:
+            if not overwrite:
+                return {
+                    "ok": False,
+                    "error": f"Ya existe una entrada con el nombre '{new_name}' en el mismo directorio.",
+                    "code": "conflict",
+                    "from": str(src),
+                    "to": str(dest),
+                }
+            if dest.is_dir() or src.is_dir():
+                return {
+                    "ok": False,
+                    "error": f"No se puede sobrescribir un directorio al renombrar: {dest}",
+                    "code": "conflict",
+                }
+            backup_path = _unique_backup_path(versions_dir, dest.name, "overwrite.bak")
+            shutil.copy2(dest, backup_path)
+
+        try:
+            if case_only_rename:
+                os.rename(src, dest)
+            elif src.is_dir():
+                os.rename(src, dest)
+            else:
+                os.replace(src, dest)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "code": "os_error"}
+
+        return {
+            "ok": True,
+            "from": str(src),
+            "to": str(dest),
+            "renamed": True,
+            "case_only": case_only_rename,
+            "backup_path": str(backup_path) if backup_path else None,
+        }
+
+    def verify_rename_file(_args: dict[str, Any], out: Any) -> VerificationResult:
+        if not isinstance(out, dict) or not out.get("ok"):
+            return VerificationResult(
+                verified=False,
+                strategy="file_renamed",
+                message=str((out or {}).get("error") or "No se pudo renombrar la ruta."),
+            )
+        dest = Path(str(out.get("to") or ""))
+        src = Path(str(out.get("from") or ""))
+        same_or_case = bool(out.get("same_path")) or bool(out.get("case_only"))
+        ok = dest.exists() and (same_or_case or not src.exists())
+        return VerificationResult(
+            verified=ok,
+            strategy="file_renamed",
+            evidence={"from": str(src), "to": str(dest), "backup": out.get("backup_path")},
+        )
+
+    registry.register(
+        ToolSpec(
+            name="create_directory",
+            description="Crea un directorio dentro de una raíz autorizada sin salir del sandbox.",
+            risk_level=RiskLevel.R1,
+            side_effects=["filesystem_write"],
+            reversible=True,
+            verification_strategy="dir_exists",
+            parameters_schema={"path": "string", "parents": "boolean"},
+        ),
+        create_directory,
+        verify_create_directory,
+    )
+    registry.register(
+        ToolSpec(
+            name="move_file",
+            description="Mueve un archivo o carpeta dentro de las raíces autorizadas con verificación de conflictos y respaldo al sobrescribir.",
+            risk_level=RiskLevel.R1,
+            side_effects=["filesystem_move"],
+            reversible=True,
+            verification_strategy="file_moved",
+            rollback_strategy="restore_backup",
+            parameters_schema={"path": "string", "target_path": "string", "overwrite": "boolean"},
+        ),
+        move_file,
+        verify_move_file,
+    )
+    registry.register(
+        ToolSpec(
+            name="copy_file",
+            description="Copia atómicamente un archivo regular dentro de las raíces autorizadas con verificación SHA-256 y detección de conflictos.",
+            risk_level=RiskLevel.R1,
+            side_effects=["filesystem_write"],
+            reversible=True,
+            verification_strategy="file_copied",
+            rollback_strategy="restore_backup",
+            parameters_schema={"path": "string", "target_path": "string", "overwrite": "boolean"},
+        ),
+        copy_file,
+        verify_copy_file,
+    )
+    registry.register(
+        ToolSpec(
+            name="rename_file",
+            description="Renombra un archivo o carpeta dentro del mismo directorio autorizado sin permitir separadores ni escape del sandbox.",
+            risk_level=RiskLevel.R1,
+            side_effects=["filesystem_move"],
+            reversible=True,
+            verification_strategy="file_renamed",
+            rollback_strategy="restore_backup",
+            parameters_schema={"path": "string", "new_name": "string", "overwrite": "boolean"},
+        ),
+        rename_file,
+        verify_rename_file,
     )

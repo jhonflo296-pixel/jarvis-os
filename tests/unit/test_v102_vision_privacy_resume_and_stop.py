@@ -634,8 +634,17 @@ def test_explicit_resume_mission_reexecutes_interrupted_steps_instead_of_chat(tm
         assert blocked.error.code == "CONFIRM_NON_IDEMPOTENT_REQUIRED"
         assert step_executions == []
 
-        # Explicit user mission "Reanuda la operación." executes pending step s2 (never repeats s1, never calls chat!)
-        resumed = orch.run_mission(UserRequest(text="Reanuda la operación.", source="gui"))
+        # v165: bare "Reanuda la operación." requires explicit confirmation for non-idempotent steps
+        bare_resumed = orch.run_mission(UserRequest(text="Reanuda la operación.", source="gui"))
+        assert bare_resumed.task_id == "task_interrupted_calc"
+        assert bare_resumed.status == TaskStatus.INTERRUPTED
+        assert bare_resumed.error is not None
+        assert bare_resumed.error.code == "CONFIRM_NON_IDEMPOTENT_REQUIRED"
+        assert step_executions == []
+        assert chat_calls == []
+
+        # Explicit user confirmation executes pending step s2 (never repeats s1, never calls chat!)
+        resumed = orch.run_mission(UserRequest(text="Sí, confirmo, reanuda la operación.", source="gui"))
         assert resumed.task_id == "task_interrupted_calc"
         assert resumed.status == TaskStatus.SUCCEEDED
         assert step_executions == ["s2"]

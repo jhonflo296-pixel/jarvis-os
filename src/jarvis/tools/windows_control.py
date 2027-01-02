@@ -591,6 +591,7 @@ VK_MAP: dict[str, int] = {
     "backspace": 0x08,
     "tab": 0x09,
     "space": 0x20,
+    "f4": 0x73,
     "f5": 0x74,
     "up": 0x26,
     "down": 0x28,
@@ -5524,10 +5525,12 @@ def register_advanced_windows_tools(
                 )
                 tx, ty = int(to_x), int(to_y)
             elif action == "scroll":
-                send_mouse_wheel(
+                horizontal = bool(args.get("horizontal", False))
+                extra_result = send_mouse_wheel(
                     scroll_delta,
                     x=tx if x is not None else None,
                     y=ty if y is not None else None,
+                    horizontal=horizontal,
                     event_bus=event_bus,
                     label=label or "Desplazando",
                 )
@@ -6032,11 +6035,22 @@ def register_advanced_windows_tools(
     registry.register(
         ToolSpec(
             name="keyboard_mouse_action",
-            description="Control real de teclado y ratón (move, click, double_click, right_click, scroll, type_text, clear_and_type, select_dropdown, hotkey) con escala DPI.",
+            description="Control real de teclado y ratón (move, hover, click, double_click, right_click, middle_click, drag, scroll, type_text, clear_and_type, select_dropdown, hotkey) con escala DPI y desplazamiento horizontal/vertical.",
             risk_level=RiskLevel.R1,
             side_effects=["gui_input"],
             verification_strategy="win32_cursor_readback",
-            parameters_schema={"action": "string", "x": "integer", "y": "integer", "text": "string"},
+            parameters_schema={
+                "action": "string",
+                "x": "integer",
+                "y": "integer",
+                "to_x": "integer",
+                "to_y": "integer",
+                "scroll_delta": "integer",
+                "horizontal": "boolean",
+                "text": "string",
+                "label": "string",
+                "window_hint": "string",
+            },
         ),
         keyboard_mouse_action,
         verify_km,

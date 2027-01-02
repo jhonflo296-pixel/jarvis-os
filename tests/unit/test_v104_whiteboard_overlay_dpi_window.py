@@ -439,19 +439,17 @@ def test_v104_window_change_move_minimize_close_auto_invalidation_and_nova_ignor
         assert overlay.last_clear_reason == "window_changed"
         assert clear_events[-1]["reason"] == "window_changed"
 
-        # 3) Moving anchored window beyond 12px tolerance -> window_moved
+        # 3) Moving anchored window beyond 12px tolerance -> delta-reanchors (v164) instead of clearing
         _arm()
         probe_state["anchor_rect"] = {"x": 140, "y": 100, "w": 800, "h": 600}
-        assert overlay.check_anchor_validity() == "window_moved"
-        assert overlay.has_active_annotations is False
-        assert overlay.last_clear_reason == "window_moved"
+        assert overlay.check_anchor_validity() is None
+        assert overlay.has_active_annotations is True
 
-        # 4) Resizing anchored window beyond 12px tolerance -> window_moved
+        # 4) Resizing anchored window beyond 12px tolerance -> delta-reanchors (v164) instead of clearing
         _arm()
         probe_state["anchor_rect"] = {"x": 100, "y": 100, "w": 920, "h": 600}
-        assert overlay.check_anchor_validity() == "window_moved"
-        assert overlay.has_active_annotations is False
-        assert overlay.last_clear_reason == "window_moved"
+        assert overlay.check_anchor_validity() is None
+        assert overlay.has_active_annotations is True
 
         # 5) Minimizing anchored window -> window_closed
         _arm()

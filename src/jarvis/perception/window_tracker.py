@@ -119,6 +119,60 @@ class WindowTracker:
             self._pid_cache[pid] = (now, name)
         return name
 
+    def _resolve_monitor_index(self, u32: Any, hmon: Any, mi: Any) -> int:
+        """Resolve 1-based monitor index matching capture.py:list_monitors (EnumDisplayMonitors order)."""
+        fallback = 1 if (int(getattr(mi, "dwFlags", 0)) & 1) else 2
+        if not hasattr(u32, "EnumDisplayMonitors"):
+            return fallback
+        target_rect = (
+            int(mi.rcMonitor.left),
+            int(mi.rcMonitor.top),
+            int(mi.rcMonitor.right),
+            int(mi.rcMonitor.bottom),
+        )
+        try:
+            target_hmon = int(hmon) if hmon else 0
+        except (TypeError, ValueError):
+            target_hmon = 0
+        monitors: list[tuple[int, tuple[int, int, int, int] | None]] = []
+        try:
+            mon_enum_t = ctypes.WINFUNCTYPE(
+                ctypes.c_bool,
+                wintypes.HANDLE,
+                wintypes.HDC,
+                ctypes.POINTER(wintypes.RECT),
+                wintypes.LPARAM,
+            )
+
+            def _mon_cb(hm: Any, _hdc: Any, lprc: Any, _data: Any) -> bool:
+                try:
+                    hm_int = int(hm) if hm else 0
+                except (TypeError, ValueError):
+                    hm_int = 0
+                rect_tuple: tuple[int, int, int, int] | None = None
+                try:
+                    if lprc:
+                        rc = lprc.contents if hasattr(lprc, "contents") else lprc
+                        rect_tuple = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+                except Exception:
+                    rect_tuple = None
+                monitors.append((hm_int, rect_tuple))
+                return True
+
+            u32.EnumDisplayMonitors(None, None, mon_enum_t(_mon_cb), 0)
+        except Exception:
+            return fallback
+        if not monitors:
+            return fallback
+        if target_hmon:
+            for idx, (hm_int, _rt) in enumerate(monitors, 1):
+                if hm_int == target_hmon:
+                    return idx
+        for idx, (_hm_int, rt) in enumerate(monitors, 1):
+            if rt == target_rect:
+                return idx
+        return fallback
+
     def inspect_hwnd(self, hwnd: int | None) -> dict[str, Any] | None:
         if os.name != "nt" or not hwnd:
             return None
@@ -173,10 +227,7 @@ class WindowTracker:
                         mh = max(1, mi.rcMonitor.bottom - mi.rcMonitor.top)
                         if not minimized and width >= mw and height >= mh:
                             mon_full = True
-                        if mi.dwFlags & 1:
-                            mon_index = 1
-                        else:
-                            mon_index = 2
+                        mon_index = self._resolve_monitor_index(u32, hmon, mi)
             except Exception:
                 pass
 

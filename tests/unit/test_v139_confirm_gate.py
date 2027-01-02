@@ -181,7 +181,8 @@ def test_operate_screen_and_web_default_mode_has_no_regression(tmp_path: Path) -
     tool = registry.get("operate_screen_and_web")
     assert tool is not None
 
-    out = tool.handler(
+    # v165: default enforce_confirmation_gate is now True for critical goals
+    paused = tool.handler(
         {
             "goal": "enviar correo al equipo",
             "dry_run": True,
@@ -190,7 +191,29 @@ def test_operate_screen_and_web_default_mode_has_no_regression(tmp_path: Path) -
                 {
                     "status": "completed",
                     "action": "done",
-                    "thought": "Sin enforce, conserva comportamiento previo.",
+                    "thought": "Por defecto pausa antes de acción crítica.",
+                }
+            ],
+        }
+    )
+    assert paused["ok"] is True
+    assert paused["status"] == "awaiting_user_input"
+    assert paused["blocker_type"] == "irreversible_confirmation"
+    assert paused["risk_probe_v127"]["requires_confirmation"] is True
+    assert paused["risk_probe_v127"]["category"] == "send_communication"
+
+    # Explicit enforce_confirmation_gate=False still allows non-enforced simulation
+    out = tool.handler(
+        {
+            "goal": "enviar correo al equipo",
+            "dry_run": True,
+            "speed": "turbo",
+            "enforce_confirmation_gate": False,
+            "override_steps": [
+                {
+                    "status": "completed",
+                    "action": "done",
+                    "thought": "Con enforce=False explícito, permite simulación.",
                 }
             ],
         }

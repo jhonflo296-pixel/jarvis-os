@@ -65,6 +65,9 @@ def record_desktop_stage_timing(
         "total_ms": total_ms,
     }
     safe_record = redact_dict(record)
+    env_path = str(os.environ.get("NOVA_DESKTOP_TIMINGS_LOG") or "").strip()
+    if log_path is None and not env_path and os.environ.get("PYTEST_CURRENT_TEST"):
+        return safe_record
     target = resolve_desktop_timings_path(log_path)
     try:
         line = json.dumps(safe_record, ensure_ascii=False)

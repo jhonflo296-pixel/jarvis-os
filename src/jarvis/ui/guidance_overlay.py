@@ -2287,6 +2287,165 @@ class ScreenGuidanceOverlayWidget(QWidget):
             self.update()
         return resized
 
+    def _overlay_physical_bounds(self) -> tuple[float, float, float, float, float]:
+        """Return (min_x, min_y, max_x, max_y, scale) in physical pixels for clamping."""
+        scale = max(1.0, float(self._dpi_scale if self._dpi_scale is not None else self._get_dpr()))
+        mb = self._monitor_bounds
+        if mb is not None:
+            min_x = float(mb["left"])
+            min_y = float(mb["top"])
+            max_x = min_x + max(1.0, float(mb["width"]))
+            max_y = min_y + max(1.0, float(mb["height"]))
+        else:
+            min_x = 0.0
+            min_y = 0.0
+            max_x = max(1.0, float(self.width()) * scale)
+            max_y = max(1.0, float(self.height()) * scale)
+        return min_x, min_y, max_x, max_y, scale
+
+    def _translate_annotations_by_delta(self, dx: float, dy: float) -> None:
+        """Translate active annotations by physical (dx, dy), clamped to overlay monitor bounds."""
+        if not self._annotations or (dx == 0.0 and dy == 0.0):
+            return
+        min_x, min_y, max_x, max_y, scale = self._overlay_physical_bounds()
+        ldx = float(dx) / scale
+        ldy = float(dy) / scale
+        _viewport, work = self._overlay_work_area()
+        for ann in self._annotations:
+            ann["x"] = _clamp(float(ann["x"]) + float(dx), min_x, max_x)
+            ann["y"] = _clamp(float(ann["y"]) + float(dy), min_y, max_y)
+            for tx_k, ty_k in (("target_x", "target_y"),):
+                raw_tx = ann.get(tx_k)
+                raw_ty = ann.get(ty_k)
+                if raw_tx is not None and math.isfinite(_safe_float(raw_tx, float("nan"))):
+                    ann[tx_k] = _clamp(float(raw_tx) + float(dx), min_x, max_x)
+                if raw_ty is not None and math.isfinite(_safe_float(raw_ty, float("nan"))):
+                    ann[ty_k] = _clamp(float(raw_ty) + float(dy), min_y, max_y)
+            for rect_key in ("avoid_rect", "anchor_rect"):
+                rc = ann.get(rect_key)
+                if isinstance(rc, dict) and "x" in rc and "y" in rc:
+                    updated_rc = dict(rc)
+                    updated_rc["x"] = int(round(float(rc["x"]) + float(dx)))
+                    updated_rc["y"] = int(round(float(rc["y"]) + float(dy)))
+                    ann[rect_key] = updated_rc
+            lr = ann.get("layout_rect")
+            if isinstance(lr, QRectF) and not lr.isEmpty():
+                new_left = _clamp(lr.left() + ldx, work.left(), max(work.left(), work.right() - lr.width()))
+                new_top = _clamp(lr.top() + ldy, work.top(), max(work.top(), work.bottom() - lr.height()))
+                actual_ldx = new_left - lr.left()
+                actual_ldy = new_top - lr.top()
+                moved_lr = QRectF(new_left, new_top, lr.width(), lr.height())
+                ann["layout_rect"] = moved_lr
+                ann["locked_left"] = float(moved_lr.left())
+                ann["locked_top"] = float(moved_lr.top())
+                ann["locked_center_x"] = float(moved_lr.center().x())
+                afr = ann.get("_anim_from_rect")
+                if isinstance(afr, QRectF) and not afr.isEmpty():
+                    ann["_anim_from_rect"] = afr.translated(actual_ldx, actual_ldy)
+            else:
+                if ann.get("locked_left") is not None:
+                    ann["locked_left"] = _clamp(float(ann["locked_left"]) + ldx, work.left(), work.right())
+                if ann.get("locked_top") is not None:
+                    ann["locked_top"] = _clamp(float(ann["locked_top"]) + ldy, work.top(), work.bottom())
+                if ann.get("locked_center_x") is not None:
+                    ann["locked_center_x"] = _clamp(float(ann["locked_center_x"]) + ldx, work.left(), work.right())
+
+    def copy_annotation(
+        self,
+        identifier: str | int,
+        *,
+        dx: float = 24.0,
+        dy: float = 24.0,
+        now: float | None = None,
+    ) -> str | None:
+        """Duplicates an existing annotation by note_id or step_number with a fresh unique note_id."""
+        if self._closed or not self._annotations or len(self._annotations) >= self.MAX_ANNOTATIONS:
+            return None
+        off_x = _safe_float(dx, float("nan"))
+        off_y = _safe_float(dy, float("nan"))
+        if not (math.isfinite(off_x) and math.isfinite(off_y)):
+            return None
+        src: dict[str, Any] | None = None
+        if isinstance(identifier, int) and not isinstance(identifier, bool):
+            for ann in self._annotations:
+                if int(ann.get("step_number", -1)) == identifier:
+                    src = ann
+                    break
+        else:
+            t_str = str(identifier if identifier is not None else "").strip()
+            if not t_str:
+                return None
+            for ann in self._annotations:
+                if str(ann.get("note_id") or "") == t_str:
+                    src = ann
+                    break
+            if src is None and t_str.isdigit():
+                step_i = int(t_str)
+                for ann in self._annotations:
+                    if int(ann.get("step_number", -1)) == step_i:
+                        src = ann
+                        break
+        if src is None:
+            return None
+
+        ts = time.monotonic() if now is None else _safe_float(now, time.monotonic())
+        existing_ids = {str(a.get("note_id") or "") for a in self._annotations if a.get("note_id")}
+        base_raw = str(src.get("note_id") or f"ann_{src.get('step_number', 1)}").strip() or "ann"
+        base_id = base_raw[:36]
+        candidate = f"{base_id}_copy"[:48]
+        suffix = 2
+        while candidate in existing_ids:
+            tail = f"_copy_{suffix}"
+            candidate = f"{base_raw[: max(1, 48 - len(tail))]}{tail}"
+            suffix += 1
+
+        copied = dict(src)
+        copied["note_id"] = candidate
+        copied["step_number"] = max((int(a.get("step_number", 0)) for a in self._annotations), default=0) + 1
+        copied["explicit_step_number"] = None
+        copied["explicit_coords"] = True
+        copied["created_at"] = ts
+        ttl_s = _safe_float(src.get("ttl_seconds"), self.DEFAULT_TTL_SECONDS)
+        if not math.isinf(float(src.get("expires_at", 0.0))):
+            copied["expires_at"] = max(float(src.get("expires_at", ts)), ts + ttl_s)
+        copied.pop("_anim_from_rect", None)
+        copied.pop("_anim_start_ts", None)
+        copied.pop("_anim_synthetic_clock", None)
+        copied.pop("reveal_underneath", None)
+        for rect_key in ("avoid_rect", "anchor_rect"):
+            if isinstance(src.get(rect_key), dict):
+                copied[rect_key] = dict(src[rect_key])
+        min_x, min_y, max_x, max_y, scale = self._overlay_physical_bounds()
+        ldx = off_x / scale
+        ldy = off_y / scale
+        _viewport, work = self._overlay_work_area()
+        copied["x"] = _clamp(float(src["x"]) + off_x, min_x, max_x)
+        copied["y"] = _clamp(float(src["y"]) + off_y, min_y, max_y)
+        for tk in ("target_x", "target_y"):
+            raw_t = src.get(tk)
+            if raw_t is not None and math.isfinite(_safe_float(raw_t, float("nan"))):
+                lo, hi, off = (min_x, max_x, off_x) if tk == "target_x" else (min_y, max_y, off_y)
+                copied[tk] = _clamp(float(raw_t) + off, lo, hi)
+        src_lr = src.get("layout_rect")
+        if isinstance(src_lr, QRectF) and not src_lr.isEmpty():
+            new_left = _clamp(src_lr.left() + ldx, work.left(), max(work.left(), work.right() - src_lr.width()))
+            new_top = _clamp(src_lr.top() + ldy, work.top(), max(work.top(), work.bottom() - src_lr.height()))
+            new_lr = QRectF(new_left, new_top, src_lr.width(), src_lr.height())
+            copied["layout_rect"] = new_lr
+            copied["locked_left"] = float(new_lr.left())
+            copied["locked_top"] = float(new_lr.top())
+            copied["locked_center_x"] = float(new_lr.center().x())
+        else:
+            if src.get("locked_left") is not None:
+                copied["locked_left"] = _clamp(float(src["locked_left"]) + ldx, work.left(), work.right())
+            if src.get("locked_top") is not None:
+                copied["locked_top"] = _clamp(float(src["locked_top"]) + ldy, work.top(), work.bottom())
+            if src.get("locked_center_x") is not None:
+                copied["locked_center_x"] = _clamp(float(src["locked_center_x"]) + ldx, work.left(), work.right())
+        self._annotations.append(copied)
+        self.update()
+        return candidate
+
     def delete_annotation(self, step_number: int) -> bool:
         """Removes a single active annotation by step_number, hiding overlay if empty."""
         if self._closed or not self._annotations:
@@ -4355,7 +4514,7 @@ class ScreenGuidanceOverlayWidget(QWidget):
             return None
 
     def check_anchor_validity(self, probe_override: dict[str, Any] | None = None) -> str | None:
-        """Auto-clears marks if anchored window closes, minimizes, moves/resizes (>12px), or loses focus."""
+        """Clears marks on window close/minimize/change/off-screen; delta-reanchors when same window moves/resizes."""
         if not self._annotations:
             return None
         probe_data: dict[str, Any] | None = probe_override
@@ -4395,14 +4554,32 @@ class ScreenGuidanceOverlayWidget(QWidget):
             cur_rect = _parse_anchor_rect(probe_data.get("anchor_rect"))
             if self._anchor_rect is not None and cur_rect is not None:
                 tol = self.ANCHOR_MOVE_TOLERANCE_PX
+                dx = cur_rect["x"] - self._anchor_rect["x"]
+                dy = cur_rect["y"] - self._anchor_rect["y"]
+                dw = cur_rect["w"] - self._anchor_rect["w"]
+                dh = cur_rect["h"] - self._anchor_rect["h"]
                 if (
-                    abs(cur_rect["x"] - self._anchor_rect["x"]) > tol
-                    or abs(cur_rect["y"] - self._anchor_rect["y"]) > tol
-                    or abs(cur_rect["w"] - self._anchor_rect["w"]) > tol
-                    or abs(cur_rect["h"] - self._anchor_rect["h"]) > tol
+                    abs(dx) > tol
+                    or abs(dy) > tol
+                    or abs(dw) > tol
+                    or abs(dh) > tol
                 ):
-                    self.clear_guidance(reason="window_moved", notify_bus=True)
-                    return "window_moved"
+                    if self._monitor_bounds is not None:
+                        mb_l = int(self._monitor_bounds["left"])
+                        mb_t = int(self._monitor_bounds["top"])
+                        mb_r = mb_l + max(1, int(self._monitor_bounds["width"]))
+                        mb_b = mb_t + max(1, int(self._monitor_bounds["height"]))
+                        w_l = int(cur_rect["x"])
+                        w_t = int(cur_rect["y"])
+                        w_r = w_l + int(cur_rect["w"])
+                        w_b = w_t + int(cur_rect["h"])
+                        if w_r <= mb_l or w_l >= mb_r or w_b <= mb_t or w_t >= mb_b:
+                            self.clear_guidance(reason="window_moved", notify_bus=True)
+                            return "window_moved"
+                    if abs(dx) > tol or abs(dy) > tol:
+                        self._translate_annotations_by_delta(float(dx), float(dy))
+                    self._anchor_rect = dict(cur_rect)
+                    self.update()
 
             if fg_title and (fg_hwnd == 0 or fg_hwnd == self._anchor_hwnd):
                 if self.check_active_window_changed(current_title=fg_title):
@@ -4837,6 +5014,17 @@ class ScreenGuidanceOverlayWidget(QWidget):
                             font_size_delta=delta,
                             now=now,
                         )
+                elif action in ("copy", "duplicate"):
+                    target = (
+                        ev.get("note_id")
+                        if ev.get("note_id") is not None
+                        else (ev.get("step_number") if ev.get("step_number") is not None else ev.get("id"))
+                    )
+                    if target is not None:
+                        raw_dx = _safe_float(ev.get("dx"), 24.0) if ev.get("dx") is not None else 24.0
+                        raw_dy = _safe_float(ev.get("dy"), 24.0) if ev.get("dy") is not None else 24.0
+                        if self.copy_annotation(target, dx=raw_dx, dy=raw_dy, now=now) is not None:
+                            changed = True
                 elif action in ("delete", "remove"):
                     if ev.get("step_number") is not None:
                         self.delete_annotation(ev["step_number"])

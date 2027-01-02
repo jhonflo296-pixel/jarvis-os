@@ -605,7 +605,8 @@ def test_v102_e2e_gui_resume_reexecutes_interrupted_mission_instead_of_chat_disc
 
         monkeypatch.setattr(rt.orchestrator, "resume_interrupted_task", _spy_resume)
 
-        t_resumed = rt.orchestrator.run_mission(
+        # v165: bare "Reanuda la operación." blocks non-idempotent step; explicit confirmation proceeds
+        t_bare = rt.orchestrator.run_mission(
             UserRequest(
                 text="Reanuda la operación.",
                 source="gui",
@@ -614,6 +615,20 @@ def test_v102_e2e_gui_resume_reexecutes_interrupted_mission_instead_of_chat_disc
             )
         )
         assert resume_spy_calls == [t_interrupted.task_id]
+        assert t_bare.status == TaskStatus.INTERRUPTED
+        assert t_bare.error is not None
+        assert t_bare.error.code == "CONFIRM_NON_IDEMPOTENT_REQUIRED"
+        assert exec_attempts == []
+
+        t_resumed = rt.orchestrator.run_mission(
+            UserRequest(
+                text="Sí, confirmo, reanuda la operación.",
+                source="gui",
+                mode=OperatingMode.OPERATOR,
+                sensitivity=DataSensitivity.WORKSPACE,
+            )
+        )
+        assert resume_spy_calls == [t_interrupted.task_id, t_interrupted.task_id]
         assert t_resumed.task_id == t_interrupted.task_id
         assert t_resumed.status == TaskStatus.SUCCEEDED
         assert len(exec_attempts) == 1

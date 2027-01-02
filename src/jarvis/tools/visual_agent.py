@@ -14749,7 +14749,7 @@ def register_visual_agent_tools(
         gate_check_v139 = check_irreversible_gate_v139(
             goal,
             user_confirmed=bool(args.get("user_confirmed")),
-            enforce=args.get("enforce_confirmation_gate") is True,
+            enforce=True if args.get("enforce_confirmation_gate") is None else bool(args.get("enforce_confirmation_gate")),
         )
         risk_probe_v127 = dict(gate_check_v139["risk_probe_v127"])
         steps_log: list[dict[str, Any]] = list(prior_steps)
@@ -18354,7 +18354,7 @@ def register_visual_agent_tools(
         raw_platform = str(args.get("platform") or "active")
         norm_plat, target_url, markers = resolve_social_platform(raw_platform)
         recipient = str(args.get("recipient") or "").strip()
-        send_flag = bool(args.get("send", True))
+        send_flag = bool(args.get("send", False))
         profile_hint = str(args.get("profile_hint") or "").strip()
         force_resend = bool(args.get("force_resend", False))
         dry_run = bool(args.get("dry_run", False))
@@ -19922,7 +19922,7 @@ def register_visual_agent_tools(
         ToolSpec(
             name="send_social_message",
             description="Escribe y envía mensajes en WhatsApp, Messenger, Facebook, Instagram, Telegram, X/Twitter, Discord, LinkedIn, TikTok o la app abierta usando el Chrome propio del usuario y sus sesiones.",
-            risk_level=RiskLevel.R1,
+            risk_level=RiskLevel.R2,
             side_effects=["user_chrome_social_message"],
             reversible=False,
             verification_strategy="social_message_executed",
@@ -21097,7 +21097,7 @@ def register_visual_agent_tools(
         ToolSpec(
             name="send_whatsapp_voice_note",
             description="Sintetiza un mensaje en audio/nota de voz en español (.ogg/.mp3/.wav) y lo adjunta/envía en WhatsApp Web usando el Chrome del usuario.",
-            risk_level=RiskLevel.R1,
+            risk_level=RiskLevel.R2,
             side_effects=["voice_note_synthesis", "user_chrome_social_message"],
             reversible=False,
             verification_strategy="whatsapp_voice_note_executed",

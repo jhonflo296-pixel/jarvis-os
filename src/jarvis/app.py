@@ -49,8 +49,10 @@ from jarvis.security.persistent_permissions import PersistentPermissionManager
 from jarvis.security.policy import DeterministicPolicyEngine
 from jarvis.security.sandbox import PathSandbox
 from jarvis.security.secrets import DPAPISecretStore
+from jarvis.tools.audio_control import register_audio_control_tools
 from jarvis.tools.browser import register_browser_tools
 from jarvis.tools.coding import register_coding_tools
+from jarvis.tools.desktop_workspace import register_desktop_workspace_tools
 from jarvis.tools.documents import register_document_tools
 from jarvis.tools.files import register_file_tools
 from jarvis.tools.google_flow_anime import register_google_flow_tools
@@ -61,9 +63,12 @@ from jarvis.tools.hardware import (
 )
 from jarvis.tools.meet_participant import MeetParticipantBridge
 from jarvis.tools.meetings import register_meeting_tools
+from jarvis.tools.office_suite import register_office_suite_tools
 from jarvis.tools.registry import InMemoryToolRegistry
 from jarvis.tools.research_solver import register_research_solver_tools
+from jarvis.tools.software_manager import register_software_manager_tools
 from jarvis.tools.system_control import register_system_control_tools
+from jarvis.tools.timers import register_timer_tools
 from jarvis.tools.trading import PaperTradingEngine, register_trading_tools
 from jarvis.tools.visual_agent import register_visual_agent_tools
 from jarvis.tools.windows import register_windows_tools
@@ -158,6 +163,8 @@ class JarvisRuntime:
             workspace_root=config.repo_root,
             event_bus=self.event_bus,
         )
+        register_audio_control_tools(self.registry)
+        self.timer_manager = register_timer_tools(self.registry, event_bus=self.event_bus)
         register_browser_tools(self.registry, sandbox=self.sandbox)
         register_research_solver_tools(self.registry, event_bus=self.event_bus)
         self.meet_participant = MeetParticipantBridge(
@@ -192,6 +199,9 @@ class JarvisRuntime:
         )
         register_coding_tools(self.registry, sandbox=self.sandbox, versions_dir=self.data_dir / "versions")
         register_trading_tools(self.registry, paper_engine=self.paper_trading)
+        register_office_suite_tools(self.registry, sandbox=self.sandbox)
+        register_software_manager_tools(self.registry, sandbox=self.sandbox)
+        register_desktop_workspace_tools(self.registry)
 
         # Configure model providers & router
         p_cfg = config.providers_raw.get("providers", {})
@@ -554,6 +564,11 @@ class JarvisRuntime:
         self.orchestrator.stop_all("Apagado limpio del sistema")
         self.orchestrator.shutdown()
         self.scheduler.stop()
+        if getattr(self, "timer_manager", None) is not None:
+            try:
+                self.timer_manager.cancel_all()
+            except Exception:
+                pass
         oc = self.router.providers.get("opencode")
         if isinstance(oc, OpenCodeProvider):
             oc.shutdown()

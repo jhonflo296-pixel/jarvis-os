@@ -1699,3 +1699,133 @@ def mute_media_deterministically(
         "after": after,
         "summary_es": summary_es,
     }
+
+
+def register_audio_control_tools(registry: Any) -> None:
+    """Register lightweight CoreAudio/WASAPI volume & Win32 media transport tools."""
+    from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
+
+    def get_audio_state(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            sample_ms = max(0, min(500, int(args.get("sample_ms") or 0)))
+        except (TypeError, ValueError):
+            sample_ms = 0
+        return probe_windows_audio_state(sample_ms=sample_ms)
+
+    def verify_get_audio_state(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="wasapi_read",
+            evidence={
+                "supported": (out or {}).get("supported"),
+                "master_volume_pct": (out or {}).get("master_volume_pct"),
+                "master_muted": (out or {}).get("master_muted"),
+            },
+            message="" if ok else str((out or {}).get("error") or "No se pudo leer el audio."),
+        )
+
+    def set_master_volume(args: dict[str, Any]) -> dict[str, Any]:
+        raw_vol = args.get("volume_pct")
+        raw_delta = args.get("delta_pct")
+        raw_mute = args.get("mute")
+        if raw_vol is None and raw_delta is None and raw_mute is None:
+            return {
+                "ok": False,
+                "error": "Debes indicar al menos uno de: volume_pct, delta_pct o mute.",
+            }
+        try:
+            vol_pct = int(raw_vol) if raw_vol is not None else None
+            delta_pct = int(raw_delta) if raw_delta is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "volume_pct y delta_pct deben ser enteros."}
+        mute = bool(raw_mute) if raw_mute is not None else None
+        return set_system_audio_state(mute=mute, volume_pct=vol_pct, delta_pct=delta_pct)
+
+    def verify_set_master_volume(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok"))
+        return VerificationResult(
+            verified=ok,
+            strategy="wasapi_volume_readback",
+            evidence={
+                "master_volume_pct": (out or {}).get("master_volume_pct"),
+                "master_muted": (out or {}).get("master_muted"),
+            },
+            message="" if ok else str((out or {}).get("error") or "No se pudo ajustar el volumen."),
+        )
+
+    def media_transport_control(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "play_pause").strip().lower()
+        dry_run = bool(args.get("dry_run", False))
+        raw_steps = args.get("steps")
+        steps: int | None = None
+        if raw_steps is not None:
+            try:
+                steps = int(raw_steps)
+            except (TypeError, ValueError):
+                return {"ok": False, "verified": False, "error": "steps debe ser un entero."}
+        if os.name != "nt" and not dry_run:
+            return {
+                "ok": True,
+                "supported": False,
+                "verified": False,
+                "action": action,
+                "dry_run": False,
+                "summary_es": "Control de teclas multimedia no disponible en este sistema operativo.",
+            }
+        from jarvis.tools.windows_control import send_media_key
+
+        return send_media_key(action, dry_run=dry_run, steps=steps)
+
+    def verify_media_transport(_args: dict[str, Any], out: Any) -> VerificationResult:
+        ok = isinstance(out, dict) and bool(out.get("ok")) and (
+            bool(out.get("verified")) or out.get("supported") is False
+        )
+        return VerificationResult(
+            verified=ok,
+            strategy="win32_media_key",
+            evidence={
+                "action": (out or {}).get("action"),
+                "supported": (out or {}).get("supported", True),
+                "dry_run": (out or {}).get("dry_run", False),
+            },
+            message="" if ok else str((out or {}).get("error") or (out or {}).get("summary_es") or "Acción multimedia fallida."),
+        )
+
+    registry.register(
+        ToolSpec(
+            name="get_audio_state",
+            description="Consulta el volumen maestro, estado de silencio y sesiones de audio activas mediante WASAPI.",
+            risk_level=RiskLevel.R0,
+            verification_strategy="wasapi_read",
+            parameters_schema={"sample_ms": "integer"},
+        ),
+        get_audio_state,
+        verify_get_audio_state,
+    )
+    registry.register(
+        ToolSpec(
+            name="set_master_volume",
+            description="Ajusta el volumen maestro del sistema (0-100 o delta relativo) y/o silencio (mute) usando CoreAudio/WASAPI.",
+            risk_level=RiskLevel.R1,
+            side_effects=["system_audio"],
+            reversible=True,
+            verification_strategy="wasapi_volume_readback",
+            parameters_schema={"volume_pct": "integer", "delta_pct": "integer", "mute": "boolean"},
+        ),
+        set_master_volume,
+        verify_set_master_volume,
+    )
+    registry.register(
+        ToolSpec(
+            name="media_transport_control",
+            description="Controla la reproducción multimedia global (play_pause, play, pause, stop, next, prev, volume_up, volume_down, mute) mediante teclas Win32.",
+            risk_level=RiskLevel.R1,
+            side_effects=["media_key"],
+            reversible=True,
+            verification_strategy="win32_media_key",
+            parameters_schema={"action": "string", "steps": "integer", "dry_run": "boolean"},
+        ),
+        media_transport_control,
+        verify_media_transport,
+    )
