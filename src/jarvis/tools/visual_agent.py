@@ -3549,8 +3549,8 @@ def _refine_coords_with_uia(
         sim = max(sim_nm, sim_ht)
         role_pref = 1 if (preferred_roles and role in preferred_roles) else 0
         if dist > snap_limit and not in_form_box:
-            # Allow global high-confidence label snapping when Vision drifts horizontally/vertically
-            if sim >= 0.85 and dist <= 480.0:
+            # Recover horizontal drift only within the target row.
+            if sim >= 0.85 and dist <= 480.0 and abs(cy - base_y) <= snap_limit:
                 g_cand = (sim, role_pref, -dist, {**ctrl, "role": role, "x_norm": cx, "y_norm": cy, "_dist": dist})
                 if best_global_text_match is None or (g_cand[0], g_cand[1], g_cand[2]) > (
                     best_global_text_match[0],
@@ -3649,7 +3649,12 @@ def _refine_coords_with_uia(
                 )
                 if res_match.matched and res_match.candidate is not None:
                     picked_ctrl = ctrl_by_id.get(res_match.candidate.candidate_id)
-                    if picked_ctrl is not None:
+                    # Semantic matching must not bypass the distance limit on an untyped target.
+                    if picked_ctrl is not None and (
+                        picked_ctrl["_dist"] <= snap_limit
+                        or (inferred_role and _map_res_role(picked_ctrl["role"]) == inferred_role
+                            and res_match.resolution_strategy == "synonym_role")
+                    ):
                         chosen = picked_ctrl
                         resilience_strategy = res_match.resolution_strategy
                         drift_recovered = bool(res_match.drift_recovered)
@@ -13671,8 +13676,8 @@ def register_visual_agent_tools(
         is_ambiguous = isinstance(hit, dict) and bool(hit.get("ambiguous"))
         if hit is None or is_ambiguous:
             _emit_cursor("idle", label="")
-            if highlight and event_bus is not None and scrolls_performed == 0:
-                pass  # Do not wipe unrelated active screen notes when find_on_screen misses without drawing a mark.
+            if highlight and event_bus is not None:
+                event_bus.publish("agent.guidance", {"action": "clear", "note_id": "nova_find_on_screen"})
             miss_summary = (
                 _build_clarification_message_es(query, reason=str((hit or {}).get("reason") or "ambiguous"))
                 if is_ambiguous
@@ -13716,6 +13721,7 @@ def register_visual_agent_tools(
                 raw_col = str(getattr(voice, "skydive_guide_color", "") or "").strip()
             resolved_col = _resolve_guidance_color(raw_col)
             ann = {
+                "note_id": "nova_find_on_screen",
                 "shape": "circle",
                 "kind": "circle",
                 "x_norm": int(hit["x_norm"]),

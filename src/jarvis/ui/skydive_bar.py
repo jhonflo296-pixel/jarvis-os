@@ -2974,15 +2974,9 @@ class SkydiveFloatingBarWidget(QWidget):
                     st_name = str(ev.get("state") or "idle").strip().lower()
                     if st_name not in ("idle", "hide"):
                         self._state = "acting"
-                        c_lbl = str(ev.get("label") or "").strip()[:48]
-                        if c_lbl and c_lbl.lower() not in ("move", "click", "idle"):
-                            self._status = c_lbl
-                        elif not str(self._status or "").strip() or str(self._status or "").strip().lower() in ("escuchando", "listo", "pensando"):
-                            self._status = "Actuando"
-                        self.skydive_session_state.apply_bar_state(
-                            "acting",
-                            reason=c_lbl or st_name,
-                        )
+                        # Cursor labels can contain typed text, URLs or internal step descriptions.
+                        self._status = "Actuando"
+                        self.skydive_session_state.apply_bar_state("acting", reason=st_name)
                         self.update()
                     elif self._state == "acting":
                         self._state = "listening"

@@ -14619,6 +14619,11 @@ class LiveVoiceBridge:
                                     ok=False,
                                     label="Detenido",
                                 )
+                            elif (self._active_live_query_pill_id and not was_suppressed_interrupt
+                                  and self._active_live_query_pill_kind == "query" and ctrl_state_now != "paused"):
+                                self._finish_active_live_query_pill(
+                                    status="cancelled", verified=False, ok=False, label="Consulta interrumpida",
+                                )
                             elif self._active_live_query_pill_id:
                                 old_int_pid = str(self._active_live_query_pill_id)
                                 self._active_live_query_pill_id = None
