@@ -885,3 +885,64 @@ def test_resume_cannot_repeat_a_manual_step(manual_session, monkeypatch, contrad
     assert result["status"] == "awaiting_user_input"
     assert len(checks) == 2 and not d.clicks
     assert result["steps_completed"] == 1
+
+
+@pytest.mark.parametrize("case", ["stable", "changed", "missing", "extra", "partial", "window", "similar"])
+def test_recipient_checked_at_send(desktop, monkeypatch, case):
+    d = desktop
+    typed, keys = [], []
+    monkeypatch.setattr(va, "get_foreground_hwnd", lambda: 32 if case == "window" and typed else 31)
+    monkeypatch.setattr(va, "get_foreground_window_title", lambda: "WhatsApp - Google Chrome")
+    monkeypatch.setattr(wc, "get_monitor_rect_for_hwnd", lambda h: {})
+    monkeypatch.setattr(va, "send_unicode_text", lambda text: typed.append(text) or (1 if case == "partial" else 8))
+    monkeypatch.setattr(va, "send_vk_combo", lambda key: keys.append(key) or True)
+
+    def controls(*a, **kw):
+        assert not kw["use_cache"]
+        if case == "missing":
+            return []
+        name = "Anabel" if case == "similar" else "Bea" if typed and case == "changed" else "Ana"
+        result = [{"name": "Para", "value": name}]
+        if typed and case == "extra":
+            result.append({"name": "CC", "value": "Bea"})
+        return result
+
+    monkeypatch.setattr(va, "_snapshot_foreground_uia_controls", controls)
+    va.reset_outbound_send_history()
+    try:
+        result = d.reg.get("send_social_message").handler(
+            {"message": "hola", "recipient": "Ana", "platform": "active", "send": True, "force_resend": True})
+        if case == "stable":
+            assert result["sent"] and keys == ["enter"]
+        else:
+            assert result["blocked"] and not result["sent"] and result["do_not_retry"] and not keys
+            assert len(typed) == (0 if case in ("missing", "similar") else 1)
+            assert "Bea" not in str(result)
+    finally:
+        va.reset_outbound_send_history()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("label", ["Eliminar archivo", "Move to trash", "Vaciar papelera", "Enviar mensaje"])
+def test_live_target_changes_before_mouse_down(desktop, monkeypatch, batch, label):
+    from jarvis.tools import dispatch_safety
+
+    d = desktop
+    if batch:
+        d.step = {**d.step, "action": "batch_actions", "actions": [d.step, d.step]}
+    monkeypatch.setattr(va, "get_foreground_hwnd", lambda: 42)
+    monkeypatch.setattr(va, "verify_foreground_hwnd", lambda h: h == 42)
+    monkeypatch.setattr(va, "_get_window_rect_for_hwnd", lambda h: None)
+    monkeypatch.setattr(dispatch_safety, "probe", lambda hwnd, xy: {"ok": True, "labels": [label], "title": "QA"})
+    monkeypatch.setattr(wc, "_send_mouse_click_pulse", lambda *a, **kw: d.clicks.append("pulse"))
+    monkeypatch.setattr(va, "perform_click_at", lambda x, y, **kw: wc._dispatch_click(None, "click", (x, y)))
+    result = d.run(d.args)
+    assert result["blocked"] and result["do_not_retry"] and not d.clicks
+    assert result["safety_reason"] == ("send_risk" if label.startswith("Enviar") else "deletion_risk")
+
+
+@pytest.mark.parametrize("combo", ["delete", "shift+del", "ctrl+delete"])
+def test_delete_shortcut_blocked_before_dispatch(desktop, monkeypatch, combo):
+    monkeypatch.setattr(va, "send_vk_combo", lambda *a: pytest.fail("unexpected keyboard input"))
+    out = desktop.reg.get("interact_with_screen").handler({"hotkey": combo, "goal": "Abrir carpeta"})
+    assert out["blocked"] and not out["verified"]

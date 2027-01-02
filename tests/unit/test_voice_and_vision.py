@@ -775,8 +775,10 @@ def test_send_social_message_deduplication_and_active_recipient_fast_path(
     pressed_combos: list[str] = []
 
     monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_window_title", lambda: "Antigravity Chat - Google Chrome")
-    monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda txt: typed_texts.append(txt))
-    monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda combo: pressed_combos.append(combo))
+    monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_hwnd", lambda: 123)
+    monkeypatch.setattr("jarvis.tools.visual_agent._snapshot_foreground_uia_controls", lambda *a, **kw: [{"name": "Chat con: Antigravity"}])
+    monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda txt: typed_texts.append(txt) or len(txt.encode("utf-16-le")))
+    monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda combo: pressed_combos.append(combo) or True)
 
     reg = InMemoryToolRegistry()
     cap = ScreenCaptureService(excluded_titles=[], camera_enabled=False)
@@ -949,11 +951,18 @@ def test_send_whatsapp_voice_note_dry_run_and_dedup(
                 "engine": "mock",
             },
         )
-        monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_window_title", lambda: "WhatsApp - Google Chrome")
+        dialog = {"open": False}
+        monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_hwnd", lambda: 456 if dialog["open"] else 123)
+        monkeypatch.setattr("jarvis.tools.visual_agent._snapshot_foreground_uia_controls", lambda *a, **kw: [{"name": "Chat con: Beto"}])
+        monkeypatch.setattr("jarvis.tools.visual_agent.get_foreground_window_title", lambda: "Abrir" if dialog["open"] else "WhatsApp - Google Chrome")
         monkeypatch.setattr(cap, "capture_screen", lambda with_local_ocr=False: {"ok": True, "width": 1280, "height": 720, "jpeg_bytes": b"jpg"})
-        monkeypatch.setattr("jarvis.tools.visual_agent.perform_click_at", lambda x, y, **_kw: (x, y))
-        monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda _txt: 1)
-        monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda _k: True)
+        def fake_click(x, y, **kw):
+            dialog["open"] = kw.get("label") == "Audio WhatsApp"
+            return x, y
+
+        monkeypatch.setattr("jarvis.tools.visual_agent.perform_click_at", fake_click)
+        monkeypatch.setattr("jarvis.tools.visual_agent.send_unicode_text", lambda txt: len(txt.encode("utf-16-le")))
+        monkeypatch.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda _k: dialog.update(open=False) or True)
         monkeypatch.setattr("jarvis.tools.visual_agent.time.sleep", lambda _s: None)
 
         res_live = handler(
@@ -966,6 +975,17 @@ def test_send_whatsapp_voice_note_dry_run_and_dedup(
         assert res_live["ok"] is True
         assert res_live["mode"] == "whatsapp_voice_note_attached"
         assert res_live["sent"] is True
+
+        with monkeypatch.context() as closed:
+            def close_before_enter(txt):
+                dialog["open"] = False
+                return len(txt.encode("utf-16-le"))
+
+            closed.setattr("jarvis.tools.visual_agent.send_unicode_text", close_before_enter)
+            closed.setattr("jarvis.tools.visual_agent.send_vk_combo", lambda key: pytest.fail("unexpected Enter"))
+            blocked = handler({"message": "otro audio", "force_resend": True, "send": True,
+                               "grounding_override": {"found": True, "x_norm": 500, "y_norm": 500, "element_label": "clip"}})
+            assert blocked["blocked"] and not blocked["sent"]
 
         res_dup = handler({"message": "Hola Beto, audio enviado", "send": True})
         assert res_dup["ok"] is True

@@ -218,7 +218,9 @@ def test_open_chrome_for_social_reuses_existing_window_without_second_chrome(
     )
     monkeypatch.setattr(vis_mod, "get_foreground_window_title", lambda: "YouTube - Google Chrome")
     monkeypatch.setattr(vis_mod, "perform_click_at", lambda x, y, **_kw: (int(x), int(y)))
-    monkeypatch.setattr(vis_mod, "send_unicode_text", lambda txt: len(txt))
+    monkeypatch.setattr(vis_mod, "get_foreground_hwnd", lambda: 123)
+    monkeypatch.setattr(vis_mod, "_snapshot_foreground_uia_controls", lambda *a, **kw: [{"name": "Chat con: Ana"}])
+    monkeypatch.setattr(vis_mod, "send_unicode_text", lambda txt: len(txt.encode("utf-16-le")))
     monkeypatch.setattr(vis_mod, "send_vk_combo", lambda _k: True)
 
     cap = SimpleNamespace(

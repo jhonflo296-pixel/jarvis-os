@@ -43,6 +43,7 @@ from jarvis.tools.browser import (
     get_last_used_chrome_profile,
     resolve_chrome_profile,
 )
+from jarvis.tools.dispatch_safety import SafetyStop, check_intent, dispatch_guard, recipient_identity
 from jarvis.tools.human_takeover import (
     HumanTakeoverLatch,
     InputInterrupted,
@@ -59,6 +60,7 @@ from jarvis.tools.windows_control import (
     _launch_protocol_uri,
     _resolve_installed_app_launch_target,
     calculator_values_match,
+    input_guard,
     invoke_uia_calculator_sequence,
     invoke_uia_control_by_name,
     parse_calculator_display_text,
@@ -11250,7 +11252,12 @@ def register_visual_agent_tools(
         def cancelled() -> bool:
             return is_visual_safety_stop_set() or is_visual_pause_set() or bool(cancel_check and cancel_check())
 
-        with visual_input_cancel_scope(cancelled):
+        with visual_input_cancel_scope(cancelled), ExitStack() as safety:
+            if not dry_run and step.get("action") not in ("open_url", "open_app", "navigate_tab", "wait", "hover"):
+                check_intent(str(step.get("element_label") or ""), _normalize_hotkey_combo(str(step.get("hotkey") or "")))
+                safety.enter_context(input_guard(dispatch_guard(
+                    expected_hwnd or get_foreground_hwnd(), get_foreground_hwnd, _observation_cancelled, title=window_title,
+                )))
             if not dry_run and visual_input_cancelled():
                 if result_out is not None:
                     result_out.update({"ok": False, "cancelled": True, "released": True})
@@ -11715,6 +11722,9 @@ def register_visual_agent_tools(
                         if (result.get("blocked") or result.get("stopped_by_user")
                                 or result.get("yielded_to_user") or not visual_input_cancelled()):
                             return result
+                except SafetyStop as stop:
+                    _emit_cursor("idle")
+                    return stop.result()
                 except InputInterrupted:
                     pass
             _emit_cursor("idle")
@@ -11800,7 +11810,9 @@ def register_visual_agent_tools(
     def _checked_click(*args, **kwargs):
         if visual_input_cancelled():
             raise InputInterrupted
-        result = perform_click_at(*args, **kwargs)
+        check_intent(str(kwargs.get("label") or ""), "")
+        with input_guard(dispatch_guard(get_foreground_hwnd(), get_foreground_hwnd, _observation_cancelled)):
+            result = perform_click_at(*args, **kwargs)
         if visual_input_cancelled():
             raise InputInterrupted
         return result
@@ -11822,6 +11834,8 @@ def register_visual_agent_tools(
         browser_title_hint = str(args.get("browser_title_hint") or args.get("tab_hint") or "").strip()
         focus_raw = args.get("focus_browser")
 
+        if not dry_run:
+            check_intent("", _normalize_hotkey_combo(hotkey))
         _emit_cursor("thinking", label=target_desc[:36] or "Analizando pantalla")
         has_desktop_target = bool(target_app) and not _is_browser_target_app(target_app)
         should_focus_browser = False if has_desktop_target else bool(focus_raw)
@@ -11931,8 +11945,10 @@ def register_visual_agent_tools(
             if not dry_run:
                 hwnd = get_foreground_hwnd()
                 before = _capture_before_input()
-                if not before.get("ok") or not send_vk_combo(hotkey):
-                    return {"ok": False, "verified": False, "status": "unverified", "retry_safe": False}
+                check_intent("", _normalize_hotkey_combo(hotkey))
+                with input_guard(dispatch_guard(hwnd, get_foreground_hwnd, _observation_cancelled, title=fg_title_i)):
+                    if not before.get("ok") or not send_vk_combo(hotkey):
+                        return {"ok": False, "verified": False, "status": "unverified", "retry_safe": False}
                 effect, _ = verify_interaction({"action": "hotkey", "element_label": hotkey}, before, hwnd)
             _emit_cursor("idle", label="")
             return {"ok": dry_run or effect["verified"], "action": "hotkey", "hotkey": hotkey, "dry_run": dry_run,
@@ -12037,7 +12053,8 @@ def register_visual_agent_tools(
             return out_dry
 
         hwnd = get_foreground_hwnd()
-        _execute_physical_visual_step(step_payload, dry_run=False, profile_hint="")
+        _execute_physical_visual_step(step_payload, dry_run=False, profile_hint="", expected_hwnd=hwnd,
+                                      window_title=cap_title_i)
         if is_visual_safety_stop_set() or is_visual_pause_set():
             _emit_cursor("idle", label="")
             return {"ok": False, "status": "stopped_by_user" if is_visual_safety_stop_set() else "paused_by_user",
@@ -17101,6 +17118,12 @@ def register_visual_agent_tools(
             _save_session_preserving_guide(progress_state)
             _emit_cursor("idle", label="")
             return progress_state
+        except SafetyStop as stop:
+            blocked = stop.result()
+            state = _make_paused_state(blocked, last_window_title_seen)
+            state.update(blocked)
+            _save_session_preserving_guide(state)
+            return state
         except InputInterrupted:
             if is_visual_pause_set():
                 return _handle_user_pause(last_window_title_seen)
@@ -18258,6 +18281,64 @@ def register_visual_agent_tools(
         time.sleep(0.55)
         return True, ""
 
+    def _bind_recipient(recipient):
+        hwnd = get_foreground_hwnd()
+        title = get_foreground_window_title()
+        identity = None
+
+        def verify():
+            nonlocal identity
+            if visual_input_cancelled():
+                raise InputInterrupted
+            if (not hwnd or hwnd != get_foreground_hwnd() or title != get_foreground_window_title()
+                    or _check_resource_permission("screen") is not None
+                    or not getattr(capture_service, "screen_enabled", True)
+                    or is_sensitive_privacy_window(title)[0] or is_jarvis_own_window(title)):
+                raise SafetyStop("recipient_changed")
+            from jarvis.tools.windows_control import get_monitor_rect_for_hwnd
+            rect = get_monitor_rect_for_hwnd(hwnd) or {}
+            controls = interruptible_observation(
+                _observation_cancelled, _snapshot_foreground_uia_controls,
+                rect.get("width", 1920), rect.get("height", 1080), offset_x=rect.get("left", 0),
+                offset_y=rect.get("top", 0), expected_hwnd=hwnd, use_cache=False, max_elements=60,
+            )
+            current = recipient_identity(title, controls, recipient)
+            if ((identity is not None and identity != current) or hwnd != get_foreground_hwnd()
+                    or title != get_foreground_window_title() or _check_resource_permission("screen") is not None
+                    or not getattr(capture_service, "screen_enabled", True)):
+                raise SafetyStop("recipient_changed")
+            identity = current
+
+        verify()
+        return hwnd, title, verify
+
+    def _attachment_dialog(chat_hwnd):
+        dialog = get_foreground_hwnd()
+        if (not dialog or dialog == chat_hwnd or
+                get_foreground_window_title().strip().casefold() not in ("abrir", "open", "file upload", "carga de archivos")):
+            raise SafetyStop("window_changed")
+        return dialog
+
+    def _commit_message(binding, message, send_flag, target_key):
+        hwnd, title, verify = binding
+        with input_guard(dispatch_guard(hwnd, get_foreground_hwnd, _observation_cancelled, title=title, allow_send=True)), input_guard(
+            lambda kind, detail: verify()
+        ):
+            verify()
+            if message:
+                if "\n" in message or "\r" in message:
+                    raise SafetyStop("partial_input")
+                written = send_unicode_text(message)
+                if written != len(message.encode("utf-16-le")):
+                    raise SafetyStop("partial_input")
+            if send_flag:
+                if not _visual_interruptible_wait(0.05):
+                    raise InputInterrupted
+                verify()
+                if not send_vk_combo("enter"):
+                    raise SafetyStop("partial_input")
+                _record_outbound_send(target_key, message)
+
     @_guard_pending_clicks
     def send_social_message(args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -18334,11 +18415,7 @@ def register_visual_agent_tools(
 
                 if already_in_platform and (not recipient or recipient_already_open):
                     _emit_cursor("move", label=f"Escribiendo en {norm_plat}")
-                    send_unicode_text(message)
-                    if send_flag:
-                        time.sleep(0.04)
-                        send_vk_combo("enter")
-                        _record_outbound_send(target_key, message)
+                    _commit_message(_bind_recipient(recipient), message, send_flag, target_key)
                     return {
                         "ok": True,
                         "mode": "instant_active_social",
@@ -18379,6 +18456,7 @@ def register_visual_agent_tools(
                             "reason": chat_reason,
                         }
 
+                binding = _bind_recipient(recipient)
                 _emit_cursor("thinking", label=f"Ubicando caja de mensaje ({norm_plat})")
                 cap_msg = _capture_before_input()
                 if not cap_msg.get("ok"):
@@ -18415,11 +18493,7 @@ def register_visual_agent_tools(
                 px, py = int(loc_msg["px"]), int(loc_msg["py"])
                 _checked_click(px, py, action="click", event_bus=event_bus, label=f"Chat {norm_plat}")
                 time.sleep(0.1)
-                send_unicode_text(message)
-                if send_flag:
-                    time.sleep(0.05)
-                    send_vk_combo("enter")
-                    _record_outbound_send(target_key, message)
+                _commit_message(binding, message, send_flag, target_key)
                 return {
                     "ok": True,
                     "mode": "user_chrome_social_grounded",
@@ -18552,6 +18626,7 @@ def register_visual_agent_tools(
                     if not chat_ok:
                         return _wa_audio_needs_login(synth, recipient, default_login_msg)
 
+                binding = _bind_recipient(recipient)
                 _emit_cursor("thinking", label="Adjuntando audio en WhatsApp")
                 cap_att = _capture_before_input()
                 if not cap_att.get("ok"):
@@ -18567,6 +18642,7 @@ def register_visual_agent_tools(
                 )
                 if not loc_att.get("ok") or not loc_att.get("found"):
                     return _wa_audio_needs_login(synth, recipient, default_login_msg)
+                binding[2]()
                 _checked_click(int(loc_att["px"]), int(loc_att["py"]), action="click", event_bus=event_bus, label="Adjuntar")
                 time.sleep(0.35)
 
@@ -18586,15 +18662,27 @@ def register_visual_agent_tools(
                         recipient,
                         "Selecciona Audio/Documento en WhatsApp Web para adjuntar el archivo generado.",
                     )
+                binding[2]()
                 _checked_click(int(loc_opt["px"]), int(loc_opt["py"]), action="click", event_bus=event_bus, label="Audio WhatsApp")
                 time.sleep(0.65)
-                send_unicode_text(str(Path(synth["audio_path"]).resolve()))
-                time.sleep(0.1)
-                send_vk_combo("enter")
+                dialog = _attachment_dialog(binding[0])
+                with input_guard(dispatch_guard(dialog, get_foreground_hwnd, _observation_cancelled)):
+                    filename = str(Path(synth["audio_path"]).resolve())
+                    if send_unicode_text(filename) != len(filename.encode("utf-16-le")):
+                        raise SafetyStop("partial_input")
+                    time.sleep(0.1)
+                    if _attachment_dialog(binding[0]) != dialog or not send_vk_combo("enter"):
+                        raise SafetyStop("window_changed")
                 time.sleep(0.9)
                 if send_flag:
-                    send_vk_combo("enter")
-                    _record_outbound_send(target_key, message)
+                    with input_guard(dispatch_guard(binding[0], get_foreground_hwnd, _observation_cancelled,
+                                                    title=binding[1], allow_send=True)), input_guard(
+                        lambda kind, detail: binding[2]()
+                    ):
+                        binding[2]()
+                        if not send_vk_combo("enter"):
+                            raise SafetyStop("partial_input")
+                        _record_outbound_send(target_key, message)
                 return {
                     "ok": True,
                     "mode": "whatsapp_voice_note_attached",
@@ -20068,6 +20156,14 @@ def register_visual_agent_tools(
         )
 
     def operate_desktop_app(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _operate_desktop_app(args)
+        except SafetyStop as stop:
+            return stop.result()
+        except InputInterrupted:
+            return {"ok": False, "verified": False, "status": "cancelled", "retry_safe": False}
+
+    def _operate_desktop_app(args: dict[str, Any]) -> dict[str, Any]:
         app_name = str(args.get("app") or args.get("app_name") or args.get("target_app") or "").strip()
         goal = str(args.get("goal") or args.get("query") or args.get("instruction") or "").strip()
         expression_raw = str(args.get("expression") or "").strip()
@@ -20753,7 +20849,9 @@ def register_visual_agent_tools(
                             launched=launched,
                         )
 
-                    with visual_input_cancel_scope(_cancelled_bool):
+                    with visual_input_cancel_scope(_cancelled_bool), input_guard(
+                        dispatch_guard(hwnd, get_foreground_hwnd, _observation_cancelled, title=win_title)
+                    ):
                         for st in step_list:
                             if not isinstance(st, dict):
                                 continue
@@ -20779,6 +20877,8 @@ def register_visual_agent_tools(
                                     launched=launched,
                                 )
                             st_act = str(st.get("action") or "").strip().lower()
+                            check_intent(str(st.get("control_name") or st.get("name") or ""),
+                                         _normalize_hotkey_combo(str(st.get("hotkey") or "")))
                             if st_act == "wait":
                                 wait_s = max(0.05, min(3.0, float(st.get("wait_s") or 0.2)))
                                 if not _visual_interruptible_wait(wait_s):

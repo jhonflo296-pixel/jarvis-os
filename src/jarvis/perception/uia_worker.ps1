@@ -18,6 +18,7 @@ public static class NovaUiaDpi {
         }
     } catch { [void][NovaUiaDpi]::SetProcessDPIAware() }
 } catch {}
+Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 function Get-NovaSnapshot($req) {
@@ -1144,6 +1145,32 @@ function Get-NovaDesktop($req) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     if ($null -eq $root) { return @{ ok = $false; found = $false; invoked = $false; error = 'No se pudo obtener elemento UIA para el HWND.' } }
 
+    if ($act -eq 'input_target') {
+        # Read only. Never invoke the control or return edit values.
+        $node = if ($null -ne $d.x) {
+            [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($d.x,$d.y))
+        } else { [System.Windows.Automation.AutomationElement]::FocusedElement }
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        $labels = @()
+        $role = ''
+        for ($i=0; $i -lt 40 -and $null -ne $node; $i++) {
+            if ([System.Windows.Automation.Automation]::Compare($node,$root)) {
+                return @{ok=$true; labels=$labels; role=$role; title=[string]$root.Current.Name}
+            }
+            $cur = $node.Current
+            if ($cur.IsPassword) { return @{ok=$false} }
+            $kind = $cur.ControlType.ProgrammaticName.Split('.')[-1]
+            if (-not $role -or $kind -in @('Button','MenuItem','Edit')) { $role = $kind }
+            if ($kind -in @('Button','MenuItem','Hyperlink','SplitButton','Window','ListItem','Custom','Image','Text') -and $labels.Count -lt 8) {
+                foreach ($s in @($cur.Name,$cur.HelpText,$cur.AutomationId)) {
+                    if ($s) { $labels += $s.Substring(0,[Math]::Min(160,$s.Length)) }
+                }
+            }
+            $node = $walker.GetParent($node)
+        }
+        return @{ok=$false}
+    }
+
     if ($act -eq 'calc_sequence') {
         $clearFirst = if ($null -ne $d.clear_first) { [bool]$d.clear_first } else { $true }
         $invoked = 0
@@ -1277,6 +1304,11 @@ function Get-NovaDesktop($req) {
         }
         if ($null -eq $el) {
             return @{ ok = $false; invoked = $false; error = 'Control UIA no encontrado en la ventana.' }
+        }
+        $risk = '(?i)delete|remove|trash|eliminar|borrar|papelera|suprimir|discard|descartar|enviar|send'
+        if (($el.Current.Name+' '+$el.Current.HelpText+' '+$el.Current.AutomationId+' '+$root.Current.Name) -match $risk -or
+            ($cname -and $el.Current.Name -ne $cname)) {
+            return @{ok=$false; invoked=$false; error='Control cambiado o sensible. Revisa la ventana.'}
         }
         $inv = $null; $tog = $null; $sel = $null
         if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv) -and $null -ne $inv) {

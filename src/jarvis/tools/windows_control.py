@@ -26,6 +26,23 @@ from jarvis.core.contracts import RiskLevel, ToolSpec, VerificationResult
 from jarvis.tools.human_takeover import visual_interrupts
 from jarvis.tools.registry import InMemoryToolRegistry
 
+_INPUT_GUARDS = contextvars.ContextVar("nova_input_guards", default=())
+
+
+@contextlib.contextmanager
+def input_guard(check):
+    token = _INPUT_GUARDS.set((*_INPUT_GUARDS.get(), check))
+    try:
+        yield
+    finally:
+        _INPUT_GUARDS.reset(token)
+
+
+def _check_dispatch(kind, detail):
+    for guard in _INPUT_GUARDS.get():
+        guard(kind, detail)
+
+
 _VISUAL_INPUT_CANCEL = contextvars.ContextVar("nova_visual_input_cancel", default=())
 _POINTER_WATCH = contextvars.ContextVar("nova_pointer_watch", default=None)
 
@@ -550,6 +567,9 @@ def _send_unicode_text(text: str) -> int:
     if not inputs or visual_input_cancelled():
         return 0
     arr = (_INPUT * len(inputs))(*inputs)
+    _check_dispatch("text", "")
+    if visual_input_cancelled():
+        return 0
     sent = int(user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
     if sent == len(inputs):
         mark_action()
@@ -836,6 +856,9 @@ def send_vk_combo(combo: str) -> bool:
     for vk in reversed(vks):
         inputs.append(_INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))))
     arr = (_INPUT * len(inputs))(*inputs)
+    if visual_input_cancelled():
+        return False
+    _check_dispatch("key", combo)
     if visual_input_cancelled():
         return False
     sent = int(ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
@@ -1182,17 +1205,21 @@ def perform_click_at(
         if event_bus is not None:
             event_bus.publish("agent.cursor", {"state": action, "x": ax, "y": ay, "label": label})
         if not visual_input_cancelled():
-            _dispatch_click(user32, action)
+            _dispatch_click(user32, action, (ax, ay))
         return ax, ay
 
 
-def _dispatch_click(user32: Any, action: str) -> None:
+def _dispatch_click(user32: Any, action: str, xy=None) -> None:
+    if xy is not None:
+        _check_dispatch("click", xy)
     if action == "click":
         _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
     elif action == "double_click":
         for idx in range(2):
             if visual_input_cancelled():
                 break
+            if idx and xy is not None:
+                _check_dispatch("click", xy)
             _send_mouse_click_pulse(user32, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, hold_s=0.018)
             if idx == 0:
                 time.sleep(0.035)
@@ -5402,6 +5429,12 @@ if ($null -eq $el -and $cname -ne '') {{
 }}
 if ($null -eq $el) {{
     @{{ ok = $false; invoked = $false; error = 'Control UIA no encontrado en la ventana.' }} | ConvertTo-Json -Compress
+    exit 0
+}}
+$risk = '(?i)delete|remove|trash|eliminar|borrar|papelera|suprimir|discard|descartar|enviar|send'
+if (($el.Current.Name+' '+$el.Current.HelpText+' '+$el.Current.AutomationId+' '+$root.Current.Name) -match $risk -or
+    ($cname -and $el.Current.Name -ne $cname)) {{
+    @{{ok=$false; invoked=$false; error='Control cambiado o sensible. Revisa la ventana.'}} | ConvertTo-Json -Compress
     exit 0
 }}
 $inv = $null

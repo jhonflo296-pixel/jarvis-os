@@ -303,7 +303,7 @@ class PersistentUIAWorker:
         if target_hwnd <= 0 or not isinstance(desktop, dict):
             return None
         action = str(desktop.get("action") or "").strip()
-        if action not in {"calc_sequence", "read_state", "invoke_control", "inspect_tree"}:
+        if action not in {"calc_sequence", "read_state", "invoke_control", "inspect_tree", "input_target"}:
             return None
 
         payload: dict[str, Any] = {"action": action}
@@ -346,6 +346,13 @@ class PersistentUIAWorker:
                 except (TypeError, ValueError):
                     max_items = 20
                 payload["max_items"] = max(1, min(40, max_items))
+        elif action == "input_target":
+            if "x" in desktop or "y" in desktop:
+                for axis in ("x", "y"):
+                    value = desktop.get(axis)
+                    if type(value) is not int or not -100000 <= value <= 100000:
+                        return None
+                    payload[axis] = value
         elif action == "inspect_tree":
             try:
                 max_controls = int(desktop.get("max_controls") or 40)
@@ -364,7 +371,7 @@ class PersistentUIAWorker:
             self._sequence += 1
             seq = self._sequence
             req = {"id": seq, "hwnd": target_hwnd, "desktop": payload}
-            if action not in {"inspect_tree", "read_state"}:
+            if action not in {"inspect_tree", "read_state", "input_target"}:
                 self._invalidate_cache_locked(target_hwnd)
             t0 = time.perf_counter()
             try:
